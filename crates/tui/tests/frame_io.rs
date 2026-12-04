@@ -1221,7 +1221,7 @@ mod first_frame {
         let trust = |dir: &Path| dir.join("trust.json");
         let history = |dir: &Path| {
             let project = dir.parent().unwrap().parent().unwrap().join("project");
-            dir.join("history").join(format!("{}.json", open_max_core::ledger::project_key(&project)))
+            dir.join("history").join(format!("{}.json", open_max_core::text::project_key(&project)))
         };
         let term = |s: &mut Session| {
             // SAFETY: kill sends one signal to one pid.
@@ -1730,7 +1730,7 @@ mod first_frame {
             let project = dir.parent().unwrap().parent().unwrap().join("project");
             let history = dir.join("history");
             std::fs::create_dir_all(&history).unwrap();
-            let file = history.join(format!("{}.json", open_max_core::ledger::project_key(&project)));
+            let file = history.join(format!("{}.json", open_max_core::text::project_key(&project)));
             std::fs::write(file, r#"["an older prompt","the newest prompt"]"#).unwrap();
             cmd.arg("--trust-project");
         });
@@ -2018,7 +2018,7 @@ mod first_frame {
         s.write(ANSWER);
         s.write(b"/gate sh test.sh\r");
         let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("runs from the next"));
-        assert!(shown.contains("completion gate set") && shown.contains("in auto it runs from the next"), "{shown}");
+        assert!(shown.contains("completion gate set") && shown.contains("runs from the next turn"), "{shown}");
         let hooks = project.join(".openmax/hooks");
         let manifest = std::fs::read_to_string(hooks.join("done-gate.toml")).unwrap();
         assert!(manifest.contains(r#"args = [".openmax/hooks/done-gate.sh", "sh test.sh"]"#), "{manifest}");
@@ -2042,15 +2042,12 @@ mod first_frame {
         assert!(status.is_some_and(|e| e.success()), "{status:?}: {}", s.context());
     }
 
-    /// In ask, a hook runs only once a person approves its exact content.
-    /// /gate typed at the terminal is that act, as `openmax --approve` is:
-    /// the gate refuses each failing end until its three refusals are spent
-    /// and the turn ends unverified, and once a person fixes the code the
-    /// next end is verified. /gate off will not delete an approved gate, which
-    /// would fail every tool call closed, and names the command that retires
-    /// its approval first.
+    /// In ask, /gate typed at the terminal installs the hook and judges the
+    /// next turn directly: the gate refuses each failing end until its three
+    /// refusals are spent and the turn ends unverified, once a person fixes the
+    /// code the next end is verified, and /gate off removes it.
     #[test]
-    fn in_ask_a_gate_typed_at_the_terminal_is_approved_and_judges_the_next_turn() {
+    fn in_ask_a_gate_typed_at_the_terminal_judges_the_next_turn() {
         let base_url = endpoint((0..5).map(|_| said("Done.")).collect());
         let (cols, rows) = (120, 40);
         let mut s = Session::spawn_home("gate-ask", cols as u16, rows as u16, |home, cmd, _, _| {
@@ -2063,8 +2060,8 @@ mod first_frame {
         s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
         s.write(ANSWER);
         s.write(b"/gate sh test.sh\r");
-        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("approved its exact"));
-        assert!(shown.contains("approved its exact content, as openmax --approve would"), "{shown}");
+        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("runs from the next turn"));
+        assert!(shown.contains("completion gate set"), "{shown}");
         s.write(b"Make greet.sh print hello.\r");
         let shown = flat(&mut s, cols, rows, Duration::from_secs(30), |shown| settled(shown, "ended unverified"));
         assert!(settled(&shown, "ended unverified") && shown.contains("refusal 3 of this turn"), "{shown}");
@@ -2081,53 +2078,9 @@ mod first_frame {
         let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("which was verified"));
         assert!(shown.contains("which was verified") && shown.contains("ok: hook on blocking turn_end"), "{shown}");
         s.write(b"/gate off\r");
-        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("--forget .openmax/hooks/done-gate.toml"));
-        assert!(shown.contains("openmax --forget .openmax/hooks/done-gate.toml"), "{shown}");
-        assert!(project.join(".openmax/hooks/done-gate.toml").exists(), "an approved gate was deleted");
-        s.write(CTRL_C_TWICE);
-        let status = s.wait_exit(Duration::from_secs(10));
-        assert!(status.is_some_and(|e| e.success()), "{status:?}: {}", s.context());
-    }
-
-    /// A terminal UI an agent session started carries its marker, and there
-    /// /gate approves nothing, as `openmax --approve` refuses there: in ask
-    /// the gate is written, stays inert, and the note names the command a
-    /// person runs to approve it.
-    #[test]
-    fn a_gate_set_from_a_session_an_agent_started_is_not_approved() {
-        let base_url = endpoint(vec![said("Done.")]);
-        let (cols, rows) = (60, 40);
-        let mut s = Session::spawn_home("gate-agent", cols as u16, rows as u16, |home, cmd, _, _| {
-            let settings = serde_json::json!({"base_url": base_url, "model": "stub-model", "context_tokens": 16384});
-            std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
-            let project = home.parent().unwrap().parent().unwrap().join("project");
-            let grant = Command::new(env!("CARGO_BIN_EXE_openmax"))
-                .args(["--trust-project", "--permissions", "ask"])
-                .current_dir(&project)
-                .env("HOME", home.parent().unwrap())
-                .env_remove("OPENMAX_SESSION")
-                .env("OPENMAX_HUMAN_ATTEST", "1")
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            assert!(grant.status.success(), "{grant:?}");
-            cmd.env("OPENMAX_SESSION", "parent-session");
-        });
-        let project = s.dir.join("project");
-        greet_project(&project);
-        s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
-        s.write(ANSWER);
-        s.write(b"/gate sh test.sh\r");
-        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("not approved"));
-        assert!(shown.contains("not approved") && shown.contains("agent session"), "{shown}");
-        assert!(shown.contains("openmax --approve"), "{shown}");
-        assert!(project.join(".openmax/hooks/done-gate.toml").exists());
-        s.write(b"Make greet.sh print hello.\r");
-        let shown = flat(&mut s, cols, rows, Duration::from_secs(30), |shown| settled(shown, "Done."));
-        assert!(settled(&shown, "Done.") && !shown.contains("refused completion"), "{shown}");
-        s.write(b"/gate\r");
-        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("reports it as"));
-        assert!(shown.contains("err: inert"), "{shown}");
+        let shown = flat(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("completion gate removed"));
+        assert!(shown.contains("completion gate removed"), "{shown}");
+        assert!(!project.join(".openmax/hooks/done-gate.toml").exists(), "the gate was not removed");
         s.write(CTRL_C_TWICE);
         let status = s.wait_exit(Duration::from_secs(10));
         assert!(status.is_some_and(|e| e.success()), "{status:?}: {}", s.context());

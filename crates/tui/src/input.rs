@@ -122,7 +122,7 @@ impl Composer {
         // surface in another project's composer.
         let history_path = data_dir
             .join("history")
-            .join(format!("{}.json", open_max_core::ledger::project_key(project_root)));
+            .join(format!("{}.json", open_max_core::text::project_key(project_root)));
         let history: Vec<String> = std::fs::read_to_string(&history_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -1843,7 +1843,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("history")).unwrap();
         let file = dir
             .join("history")
-            .join(format!("{}.json", open_max_core::ledger::project_key(&dir)));
+            .join(format!("{}.json", open_max_core::text::project_key(&dir)));
         let older: Vec<String> = (0..300).map(|i| format!("old {i}")).collect();
         std::fs::write(&file, serde_json::to_string(&older).unwrap()).unwrap();
         let mut composer = Composer::new(&dir, &dir);

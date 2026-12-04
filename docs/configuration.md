@@ -674,8 +674,7 @@ auto|ask|readonly` selects directly. The approval card also offers **Auto for
 project**, which asks again: **y** then saves it. A card left unanswered
 for 10 minutes declines the call as timed out, and the model is told to stop and summarize what it was about to do. To
 stop being asked about one command, such as `cargo test`, add an `allow` rule
-for it in `.openmax/permissions.toml` and approve the file with
-`openmax --approve .openmax/permissions.toml` (see
+for it in `.openmax/permissions.toml` (see
 [Permissions](extending.md#permissions)). From a
 shell, `openmax --permissions auto|ask|readonly` selects for
 the project it runs in, and says what it saved or that the mode was already
@@ -702,12 +701,11 @@ project's trust nor its choice and needs its own.
 
 - `auto` runs authorized work without confirmation, including newly created
   or repaired tools, hooks, and permission `allow` rules. It ignores
-  permission `ask` requests. It neither reads nor creates content approval
-  records.
-- `ask` prompts for mutating calls unless a permission `allow` applies, and
-  always prompts for unapproved external tool content. Hooks and permission
-  `allow` rules, project or global, still require content approval for the
-  directory the session starts in; unlike the mode, it is not inherited.
+  permission `ask` requests.
+- `ask` prompts for mutating calls unless a project permission `allow` applies.
+  Global `allow` rules in `~/.openmax/permissions.toml` are ignored outside
+  `auto` so an `auto` project cannot relax confirmation prompts in an `ask`
+  project.
 - `readonly` blocks mutating calls and calls that would require confirmation.
 
 Deny rules, hook gates, parsing, output limits, and execution reports remain
@@ -716,16 +714,12 @@ turn. Hook file edits apply at the next turn; explicit mode changes refresh
 policy before subsequent calls. A failed save leaves the active mode unchanged.
 If the mode changes during pre-tool checks, those calls are refused without
 replaying hooks. The agent can request them again under the new mode.
-Returning to `ask` restores content requirements for anything created in `auto`.
 
 The model reads the mode in a one-line `[execution policy: <mode>; ...]` note
 placed ahead of a session's first prompt, and written again only when the mode
 changes or a resumed session's history no longer holds it. The history resends
-it on every later request, so it states only the mode's limits; content
-approval detail is in `openmax --spec tools`, `hooks`, and `permissions`. The
-tools and hooks contracts state each mode's rule and leave what applies only
-outside auto to `openmax --spec tools.approval` and `hooks.approval`, which
-they name, so a session in auto never re-sends it.
+it on every later request, so it states only the mode's limits; full contracts
+live in `openmax --spec tools`, `hooks`, and `permissions`.
 
 Only a human can select a saved mode: at the trust grant, or with the
 selectors above in a human-controlled frontend. `--permissions`, in every

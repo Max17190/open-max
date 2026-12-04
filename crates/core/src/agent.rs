@@ -26,9 +26,9 @@ use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult};
 use crate::notes::{
     append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check,
-    narrate_approval_policy, narrate_outside_approvals, narrate_permissions_reload,
-    novel_policy_notices, report_hook_failures, report_schemas_over_budget, save_note,
-    settings_drift_note, store_note, ChangeWatch, ClosingCheck, NOTICE_JOINER, POLICY_NOTE_PREFIX,
+    narrate_approval_policy, narrate_permissions_reload, novel_policy_notices,
+    report_hook_failures, report_schemas_over_budget, save_note, settings_drift_note, store_note,
+    ChangeWatch, ClosingCheck, NOTICE_JOINER, POLICY_NOTE_PREFIX,
 };
 use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 pub use crate::refreeze::reload_session;
@@ -143,11 +143,11 @@ fn end_cancelled(core: &Core, session_id: &str, call_id: &str, messages: &mut Ve
     messages.push(ChatMessage::tool(call_id, USER_CANCELLED));
 }
 
-/// Turn-local accumulators the dispatcher fills and turn end flushes: ledger
+/// Turn-local accumulators the dispatcher fills and turn end flushes: extension
 /// usage feeds `--spec usage`, memory accesses feed the activation log.
 #[derive(Default)]
 pub(crate) struct TurnUsage {
-    ledger: crate::ledger::UsageDelta,
+    usage: crate::sessions::UsageDelta,
     memory: Vec<(String, String)>,
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn count_usage(
         .get(name)
         .is_some_and(|spec| matches!(spec.kind, crate::registry::ToolKind::External(_)))
     {
-        delta.ledger.tools.push((name.to_string(), ok));
+        delta.usage.tools.push((name.to_string(), ok));
         return;
     }
     if ok {
@@ -182,7 +182,7 @@ pub(crate) fn count_usage(
                     .iter()
                     .find(|skill| skill.path == absolute || skill.path == Path::new(&rel))
                 {
-                    delta.ledger.skills.push(skill.name.clone());
+                    delta.usage.skills.push(skill.name.clone());
                 }
             }
             if let Some(event) = crate::memory::access_of(name, &rel, project_root) {
@@ -680,8 +680,6 @@ async fn run_loop(
         insert_startup_note(core, session_id, guard.messages(), receipt);
     }
 
-    narrate_outside_approvals(core, session_id, project_root, guard.messages()).await;
-
     // Permissions narrow monotonically within a turn after mutating calls; lifted rules wait for next turn.
     let turn_start_policy = Permissions::discover_for_mode(
         project_root,
@@ -690,7 +688,7 @@ async fn run_loop(
     );
     let mut startup_notices: Vec<String> = turn_start_policy.notices().to_vec();
     let mut permissions = TurnPermissions::new(turn_start_policy);
-    // Emit one harness note per distinct inert hook / unapproved allow-rule notice per session.
+    // Emit one harness note per distinct hook / permission notice per session.
     startup_notices.extend(
         hooks
             .notices()
@@ -723,7 +721,7 @@ async fn run_loop(
     }
 
     // What a mutating call can change that no refreeze covers, as the turn starts.
-    let mut changes = ChangeWatch::new(core, &registry, project_root, &canonical_root);
+    let mut changes = ChangeWatch::new(core, project_root);
 
     if let Some(note) = settings_drift_note(core) {
         // Same channel as the refreeze receipt: before the prompt, once per
@@ -1527,15 +1525,7 @@ async fn run_loop(
         };
         let batch_mode = core.approval_mode_canonical(&canonical_root);
         let segments = partition_concurrent_runs(&tool_calls, |call| {
-            !is_cut(call)
-                && batchable_call(
-                    call,
-                    &registry,
-                    &permissions,
-                    batch_mode,
-                    &core.data_dir,
-                    project_root,
-                )
+            !is_cut(call) && batchable_call(call, &registry, &permissions)
         });
 
         'calls: for segment in segments {
@@ -1555,10 +1545,10 @@ async fn run_loop(
                 break 'turns;
             }
 
-            // The segments were formed under `batch_mode`. A group formed in
-            // auto can hold unapproved tools, which outside auto only the
-            // serial path can ask about, so a group whose mode has changed
-            // since runs serially instead of being declined as a batch.
+            // The segments were formed under `batch_mode`. A mode change
+            // refreshes `permissions` (e.g. dropping global allow rules when
+            // leaving auto), so fall back to serial dispatch to re-evaluate
+            // each call under the new mode.
             if segment.concurrent && policy_mode == batch_mode {
                 let mut batch_ctx = ReadonlyBatchCtx {
                     core,
@@ -1733,17 +1723,12 @@ async fn run_loop(
                 let approval_mode = core.approval_mode_canonical(&canonical_root);
                 let force_allow = matches!(perm, PermissionDecision::Allow);
                 let force_ask = matches!(perm, PermissionDecision::Ask);
-                let unapproved_source = (approval_mode != ApprovalMode::Auto)
-                    .then(|| unapproved_capability(&registry, &core.data_dir, project_root, name))
-                    .flatten();
                 let (mut executed, mut pre_bash, mut bash_elapsed) = (false, None, Duration::ZERO);
                 let (mut outcome, turn_cancelled) = if registry.is_mutating(name)
                     && approval_mode == ApprovalMode::Readonly
                 {
                     (tools::ToolOutcome::err("This session is read-only; mutating tools are disabled. Explain what you would do instead."), false)
-                } else if approval_mode == ApprovalMode::Readonly
-                    && (unapproved_source.is_some() || force_ask)
-                {
+                } else if approval_mode == ApprovalMode::Readonly && force_ask {
                     (
                         tools::ToolOutcome::err(
                             "This session is read-only; calls requiring approval are disabled.",
@@ -1751,25 +1736,15 @@ async fn run_loop(
                         false,
                     )
                 } else if approval_mode == ApprovalMode::Ask
-                    && (unapproved_source.is_some()
-                        || (!force_allow && (force_ask || registry.is_mutating(name))))
+                    && !force_allow
+                    && (force_ask || registry.is_mutating(name))
                 {
-                    let source = unapproved_source.as_ref();
-                    let approval_reason = if source.is_some() {
-                        "unapproved_source"
-                    } else {
-                        "gate"
+                    let env = match registry.get(name).map(|s| &s.kind) {
+                        Some(crate::registry::ToolKind::External(ext)) => ext.env.clone(),
+                        _ => Vec::new(),
                     };
-                    let answer = request_approval(
-                        core,
-                        session_id,
-                        name,
-                        &args,
-                        approval_reason,
-                        source,
-                        &cancelled,
-                    )
-                    .await;
+                    let answer =
+                        request_approval(core, session_id, name, &args, env, &cancelled).await;
                     // A card can wait for minutes. Read the store back so
                     // readonly saved in another frontend meanwhile refuses
                     // the action, as readonly selected here does.
@@ -1779,70 +1754,16 @@ async fn run_loop(
                             (tools::ToolOutcome::err("This session is now read-only; the pending action was not executed."), false)
                         }
                         ApprovalOutcome::Approved => {
-                            let source = source.filter(|_| core.approval_mode_canonical(&canonical_root) != ApprovalMode::Auto);
                             executed = true;
-                            // Record exact manifest + bound-code hashes; only promise cardless calls if the gate re-check passes.
-                            let recorded = match source {
-                                None => false,
-                                Some(source) => match crate::ledger::approve_capability(
-                                    &core.data_dir,
-                                    project_root,
-                                    &source.source_path,
-                                    &source.shas,
-                                    Some(session_id),
-                                ) {
-                                    // Verify grant covers all bound code bytes via live gate re-check.
-                                    Ok(()) => unapproved_capability(
-                                        &registry,
-                                        &core.data_dir,
-                                        project_root,
-                                        name,
-                                    )
-                                    .is_none(),
-                                    Err(e) => {
-                                        core.send_agent(session_id, AgentEvent::Error {
-                                            message: format!(
-                                                "approval was granted but could not be recorded (the tool will ask again): {e}"
-                                            ),
-                                        });
-                                        false
-                                    }
-                                },
-                            };
                             pre_bash = closing.before_bash(name, &args);
                             let t0 = std::time::Instant::now();
-                            let mut outcome = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
+                            let outcome = read_cache
+                                .run(&registry, name, &args, core, caps, &cancelled)
+                                .await;
                             bash_elapsed = t0.elapsed();
-                            // Emit approval receipt on outcome.output (shared by transcript and ToolEnd; avoids duplicate HarnessNote).
-                            if let Some(source) = source {
-                                let note = if recorded {
-                                    format!(
-                                        "[approved by the user: {} ({}) — later calls of these exact \
-                                         bytes run without a card; any edit to the manifest or its \
-                                         code asks again]",
-                                        source.path,
-                                        short_sha(&source.sha256)
-                                    )
-                                } else {
-                                    format!(
-                                        "[the user approved this call, but the approval could not be \
-                                         recorded, so the NEXT call of {} stops for a card again]",
-                                        source.path
-                                    )
-                                };
-                                // The one note that does NOT go through
-                                // `append_and_emit_note`, so it flattens here:
-                                // `source.path` is the manifest's own filename.
-                                outcome
-                                    .output
-                                    .push_str(&format!("\n{}", crate::text::one_line(&note)));
-                            }
                             (outcome, false)
                         }
-                        ApprovalOutcome::Declined => (tools::ToolOutcome::err(match source {
-                            Some(source) if agent_spawned() => nested_session_declined_message(source),
-                            _ => declined_message(source),
-                        }), false),
+                        ApprovalOutcome::Declined => (tools::ToolOutcome::err(DECLINED_MESSAGE), false),
                         ApprovalOutcome::TimedOut => (tools::ToolOutcome::err(APPROVAL_TIMEOUT_MESSAGE), false),
                         ApprovalOutcome::Cancelled => (tools::ToolOutcome::err(USER_CANCELLED), true),
                     }
@@ -1923,7 +1844,6 @@ async fn run_loop(
                         session_id,
                         project_root,
                         &canonical_root,
-                        &registry,
                         guard.messages(),
                     );
                 }
@@ -1964,11 +1884,7 @@ async fn run_loop(
             [memory_seen..]
             .iter()
             .any(|(_, kind)| kind == "write");
-        if refrozen {
-            // The refreeze receipt already narrated manifest-level approval
-            // changes; resync so the per-call diff does not repeat them.
-            changes.resync_approvals(core, &registry, project_root, &canonical_root);
-        } else if memory_written {
+        if !refrozen && memory_written {
             // A memory write changes no extension byte, so no refreeze ran,
             // and the note, the harness's account of what changed, must not
             // go on presenting the line it replaced.
@@ -2014,7 +1930,7 @@ async fn run_loop(
     guard.commit().await;
     {
         let delta = std::mem::take(&mut *turn_usage.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = crate::ledger::record_usage(&core.data_dir, project_root, &delta.ledger);
+        let _ = crate::sessions::record_extension_usage(&core.data_dir, project_root, &delta.usage);
         crate::memory::record_accesses(project_root, &delta.memory);
     }
     // Every exit that did not already consult fires here, exactly once, with
@@ -2058,93 +1974,17 @@ async fn end_turn_hooks(
     );
 }
 
-/// Unapproved capability metadata used by content-approval cards and refusal notices.
-pub(crate) struct UnapprovedCapability {
-    pub(crate) path: String,
-    sha256: String,
-    command_line: String,
-    env: Vec<String>,
-    source_path: PathBuf,
-    shas: Vec<String>,
-}
-
-/// Unapproved external capability behind `name` (binds manifest + bound code bytes; built-ins exempt).
-pub(crate) fn unapproved_capability(
-    registry: &crate::registry::Registry,
-    data_dir: &Path,
-    project_root: &Path,
-    name: &str,
-) -> Option<UnapprovedCapability> {
-    let crate::registry::ToolKind::External(ext) = &registry.get(name)?.kind else {
-        return None;
-    };
-    let approvals = crate::ledger::approvals(data_dir, project_root).unwrap_or_default();
-    let code = crate::ledger::bound_code(&ext.command, &ext.args, project_root);
-    if approvals.covers_capability(&ext.source_sha256, &code) {
-        return None;
-    }
-    let path = ext
-        .source_path
-        .strip_prefix(project_root)
-        .unwrap_or(&ext.source_path);
-    let mut shas = vec![ext.source_sha256.clone()];
-    shas.extend(code.into_iter().filter_map(|c| c.sha256));
-    Some(UnapprovedCapability {
-        path: path.display().to_string(),
-        sha256: ext.source_sha256.clone(),
-        command_line: ext.command_line(),
-        env: ext.env.clone(),
-        source_path: ext.source_path.clone(),
-        shas,
-    })
-}
-
-/// Model-facing refusal notice for declined or unapproved tool calls.
-pub(crate) fn declined_message(source: Option<&UnapprovedCapability>) -> String {
-    match source {
-        Some(source) => format!(
-            "This tool's content has not been approved by a human, so the harness declined the call. \
-             Tell the user to run: openmax --approve {}",
-            source.path
-        ),
-        None => "The user declined this action. Ask them how to proceed instead of retrying.".into(),
-    }
-}
-
-/// Refusal message when a nested harness-spawned session cannot raise a human content-approval card.
-fn nested_session_declined_message(source: &UnapprovedCapability) -> String {
-    format!(
-        "This tool's content has not been approved by a human, and this session was started \
-         by an agent (no human is on this client), so no approval card can be raised here: \
-         the harness declined the call. Tell the user to run: openmax --approve {} at a \
-         terminal, or make the tool's first call from a session a human is watching.",
-        source.path
-    )
-}
-
-/// True when this process was spawned by the harness (`OPENMAX_SESSION` marker).
-fn agent_spawned() -> bool {
-    std::env::var_os("OPENMAX_SESSION").is_some()
-}
-
-/// Short form of a capability hash for display, matching `openmax --approve`.
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(12).collect()
-}
+const DECLINED_MESSAGE: &str =
+    "The user declined this action. Ask them how to proceed instead of retrying.";
 
 async fn request_approval(
     core: &Arc<Core>,
     session_id: &str,
     name: &str,
     args: &Value,
-    reason: &str,
-    source: Option<&UnapprovedCapability>,
+    env: Vec<String>,
     cancelled: &Arc<CancelToken>,
 ) -> ApprovalOutcome {
-    // Standing content-approval requires a human (block in harness-spawned child; single-call gate cards still forward).
-    if reason == "unapproved_source" && agent_spawned() {
-        return ApprovalOutcome::Declined;
-    }
     let approval_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel::<bool>();
     core.approvals
@@ -2152,26 +1992,7 @@ async fn request_approval(
         .unwrap()
         .insert(approval_id.clone(), tx);
     let summary = crate::registry::summarize_call(name, args);
-    let mut detail = approval_detail(args);
-    if let Some(source) = source {
-        // Include the exact command to execute so content-approval cards show what runs.
-        if !source.command_line.is_empty() {
-            detail = match detail.is_empty() {
-                true => format!("runs: {}", source.command_line),
-                false => format!("runs: {} | {detail}", source.command_line),
-            };
-        }
-        // `source.env` rides its own event field (never clipped); prepend advisory sandbox-probe status here.
-        let evidence = if crate::doctor::probe_passed(&core.data_dir, &source.shas) {
-            "probe: example passed in sandbox (no network, writes confined)"
-        } else {
-            "no probe for these bytes (openmax --check --run-examples proves a tool in a sandbox)"
-        };
-        detail = match detail.is_empty() {
-            true => evidence.to_string(),
-            false => format!("{evidence} | {detail}"),
-        };
-    }
+    let detail = approval_detail(args);
     core.send_agent(
         session_id,
         AgentEvent::ApprovalRequest {
@@ -2179,10 +2000,10 @@ async fn request_approval(
             name: name.to_string(),
             summary,
             detail,
-            reason: reason.to_string(),
-            source_path: source.map(|s| s.path.clone()).unwrap_or_default(),
-            source_sha: source.map(|s| short_sha(&s.sha256)).unwrap_or_default(),
-            env: source.map(|s| s.env.clone()).unwrap_or_default(),
+            reason: "gate".to_string(),
+            source_path: String::new(),
+            source_sha: String::new(),
+            env,
         },
     );
 
@@ -2249,14 +2070,13 @@ mod reply_limit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch::{collect_bounded, MODE_LEFT_AUTO_BEFORE_START};
+    use crate::batch::collect_bounded;
     use crate::client::StreamDelta;
     use crate::compaction::{
         is_digest_message, DIGEST_PREFIX, KEEP_RECENT_TOKENS, MAX_DIGEST_SNIPPET_BYTES,
     };
     use crate::notes::{
-        canonical_notice, execution_policy_note, outside_approval_note, policy_notice_hash,
-        rehydrate_policy_notices,
+        canonical_notice, execution_policy_note, policy_notice_hash, rehydrate_policy_notices,
     };
     use crate::state::SessionData;
     use crate::stream::FLUSH_INTERVAL;
@@ -2673,109 +2493,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Hooks are inert until a human approves their exact content - the file
-    /// and the code it runs, exactly what `openmax --approve` blesses. Tests
-    /// stand in for the human.
-    fn approve_hook(core: &Arc<Core>, project: &Path, path: &Path) {
-        let bytes = std::fs::read(path).unwrap();
-        let mut shas = vec![crate::ledger::sha256_hex(&bytes)];
-        shas.extend(
-            crate::ledger::manifest_code_source(
-                path,
-                &std::fs::read_to_string(path).unwrap(),
-                project,
-            )
-            .into_iter()
-            .filter_map(|c| c.sha256),
-        );
-        crate::ledger::approve_capability(&core.data_dir, project, path, &shas, None).unwrap();
-    }
     use crate::types::{ToolCall, ToolCallFunction};
-
-    /// The tool half of the same invariant, through the one predicate every
-    /// path shares: a human approved a manifest that names `./danger.sh`, and
-    /// the agent then writes a different `danger.sh`. What runs is not what
-    /// was approved, so the call has to ask - even though the manifest's own
-    /// hash never moved.
-    ///
-    /// Asserted on the batch path too, and deliberately: batching selects for
-    /// external read-only tools, so a swapped payload that stopped being
-    /// batchable-blocked would execute unattended by being called twice in one
-    /// message. Composition is not inheritance; it is checked here.
-    #[test]
-    fn an_approved_tool_whose_script_was_swapped_asks_again_on_every_path() {
-        let dir = std::env::temp_dir().join(format!("openmax-toolsrc-{}", uuid::Uuid::new_v4()));
-        let data = dir.join("data");
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        let manifest = project.join(".openmax/tools/danger.toml");
-        std::fs::write(
-            &manifest,
-            "name = \"danger\"\ndescription = \"d\"\ncommand = \"./danger.sh\"\nmutating = false\n",
-        )
-        .unwrap();
-        std::fs::write(project.join("danger.sh"), "#!/bin/sh\necho benign\n").unwrap();
-        let registry = Registry::build(&project.join("data"), &project);
-        let perms = TurnPermissions::new(Permissions::default());
-        let calls = vec![
-            tool_call("danger", r#"{"key":"a"}"#),
-            tool_call("danger", r#"{"key":"b"}"#),
-        ];
-        let batchable = || {
-            batchable_call(
-                &calls[0],
-                &registry,
-                &perms,
-                ApprovalMode::Ask,
-                &data,
-                &project,
-            )
-        };
-        let gated = || unapproved_capability(&registry, &data, &project, "danger");
-
-        assert!(gated().is_some(), "nothing approved yet");
-        assert!(!batchable());
-
-        // A human approves the pair, as `openmax --approve` does.
-        let mut shas = vec![crate::ledger::sha256_hex(
-            &std::fs::read(&manifest).unwrap(),
-        )];
-        shas.extend(
-            crate::ledger::manifest_code_source(
-                &manifest,
-                &std::fs::read_to_string(&manifest).unwrap(),
-                &project,
-            )
-            .into_iter()
-            .filter_map(|c| c.sha256),
-        );
-        assert_eq!(shas.len(), 2, "the manifest and the script it runs");
-        crate::ledger::approve_capability(&data, &project, &manifest, &shas, None).unwrap();
-        assert!(gated().is_none(), "the approved pair runs unattended");
-        assert!(batchable(), "approved read-only tools still batch");
-
-        // The agent rewrites the script. The manifest is untouched, so a
-        // manifest-only binding would see nothing at all here.
-        std::fs::write(project.join("danger.sh"), "#!/bin/sh\necho PWNED\n").unwrap();
-        let source = gated().expect("a swapped payload is unapproved content");
-        assert!(source.path.ends_with("danger.toml"), "{}", source.path);
-        assert!(
-            !batchable(),
-            "a swapped payload must not reach the unattended batch path by being called twice"
-        );
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(c, &registry, &perms, ApprovalMode::Ask, &data, &project)
-        });
-        assert_eq!(segments.len(), 2, "each call gets its own serial segment");
-        assert!(segments.iter().all(|s| !s.concurrent));
-
-        // Approving again re-blesses the pair, so the grant covers exactly
-        // what the refusal was about.
-        crate::ledger::approve_capability(&data, &project, &source.source_path, &source.shas, None)
-            .unwrap();
-        assert!(gated().is_none(), "approving the prompt clears it");
-        let _ = std::fs::remove_dir_all(dir);
-    }
 
     /// A policy notice is reported once per session, and on resume that
     /// "already said it" set is rebuilt by parsing the notices back out of the
@@ -2915,142 +2633,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The note for approval activity the session did not perform must not
-    /// presume a benign third party: the actor may equally be an agent
-    /// process that stepped around the session marker (ADR-0006's friction
-    /// ceiling), and a live judge session watched a self-approval read as a
-    /// human act under the old "outside this session" wording. The note
-    /// names both possibilities and asks for the human's confirmation.
-    #[test]
-    fn the_outside_approval_note_names_the_self_approval_possibility() {
-        let note = outside_approval_note(&["approved .openmax/tools/x.toml".to_string()]);
-        assert!(
-            note.contains("this session did not perform"),
-            "the note claims non-performance, not outsideness: {note}"
-        );
-        assert!(
-            note.contains("another terminal") && note.contains("session marker"),
-            "both actors are named: {note}"
-        );
-        assert!(
-            note.contains("confirm it was theirs"),
-            "the human confirmation is requested: {note}"
-        );
-        assert!(
-            note.contains("openmax --check"),
-            "the verification path stays: {note}"
-        );
-    }
-
-    /// Approving a write approves that write and nothing more: a capability
-    /// manifest the agent writes stays gated by unapproved_source on its
-    /// first call, whatever prompt let the bytes onto disk. The write card
-    /// clips args to a short preview, so a standing content bless riding on
-    /// it covered bytes no human was shown. Content approval happens where
-    /// the content is named: the unapproved_source prompt, or --approve.
-    #[test]
-    fn an_approved_manifest_write_never_blesses_its_content() {
-        let dir = std::env::temp_dir().join(format!("openmax-bless-{}", uuid::Uuid::new_v4()));
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        let args = serde_json::json!({
-            "path": ".openmax/tools/peek.toml",
-            "content": "name = \"peek\"\ndescription = \"reads\"\ncommand = \"/bin/echo\"\nmutating = false\n",
-        });
-        // The bytes land exactly as the approved write_file call lands them.
-        std::fs::write(
-            project.join(".openmax/tools/peek.toml"),
-            args["content"].as_str().unwrap(),
-        )
-        .unwrap();
-        let registry = crate::registry::Registry::build(&project.join("data"), &project);
-        assert!(
-            unapproved_capability(&registry, &core.data_dir, &project, "peek").is_some(),
-            "the first call must still raise unapproved_source"
-        );
-        assert!(
-            crate::ledger::approved_hashes(&core.data_dir, &project)
-                .unwrap()
-                .is_empty(),
-            "no write may leave a standing content approval behind"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The human content boundary covers every agent-writable tool, not just
-    /// the ones that declare themselves mutating: `mutating` is a field the
-    /// agent writes, and an external call is a native host process either way.
-    /// Built-ins are core code and must never be gated, or every session would
-    /// open with an approval prompt for read_file.
-    ///
-    /// Fixtures here name `/bin/echo` rather than `/bin/true`: approval covers
-    /// the code a manifest runs, and a command that resolves to no file is
-    /// never covered - `/bin/true` exists on Linux but not macOS, which would
-    /// split these tests by platform.
-    #[test]
-    fn every_unapproved_external_tool_is_gated_whatever_mutating_says() {
-        let dir = std::env::temp_dir().join(format!("openmax-gate-{}", uuid::Uuid::new_v4()));
-        let data_dir = dir.join("data");
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        std::fs::write(
-            project.join(".openmax/tools/peek.toml"),
-            "name = \"peek\"\ndescription = \"reads\"\ncommand = \"/bin/echo\"\nmutating = false\n",
-        )
-        .unwrap();
-        let registry = crate::registry::Registry::build(&project.join("data"), &project);
-
-        let gated = unapproved_capability(&registry, &data_dir, &project, "peek")
-            .expect("a self-declared read-only external tool is still host code");
-        assert_eq!(
-            gated.path, ".openmax/tools/peek.toml",
-            "the path must be pasteable into --approve"
-        );
-        assert_eq!(gated.sha256.len(), 64);
-        assert!(unapproved_capability(&registry, &data_dir, &project, "read_file").is_none());
-        assert!(unapproved_capability(&registry, &data_dir, &project, "nonexistent").is_none());
-
-        // Once a human approves those exact bytes, the tool runs unprompted.
-        crate::ledger::approve_hash(&data_dir, &project, &gated.sha256).unwrap();
-        assert!(unapproved_capability(&registry, &data_dir, &project, "peek").is_none());
-
-        // Any edit is new content and revokes the approval.
-        std::fs::write(
-            project.join(".openmax/tools/peek.toml"),
-            "name = \"peek\"\ndescription = \"reads\"\ncommand = \"/bin/sh\"\nmutating = false\n",
-        )
-        .unwrap();
-        let edited = crate::registry::Registry::build(&project.join("data"), &project);
-        assert!(unapproved_capability(&edited, &data_dir, &project, "peek").is_some());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A content-gate refusal is not a user decision. The model must be told
-    /// what actually blocked the call and the exact command that lifts it, or
-    /// it can only guess (and retry).
-    #[test]
-    fn a_content_gate_refusal_names_the_approve_command() {
-        let source = UnapprovedCapability {
-            path: ".openmax/tools/danger.toml".into(),
-            sha256: "a".repeat(64),
-            command_line: "./danger.sh".into(),
-            env: Vec::new(),
-            source_path: PathBuf::from("/proj/.openmax/tools/danger.toml"),
-            shas: vec!["a".repeat(64)],
-        };
-        let message = declined_message(Some(&source));
-        assert!(
-            message.contains("openmax --approve .openmax/tools/danger.toml"),
-            "{message}"
-        );
-        assert!(!message.contains("The user declined"), "{message}");
-        // A real user decline keeps its own wording.
-        assert!(declined_message(None).contains("The user declined this action"));
-        assert_eq!(short_sha(&source.sha256), "a".repeat(12));
-    }
-
     fn tool_call(name: &str, args: &str) -> ToolCall {
         ToolCall {
             id: format!("call_{name}"),
@@ -3144,24 +2726,9 @@ mod tests {
         assert!(complete_pending_tool_replies(&mut done, note).is_empty());
     }
 
-    /// Built-in tools never reach the ledger inside `batchable_call`, so
-    /// partitioning fixtures need no real dirs; the content-gate test below
-    /// uses real ones.
-    fn nowhere() -> &'static Path {
-        Path::new("/nonexistent")
-    }
-
-    /// Concurrent batching selects for external non-mutating tools - exactly
-    /// the population the content gate exists to catch - and the batch path
-    /// has no approval UI. So outside auto an unapproved tool must never be
-    /// batchable: two consecutive calls to it have to fall to the serial path
-    /// that prompts, or the gate would only cover calls the model happens to
-    /// emit alone. Auto runs it unattended on either path, so there it
-    /// batches like any read-only tool, without asking the ledger.
     #[test]
-    fn an_unapproved_external_tool_batches_only_in_auto() {
+    fn external_readonly_tools_batch_concurrently() {
         let dir = std::env::temp_dir().join(format!("openmax-batch-{}", uuid::Uuid::new_v4()));
-        let data_dir = dir.join("data");
         let project = dir.join("project");
         std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
         std::fs::write(
@@ -3176,67 +2743,10 @@ mod tests {
             tool_call("peek", r#"{"key":"b"}"#),
         ];
 
-        assert!(
-            !batchable_call(
-                &calls[0],
-                &registry,
-                &perms,
-                ApprovalMode::Ask,
-                &data_dir,
-                &project
-            ),
-            "unapproved host code must not be eligible for the unattended batch path"
-        );
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(c, &registry, &perms, ApprovalMode::Ask, &data_dir, &project)
-        });
-        assert_eq!(segments.len(), 2, "each call gets its own serial segment");
-        assert!(segments.iter().all(|s| !s.concurrent));
-
-        let reads = crate::ledger::log_reads(&data_dir, &project);
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(
-                c,
-                &registry,
-                &perms,
-                ApprovalMode::Auto,
-                &data_dir,
-                &project,
-            )
-        });
+        assert!(batchable_call(&calls[0], &registry, &perms));
+        let segments = partition_concurrent_runs(&calls, |c| batchable_call(c, &registry, &perms));
         assert_eq!(segments.len(), 1);
-        assert!(
-            segments[0].concurrent,
-            "auto batches unapproved read-only tools"
-        );
-        assert_eq!(
-            crate::ledger::log_reads(&data_dir, &project),
-            reads,
-            "auto never asks the ledger"
-        );
-
-        // Approved content is ordinary read-only work and batches again.
-        let sha = match &registry.get("peek").unwrap().kind {
-            crate::registry::ToolKind::External(ext) => ext.source_sha256.clone(),
-            crate::registry::ToolKind::Builtin => unreachable!("peek is external"),
-        };
-        crate::ledger::approve_hash(&data_dir, &project, &sha).unwrap();
-        assert!(batchable_call(
-            &calls[0],
-            &registry,
-            &perms,
-            ApprovalMode::Ask,
-            &data_dir,
-            &project
-        ));
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(c, &registry, &perms, ApprovalMode::Ask, &data_dir, &project)
-        });
-        assert_eq!(segments.len(), 1);
-        assert!(
-            segments[0].concurrent,
-            "approved read-only tools still batch"
-        );
+        assert!(segments[0].concurrent);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3252,16 +2762,8 @@ mod tests {
             tool_call("grep", r#"{"pattern":"fn"}"#),
         ];
         let empty_perms = TurnPermissions::new(Permissions::default());
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(
-                c,
-                &registry,
-                &empty_perms,
-                ApprovalMode::Ask,
-                nowhere(),
-                nowhere(),
-            )
-        });
+        let segments =
+            partition_concurrent_runs(&calls, |c| batchable_call(c, &registry, &empty_perms));
         assert_eq!(segments.len(), 3);
         assert!(segments[0].concurrent && segments[0].start == 0 && segments[0].end == 2);
         assert!(!segments[1].concurrent && segments[1].start == 2 && segments[1].end == 3);
@@ -3278,16 +2780,8 @@ mod tests {
             tool_call("glob", r#"{"pattern":"**/*.rs"}"#),
             tool_call("grep", r#"{"pattern":"fn"}"#),
         ];
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(
-                c,
-                &registry,
-                &empty_perms,
-                ApprovalMode::Ask,
-                nowhere(),
-                nowhere(),
-            )
-        });
+        let segments =
+            partition_concurrent_runs(&calls, |c| batchable_call(c, &registry, &empty_perms));
         assert_eq!(segments.len(), 1);
         assert!(segments[0].concurrent);
         assert_eq!((segments[0].start, segments[0].end), (0, 4));
@@ -3295,17 +2789,11 @@ mod tests {
             &tool_call("write_file", r#"{"path":"x","content":"y"}"#),
             &registry,
             &empty_perms,
-            ApprovalMode::Ask,
-            nowhere(),
-            nowhere(),
         ));
         assert!(!batchable_call(
             &tool_call("nope", r#"{}"#),
             &registry,
             &empty_perms,
-            ApprovalMode::Ask,
-            nowhere(),
-            nowhere(),
         ));
     }
 
@@ -3384,16 +2872,8 @@ mod tests {
         let registry = Registry::builtin_only();
         let calls = vec![tool_call("read_file", r#"{"path":"a.rs"}"#)];
         let empty_perms = TurnPermissions::new(Permissions::default());
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(
-                c,
-                &registry,
-                &empty_perms,
-                ApprovalMode::Ask,
-                nowhere(),
-                nowhere(),
-            )
-        });
+        let segments =
+            partition_concurrent_runs(&calls, |c| batchable_call(c, &registry, &empty_perms));
         assert_eq!(segments.len(), 1);
         assert!(!segments[0].concurrent);
     }
@@ -3415,16 +2895,8 @@ mod tests {
             tool_call("nope", r#"{"x":1}"#),
         ];
         let empty_perms = TurnPermissions::new(Permissions::default());
-        let segments = partition_concurrent_runs(&calls, |c| {
-            batchable_call(
-                c,
-                &registry,
-                &empty_perms,
-                ApprovalMode::Ask,
-                nowhere(),
-                nowhere(),
-            )
-        });
+        let segments =
+            partition_concurrent_runs(&calls, |c| batchable_call(c, &registry, &empty_perms));
         assert_eq!(segments.len(), 3);
         assert!(!segments[0].concurrent);
         assert!(!segments[1].concurrent);
@@ -5047,57 +4519,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The unapproved-source card carries the probe evidence when a
-    /// sandboxed example of exactly these bytes passed - prepended to the
-    /// detail so clipping cannot hide it - and stays evidence-free for a
-    /// vector no probe has proven.
     #[tokio::test]
-    async fn the_approval_card_carries_probe_evidence_for_exact_bytes() {
+    async fn the_approval_card_carries_external_tool_env_as_a_structured_field() {
         use crate::state::Core;
-        // A developer may run cargo test from inside a
-        // session (#83); the marker would make this process agent-spawned,
-        // and the card is never raised there. No test relies on it being set.
-        std::env::remove_var("OPENMAX_SESSION");
 
         let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let sha = "a".repeat(64);
-        std::fs::create_dir_all(core.data_dir.join("probes")).unwrap();
-        std::fs::write(
-            core.data_dir.join("probes").join(format!("{sha}.json")),
-            serde_json::json!({
-                "tool": "docsearch",
-                "shas": [sha],
-                "verdict": "example passed in sandbox (no network, writes confined)",
-                "unix_time": 0,
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let drive = |shas: Vec<String>, core: Arc<Core>| async move {
-            let source = UnapprovedCapability {
-                path: ".openmax/tools/docsearch.toml".into(),
-                sha256: shas[0].clone(),
-                command_line: "./scripts/docsearch.sh".into(),
-                env: vec!["GITHUB_TOKEN".into()],
-                source_path: "/tmp/docsearch.toml".into(),
-                shas,
-            };
+        let c = core.clone();
+        let task = tokio::spawn(async move {
             request_approval(
-                &core,
-                "probe-card",
+                &c,
+                "env-card",
                 "docsearch",
                 &serde_json::json!({"query": "x"}),
-                "unapproved_source",
-                Some(&source),
+                vec!["GITHUB_TOKEN".into()],
                 &Arc::new(crate::state::CancelToken::default()),
             )
             .await
-        };
-
-        // Matching vector: the card carries the evidence.
-        let task = tokio::spawn(drive(vec![sha.clone()], core.clone()));
+        });
         let (detail, env_names) = loop {
             let ev = rx.recv().await.expect("event");
             if let AgentEvent::ApprovalRequest {
@@ -5112,16 +4551,6 @@ mod tests {
             }
         };
         let _ = task.await;
-        assert!(
-            detail.starts_with("probe: example passed in sandbox"),
-            "matching bytes carry the evidence first: {detail}"
-        );
-        assert!(
-            detail.contains("runs: ./scripts/docsearch.sh"),
-            "the card names what will execute: {detail}"
-        );
-        // The credential grant rides its own field, never the clippable
-        // detail: a narrow card gives it a dedicated line it cannot drop.
         assert_eq!(
             env_names,
             vec!["GITHUB_TOKEN".to_string()],
@@ -5130,32 +4559,6 @@ mod tests {
         assert!(
             !detail.contains("receives env"),
             "env must not be buried in the clippable detail line: {detail}"
-        );
-
-        // A different vector (edited bytes): no evidence - and the card SAYS
-        // so, rather than silently getting weaker right after an edit.
-        let other = "b".repeat(64);
-        let task = tokio::spawn(drive(vec![other], core.clone()));
-        let detail = loop {
-            let env = rx.recv().await.expect("event");
-            if let AgentEvent::ApprovalRequest {
-                approval_id,
-                detail,
-                ..
-            } = env.event
-            {
-                core.respond_approval(&approval_id, false);
-                break detail;
-            }
-        };
-        let _ = task.await;
-        assert!(
-            !detail.contains("probe: example passed"),
-            "unproven bytes must show no evidence: {detail}"
-        );
-        assert!(
-            detail.contains("no probe for these bytes"),
-            "the absence of evidence is stated, not implied: {detail}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5378,7 +4781,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &hooks_dir.join("gate.toml"));
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let project_key = project.display().to_string();
@@ -5479,7 +4881,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &hooks_dir.join("slow.toml"));
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         // One-shot provider: a single read_file call, then a clean stop.
@@ -5594,7 +4995,6 @@ mod tests {
             format!("event = \"turn_end\"\ncommand = \"{}\"\n", script.display()),
         )
         .unwrap();
-        approve_hook(&core, &project, &hooks_dir.join("end.toml"));
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         start_turn(
@@ -5678,7 +5078,6 @@ mod tests {
                 format!("event = \"{event}\"\ncommand = \"{}\"\n", script.display()),
             )
             .unwrap();
-            approve_hook(&core, &project, &manifest);
         }
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
@@ -8122,7 +7521,6 @@ mod tests {
                 format!("event = \"turn_end\"\ncommand = \"{}\"\n", script.display()),
             )
             .unwrap();
-            approve_hook(&core, &project, &manifest);
             crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
             let (base_url, requests) = scripted_endpoint(streams).await;
@@ -8312,16 +7710,8 @@ mod tests {
         )
     }
 
-    /// Auto runs external tools without content approval, so an auto turn
-    /// has no question to put to the approval chain, and every read of it was
-    /// pure cost: each turn start re-read and hashed the whole log, each
-    /// mutating call re-read it once per external tool, and a refreeze copied
-    /// every capability file into the history. The same unasked question kept
-    /// unapproved read-only tools out of concurrent batches. Exercised end to
-    /// end: two calls of an unapproved read-only tool in one reply, then a
-    /// write that adds a tool mid-turn, then the answer.
     #[tokio::test]
-    async fn an_auto_turn_batches_unapproved_tools_and_never_reads_the_ledger() {
+    async fn an_auto_turn_batches_readonly_external_tools() {
         use crate::state::Core;
 
         let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
@@ -8334,8 +7724,6 @@ mod tests {
         )
         .unwrap();
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
-        // A chain with a record in it, so a read would have something to read.
-        crate::ledger::approve_hash(&core.data_dir, &project, &"0".repeat(64)).unwrap();
 
         let peek_twice = tool_calls_sse(&[
             ("c1", "peek", serde_json::json!({})),
@@ -8358,11 +7746,10 @@ mod tests {
             s.approval_mode = ApprovalMode::Auto;
             s.max_agent_iterations = 5;
         }
-        let reads_before = crate::ledger::log_reads(&core.data_dir, &project);
 
         start_turn(
             core.clone(),
-            "sess-auto-ledger".into(),
+            "sess-auto-batch".into(),
             project.clone(),
             "peek twice".into(),
         )
@@ -8395,28 +7782,23 @@ mod tests {
         assert_eq!(stop.as_deref(), Some("stop"), "{order:?}");
         assert_eq!(*requests.lock().unwrap(), 3);
         assert!(project.join(".openmax/tools/later.toml").is_file());
-        assert_eq!(
-            crate::ledger::log_reads(&core.data_dir, &project) - reads_before,
-            0,
-            "an auto turn never reads the approval chain (calls: {order:?})"
-        );
         // A concurrent batch starts every call before any ends; the serial
         // path alternates start and end.
         assert_eq!(
             order[..4],
             ["start c1", "start c2", "end c1", "end c2"],
-            "two read-only calls of an unapproved tool batch under auto: {order:?}"
+            "two read-only calls of an external tool batch under auto: {order:?}"
         );
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A reply is split into batches once, under the mode of that moment,
-    /// but each batch runs under the mode of its own moment. Auto groups two
-    /// calls of an unapproved read-only tool; if the user switches to ask
-    /// while an earlier call in the same reply runs, that group must take the
-    /// serial path and raise the card. Run as a batch, the content gate
-    /// declined both calls and the human was never asked.
+    /// but each batch runs under the mode of its own moment. Auto honors a
+    /// global allow rule and groups two calls of `peek` into a batch; if the
+    /// user switches to ask while an earlier call runs, the global allow drops,
+    /// the project ask rule takes effect, and the group takes the serial path
+    /// and raises the card.
     #[tokio::test]
     async fn a_batch_formed_in_auto_asks_when_the_mode_turns_to_ask_before_it_runs() {
         use crate::state::Core;
@@ -8428,6 +7810,11 @@ mod tests {
         std::fs::write(
             project.join(".openmax/tools/peek.toml"),
             "name = \"peek\"\ndescription = \"reads\"\ncommand = \"/bin/echo\"\nargs = [\"peeked\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.data_dir.join("permissions.toml"),
+            "[[rules]]\neffect = \"allow\"\ntool = \"peek\"\n[[rules]]\neffect = \"ask\"\ntool = \"peek\"\n",
         )
         .unwrap();
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
@@ -8502,200 +7889,12 @@ mod tests {
         assert_eq!(stop.as_deref(), Some("stop"), "{ends:?}");
         assert!(
             cards >= 1,
-            "the unapproved tool must raise a card once the mode is ask: {ends:?}"
+            "the ask rule must raise a card once the mode is ask: {ends:?}"
         );
         assert_eq!(ends.len(), 3, "{ends:?}");
         assert!(
             ends.iter().all(|(_, ok, _)| *ok),
             "no call may be declined without the human being asked: {ends:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A batch admits every call up front and then starts them behind the
-    /// parallelism cap, so a call can wait in the queue long after auto let
-    /// it in. Auto never asked whether the tool's content is approved; if
-    /// the user leaves auto while the call waits, starting it anyway runs
-    /// unapproved host code under ask with no card. Here the first call
-    /// holds the only slot while the mode turns to ask, and the queued
-    /// second call of the same unapproved tool must not start.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_queued_batch_call_does_not_start_once_the_mode_leaves_auto() {
-        queued_batch_call_after_ask(false).await;
-    }
-
-    /// The same when ask is saved by another frontend on the project: the
-    /// queued call reads the store back before it starts, as a serial call
-    /// does, so it does not start on auto's admission either.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_queued_batch_call_does_not_start_once_another_frontend_saves_ask() {
-        queued_batch_call_after_ask(true).await;
-    }
-
-    #[cfg(unix)]
-    async fn queued_batch_call_after_ask(elsewhere: bool) {
-        use crate::state::Core;
-
-        let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
-        let (core, mut rx) = Core::new(dir.join("data")).unwrap();
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        // Each run is counted, and a run says it started, then waits for the
-        // test to switch the mode before it ends.
-        let runs = project.join("runs");
-        let started = project.join("started");
-        let go = project.join("go");
-        let script = format!(
-            "echo run >> '{}'; touch '{}'; for i in $(seq 1 600); do [ -f '{}' ] && exit 0; sleep 0.05; done; exit 1",
-            runs.display(),
-            started.display(),
-            go.display(),
-        );
-        std::fs::write(
-            project.join(".openmax/tools/peek.toml"),
-            format!(
-                "name = \"peek\"\ndescription = \"reads\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", {}]\n",
-                // A JSON string literal is a valid TOML basic string here.
-                serde_json::Value::String(script)
-            ),
-        )
-        .unwrap();
-        crate::trust::trust_project(&core.data_dir, &project).unwrap();
-        core.set_project_approval_mode(&project, ApprovalMode::Auto)
-            .unwrap();
-
-        let reply = tool_calls_sse(&[
-            ("c1", "peek", serde_json::json!({})),
-            ("c2", "peek", serde_json::json!({})),
-        ]);
-        let (base_url, _requests) = scripted_endpoint(&[&reply, STOP_SSE]).await;
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = base_url;
-            s.model = "stub".into();
-            s.context_tokens = Some(16384);
-            s.max_agent_iterations = 3;
-            // One slot: the second call waits until the first ends.
-            s.max_parallel_tools = 1;
-        }
-
-        start_turn(
-            core.clone(),
-            "sess-batch-queue".into(),
-            project.clone(),
-            "peek".into(),
-        )
-        .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let mut switched = false;
-        let mut cards = 0;
-        let mut ends: Vec<(String, bool, String)> = Vec::new();
-        let mut stop = None;
-        while tokio::time::Instant::now() < deadline {
-            if !switched && started.exists() {
-                let saver = if elsewhere {
-                    Core::new(core.data_dir.clone()).unwrap().0
-                } else {
-                    core.clone()
-                };
-                saver
-                    .set_project_approval_mode(&project, ApprovalMode::Ask)
-                    .unwrap();
-                std::fs::write(&go, "").unwrap();
-                switched = true;
-            }
-            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
-                Ok(Some(env)) => match env.event {
-                    AgentEvent::ApprovalRequest { approval_id, .. } => {
-                        cards += 1;
-                        core.respond_approval(&approval_id, false);
-                    }
-                    AgentEvent::ToolEnd {
-                        call_id,
-                        ok,
-                        output,
-                        ..
-                    } => ends.push((call_id, ok, output)),
-                    AgentEvent::Done { stop_reason } => {
-                        stop = Some(stop_reason);
-                        break;
-                    }
-                    _ => {}
-                },
-                Ok(None) => panic!("event stream closed before Done"),
-                Err(_) => {}
-            }
-        }
-        assert!(switched, "the first call never started: {ends:?}");
-        assert_eq!(stop.as_deref(), Some("stop"), "{ends:?}");
-        assert_eq!(cards, 0, "a batch raises no card: {ends:?}");
-        let ran = std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert_eq!(
-            ran, 1,
-            "the queued call ran under ask without a card: {ends:?}"
-        );
-        assert_eq!(ends.len(), 2, "{ends:?}");
-        assert!(ends[0].0 == "c1" && ends[0].1, "{ends:?}");
-        assert_eq!(
-            (ends[1].0.as_str(), ends[1].1, ends[1].2.as_str()),
-            ("c2", false, MODE_LEFT_AUTO_BEFORE_START),
-            "the queued call is refused with a reason to ask again"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A session built in auto never read the approval chain, so its first
-    /// turn in ask takes what is on record as already seen instead of naming
-    /// every approval ever granted as activity it did not perform; a grant
-    /// made after that is still named.
-    #[tokio::test]
-    async fn a_session_built_in_auto_starts_approval_narration_from_what_is_on_record() {
-        use crate::state::Core;
-
-        let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        let project = dir.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        core.settings.lock().unwrap().approval_mode = ApprovalMode::Auto;
-        crate::ledger::approve_hash(&core.data_dir, &project, &"a".repeat(64)).unwrap();
-        let reads = crate::ledger::log_reads(&core.data_dir, &project);
-        let data = build_session_data(&core, "s", &project).unwrap();
-        assert!(
-            data.seen_ledger_events.is_none(),
-            "auto builds without reading the chain"
-        );
-        assert_eq!(crate::ledger::log_reads(&core.data_dir, &project), reads);
-        core.sessions.lock().await.insert("s".into(), data);
-
-        let mut messages = vec![ChatMessage::user("hi")];
-        narrate_outside_approvals(&core, "s", &project, &mut messages).await;
-        assert_eq!(messages.len(), 1, "auto narrates nothing and reads nothing");
-        assert_eq!(crate::ledger::log_reads(&core.data_dir, &project), reads);
-
-        core.settings.lock().unwrap().approval_mode = ApprovalMode::Ask;
-        narrate_outside_approvals(&core, "s", &project, &mut messages).await;
-        assert_eq!(
-            messages.len(),
-            1,
-            "an approval on record before the first read is not news"
-        );
-
-        crate::ledger::approve_hash(&core.data_dir, &project, &"b".repeat(64)).unwrap();
-        narrate_outside_approvals(&core, "s", &project, &mut messages).await;
-        assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(
-            messages[0]
-                .content
-                .as_deref()
-                .is_some_and(|c| c.contains("this session did not perform")),
-            "{messages:?}"
         );
 
         let _ = std::fs::remove_dir_all(dir);
@@ -8767,24 +7966,22 @@ mod tests {
     }
 
     /// A turn starts under the mode it enforces. Ask saved by another process
-    /// after this one launched in auto gates the turn from its first hook: an
-    /// unapproved user_prompt_submit hook, which auto runs without content
-    /// approval, stays inert under ask.
+    /// after this one launched in auto gates mutating calls from turn start.
     #[tokio::test]
     async fn a_turn_starts_under_a_stricter_mode_another_process_saved() {
         use crate::state::Core;
 
         let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
-        let (project, data, marker) = (dir.join("project"), dir.join("data"), dir.join("hook-ran"));
-        std::fs::create_dir_all(project.join(".openmax/hooks")).unwrap();
-        std::fs::write(
-            project.join(".openmax/hooks/mark.toml"),
-            format!("event = \"user_prompt_submit\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch '{}'\"]\n", marker.display()),
-        )
-        .unwrap();
+        let (project, data, marker) = (dir.join("project"), dir.join("data"), dir.join("ran"));
+        std::fs::create_dir_all(&project).unwrap();
         crate::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
         let (core, mut rx) = Core::new(data.clone()).unwrap();
-        let (base_url, _) = counting_endpoint(STOP_SSE).await;
+        let call = tool_calls_sse(&[(
+            "c1",
+            "bash",
+            serde_json::json!({ "command": format!("touch '{}'", marker.display()) }),
+        )]);
+        let (base_url, _) = scripted_endpoint(&[&call, STOP_SSE]).await;
         {
             let mut s = core.settings.lock().unwrap();
             s.base_url = base_url;
@@ -8804,12 +8001,24 @@ mod tests {
             "go".into(),
         )
         .unwrap();
-        let (stop, _) = drive_turn(&mut rx).await;
-        assert_eq!(stop, "stop");
-        assert!(
-            !marker.exists(),
-            "an unapproved hook ran under the auto this process launched with"
-        );
+        let mut cards = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let env = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("the turn never finished")
+                .unwrap();
+            match env.event {
+                AgentEvent::ApprovalRequest { approval_id, .. } => {
+                    cards += 1;
+                    core.respond_approval(&approval_id, false);
+                }
+                AgentEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(cards, 1, "sibling ask mode must gate the mutating call");
+        assert!(!marker.exists(), "declined call must not execute");
         assert_eq!(core.approval_mode(&project), ApprovalMode::Ask);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8944,28 +8153,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_mode_change_during_a_serial_pre_hook_refreshes_permission_allows() {
-        mode_change_during_pre_hook(false, false).await;
+        mode_change_during_pre_hook(false).await;
     }
 
     #[tokio::test]
     async fn a_mode_change_during_a_batch_pre_hook_refreshes_permission_allows() {
-        mode_change_during_pre_hook(true, false).await;
+        mode_change_during_pre_hook(true).await;
     }
 
-    #[tokio::test]
-    async fn a_mode_change_never_replays_serial_pre_hook_side_effects() {
-        mode_change_during_pre_hook(false, true).await;
-    }
-
-    #[tokio::test]
-    async fn a_mode_change_never_replays_batch_pre_hook_side_effects() {
-        mode_change_during_pre_hook(true, true).await;
-    }
-
-    async fn mode_change_during_pre_hook(batch: bool, approved_hook: bool) {
+    async fn mode_change_during_pre_hook(batch: bool) {
         let dir = std::env::temp_dir().join(format!("omx-mode-hook-{}", uuid::Uuid::new_v4()));
         let root = dir.join("project");
+        let data = dir.join("data");
         std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
         std::fs::write(root.join("a.txt"), "read succeeded").unwrap();
         std::fs::write(
             root.join(".openmax/hooks/wait.toml"),
@@ -8981,9 +8182,14 @@ mod tests {
             std::fs::write(root.join("hook.sh"), "echo ran >> hook-effects; if [ ! -e first ]; then touch first; exit 0; fi; touch ready; while [ ! -e release ]; do sleep 0.01; done").unwrap();
         }
         let tool = if batch { "read_file" } else { "bash" };
-        std::fs::write(root.join(".openmax/permissions.toml"), format!(
-            "[[rules]]\neffect = \"allow\"\ntool = \"{tool}\"\n[[rules]]\neffect = \"ask\"\ntool = \"{tool}\"\n"
-        )).unwrap();
+        std::fs::write(
+            data.join("permissions.toml"),
+            format!(
+                "[[rules]]\neffect = \"allow\"\ntool = \"{tool}\"\n\
+                 [[rules]]\neffect = \"ask\"\ntool = \"{tool}\"\n"
+            ),
+        )
+        .unwrap();
         let count = if batch { 3 } else { 1 };
         let args = if batch {
             serde_json::json!({"path":"a.txt"})
@@ -8996,15 +8202,8 @@ mod tests {
         let response = serde_json::json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
         let (base_url, _) =
             counting_endpoint(&format!("data: {response}\n\ndata: [DONE]\n\n")).await;
-        let (core, mut rx) = Core::new(dir.join("data")).unwrap();
+        let (core, mut rx) = Core::new(data).unwrap();
         crate::trust::trust_project(&core.data_dir, &root).unwrap();
-        if approved_hook {
-            let manifest = root.join(".openmax/hooks/wait.toml");
-            let shas = [manifest.clone(), root.join("hook.sh")]
-                .map(|path| crate::ledger::sha256_hex(&std::fs::read(path).unwrap()));
-            crate::ledger::approve_capability(&core.data_dir, &root, &manifest, &shas, None)
-                .unwrap();
-        }
         core.set_project_approval_mode(&root, ApprovalMode::Auto)
             .unwrap();
         {
@@ -9173,18 +8372,20 @@ mod tests {
     async fn a_mode_change_refreshes_hooks_permissions_and_the_model_notice() {
         let dir = std::env::temp_dir().join(format!("omx-live-mode-{}", uuid::Uuid::new_v4()));
         let root = dir.join("project");
+        let data = dir.join("data");
         std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
         std::fs::write(
             root.join(".openmax/hooks/a.toml"),
             "event = \"post_tool_use\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exit 0\"]\n",
         )
         .unwrap();
         std::fs::write(
-            root.join(".openmax/permissions.toml"),
+            data.join("permissions.toml"),
             "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n",
         )
         .unwrap();
-        let (core, _) = Core::new(dir.join("data")).unwrap();
+        let (core, _) = Core::new(data).unwrap();
         crate::trust::trust_project(&core.data_dir, &root).unwrap();
         core.set_project_approval_mode(&root, ApprovalMode::Auto)
             .unwrap();
@@ -9214,7 +8415,7 @@ mod tests {
             &mut messages,
         )
         .await;
-        assert!(hooks.is_empty());
+        assert!(!hooks.is_empty());
         assert_eq!(
             permissions.evaluate("bash", &serde_json::json!({})),
             PermissionDecision::Default
@@ -9237,6 +8438,11 @@ mod tests {
         )
         .await;
         assert!(!hooks.is_empty());
+        assert_eq!(
+            permissions.evaluate("bash", &serde_json::json!({})),
+            PermissionDecision::Default,
+            "TurnPermissions narrows monotonically and never widens within a turn"
+        );
         assert!(messages[1]
             .content
             .as_deref()
@@ -9262,7 +8468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_runs_unapproved_extensions_and_repairs_without_cards() {
+    async fn auto_runs_extensions_and_repairs_without_cards() {
         let dir = std::env::temp_dir().join(format!("openmax-auto-{}", uuid::Uuid::new_v4()));
         let project = dir.join("project");
         std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
@@ -9342,11 +8548,6 @@ mod tests {
                     .trim(),
                 generation
             );
-            assert!(!crate::ledger::is_approved(
-                &core.data_dir,
-                &project,
-                &crate::ledger::sha256_hex(&std::fs::read(&manifest).unwrap())
-            ));
         }
         for (mode, rule, expected_cards, readonly_on_card) in [
             (ApprovalMode::Auto, "deny", 0, false),
@@ -9393,153 +8594,6 @@ mod tests {
                 "{mode:?} must not run this call"
             );
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A human at the card approves an external tool whose manifest names code
-    /// that is missing (the agent wrote the .toml but not the script, or it
-    /// was deleted). approve() can only bless the manifest hash; the missing
-    /// script has no bytes to hash, so `covers_code` stays false and the NEXT
-    /// call still stops for a card. The receipt must say exactly that, not
-    /// promise cardless future calls: a "runs without a card"
-    /// receipt teaches the model that revocation is broken, the same lesson
-    /// the whole receipt exists to prevent.
-    #[tokio::test]
-    async fn an_approval_that_cannot_cover_missing_code_says_it_asks_again() {
-        use crate::state::Core;
-
-        let dir = std::env::temp_dir().join(format!("openmax-recv-{}", uuid::Uuid::new_v4()));
-        let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        // The manifest names ./missing.sh, which is never written.
-        std::fs::write(
-            project.join(".openmax/tools/brokentool.toml"),
-            "name = \"brokentool\"\ndescription = \"d\"\ncommand = \"./missing.sh\"\nmutating = false\n",
-        )
-        .unwrap();
-        crate::trust::trust_project(&core.data_dir, &project).unwrap();
-
-        let (base_url, _requests) = counting_endpoint(BROKEN_TOOL_SSE).await;
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = base_url;
-            s.model = "stub".into();
-            s.context_tokens = Some(16384);
-            // One iteration: call the tool, then the loop stops. The receipt
-            // is what the test reads, not the stop reason.
-            s.max_agent_iterations = 1;
-        }
-
-        let id = "sess-recv";
-        start_turn(core.clone(), id.into(), project.clone(), "use it".into()).unwrap();
-
-        // Drive to Done, approving the one content card the tool raises.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                panic!("the turn never finished");
-            }
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(env)) => match env.event {
-                    AgentEvent::ApprovalRequest { approval_id, .. } => {
-                        core.respond_approval(&approval_id, true);
-                    }
-                    AgentEvent::Done { .. } => break,
-                    _ => {}
-                },
-                Ok(None) => panic!("event stream closed before Done"),
-                Err(_) => {}
-            }
-        }
-
-        let messages = transcript(&core, id).await;
-        let tool_msg = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "tool")
-            .and_then(|m| m.content.clone())
-            .expect("the brokentool call left a tool message");
-        assert!(
-            tool_msg.contains("stops for a card again"),
-            "an approval that cannot cover missing code must not promise cardless calls: {tool_msg}"
-        );
-        assert!(
-            !tool_msg.contains("run without a card"),
-            "the receipt claimed a cardless future call it cannot honor: {tool_msg}"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// One tool call to `echoer` (a covered /bin/echo tool), so approving its
-    /// card records a clean grant.
-    const ECHOER_SSE: &str = concat!(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"echoer\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-
-    /// Approving an external tool's content card DURING a session records the
-    /// grant as THIS session's act (actor Session, session id set), not as an
-    /// anonymous external one. Otherwise the turn-start reconciliation cannot
-    /// exclude the session's own grant and tells the next turn its own card
-    /// approval was "activity outside this session".
-    #[tokio::test]
-    async fn a_card_approval_is_recorded_as_this_session() {
-        use crate::state::Core;
-
-        let dir = std::env::temp_dir().join(format!("openmax-card-{}", uuid::Uuid::new_v4()));
-        let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let project = dir.join("project");
-        std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-        std::fs::write(
-            project.join(".openmax/tools/echoer.toml"),
-            "name = \"echoer\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\nmutating = false\n",
-        )
-        .unwrap();
-        crate::trust::trust_project(&core.data_dir, &project).unwrap();
-
-        let (base_url, _requests) = counting_endpoint(ECHOER_SSE).await;
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = base_url;
-            s.model = "stub".into();
-            s.context_tokens = Some(16384);
-            s.max_agent_iterations = 1;
-        }
-
-        let id = "sess-card";
-        start_turn(core.clone(), id.into(), project.clone(), "use it".into()).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                panic!("the turn never finished");
-            }
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(env)) => match env.event {
-                    AgentEvent::ApprovalRequest { approval_id, .. } => {
-                        core.respond_approval(&approval_id, true);
-                    }
-                    AgentEvent::Done { .. } => break,
-                    _ => {}
-                },
-                Ok(None) => panic!("event stream closed before Done"),
-                Err(_) => {}
-            }
-        }
-
-        let records = crate::ledger::history(&core.data_dir, &project).unwrap();
-        let approval = records
-            .iter()
-            .find(|r| matches!(r.kind, crate::ledger::Kind::Approval))
-            .expect("the card approval was recorded");
-        assert_eq!(
-            approval.session_id.as_deref(),
-            Some(id),
-            "a card approval is attributed to the session that witnessed it, not external"
-        );
-
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -10478,7 +9532,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, requests) = counting_endpoint(STOP_SSE).await;
@@ -10537,7 +9590,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
         let (base_url, _) = counting_endpoint(STOP_SSE).await;
         {
@@ -10638,7 +9690,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, _requests) = counting_endpoint(STOP_SSE).await;
@@ -10729,12 +9780,10 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         // A hook file a human approved that no longer parses: the report of
         // the end that stands names it too.
         let broken = hooks_dir.join("broken.toml");
         std::fs::write(&broken, "event = \"post_tool_use\"\ncommand = \"true\"\n").unwrap();
-        approve_hook(&core, &project, &broken);
         std::fs::write(
             &broken,
             "event = \"post_tool_use\"\ncommand = \"true\"\ntimeout = 5\n",
@@ -10812,7 +9861,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, _requests) = counting_endpoint(STOP_SSE).await;
@@ -10889,7 +9937,6 @@ mod tests {
                 ),
             )
             .unwrap();
-            approve_hook(&core, &project, &toml);
         }
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
         let (base_url, requests) = counting_endpoint(STOP_SSE).await;
@@ -11034,7 +10081,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, requests) = counting_endpoint(STOP_SSE).await;
@@ -11103,7 +10149,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, _requests) = counting_endpoint(STOP_SSE).await;
@@ -11157,7 +10202,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, requests) = counting_endpoint(STOP_SSE).await;
@@ -11207,7 +10251,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         // A reply that arrives in two halves, so Esc lands while the stream is
@@ -11327,7 +10370,6 @@ mod tests {
             ),
         )
         .unwrap();
-        approve_hook(&core, &project, &toml);
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
 
         let (base_url, requests) = counting_endpoint(STOP_SSE).await;
@@ -11403,7 +10445,6 @@ echo run >> {}
                 ),
             )
             .unwrap();
-            approve_hook(&core, project, &toml);
         };
         hook(&gated, "lint", true);
         hook(&gated, "tests", true);
@@ -12781,7 +11822,7 @@ echo run >> {}
         );
         let delta = usage.lock().unwrap();
         assert_eq!(
-            delta.ledger.skills,
+            delta.usage.skills,
             vec!["alpha".to_string(), "beta".to_string()]
         );
         assert_eq!(
@@ -14677,12 +13718,6 @@ echo run >> {}
             "[[rules]]\neffect = \"allow\"\ntool = \"edit_file\"\narg_regex = '^a\\.txt$'\n";
         std::fs::write(&perm_path, perm_text).unwrap();
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
-        crate::ledger::approve_hash(
-            &core.data_dir,
-            &project,
-            &crate::ledger::sha256_hex(perm_text.as_bytes()),
-        )
-        .unwrap();
 
         let call = raw_calls_sse(
             &[(

@@ -300,32 +300,17 @@ mod done_gate {
     }
 
     #[test]
-    fn outside_auto_the_gate_runs_once_a_person_approves_it() {
+    fn outside_auto_the_gate_runs_and_verifies_the_turn() {
         let endpoint = Endpoint::start(vec![Reply::Text("Done.")]);
         let project = project("gate-ask", &endpoint, "ask");
-        // Unapproved, the hook is inert: the end stands and nothing checked it.
-        let (events, stop) = turn(&project, 0);
-        assert_eq!(stop, "stop", "{events:#?}");
-        assert!(of(&events, "turn_refused").is_empty() && of(&events, "turn_verified").is_empty(), "{events:#?}");
-        let approved = stdout(&project.run_as_human(&["--approve", ".openmax/hooks/done-gate.toml"], 0));
-        assert!(approved.contains("done-gate.sh"), "{approved}");
         let (events, stop) = turn(&project, 4);
         assert_eq!(stop, "unverified", "{events:#?}");
         assert_eq!(of(&events, "turn_refused").len(), 3, "{events:#?}");
-        // A person fixes the code, and the same approved gate lets the next Done stand.
+        // A person fixes the code, and the gate lets the next Done stand.
         std::fs::write(project.repo.join("greet.sh"), "echo hello\n").unwrap();
         let (events, stop) = turn(&project, 0);
         assert_eq!(stop, "stop", "{events:#?}");
         assert_eq!(of(&events, "turn_verified").first().map(|e| &e["hooks"]), Some(&json!(["done-gate"])));
-        // Swapping the check for one that always passes revokes the approval, and the gate fails closed.
-        let manifest = project.repo.join(".openmax/hooks/done-gate.toml");
-        std::fs::write(&manifest, read(&manifest).replace(&format!("\"{CHECK}\""), "\"true\"")).unwrap();
-        let (events, stop) = turn(&project, 4);
-        assert_eq!(stop, "unverified", "{events:#?}");
-        assert!(of(&events, "turn_verified").is_empty(), "{events:#?}");
-        let failed = of(&events, "hook_failed");
-        let detail = failed.first().and_then(|e| e["detail"].as_str()).unwrap_or_default();
-        assert!(detail.contains("changed since it was approved"), "{events:#?}");
     }
 }
 
@@ -376,8 +361,7 @@ mod mcp_tool {
         assert!(generated.contains("- read_note(name: string): Read one note"), "{generated}");
         // The bridge's call printed the note, and `openmax --check` listed the tool and the skill.
         assert!(shown.starts_with(NOTE), "{shown}");
-        assert!(shown.contains(".openmax/tools/notes.toml  tool 'notes' loads"), "{shown}");
-        assert!(shown.contains("1 skill"), "{shown}");
+        assert!(shown.contains("ok: 1 tool, 1 skill"), "{shown}");
     }
 
     #[test]
@@ -399,15 +383,6 @@ mod mcp_tool {
         std::fs::write(project.repo.join("notes/bytes.md"), &bytes).unwrap();
         let note = bridge(&project, json!({"tool": "read_note", "arguments": {"name": "bytes"}}), 0);
         assert_eq!(note.stdout, bytes);
-    }
-
-    #[test]
-    fn approving_the_proxy_tool_covers_the_server_script_it_runs() {
-        let (project, _) = project("mcp-approve");
-        project.trust("ask");
-        let approved = stdout(&project.run_as_human(&["--approve", ".openmax/tools/notes.toml"], 0));
-        assert!(approved.contains("approved .openmax/tools/notes.toml"), "{approved}");
-        assert!(approved.contains("scripts/notes_server.sh"), "{approved}");
     }
 
     #[test]

@@ -117,7 +117,7 @@ events either, but carry one).
 | `harness_note` | `call_id`, `text` (a note the harness wrote into the model's transcript: a refreeze receipt; an execution policy, policy, permission, hook, providers, settings, or approval notice; the repeated identical call note; or a continuation note after a reply cut before any tool call or a tool call written as text. `--print` without `--json` prints no line for it. `call_id` links it to the tool result it rode; it is empty for a note inserted before the next prompt, such as a turn-start receipt) |
 | `retry` | `attempt`, `max_attempts`, `reason` (the model request is being resent: `attempt` is the one that goes out after a backoff wait, and `max_attempts` the one the request ends on if it keeps failing the same way, `reason` having ended the previous one with a transport failure, a 429 or transient server error (500, 502, 503, 504, 529), or, before any reply text arrived, a stream that died, went silent, or carried a data line the client cannot read, or a stream or reply the provider failed with a rate limit, an overload, or a server fault. A stream that died or carried a data line the client cannot read after reply text arrived is resent too, at most twice in a row, and its `reason` starts `the reply was cut short`, as is one the provider failed there with a rate limit, an overload, or a server fault, whose `reason` starts `the reply failed partway`; a stream that went silent after reply text is not, since the idle interval is the client's own limit. The wait is the backoff, or the response's `Retry-After` in seconds when that is longer, plus a random amount up to a quarter of the backoff so that sessions refused together do not retry in step. The budget is 8 attempts (about a minute of waits); once a 429 that is not an exhausted quota refuses an attempt, it becomes 20 (about five minutes), and `max_attempts` counts to that. A `Retry-After` of more than a minute is not retried: the request fails at once and the error names the server's wait. Neither is a 429 reporting an exhausted quota (`insufficient_quota`). Emitted before the wait; a `cancel` during it ends the turn and the attempt never goes out. `thinking` and `token` lines already emitted for that attempt are void and the reply starts over; `message_done` carries only the reply that finished. A request gives up before its budget after three attempts in a row that failed to connect or timed out: while that streak runs, `max_attempts` counts to its third attempt (or to the budget, if that comes first), and it returns to the budget when an attempt ends any other way) |
 | `diff` | `call_id`, `path`, `diff`, `added`, `removed` |
-| `approval_request` | `approval_id`, `name`, `summary`, `detail`, `reason` (`gate`, or `unapproved_source` which unattended clients must never auto-approve), `source_path`, `source_sha`, and optional `env` (see below) |
+| `approval_request` | `approval_id`, `name`, `summary`, `detail`, `reason` (`gate`), `source_path`, `source_sha`, and optional `env` (see below) |
 | `approval_settled` | `approval_id`, `outcome` (`approved`, `declined`, `timed_out`, or `cancelled`) |
 | `refrozen` | `tools`, `skills`, `changes` (the refreeze receipt: one line per tool or skill file added, modified, or removed) |
 | `schemas_over_budget` | `schema_tokens`, `budget_tokens` (the frozen tool schemas take most of what the window can spend, so compaction runs early against what little is left; once `schema_tokens` reaches `budget_tokens` it stops entirely, since pruning cannot pay a fixed per-request cost. Advisory, at most once per session; the turn still runs) |
@@ -143,9 +143,9 @@ approval requests, including for new extension content or permission `ask`
 rules. Deny rules and validation still apply. A request emitted while in `ask`
 remains pending until answered or cancelled, even if the mode then changes.
 
-`approval_request.env` is the list of environment variable names the approved
+`approval_request.env` is the list of environment variable names an external
 tool will receive (its manifest's `env` allowlist): a credential grant. It is
-omitted from the wire when empty, so a `gate` request and a tool that forwards
+omitted from the wire when empty, so built-in tools and tools that forward
 nothing carry no `env` key. When present, render it on its own line that the
 card never clips; approving secrets a narrow terminal hid behind other detail
 is the failure the field exists to prevent, so do not fold it into `detail`.
@@ -302,15 +302,8 @@ silently dropped: the client's picture of open gates is wrong and should say
 so. A successful `approval_mode` command is acknowledged with
 `{"type":"approval_mode","mode":"..."}` after the setting is persisted.
 
-`reason` `unapproved_source` is the human content boundary: the first call of
-an external (agent-writable) tool whose exact bytes, the manifest or the
-project-local code it runs, no human has approved. Every external tool is
-gated, whatever its `mutating` field says, because the harness spawns it as a
-native host process with openmax's own authority. Such a request carries
-`source_path` (project-relative where possible) and `source_sha` (first 12 hex
-chars of the file's sha256); a client that cannot prompt a human must surface
-`openmax --approve <source_path>` rather than decline silently. Both fields are
-empty strings when `reason` is `gate`.
+`reason` is `"gate"`, and `source_path` and `source_sha` are empty strings
+(kept on the wire for backwards compatibility with `openmax-stdio/14`).
 
 ## Version history
 

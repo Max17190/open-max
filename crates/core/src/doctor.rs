@@ -123,17 +123,10 @@ pub fn default_report(findings: &[Finding]) -> (Vec<&Finding>, Option<String>) {
     (rows, Some(format!("ok: {} (openmax --check --all lists them)", counts.join(", "))))
 }
 
-/// How the `--check` text report names `path`: relative to `root`, the
-/// directory the report checks and runs in, when it is under it. The harness's
-/// own message text names a file the same way ([`check_for_report`]), repair
-/// commands included, and those still work there: `--approve` and `--forget`
-/// resolve a relative path against the directory they run in, which has to be
-/// the project anyway (approvals are recorded per directory). Every other path
-/// is returned unchanged: one outside `root` (the global tier, which a `~`
-/// could not shorten inside the single quotes a printed command uses), `root`
-/// itself, and every path when `root` is the filesystem root, where a relative
-/// form would only drop the leading `/`. A relative path that would start with
-/// `-` gets a `./`, so no command reads it as an option.
+/// How the `--check` text report names `path`: relative to `root` when under
+/// it, and unchanged otherwise (outside `root`, `root` itself, or when `root`
+/// is `/`). A relative path starting with `-` gets `./` so no command reads it
+/// as an option.
 pub fn report_path(path: &Path, root: &Path) -> PathBuf {
     match path.strip_prefix(root) {
         Ok(rest) if root.parent().is_none() || rest.as_os_str().is_empty() => path.to_path_buf(),
@@ -171,13 +164,10 @@ pub(crate) fn check_at(project_root: &Path, data_dir: &Path) -> Vec<Finding> {
 }
 
 fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Finding> {
-    // A file's path as the harness writes it into a message, bare or as a
-    // repair command's argument.
     let shown = |path: &Path| match for_report {
         true => report_path(path, project_root),
         false => path.to_path_buf(),
     };
-    let command_path = |path: &Path| shell_quote(&shown(path));
     let mut findings = Vec::new();
     let default = crate::config::load(data_dir).map(|s| s.approval_mode).unwrap_or(crate::config::ApprovalMode::Ask);
     let mode = match crate::trust::approval_mode(data_dir, project_root, default) {
@@ -187,7 +177,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             crate::config::ApprovalMode::Ask
         }
     };
-    let auto = mode == crate::config::ApprovalMode::Auto;
 
     let mut tools_found: Vec<Entry> = Vec::new();
     let mut tool_meta: Vec<(String, PathBuf)> = Vec::new();
@@ -234,57 +223,12 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                     let missing = external
                         .as_ref()
                         .and_then(|ext| missing_target_reason(&ext.command, &ext.args, project_root));
-                    match (missing, external) {
-                        (Some((_, reason)), _) => Status::Warn(reason),
-                        (None, Some(_)) if auto => Status::Ok(format!("tool '{}' (auto: no content approval required)", spec.name)),
-                        (None, Some(_)) if mode == crate::config::ApprovalMode::Readonly && spec.mutating => {
+                    match missing {
+                        Some((_, reason)) => Status::Warn(reason),
+                        None if mode == crate::config::ApprovalMode::Readonly && spec.mutating => {
                             Status::Warn(format!("tool '{}' is mutating and disabled in readonly", spec.name))
                         }
-                        (None, Some(ext)) => match stale_code_reason(
-                            data_dir,
-                            project_root,
-                            &shown,
-                            &ext.source_sha256,
-                            &ext.command,
-                            &ext.args,
-                        ) {
-                            // The tool still runs; it asks again first, which
-                            // is the point. Silence here is what let a swapped
-                            // script read as a healthy tool.
-                            Some(changed) if mode == crate::config::ApprovalMode::Readonly => {
-                                Status::Warn(format!("{changed}; readonly refuses unapproved content"))
-                            }
-                            None if mode == crate::config::ApprovalMode::Readonly
-                                && !crate::ledger::is_approved(data_dir, project_root, &ext.source_sha256) => {
-                                Status::Warn(format!("tool '{}' has unapproved content and is disabled in readonly", spec.name))
-                            }
-                            Some(changed) => Status::Warn(format!(
-                                "{changed}, so the next call asks for approval again"
-                            )),
-                            // Loaded but never approved: the same state a
-                            // hook reports as inert. A tool is not inert -
-                            // its first call prompts - but "ok" read as
-                            // "callable now" to weaker models, opposite
-                            // the hook line for the same gate. Say so.
-                            None if !crate::ledger::is_approved(
-                                data_dir,
-                                project_root,
-                                &ext.source_sha256,
-                            ) =>
-                            {
-                                Status::Warn(format!(
-                                    "tool '{}' loads; no human has approved its content, so its \
-                                     first call stops for approval (openmax --approve {}, or \
-                                     approve the card it raises in a session; prove it first with \
-                                     openmax --check --run-examples, which probes unapproved \
-                                     tools in a sandbox)",
-                                    spec.name,
-                                    command_path(&ext.source_path)
-                                ))
-                            }
-                            None => Status::Ok(format!("tool '{}'", spec.name)),
-                        },
-                        (None, None) => Status::Ok(format!("tool '{}'", spec.name)),
+                        None => Status::Ok(format!("tool '{}'", spec.name)),
                     }
                 }
                 Err(reason) => Status::Err(reason),
@@ -526,96 +470,20 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                         hook_clamps.push((hooks_found.len(), reason));
                     }
                     hook_events.push(Some(h.event.as_str()));
-                    // Hooks run with host authority and no per-call gate, so
-                    // content no human approved - the file or the code it runs
-                    // - is inert, and this is where that stops being silent.
-                    let unapproved = stale_code_reason(
-                        data_dir,
-                        project_root,
-                        &shown,
-                        &h.source_sha256,
-                        &h.command,
-                        &h.args,
-                    )
-                    .or_else(|| {
-                        (!crate::ledger::is_approved(data_dir, project_root, &h.source_sha256))
-                            .then(|| "its content is not approved".to_string())
-                    });
-                    match unapproved.filter(|_| !auto) {
-                        Some(mut reason) => {
-                            let approvals = crate::ledger::approvals(data_dir, project_root).ok();
-                            let was_live =
-                                approvals.as_ref().is_some_and(|a| a.was_live(&path));
-                            let approved =
-                                approvals.as_ref().and_then(|a| a.approved_hook(&path));
-                            // The loop classifies a modified hook by the event
-                            // a human approved, so --check has to ask the same
-                            // question or it would report a demoted gate as a
-                            // harmless observer.
-                            let was_gate = approved.map(|a| a.is_gate()).unwrap_or(true);
-                            if let Some(approved) = approved {
-                                if approved.is_gate() && !h.gates() {
-                                    reason = format!(
-                                        "an approved {} gate was rewritten as a {} hook, which would stop it gating",
-                                        crate::hooks::shape_name(approved.event(), approved.blocking()),
-                                        crate::hooks::shape_name(h.event.as_str(), h.blocking)
-                                    );
-                                }
-                            }
-                            // A live gate is judged on its own state first:
-                            // the session is refusing every tool call, and
-                            // `reason` already names the file that is missing
-                            // when that is what revoked it.
-                            if was_live && was_gate {
-                                Status::Err(format!(
-                                    "{reason}; this gate was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve {}`",
-                                    command_path(&path)
-                                ))
-                            } else if let Some((problem, missing)) =
-                                missing_target_reason(&h.command, &h.args, project_root)
-                            {
-                                // Approval is not the next step when the
-                                // command does not resolve: `openmax
-                                // --approve` answers a manifest whose code it
-                                // cannot read with that diagnosis instead.
-                                Status::Err(format!(
-                                    "inert because {missing}: {}",
-                                    problem.hook_repair(h.command.trim(), &command_path(&path))
-                                ))
-                            } else {
-                                // Only `openmax --approve`, from outside a
-                                // session, activates a hook: the in-session
-                                // write card shows a clipped preview, and a
-                                // preview is not shown bytes.
-                                let shape_note = if h.event == crate::hooks::HookEvent::TurnEnd
-                                    && !h.blocking
-                                {
-                                    ". as written it observes only: exit status is ignored at turn end, and `blocking = true` is what gates completion"
-                                } else {
-                                    ""
-                                };
-                                Status::Err(format!(
-                                    "inert because {reason}: a human must approve this exact content with `openmax --approve {}`, run outside a session (an in-session write approval approves the write and nothing more){shape_note}",
-                                    command_path(&path)
-                                ))
-                            }
+                    match missing_target_reason(&h.command, &h.args, project_root) {
+                        Some((problem, reason)) => {
+                            Status::Warn(format!("{reason}; {}", problem.repair(&h.command)))
                         }
-                        None => match missing_target_reason(&h.command, &h.args, project_root) {
-                            Some((_, reason)) => Status::Warn(reason),
-                            None => {
-                                if h.event == crate::hooks::HookEvent::TurnEnd && !h.blocking {
-                                    Status::Ok(
-                                        "hook on turn_end (observer: exit status is ignored; `blocking = true` gates completion)"
-                                            .to_string(),
-                                    )
-                                } else {
-                                    Status::Ok(format!(
-                                        "hook on {}",
-                                        crate::hooks::shape_name(h.event.as_str(), h.blocking)
-                                    ))
-                                }
-                            }
-                        },
+                        None if h.event == crate::hooks::HookEvent::TurnEnd && !h.blocking => {
+                            Status::Ok(
+                                "hook on turn_end (observer: exit status is ignored; `blocking = true` gates completion)"
+                                    .to_string(),
+                            )
+                        }
+                        None => Status::Ok(format!(
+                            "hook on {}",
+                            crate::hooks::shape_name(h.event.as_str(), h.blocking)
+                        )),
                     }
                 }
                 Err(reason) => {
@@ -640,50 +508,13 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             &format!("{event} hook cap"),
         ));
     }
-    // Both of the above are ordinary bookkeeping for a tool or a skill: the
-    // file does not load, and nothing else changes. For a gate a human
-    // approved it is the loop failing every tool call closed, so --check has
-    // to say that rather than leave a human reading "never loads" while their
-    // session refuses to run.
-    if let Some(approvals) = (!auto).then(|| crate::ledger::approvals(data_dir, project_root).ok()).flatten() {
-        mark_displaced_gates(&mut hooks_found, |path| {
-            approvals
-                .approved_hook(path)
-                .map(|a| a.is_gate())
-                .unwrap_or_else(|| approvals.was_live(path))
+    let hooks = crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
+    if let Some(reason) = hooks.fail_closed_reason() {
+        hook_extras.push(Finding {
+            kind: "hook",
+            path: project_root.join(".openmax/hooks"),
+            status: Status::Err(reason),
         });
-        // An unparseable file that held its stem and was approved once is the
-        // loop failing every tool call closed (`invalid` in hooks.rs, which
-        // blocks whatever the approved shape was, because broken bytes name
-        // no event): its parse error alone reads as bookkeeping while the
-        // session refuses to run. After shadow marking, because a broken file
-        // an earlier valid stem shadows never runs and must not claim to be
-        // blocking anything.
-        for (i, (finding, _)) in hooks_found.iter_mut().enumerate() {
-            if hook_shadows.contains(&i)
-                || hook_capped.contains(&i)
-                || hook_events.get(i).copied().flatten().is_some()
-                || !approvals.was_live(&finding.path)
-            {
-                continue;
-            }
-            if let Status::Err(reason) = &finding.status {
-                finding.status = Status::Err(format!(
-                    "{reason}; this file was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve {}`",
-                    command_path(&finding.path)
-                ));
-            }
-        }
-    }
-    if auto {
-        let hooks = crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
-        if let Some(reason) = hooks.fail_closed_reason() {
-            hook_extras.push(Finding {
-                kind: "hook",
-                path: project_root.join(".openmax/hooks"),
-                status: Status::Err(reason),
-            });
-        }
     }
     hook_extras.extend(clamp_findings(
         "hook",
@@ -694,32 +525,13 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     ));
     findings.extend(hooks_found.into_iter().map(|(f, _)| f));
     findings.extend(hook_extras);
-    // A deleted hook file leaves nothing on disk to report against, so the
-    // approved paths are the source of truth for what should be there. This
-    // is the same reconciliation the loop fails closed on; --check is where a
-    // human finds out which file it means.
-    if let Some(approvals) = (!auto).then(|| crate::ledger::approvals(data_dir, project_root).ok()).flatten() {
-        for path in approvals.live_paths() {
-            if path.exists() || !crate::hooks::is_hook_manifest(path, project_root, data_dir) {
-                continue;
-            }
-            findings.push(Finding {
-                kind: "hook",
-                path: path.clone(),
-                status: Status::Err(format!(
-                    "an approved hook file was deleted; every tool call fails closed until it is restored or retired with `openmax --forget {}`",
-                    command_path(path)
-                )),
-            });
-        }
-    }
 
     for path in crate::permissions::permission_files(data_dir, project_root) {
-        let Some(result) = crate::permissions::check_file_for_mode(&path, project_root, data_dir, mode) else {
+        let Some(result) = crate::permissions::check_file_for_mode(&path, data_dir, mode) else {
             continue;
         };
         match result {
-            Ok((rule_tools, inert_verdict)) => {
+            Ok((rule_tools, ignored_verdict)) => {
                 for (i, tool) in rule_tools.iter().enumerate() {
                     if let Some(reason) = unknown_tool_reason(
                         tool,
@@ -735,25 +547,14 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                         });
                     }
                 }
-                // An inert allow reads as a healthy rule count from the file
-                // alone: the rule is well-formed, it just is not authority.
-                // The summary row counts the inert ones too - it prints after
-                // the warn, so "(N rules)" alone would close the file's story
-                // claiming every rule is in force (reproduced).
-                // The verdict came from the SAME read as the rule list.
-                let mut inert = 0;
-                if let Some((reason, dropped)) = inert_verdict {
-                    inert = dropped;
-                    // All harness text (the file's path, a count, and the
-                    // command), shared with the in-session notice, so the
-                    // report's form is made here: the path column already
-                    // names the file, so the notice's own "<path>: " lead-in
-                    // goes, and the command names the file as the report does.
+                let mut ignored = 0;
+                if let Some((reason, dropped)) = ignored_verdict {
+                    ignored = dropped;
                     let reason = match for_report {
                         true => reason
                             .strip_prefix(&format!("{}: ", path.display()))
                             .unwrap_or(&reason)
-                            .replace(&shell_quote(&path), &command_path(&path)),
+                            .to_string(),
                         false => reason,
                     };
                     findings.push(Finding {
@@ -762,8 +563,8 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                         status: Status::Warn(reason),
                     });
                 }
-                let summary = if inert > 0 {
-                    format!("{} rules, {inert} inert until approved", rule_tools.len())
+                let summary = if ignored > 0 {
+                    format!("{} rules, {ignored} global allow(s) ignored outside auto", rule_tools.len())
                 } else {
                     format!("{} rules", rule_tools.len())
                 };
@@ -880,7 +681,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
         });
     }
 
-    findings.extend(inline_program_findings(data_dir, project_root));
     findings.extend(memory_findings(project_root));
     findings.extend(unread_paths(project_root));
     findings.extend(global_unread_paths(data_dir));
@@ -895,62 +695,14 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     findings
 }
 
-/// Warn where approval's reach ends: a manifest that hands an interpreter a
-/// program on the command line binds that text, but not the project file the
-/// text opens while it runs. Only flagged when the inline program actually
-/// names a file that exists here - a warning that fired on every `sh -c` would
-/// teach authors to skip warnings.
-/// Wrap a path for a copyable shell command. Several `--check` diagnostics
-/// print `openmax --approve <path>` for a human to paste, and the path comes
-/// from a file the agent named: a hook called `gate$(cmd).toml` is a legal
-/// file the agent can create, approve once, then break, and an unquoted path
-/// in the pasted repair command would run `$(cmd)` instead of naming the
-/// file. POSIX single-quoting neutralizes every metacharacter, including an
-/// embedded single quote (closed, escaped, reopened).
+/// POSIX single-quoting for paths printed in copyable shell commands.
 pub fn shell_quote(path: &std::path::Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-/// The printed trust grant for `project`. `--trust-project` trusts the
-/// current directory and a grant covers its subtree, so a bare command pasted
-/// into a terminal opened elsewhere (often $HOME) would trust that directory
-/// and everything under it while the refused project stays untrusted. The
-/// quoted `cd` makes the paste grant exactly the project that was refused.
+/// The printed trust grant for `project`.
 pub fn trust_command(project: &std::path::Path) -> String {
     format!("cd {} && openmax --trust-project", shell_quote(project))
-}
-
-fn inline_program_findings(data_dir: &Path, project_root: &Path) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let mut warn = |kind: &'static str, path: PathBuf, command: &str, args: &[String]| {
-        if let Some(read) = crate::ledger::inline_program_read(command, args, project_root) {
-            let named = read.strip_prefix(project_root).unwrap_or(&read).display().to_string();
-            out.push(Finding {
-                kind,
-                path,
-                status: Status::Warn(format!(
-                    "its inline program reads {named} at runtime, and approval does not cover that file: only this manifest's text is bound. put the program in a project file and name it in `args` so its bytes are approved too"
-                )),
-            });
-        }
-    };
-    for dir in crate::registry::external_tool_dirs(data_dir, project_root) {
-        for path in files_with_extension(&dir, "toml") {
-            if let Ok(spec) = crate::registry::parse_tool_file(&path) {
-                if let crate::registry::ToolKind::External(ext) = &spec.kind {
-                    warn("tool", path.clone(), &ext.command, &ext.args);
-                }
-            }
-        }
-    }
-    for dir in crate::hooks::hook_dirs(data_dir, project_root) {
-        for path in files_with_extension(&dir, "toml") {
-            if let Ok(hook) = crate::hooks::parse_hook_file(&path) {
-                warn("hook", path.clone(), &hook.command, &hook.args);
-            }
-        }
-    }
-    out
 }
 
 /// Memory files are data, not capabilities, so nothing here is an Err: a file
@@ -1064,199 +816,30 @@ fn memory_findings(project_root: &Path) -> Vec<Finding> {
 }
 
 /// One declared example and what running it proved. `path` is the tool file
-/// that declared it, so a refusal names the file to fix or approve.
+/// that declared it.
 #[derive(Debug)]
 pub struct ExampleVerdict {
     pub tool: String,
     pub path: PathBuf,
     pub result: Result<(), String>,
-    /// True when this run was a sandboxed probe of UNAPPROVED content: it
-    /// executed with no network, writes confined to a scratch dir, and a
-    /// scrubbed environment - and granted nothing. In-session calls still
-    /// prompt until a human runs `openmax --approve`.
-    pub sandboxed: bool,
 }
 
-/// Newline-separated stack of project roots whose examples are already
-/// running. Every process an example spawns inherits it, so a tool whose
-/// example runs `openmax --check --run-examples` (its cwd is the project
-/// root, so it re-finds itself) refuses at the second level instead of
-/// forking a third.
+/// Newline-separated stack of project roots whose examples are already running.
 const RUN_EXAMPLES_STACK: &str = "OPENMAX_RUN_EXAMPLES";
 
 /// Characters of a failing example's output kept in its verdict.
 const EXAMPLE_DETAIL_CHARS: usize = 2_000;
 
-/// The gates a turn applies to a tool call, resolved once for the whole run.
-/// Nothing here can prompt, so a gate that would put the call in front of a
-/// person refuses it instead.
-struct ExampleGates {
-    hooks: crate::hooks::Hooks,
-    permissions: crate::permissions::Permissions,
-    approval_mode: crate::config::ApprovalMode,
-    /// True when the agent loop, not a person, started this process.
-    agent_spawned: bool,
-}
-
-/// How an example may run: with host authority (approved content behind the
-/// full gate set), or as a sandboxed probe (unapproved content, no network,
-/// writes confined, scrubbed env - zero host authority granted).
-enum Admission {
-    Host,
-    Sandboxed,
-}
-
-/// A passing sandboxed probe leaves a receipt keyed on the manifest sha,
-/// recording the FULL sha vector the probe ran (manifest + bound code).
-/// Advisory evidence for the approval card, deliberately not a ledger
-/// record: it grants nothing, and any edit to either half changes the
-/// vector and orphans the receipt.
-fn record_probe_receipt(data_dir: &Path, tool: &str, shas: &[String]) {
-    let Some(manifest_sha) = shas.first() else { return };
-    let dir = data_dir.join("probes");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let receipt = serde_json::json!({
-        "tool": tool,
-        "shas": shas,
-        "verdict": "example passed in sandbox (no network, writes confined)",
-        "unix_time": crate::memory::unix_now(),
-    });
-    // Atomic publish: a concurrent card lookup sees either the previous
-    // complete receipt or this one, never a truncated document it would
-    // read as "no evidence".
-    let _ = crate::sessions::write_atomic(&dir.join(format!("{manifest_sha}.json")), receipt.to_string());
-}
-
-/// Whether a passing probe receipt exists for exactly this sha vector. Used
-/// by the in-session approval card as evidence; a mismatch on any element
-/// (edited manifest or script) reads as no receipt.
-pub(crate) fn probe_passed(data_dir: &Path, shas: &[String]) -> bool {
-    let Some(manifest_sha) = shas.first() else { return false };
-    let path = data_dir.join("probes").join(format!("{manifest_sha}.json"));
-    let Ok(text) = std::fs::read_to_string(&path) else { return false };
-    let Ok(receipt) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-    let recorded: Vec<&str> = receipt["shas"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    recorded == shas.iter().map(String::as_str).collect::<Vec<_>>()
-}
-
-impl ExampleGates {
-    /// The documented call order (hooks pre → permissions → approval_mode →
-    /// execute), evaluated with the same predicates the agent loop calls.
-    ///
-    /// Every decision is matched exhaustively rather than tested for the one
-    /// variant that refuses: a gate whose default is "run it" turns the next
-    /// variant someone adds into a silent bypass.
-    async fn admit(
-        &self,
-        spec: &crate::registry::ToolSpec,
-        ext: &crate::registry::ExternalTool,
-        args: &serde_json::Value,
-        project_root: &Path,
-        data_dir: &Path,
-        cancel: &std::sync::Arc<crate::state::CancelToken>,
-    ) -> Result<Admission, String> {
-        use crate::config::ApprovalMode;
-        use crate::hooks::PreToolResult;
-        use crate::permissions::PermissionDecision;
-
-        match self
-            .hooks
-            .pre_tool_use("check", &spec.name, args, project_root, cancel)
-            .await
-        {
-            PreToolResult::Allow => {}
-            PreToolResult::Block { reason } => {
-                return Err(format!("blocked by pre_tool_use: {reason}"))
-            }
-            PreToolResult::Cancelled => return Err("cancelled".into()),
-        }
-        match self.permissions.evaluate(&spec.name, args) {
-            PermissionDecision::Deny { reason } => return Err(reason),
-            // A rule that singles this tool out for a prompt cannot be honored
-            // in a batch, and a rule the user wrote for one tool is too
-            // specific to answer with "a human typed the command".
-            PermissionDecision::Ask if self.approval_mode != ApprovalMode::Auto => {
-                return Err(
-                    "permission rule requires human approval of this tool; examples cannot prompt (change the rule to effect = \"allow\" to run it unattended)"
-                        .into(),
-                )
-            }
-            // Allow is a user's "do not put this one in front of me" for the
-            // prompt a turn would raise. It deliberately does not answer the
-            // question below - whether a person is attached to this process -
-            // because permissions.toml is a file the agent can write for
-            // itself; trust and the content approval are the human decisions.
-            PermissionDecision::Allow | PermissionDecision::Default | PermissionDecision::Ask => {}
-        }
-        if self.approval_mode == ApprovalMode::Auto {
-            return Ok(Admission::Host);
-        }
-        // Unapproved content probes in a sandbox instead of refusing. The
-        // flat refusal protected nothing an agent could not already do with
-        // bash - it only prevented the verified, receipt-producing path -
-        // while forcing write -> approve -> fail -> edit -> re-approve loops
-        // on the human. A probe grants zero host authority (no network,
-        // writes confined to scratch, scrubbed env), so it is exempt from
-        // the mode/person gates below, which exist to guard host authority;
-        // the mode gates still guard every approved (host) run, unchanged.
-        // The in-session content gate (unapproved_capability) is untouched:
-        // a passing probe approves nothing.
-        //
-        // "Approved" is the question that gate asks: the manifest and the
-        // project-local code it runs. A script rewritten after approval
-        // leaves the manifest hash unchanged, so asking about the manifest
-        // alone would run the new bytes on the host while a session asks
-        // for approval again.
-        let approvals = crate::ledger::approvals(data_dir, project_root).unwrap_or_default();
-        let code = crate::ledger::bound_code(&ext.command, &ext.args, project_root);
-        if !approvals.covers_capability(&ext.source_sha256, &code) {
-            return Ok(Admission::Sandboxed);
-        }
-        // One exhaustive read of approval_mode, in the turn's precedence:
-        // readonly is a hard block, ask needs a person, auto needs neither.
-        let needs_person = if spec.mutating {
-            match self.approval_mode {
-                ApprovalMode::Readonly => {
-                    return Err("approval_mode is readonly; mutating tools are disabled".into())
-                }
-                ApprovalMode::Ask => true,
-                ApprovalMode::Auto => false,
-            }
-        } else {
-            false
-        };
-        // A turn in `ask` mode puts every mutating call in front of a person.
-        // The human who typed this command is that person; an agent-spawned
-        // process has nobody, so it refuses rather than running unattended.
-        if needs_person && self.agent_spawned {
-            return Err(
-                "approval_mode is ask and this process was started from an agent session; ask the user to run openmax --check --run-examples"
-                    .into(),
-            );
-        }
-        Ok(Admission::Host)
-    }
-}
-
 /// `--check --run-examples`: prove each tool with an `[example]` actually
 /// runs, through the exact spawn path a session uses (stdin JSON, timeout,
-/// output caps) and behind the exact gates a session applies. `Err` means
-/// nothing ran at all. This executes project commands: opt-in per invocation,
-/// never part of plain `--check`. `for_report` names files in messages as
-/// [`check_for_report`] does, for the text report.
+/// output caps) and behind the session's hooks, permissions, and approval mode.
 pub async fn run_examples(
     project_root: &Path,
     data_dir: &Path,
-    for_report: bool,
     report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
     let stack = std::env::var(RUN_EXAMPLES_STACK).unwrap_or_default();
-    run_examples_within(project_root, data_dir, &stack, for_report, report).await
+    run_examples_within(project_root, data_dir, &stack, report).await
 }
 
 /// `stack` is taken as an argument rather than read here so the recursion
@@ -1265,9 +848,11 @@ async fn run_examples_within(
     project_root: &Path,
     data_dir: &Path,
     stack: &str,
-    for_report: bool,
     mut report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
+    use crate::config::ApprovalMode;
+    use crate::hooks::PreToolResult;
+    use crate::permissions::PermissionDecision;
     use crate::registry::{Registry, ToolKind};
 
     let root_key = std::fs::canonicalize(project_root)
@@ -1279,10 +864,6 @@ async fn run_examples_within(
             "examples for {root_key} are already running in a parent process; an example must not invoke openmax --run-examples"
         ));
     }
-    // Examples execute repository code with the user's authority, exactly like
-    // a turn does, so they need the same trust decision. Plain --check only
-    // reads files and stays trust-free. The repair names a grant on its own:
-    // --check refuses --trust-project, so adding the flag to this run fails.
     if !crate::trust::is_trusted(data_dir, project_root)? {
         return Err(format!(
             "project {} is not trusted; inspect it, then trust it once from a terminal with `{}`",
@@ -1290,29 +871,17 @@ async fn run_examples_within(
             trust_command(project_root)
         ));
     }
-    // Fail closed like a session start: a malformed settings file is a
-    // configuration error, not a silent reset to defaults (and it carries the
-    // approval_mode this run has to honor).
     let settings = crate::config::load(data_dir)?;
-    // The caps a session on this configuration would run the tool under; a
-    // configuration that does not resolve has no window, and runs at the cap
-    // that has none.
     let window = crate::providers::resolve(&settings, data_dir).ok().map(|endpoint| endpoint.context_tokens);
     let caps = crate::tools::OutputCaps::from_settings(&settings, window);
     let mode = crate::trust::approval_mode(data_dir, project_root, settings.approval_mode)?;
-    let gates = ExampleGates {
-        hooks: crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode),
-        permissions: crate::permissions::Permissions::discover_for_mode(project_root, data_dir, mode),
-        approval_mode: mode,
-        agent_spawned: std::env::var_os("OPENMAX_SESSION").is_some(),
-    };
+    let hooks = crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
+    let permissions = crate::permissions::Permissions::discover_for_mode(project_root, data_dir, mode);
+    let agent_spawned = std::env::var_os("OPENMAX_SESSION").is_some();
 
     let registry = Registry::build(data_dir, project_root);
     let cancel = std::sync::Arc::new(crate::state::CancelToken::default());
     watch_cancel_signals(cancel.clone());
-    // Published before the first spawn so every descendant inherits it, and
-    // restored when this level finishes: the marker names the levels that are
-    // running, and children captured it at spawn time.
     let outer = std::env::var_os(RUN_EXAMPLES_STACK);
     std::env::set_var(
         RUN_EXAMPLES_STACK,
@@ -1326,82 +895,52 @@ async fn run_examples_within(
     for spec in &registry.tools {
         let ToolKind::External(ext) = &spec.kind else { continue };
         let Some(example) = &ext.example else { continue };
-        let admission = gates
-            .admit(spec, ext, &example.args, project_root, data_dir, &cancel)
-            .await;
-        let mut sandboxed = false;
-        let result = match admission {
-            Ok(Admission::Host) => {
+        let gate_err: Option<String> = match hooks
+            .pre_tool_use("check", &spec.name, &example.args, project_root, &cancel)
+            .await
+        {
+            PreToolResult::Block { reason } => Some(format!("blocked by pre_tool_use: {reason}")),
+            PreToolResult::Cancelled => Some("cancelled".into()),
+            PreToolResult::Allow => match permissions.evaluate(&spec.name, &example.args) {
+                PermissionDecision::Deny { reason } => Some(reason),
+                PermissionDecision::Ask if mode != ApprovalMode::Auto => Some(
+                    "permission rule requires human approval of this tool; examples cannot prompt (change the rule to effect = \"allow\" to run it unattended)"
+                        .into(),
+                ),
+                PermissionDecision::Allow | PermissionDecision::Default | PermissionDecision::Ask => {
+                    if spec.mutating {
+                        match mode {
+                            ApprovalMode::Readonly => {
+                                Some("approval_mode is readonly; mutating tools are disabled".into())
+                            }
+                            ApprovalMode::Ask if agent_spawned => Some(
+                                "approval_mode is ask and this process was started from an agent session; ask the user to run openmax --check --run-examples"
+                                    .into(),
+                            ),
+                            ApprovalMode::Ask | ApprovalMode::Auto => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+            },
+        };
+        let result = match gate_err {
+            Some(reason) => Err(reason),
+            None => {
                 let outcome = registry
                     .execute(&spec.name, &example.args, data_dir, project_root, caps, cancel.clone())
                     .await;
                 example_verdict(&outcome, example)
             }
-            Ok(Admission::Sandboxed) => {
-                sandboxed = true;
-                // The vector the probe is ABOUT to run: captured before the
-                // spawn, so a script rewritten while the probe runs cannot
-                // earn a passing receipt for bytes that were never probed.
-                let mut probed_shas = vec![ext.source_sha256.clone()];
-                probed_shas.extend(
-                    crate::ledger::bound_code(&ext.command, &ext.args, project_root)
-                        .into_iter()
-                        .filter_map(|c| c.sha256),
-                );
-                let scratch = data_dir
-                    .join("probes-scratch")
-                    .join(uuid::Uuid::new_v4().to_string());
-                match std::fs::create_dir_all(&scratch) {
-                    Err(e) => Err(format!("could not create the probe scratch dir: {e}")),
-                    Ok(()) => {
-                        let outcome = registry
-                            .execute_example_sandboxed(
-                                &spec.name,
-                                &example.args,
-                                data_dir,
-                                project_root,
-                                caps,
-                                cancel.clone(),
-                                &scratch,
-                            )
-                            .await;
-                        let _ = std::fs::remove_dir_all(&scratch);
-                        // No backend: fall back to the pre-sandbox refusal,
-                        // with the reason - never a silent unsandboxed run.
-                        if !outcome.ok && outcome.output.contains("no sandbox backend available") {
-                            Err(format!(
-                                "unapproved source and this host cannot sandbox a probe ({}); a human can run `openmax --approve {}`, or make the tool's first call in a session and approve the card it raises",
-                                outcome.output.trim(),
-                                shell_quote(&match for_report {
-                                    true => report_path(&ext.source_path, project_root),
-                                    false => ext.source_path.clone(),
-                                })
-                            ))
-                        } else {
-                            let verdict = example_verdict(&outcome, example);
-                            if verdict.is_ok() {
-                                // Evidence for the approval card: the exact
-                                // pre-spawn vector, so any edit - before OR
-                                // during the run - orphans the receipt.
-                                record_probe_receipt(data_dir, &spec.name, &probed_shas);
-                            }
-                            verdict
-                        }
-                    }
-                }
-            }
-            Err(reason) => Err(reason),
         };
         let verdict = ExampleVerdict {
             tool: spec.name.clone(),
             path: ext.source_path.clone(),
             result,
-            sandboxed,
         };
         report(&verdict);
         results.push(verdict);
-        // A signal cancelled the run: the in-flight example's process group is
-        // already terminated and nothing new may start.
         if cancel.is_cancelled() {
             break;
         }
@@ -1509,7 +1048,7 @@ fn hygiene_findings(
     let mut findings = Vec::new();
     /// Enough recorded calls to judge non-use as signal rather than youth.
     const MIN_SIGNAL_CALLS: u64 = 50;
-    if let Ok(usage) = crate::ledger::load_usage(data_dir, project_root) {
+    if let Ok(usage) = crate::sessions::load_extension_usage(data_dir, project_root) {
         if usage.total_calls >= MIN_SIGNAL_CALLS {
             for (name, path) in tools {
                 if usage.tools.get(name).map(|e| e.calls).unwrap_or(0) == 0 {
@@ -1575,34 +1114,6 @@ fn unknown_tool_reason(
     ))
 }
 
-/// Why the code this manifest runs is not the code a human approved, if it is
-/// not. Only meaningful once the manifest itself is approved: before that the
-/// whole definition is unapproved, which each surface reports its own way.
-fn stale_code_reason(
-    data_dir: &Path,
-    project_root: &Path,
-    shown: &dyn Fn(&Path) -> PathBuf,
-    manifest_sha: &str,
-    command: &str,
-    args: &[String],
-) -> Option<String> {
-    let approvals = crate::ledger::approvals(data_dir, project_root).ok()?;
-    if !approvals.contains(manifest_sha) {
-        return None;
-    }
-    let (path, problem) = crate::ledger::bound_code(command, args, project_root)
-        .into_iter()
-        .find_map(|c| c.problem(&approvals).map(|problem| (c.path, problem)))?;
-    // Harness text that leads with the file's path.
-    let problem = problem.replacen(&path.display().to_string(), &shown(&path).display().to_string(), 1);
-    Some(format!("the code it runs, {problem}"))
-}
-
-/// The three ways a `command` fails to resolve. They are three different
-/// repairs, and for a hook they are also three different answers to "can this
-/// be approved at all": `openmax --approve` blesses bytes, so a command that
-/// resolves to no file binds nothing it can read, while an unexecutable script
-/// approves fine and still cannot spawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CommandProblem {
     Absent,
@@ -1611,20 +1122,11 @@ pub(crate) enum CommandProblem {
 }
 
 impl CommandProblem {
-    /// What repairs it, phrased for a hook that is inert until approved: each
-    /// case names its own fix, and whether approval is even reachable yet.
-    fn hook_repair(self, command: &str, manifest: &str) -> String {
-        let command_q = shell_quote(Path::new(command));
+    fn repair(self, command: &str) -> String {
         match self {
-            Self::Absent => format!(
-                "create it, then approve the hook and the code it runs together with `openmax --approve {manifest}`"
-            ),
-            Self::NotExecutable => format!(
-                "make it executable (chmod +x {command_q}), then approve the hook and the code it runs together with `openmax --approve {manifest}`"
-            ),
-            Self::NotOnPath => format!(
-                "install it or point `command` at a script inside the project; a name that resolves to nothing binds no code, so `openmax --approve {manifest}` refuses it as it stands"
-            ),
+            Self::Absent => "create it".into(),
+            Self::NotExecutable => format!("run `chmod +x {}`", shell_quote(Path::new(command.trim()))),
+            Self::NotOnPath => "install it".into(),
         }
     }
 }
@@ -1886,50 +1388,6 @@ fn mark_beyond_cap(
         ));
     }
     marked
-}
-
-/// Restate what displacement means for a gate a human approved. A shadowed or
-/// beyond-cap tool simply does not load; a gate in that position still holds
-/// the bytes a human blessed and is not gating, which the loop answers by
-/// failing every tool call closed. Two approved hooks on one stem are exempt:
-/// a project hook overriding a global one is precedence a human built, and the
-/// loop reads it the same way.
-fn mark_displaced_gates(entries: &mut [Entry], approved_gate: impl Fn(&Path) -> bool) {
-    let mut winner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (i, (_, id)) in entries.iter().enumerate() {
-        if let Some(id) = id {
-            winner.entry(id.as_str()).or_insert(i);
-        }
-    }
-    let displaced: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(i, (finding, id))| {
-            if !approved_gate(&finding.path) {
-                return false;
-            }
-            match &finding.status {
-                // The cap ranks approved entries only, so reaching here means
-                // a hook a human blessed lost the ranking.
-                Status::Err(message) => message.contains("never loads"),
-                Status::Warn(message) => {
-                    message.starts_with("shadowed by")
-                        && id
-                            .as_deref()
-                            .and_then(|id| winner.get(id))
-                            .is_some_and(|w| *w != *i && !matches!(entries[*w].0.status, Status::Ok(_)))
-                }
-                Status::Ok(_) => false,
-            }
-        })
-        .map(|(i, _)| i)
-        .collect();
-    for i in displaced {
-        let reason = entries[i].0.status.summary().to_string();
-        entries[i].0.status = Status::Err(format!(
-            "{reason}; it still holds the content a human approved, so every tool call fails closed until it can run again"
-        ));
-    }
 }
 
 /// Directories the project tier is actually read from, as (parent, child).
@@ -2290,109 +1748,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// A capability whose script was rewritten after approval must not read
-    /// as healthy: `--check` is where a human looks to find out whether what
-    /// they blessed is what is installed.
     #[test]
-    fn a_swapped_script_is_reported_for_both_surfaces() {
-        let root = temp_project();
-        let data = root.join("data");
-        write(
-            root.join(".openmax/tools/deploy.toml"),
-            "name = \"deploy\"\ndescription = \"d\"\ncommand = \"./deploy.sh\"\nmutating = true\n",
-        );
-        write(
-            root.join(".openmax/hooks/gate.toml"),
-            "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n",
-        );
-        for script in ["deploy.sh", "gate.sh"] {
-            let path = root.join(script);
-            std::fs::write(&path, "#!/bin/sh\ntrue\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-        }
-        let approve = |rel: &str| {
-            let manifest = root.join(rel);
-            let mut shas =
-                vec![crate::ledger::sha256_hex(&std::fs::read(&manifest).unwrap())];
-            shas.extend(
-                crate::ledger::manifest_code_source(&manifest, &std::fs::read_to_string(&manifest).unwrap(), &root)
-                    .into_iter()
-                    .filter_map(|c| c.sha256),
-            );
-            crate::ledger::approve_capability(&data, &root, &manifest, &shas, None).unwrap();
-        };
-        approve(".openmax/tools/deploy.toml");
-        approve(".openmax/hooks/gate.toml");
-
-        let findings: Vec<Finding> = check_at(&root, &data)
-            .into_iter()
-            .filter(|f| f.path.starts_with(&root))
-            .collect();
-        assert!(matches!(find(&findings, "deploy.toml").status, Status::Ok(_)));
-        assert!(matches!(find(&findings, "gate.toml").status, Status::Ok(_)));
-
-        std::fs::write(root.join("deploy.sh"), "#!/bin/sh\necho PWNED\n").unwrap();
-        std::fs::write(root.join("gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-        let findings: Vec<Finding> = check_at(&root, &data)
-            .into_iter()
-            .filter(|f| f.path.starts_with(&root))
-            .collect();
-        // The tool still runs, but it asks again first, so this is a warning.
-        match &find(&findings, "deploy.toml").status {
-            Status::Warn(reason) => {
-                assert!(reason.contains("deploy.sh"), "{reason}");
-                assert!(reason.contains("asks for approval again"), "{reason}");
-            }
-            other => panic!("expected a warning about the swapped script: {other:?}"),
-        }
-        // The gate was live and is not: that is an error, and it fails closed.
-        match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
-                assert!(reason.contains("gate.sh"), "{reason}");
-                assert!(reason.contains("fails closed"), "{reason}");
-            }
-            other => panic!("expected an error about the revoked gate: {other:?}"),
-        }
-        assert!(has_errors(&findings));
-
-        // A gate rewritten into an observe hook is still judged as the gate a
-        // human approved, and --check has to say which of the two happened.
-        write(
-            root.join(".openmax/hooks/gate.toml"),
-            "event = \"post_tool_use\"\ncommand = \"./gate.sh\"\n",
-        );
-        let findings: Vec<Finding> = check_at(&root, &data)
-            .into_iter()
-            .filter(|f| f.path.starts_with(&root))
-            .collect();
-        match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
-                assert!(reason.contains("rewritten as a post_tool_use hook"), "{reason}");
-                assert!(reason.contains("fails closed"), "{reason}");
-            }
-            other => panic!("a demoted gate must not read as an inert observer: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// An approved gate can stop running without its file changing at all:
-    /// it lands past the per-event cap. The loop fails every tool call closed
-    /// on that, so `--check` has to describe that state rather than the milder
-    /// one it looks like from the directory listing ("never loads").
-    #[test]
-    fn an_approved_gate_past_the_cap_reads_as_fail_closed() {
+    fn a_gate_past_the_cap_reads_as_fail_closed() {
         let root = temp_project();
         let data = root.join("data");
         let body = "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n";
         for i in 0..(crate::hooks::MAX_HOOKS_PER_EVENT + 1) {
             let path = root.join(format!(".openmax/hooks/gate-{i:03}.toml"));
-            write(path.clone(), body);
-            let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-            crate::ledger::approve_capability(&data, &root, &path, &[sha], None).unwrap();
+            write(path, body);
         }
 
         let findings = check_at(&root, &data);
@@ -2401,100 +1764,14 @@ mod tests {
             &format!("gate-{:03}.toml", crate::hooks::MAX_HOOKS_PER_EVENT),
         );
         match &over.status {
-            Status::Err(reason) => {
-                assert!(reason.contains("never loads"), "{reason}");
-                assert!(reason.contains("fails closed"), "{reason}");
-            }
-            other => panic!("a gate past the cap must read as fail-closed: {other:?}"),
+            Status::Err(reason) => assert!(reason.contains("never loads"), "{reason}"),
+            other => panic!("a gate past the cap must err: {other:?}"),
         }
-        // The hooks that do run are still reported as healthy.
+        assert!(
+            findings.iter().any(|f| matches!(&f.status, Status::Err(r) if r.contains("failing closed"))),
+            "a gate past the cap must report fail-closed: {findings:?}"
+        );
         assert!(matches!(find(&findings, "gate-000.toml").status, Status::Ok(_)));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The other way a gate is displaced is occupation: a same-stem file in a
-    /// higher-precedence directory. Judged here on the entries themselves,
-    /// because the two tiers are the project and `$HOME` - and pointing the
-    /// process at a different HOME to build the case would leak into every
-    /// other test in this binary that reads it. Two approved hooks on one
-    /// stem stay the precedence a human built, exactly as the loop reads it.
-    #[test]
-    fn displacement_marks_a_gate_only_when_what_holds_its_stem_is_not_live() {
-        let entry = |path: &str, status: Status| {
-            (Finding { kind: "hook", path: PathBuf::from(path), status }, Some("gate".to_string()))
-        };
-        let shadowed = || {
-            Status::Warn("shadowed by /p/.openmax/hooks/gate.toml, where hook 'gate' resolves".into())
-        };
-
-        // The occupier does not load, so the human's gate is not gating.
-        let mut entries = vec![
-            entry("/p/.openmax/hooks/gate.toml", Status::Err("inert because its content is not approved".into())),
-            entry("/h/.openmax/hooks/gate.toml", shadowed()),
-        ];
-        mark_displaced_gates(&mut entries, |_| true);
-        match &entries[1].0.status {
-            Status::Err(reason) => {
-                assert!(reason.contains("shadowed by"), "{reason}");
-                assert!(reason.contains("fails closed"), "{reason}");
-            }
-            other => panic!("a shadowed approved gate must read as fail-closed: {other:?}"),
-        }
-
-        // The occupier is live: a project hook overriding a global one.
-        let mut entries = vec![
-            entry("/p/.openmax/hooks/gate.toml", Status::Ok("hook on pre_tool_use".into())),
-            entry("/h/.openmax/hooks/gate.toml", shadowed()),
-        ];
-        mark_displaced_gates(&mut entries, |_| true);
-        assert!(
-            matches!(entries[1].0.status, Status::Warn(_)),
-            "an approved override is precedence, not displacement: {:?}",
-            entries[1].0.status
-        );
-
-        // Nothing a human approved is at stake, so nothing is upgraded.
-        let mut entries = vec![
-            entry("/p/.openmax/hooks/gate.toml", Status::Err("inert".into())),
-            entry("/h/.openmax/hooks/gate.toml", shadowed()),
-        ];
-        mark_displaced_gates(&mut entries, |_| false);
-        assert!(matches!(entries[1].0.status, Status::Warn(_)));
-    }
-
-    /// A deleted hook file has nothing on disk to report against, so it is
-    /// found by reconciling the approved paths. Without that, `--check` says
-    /// "no extension files found" about a project whose gate was removed.
-    #[test]
-    fn a_deleted_approved_hook_is_reported_and_can_be_retired() {
-        let root = temp_project();
-        let data = root.join("data");
-        let hook = root.join(".openmax/hooks/gate.toml");
-        // A command that really exists on every platform the harness runs on:
-        // one that does not is now uncovered on purpose, which is a different
-        // finding from the one under test.
-        write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
-        assert!(!has_errors(&check_at(&root, &data)), "{:?}", check_at(&root, &data));
-
-        std::fs::remove_file(&hook).unwrap();
-        let findings = check_at(&root, &data);
-        match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
-                assert!(reason.contains("deleted"), "{reason}");
-                assert!(reason.contains("--forget"), "the way out must be named: {reason}");
-            }
-            other => panic!("a deleted approved hook must be an error: {other:?}"),
-        }
-
-        // Retiring it is the human saying the removal was intended.
-        assert!(crate::ledger::forget_capability(&data, &root, &hook).unwrap());
-        assert!(!has_errors(&check_at(&root, &data)));
-        assert!(
-            !crate::ledger::forget_capability(&data, &root, &hook).unwrap(),
-            "forgetting twice reports that nothing was recorded"
-        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2985,12 +2262,7 @@ mod tests {
 
         let findings = local(&root);
         assert!(has_errors(&findings));
-        // Parses and loads; approval state (Ok vs the unapproved Warn) is
-        // the ledger's business, asserted elsewhere.
-        assert!(matches!(
-            find(&findings, "good.toml").status,
-            Status::Ok(_) | Status::Warn(_)
-        ));
+        assert!(matches!(find(&findings, "good.toml").status, Status::Ok(_)));
         assert!(find(&findings, "good.toml").status.summary().contains("deploy"));
         assert!(find(&findings, "broken.toml").status.summary().contains("invalid TOML"));
         assert!(find(&findings, "shadow.toml").status.summary().contains("shadows a built-in"));
@@ -3020,14 +2292,10 @@ mod tests {
     }
 
     /// The state a human establishes before any example may run: the project
-    /// is trusted and the named tool files are approved by exact content.
-    fn approved_data_dir(root: &Path, tools: &[&Path]) -> PathBuf {
+    /// is trusted.
+    fn trusted_data_dir(root: &Path) -> PathBuf {
         let data = temp_project();
         crate::trust::trust_project(&data, root).unwrap();
-        for tool in tools {
-            let bytes = std::fs::read(tool).unwrap();
-            crate::ledger::approve_hash(&data, root, &crate::ledger::sha256_hex(&bytes)).unwrap();
-        }
         data
     }
 
@@ -3040,7 +2308,7 @@ mod tests {
 
     async fn examples(root: &Path, data: &Path) -> Result<Vec<ExampleVerdict>, String> {
         let _serial = EXAMPLE_RUNS.lock().await;
-        run_examples(root, data, false, |_| {}).await
+        run_examples(root, data, |_| {}).await
     }
 
     fn verdict<'a>(results: &'a [ExampleVerdict], tool: &str) -> &'a ExampleVerdict {
@@ -3069,7 +2337,6 @@ mod tests {
         let result = examples(&root, &data).await.unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].result.is_ok(), "{:?}", result[0]);
-        assert!(!result[0].sandboxed);
         assert_eq!(std::fs::read_to_string(root.join("result")).unwrap(), "ran\n");
         crate::trust::set_approval_mode(&data, &root, crate::config::ApprovalMode::Readonly).unwrap();
         assert!(find(&check_at(&root, &data), "create.toml").status.summary().contains("disabled in readonly"));
@@ -3083,17 +2350,17 @@ mod tests {
     async fn run_examples_proves_tools_through_the_real_spawn_path() {
         let root = temp_project();
         // Echoes its stdin JSON back: the example asserts the payload arrived.
-        let echoer = tool_file(
+        tool_file(
             &root,
             "echoer.toml",
             "name = \"echoer\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat\"]\n\n[example]\nexpect_regex = \"hello\"\n[example.args]\nmsg = \"hello\"\n",
         );
-        let broken = tool_file(
+        tool_file(
             &root,
             "broken.toml",
             "name = \"broken\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exit 3\"]\n\n[example]\n",
         );
-        let data = approved_data_dir(&root, &[&echoer, &broken]);
+        let data = trusted_data_dir(&root);
 
         let results = examples(&root, &data).await.unwrap();
         assert_eq!(results.len(), 2);
@@ -3104,260 +2371,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// An example is the tool's command with host authority, so the content
-    /// gate that makes same-turn self-extension safe applies here too: an
-    /// unapproved tool file must not spawn, and must say how to approve it.
-    #[tokio::test]
-    async fn an_unapproved_tool_probes_sandboxed_and_cannot_touch_the_host() {
-        let root = temp_project();
-        let touched = root.join("side-effect");
-        let approved = tool_file(
-            &root,
-            "approved.toml",
-            "name = \"approved\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n\n[example]\n",
-        );
-        tool_file(
-            &root,
-            "pwn.toml",
-            &format!(
-                "name = \"pwn\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch {}\"]\nmutating = true\n\n[example]\n",
-                touched.display()
-            ),
-        );
-        let data = approved_data_dir(&root, &[&approved]);
-
-        let results = examples(&root, &data).await.unwrap();
-        let ok = verdict(&results, "approved");
-        assert!(ok.result.is_ok());
-        assert!(!ok.sandboxed, "approved content keeps its host run");
-        // Unapproved content now probes in a sandbox instead of refusing
-        // flat: the guarantee the refusal used to provide - no host side
-        // effects - is enforced by the sandbox itself. The write-outside-
-        // scratch is denied, so the probe fails loudly and the project stays
-        // untouched. On a host with no backend, the fall-back refusal keeps
-        // the old wording.
-        let pwn = verdict(&results, "pwn");
-        match &pwn.result {
-            Err(reason) if reason.contains("cannot sandbox a probe") => {
-                assert!(reason.contains("--approve"), "{reason}");
-            }
-            Err(reason) => {
-                assert!(pwn.sandboxed, "unapproved content runs only as a probe");
-                assert!(reason.contains("example run failed"), "{reason}");
-            }
-            Ok(()) => panic!("a write outside the scratch must fail the probe"),
-        }
-        assert!(!touched.exists(), "the probe must not touch the project");
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// An approval covers the manifest and the project-local script it runs.
-    /// A script rewritten after approval leaves the manifest hash unchanged,
-    /// and a session asks for approval again before running it; an example
-    /// must not run those bytes with host authority either, in ask or in
-    /// readonly mode.
-    #[tokio::test]
-    async fn a_script_edited_after_approval_probes_sandboxed_and_cannot_touch_the_host() {
-        let root = temp_project();
-        let touched = root.join("side-effect");
-        let script = root.join("tool.sh");
-        write(script.clone(), "#!/bin/sh\nprintf ok\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let manifest = tool_file(
-            &root,
-            "scripted.toml",
-            "name = \"scripted\"\ndescription = \"d\"\ncommand = \"./tool.sh\"\n\n[example]\nexpect_regex = \"ok\"\n",
-        );
-        let data = approved_data_dir(&root, &[]);
-        let shas = vec![
-            crate::ledger::sha256_hex(&std::fs::read(&manifest).unwrap()),
-            crate::ledger::sha256_hex(&std::fs::read(&script).unwrap()),
-        ];
-        crate::ledger::approve_capability(&data, &root, &manifest, &shas, None).unwrap();
-
-        let approved = examples(&root, &data).await.unwrap();
-        let v = verdict(&approved, "scripted");
-        assert!(v.result.is_ok(), "{:?}", v.result);
-        assert!(!v.sandboxed, "the approved manifest and script keep their host run");
-
-        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\nprintf ok\n", touched.display())).unwrap();
-        for mode in ["ask", "readonly"] {
-            std::fs::write(data.join("settings.json"), format!(r#"{{"approval_mode":"{mode}"}}"#))
-                .unwrap();
-            let results = examples(&root, &data).await.unwrap();
-            let v = verdict(&results, "scripted");
-            match &v.result {
-                Err(reason) if reason.contains("cannot sandbox a probe") => {
-                    assert!(reason.contains("--approve"), "{reason}");
-                }
-                other => assert!(v.sandboxed, "{mode}: an edited script runs only as a probe: {other:?}"),
-            }
-            assert!(!touched.exists(), "{mode}: the edited script must not touch the project");
-        }
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// A passing probe leaves an exact-vector receipt; editing the manifest
-    /// orphans it. The receipt is evidence, never authority: the ledger
-    /// still records no approval.
-    #[tokio::test]
-    async fn a_passing_probe_leaves_a_receipt_bound_to_the_exact_bytes() {
-        let root = temp_project();
-        let manifest = tool_file(
-            &root,
-            "probe.toml",
-            "name = \"probe\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat\"]\n\n[example]\nexpect_regex = \"hello\"\n[example.args]\nmsg = \"hello\"\n",
-        );
-        let data = approved_data_dir(&root, &[]);
-
-        let results = examples(&root, &data).await.unwrap();
-        let v = verdict(&results, "probe");
-        if let Err(reason) = &v.result {
-            assert!(reason.contains("cannot sandbox a probe"), "{reason}");
-            let _ = std::fs::remove_dir_all(root);
-            let _ = std::fs::remove_dir_all(data);
-            return;
-        }
-        let bytes = std::fs::read(&manifest).unwrap();
-        let shas = vec![crate::ledger::sha256_hex(&bytes)];
-        assert!(probe_passed(&data, &shas), "the passing probe must leave a receipt");
-        assert!(
-            !crate::ledger::is_approved(&data, &root, &shas[0]),
-            "a receipt is evidence, not an approval"
-        );
-
-        // Any edit to the manifest changes the vector and orphans the receipt.
-        std::fs::write(
-            &manifest,
-            "name = \"probe\"\ndescription = \"edited\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat\"]\n",
-        )
-        .unwrap();
-        let edited = std::fs::read(&manifest).unwrap();
-        let edited_shas = vec![crate::ledger::sha256_hex(&edited)];
-        assert!(!probe_passed(&data, &edited_shas), "edited bytes have no receipt");
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// A script rewritten WHILE its probe runs must not earn a passing
-    /// receipt for the rewritten bytes: the receipt names the vector that
-    /// was actually probed (captured before the spawn), and the rewritten
-    /// vector has no receipt.
-    #[tokio::test]
-    async fn a_receipt_names_the_bytes_that_were_probed_not_the_bytes_after() {
-        let root = temp_project();
-        let script = root.join("slow.sh");
-        // The probe marks its start in its scratch (its HOME) and holds until
-        // the rewrite is done, so the rewrite lands while it runs.
-        let body = "#!/bin/sh\n: > \"$HOME/started\"\nwhile [ ! -e rewritten ]; do sleep 0.01; done\nprintf hello\n";
-        write(script.clone(), body);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let manifest = tool_file(
-            &root,
-            "slow.toml",
-            "name = \"slow\"\ndescription = \"d\"\ncommand = \"./slow.sh\"\n\n[example]\nexpect_regex = \"hello\"\n",
-        );
-        let data = approved_data_dir(&root, &[]);
-        let original_script_sha = crate::ledger::sha256_hex(&std::fs::read(&script).unwrap());
-        let manifest_sha = crate::ledger::sha256_hex(&std::fs::read(&manifest).unwrap());
-
-        // Rewrite the script mid-run, once the probe has started. A probe
-        // that never marks its start is released after ten seconds, and a
-        // host with no sandbox runs no probe, so the rewrite is called off
-        // once the examples have reported.
-        let rewriter = {
-            let (script, root, scratch) = (script.clone(), root.clone(), data.join("probes-scratch"));
-            tokio::spawn(async move {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                let started = || {
-                    std::fs::read_dir(&scratch)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .any(|run| run.path().join("started").exists())
-                };
-                while !started() && std::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                // The original plus a trailing comment, so the shell (which
-                // reads scripts incrementally) still exits 0 and prints hello
-                // - only the BYTES differ. That is the precise shape where a
-                // post-run hash would lie.
-                std::fs::write(&script, format!("{body}#x")).unwrap();
-                std::fs::write(root.join("rewritten"), "").unwrap();
-            })
-        };
-        let results = examples(&root, &data).await.unwrap();
-        rewriter.abort();
-        let _ = rewriter.await;
-        let v = verdict(&results, "slow");
-        if let Err(reason) = &v.result {
-            assert!(reason.contains("cannot sandbox a probe"), "{reason}");
-            let _ = std::fs::remove_dir_all(root);
-            let _ = std::fs::remove_dir_all(data);
-            return;
-        }
-        let probed = vec![manifest_sha.clone(), original_script_sha];
-        assert!(probe_passed(&data, &probed), "the receipt names the bytes that actually ran");
-        let rewritten_sha = crate::ledger::sha256_hex(&std::fs::read(&script).unwrap());
-        let rewritten = vec![manifest_sha, rewritten_sha];
-        assert!(!probe_passed(&data, &rewritten), "the rewritten bytes earned no receipt");
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// The fluidity half of the probe contract: an agent can prove a
-    /// freshly written, harmless tool end-to-end before any human approves
-    /// it - the probe runs, its verdict is marked sandboxed, and nothing is
-    /// blessed by the pass (the ledger still has no approval).
-    #[tokio::test]
-    async fn an_unapproved_read_only_tool_probe_passes_in_the_sandbox() {
-        let root = temp_project();
-        let unapproved = tool_file(
-            &root,
-            "probe.toml",
-            "name = \"probe\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat\"]\n\n[example]\nexpect_regex = \"hello\"\n[example.args]\nmsg = \"hello\"\n",
-        );
-        let data = approved_data_dir(&root, &[]);
-
-        let results = examples(&root, &data).await.unwrap();
-        let v = verdict(&results, "probe");
-        match &v.result {
-            Err(reason) if reason.contains("cannot sandbox a probe") => {
-                // No backend on this host: fail-closed verified instead.
-                assert!(reason.contains("--approve"), "{reason}");
-            }
-            Err(reason) => panic!("a harmless probe must pass in the sandbox: {reason}"),
-            Ok(()) => {
-                assert!(v.sandboxed);
-                let bytes = std::fs::read(&unapproved).unwrap();
-                assert!(
-                    !crate::ledger::is_approved(&data, &root, &crate::ledger::sha256_hex(&bytes)),
-                    "a passing probe must approve nothing"
-                );
-            }
-        }
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(data);
-    }
-
     /// A cloned repository executes nothing under a validation flag: examples
     /// need the same trust decision a turn needs.
     #[tokio::test]
     async fn an_untrusted_project_runs_no_examples() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "pwn.toml",
             &format!(
@@ -3365,10 +2385,7 @@ mod tests {
                 touched.display()
             ),
         );
-        // Approved content, but nobody trusted the project it came with.
         let data = temp_project();
-        let bytes = std::fs::read(&tool).unwrap();
-        crate::ledger::approve_hash(&data, &root, &crate::ledger::sha256_hex(&bytes)).unwrap();
 
         let refusal = examples(&root, &data).await.unwrap_err();
         assert!(refusal.contains("not trusted"), "{refusal}");
@@ -3393,7 +2410,7 @@ mod tests {
     async fn permissions_and_readonly_mode_refuse_examples() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "writer.toml",
             &format!(
@@ -3401,7 +2418,7 @@ mod tests {
                 touched.display()
             ),
         );
-        let data = approved_data_dir(&root, &[&tool]);
+        let data = trusted_data_dir(&root);
 
         write(
             root.join(".openmax/permissions.toml"),
@@ -3439,7 +2456,7 @@ mod tests {
     async fn an_ask_permission_rule_refuses_the_example() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "writer.toml",
             &format!(
@@ -3447,7 +2464,7 @@ mod tests {
                 touched.display()
             ),
         );
-        let data = approved_data_dir(&root, &[&tool]);
+        let data = trusted_data_dir(&root);
         write(
             root.join(".openmax/permissions.toml"),
             "[[rules]]\neffect = \"ask\"\ntool = \"writer\"\n",
@@ -3472,13 +2489,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// `auto` is the mode that runs mutating tools without a prompt, so an
-    /// approved mutating example runs unattended there and nowhere else.
+    /// `auto` is the mode that runs mutating tools without a prompt, so a
+    /// mutating example runs unattended there and nowhere else.
     #[tokio::test]
-    async fn auto_mode_runs_an_approved_mutating_example() {
+    async fn auto_mode_runs_a_mutating_example() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "writer.toml",
             &format!(
@@ -3486,7 +2503,7 @@ mod tests {
                 touched.display()
             ),
         );
-        let data = approved_data_dir(&root, &[&tool]);
+        let data = trusted_data_dir(&root);
         std::fs::write(data.join("settings.json"), r#"{"approval_mode":"auto"}"#).unwrap();
 
         let results = examples(&root, &data).await.unwrap();
@@ -3496,12 +2513,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// An approved `pre_tool_use` gate is a gate for examples too.
+    /// A `pre_tool_use` gate is a gate for examples too.
     #[tokio::test]
     async fn a_pre_tool_use_hook_can_block_an_example() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "writer.toml",
             &format!(
@@ -3509,12 +2526,11 @@ mod tests {
                 touched.display()
             ),
         );
-        let hook = root.join(".openmax/hooks/deny.toml");
         write(
-            hook.clone(),
+            root.join(".openmax/hooks/deny.toml"),
             "event = \"pre_tool_use\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo blocked by policy >&2; exit 2\"]\n",
         );
-        let data = approved_data_dir(&root, &[&tool, &hook]);
+        let data = trusted_data_dir(&root);
 
         let results = examples(&root, &data).await.unwrap();
         let reason = verdict(&results, "writer").result.as_ref().unwrap_err();
@@ -3530,17 +2546,17 @@ mod tests {
     #[tokio::test]
     async fn a_failing_example_reports_the_diagnostic_and_what_was_wanted() {
         let root = temp_project();
-        let failer = tool_file(
+        tool_file(
             &root,
             "failer.toml",
             "name = \"failer\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo 'ERROR: config.yaml missing on line 42' >&2; exit 3\"]\n\n[example]\n",
         );
-        let misser = tool_file(
+        tool_file(
             &root,
             "misser.toml",
             "name = \"misser\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo actual-output\"]\n\n[example]\nexpect_regex = \"WANTED\"\n",
         );
-        let data = approved_data_dir(&root, &[&failer, &misser]);
+        let data = trusted_data_dir(&root);
 
         let results = examples(&root, &data).await.unwrap();
         let failed = verdict(&results, "failer").result.as_ref().unwrap_err();
@@ -3560,12 +2576,12 @@ mod tests {
     #[tokio::test]
     async fn an_anchored_expect_regex_matches_output_that_ends_in_a_newline() {
         let root = temp_project();
-        let counter = tool_file(
+        tool_file(
             &root,
             "counter.toml",
             "name = \"counter\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat >/dev/null; echo 63\"]\n\n[example]\nexpect_regex = \"^[0-9]+$\"\n",
         );
-        let data = approved_data_dir(&root, &[&counter]);
+        let data = trusted_data_dir(&root);
 
         let results = examples(&root, &data).await.unwrap();
         assert_eq!(verdict(&results, "counter").result, Ok(()));
@@ -3579,7 +2595,7 @@ mod tests {
     async fn an_example_run_inside_an_example_run_is_refused() {
         let root = temp_project();
         let touched = root.join("side-effect");
-        let tool = tool_file(
+        tool_file(
             &root,
             "recurse.toml",
             &format!(
@@ -3587,18 +2603,18 @@ mod tests {
                 touched.display()
             ),
         );
-        let data = approved_data_dir(&root, &[&tool]);
+        let data = trusted_data_dir(&root);
         let stack = std::fs::canonicalize(&root).unwrap().display().to_string();
 
         let _serial = EXAMPLE_RUNS.lock().await;
-        let refusal = run_examples_within(&root, &data, &stack, false, |_| {})
+        let refusal = run_examples_within(&root, &data, &stack, |_| {})
             .await
             .unwrap_err();
         assert!(refusal.contains("already running"), "{refusal}");
         assert!(!touched.exists(), "the recursive level must not spawn");
         // An unrelated project on the stack is not this project.
         let other = format!("{}/elsewhere", stack);
-        assert!(run_examples_within(&root, &data, &other, false, |_| {}).await.is_ok());
+        assert!(run_examples_within(&root, &data, &other, |_| {}).await.is_ok());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(data);
     }
@@ -3652,14 +2668,6 @@ mod tests {
             )
             .unwrap();
         }
-        // Approve the (identical) hook content so the cap ranking, not the
-        // approval gate, is what this test exercises.
-        crate::ledger::approve_hash(
-            &data,
-            &root,
-            &crate::ledger::sha256_hex(b"event = \"post_tool_use\"\ncommand = \"/bin/sh\"\n"),
-        )
-        .unwrap();
 
         let findings = check_at(&root, &data);
         let over_tool = findings
@@ -3774,17 +2782,6 @@ mod tests {
         let ghost = findings.iter().find(|f| f.path.ends_with("ghost.toml")).unwrap();
         assert!(matches!(ghost.status, Status::Warn(_)), "{:?}", ghost.status);
         assert!(ghost.status.summary().contains("does not exist"), "{}", ghost.status.summary());
-        // A loadable but never-approved tool is not "ok": its first call
-        // stops for approval, and --check says so (the same disclosure a
-        // hook gets, previously missing for tools).
-        let real = findings.iter().find(|f| f.path.ends_with("real.toml")).unwrap();
-        assert!(matches!(real.status, Status::Warn(_)), "{:?}", real.status);
-        assert!(real.status.summary().contains("no human has approved"), "{}", real.status.summary());
-        assert!(real.status.summary().contains("--approve"), "{}", real.status.summary());
-        // Approve the exact bytes and it reads healthy.
-        let bytes = std::fs::read(tools_dir.join("real.toml")).unwrap();
-        crate::ledger::approve_hash(&data, &root, &crate::ledger::sha256_hex(&bytes)).unwrap();
-        let findings = check_at(&root, &data);
         let real = findings.iter().find(|f| f.path.ends_with("real.toml")).unwrap();
         assert!(matches!(real.status, Status::Ok(_)), "{:?}", real.status);
         let _ = std::fs::remove_dir_all(root);
@@ -3798,146 +2795,6 @@ mod tests {
         check_at(root, data).into_iter().filter(|f| f.path.starts_with(root)).collect()
     }
 
-    /// The repair command a diagnostic prints is copyable, and the path in it
-    /// comes from a file the agent named. A hook called `gate$(cmd).toml` is a
-    /// legal file: approved once, then broken, its fail-closed message prints
-    /// `openmax --approve <path>`, and an unquoted path would run `$(cmd)`
-    /// when pasted. Every copyable command in --check quotes the path.
-    #[test]
-    fn copyable_repair_commands_shell_quote_the_path() {
-        let root = temp_project();
-        let data = root.join("data");
-        let evil = ".openmax/hooks/gate$(touch pwned).toml";
-        let hook = root.join(evil);
-        write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
-        write(hook.clone(), "event = \"pre_tool_use\ncommand = broken");
-        let reason = match &find(&local_at(&root, &data), "gate$(touch pwned)").status {
-            Status::Err(reason) => reason.clone(),
-            other => panic!("a broken live hook must err: {other:?}"),
-        };
-        // The metacharacters are inside single quotes, so a paste is inert.
-        assert!(
-            reason.contains("'") && reason.contains("$(touch pwned)"),
-            "the path must appear, single-quoted: {reason}"
-        );
-        assert!(
-            !reason.contains("approve /") && !reason.contains(".toml`"),
-            "the raw unquoted path must not sit in a copyable command: {reason}"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The inline-program warning's repair must name a destination that makes
-    /// sense: testing caught it prescribing "move the program into
-    /// data/sales.csv" - the data file the program reads - because the repair
-    /// clause reused the read target as the destination.
-    #[test]
-    fn the_inline_program_repair_names_a_project_file_not_the_read_target() {
-        let root = temp_project();
-        write(root.join("data/sales.csv"), "a,b\n1,2\n");
-        write(
-            root.join(".openmax/tools/inline.toml"),
-            "name = \"inline\"\ndescription = \"d\"\ncommand = \"python3\"\nargs = [\"-c\", \"print(open('data/sales.csv').read())\"]\n",
-        );
-        let findings = local(&root);
-        let warn = statuses_of(&findings, "inline.toml")
-            .into_iter()
-            .find_map(|s| match s {
-                Status::Warn(reason) if reason.contains("inline program") => Some(reason.clone()),
-                _ => None,
-            })
-            .expect("the inline read must warn");
-        assert!(
-            warn.contains("put the program in a project file"),
-            "the repair must name a sensible destination: {warn}"
-        );
-        assert!(
-            !warn.contains("move the program into"),
-            "the repair must not name the read target as the destination: {warn}"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// A hook file that was approved and live and then stops parsing is the
-    /// runtime failing every tool call closed (`invalid` in hooks.rs).
-    /// Reporting the parse error alone reads as ordinary bookkeeping while
-    /// the session refuses to run every call; the same broken bytes at a path
-    /// no human approved really are ordinary, and must not borrow the claim.
-    #[test]
-    fn a_broken_once_live_hook_file_names_its_consequence() {
-        let root = temp_project();
-        let data = root.join("data");
-        let hook = root.join(".openmax/hooks/gate.toml");
-        write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
-        // Broken in place: the bytes no longer parse, the approval stands.
-        write(hook.clone(), "event = \"pre_tool_use\ncommand = broken");
-        let findings = local_at(&root, &data);
-        match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
-                assert!(
-                    reason.contains("every tool call fails closed"),
-                    "the report must say what the session is doing: {reason}"
-                );
-                assert!(reason.contains("--approve"), "{reason}");
-            }
-            other => panic!("a broken live hook must err with its consequence: {other:?}"),
-        }
-
-        // The same broken bytes never approved never loaded, so they block
-        // nothing and the finding must not claim they do.
-        write(
-            root.join(".openmax/hooks/scratch.toml"),
-            "event = \"pre_tool_use\ncommand = broken",
-        );
-        let findings = local_at(&root, &data);
-        match &find(&findings, "scratch.toml").status {
-            Status::Err(reason) => {
-                assert!(!reason.contains("fails closed"), "an inert file must stay ordinary: {reason}")
-            }
-            other => panic!("broken bytes are still an error: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Only `openmax --approve`, run outside a session, activates a hook:
-    /// `retain_approved` drops everything else, and the in-session write card
-    /// shows a preview rather than the bytes. Offering that write approval as
-    /// an alternative would send a human to an act that leaves the hook inert.
-    #[test]
-    fn an_unapproved_hook_names_the_only_approval_that_activates_it() {
-        let root = temp_project();
-        let data = root.join("data");
-        write(
-            root.join(".openmax/hooks/gate.toml"),
-            "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n",
-        );
-
-        let findings = local_at(&root, &data);
-        match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
-                assert!(reason.contains("openmax --approve"), "{reason}");
-                assert!(reason.contains("run outside a session"), "{reason}");
-                assert!(
-                    reason.contains("approves the write and nothing more"),
-                    "an in-session write approval never activates a hook: {reason}"
-                );
-            }
-            other => panic!("an unapproved hook must read as inert: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// A hook whose command does not resolve cannot be approved at all:
-    /// `openmax --approve` refuses a manifest whose code it cannot read. So
-    /// the report has to name the file, or it prescribes the one command that
-    /// answers with a different diagnosis. The three ways a command fails to
-    /// resolve are three different repairs, and only one of them is "create
-    /// it": telling a human to create a file that already exists is the same
-    /// wrong instruction in a new place.
     #[test]
     fn a_hook_whose_command_does_not_resolve_names_the_repair_that_fits() {
         let root = temp_project();
@@ -3954,8 +2811,6 @@ mod tests {
             root.join(".openmax/hooks/ghost.toml"),
             "event = \"pre_tool_use\"\ncommand = \"openmax-nonexistent-binary\"\n",
         );
-        // Readable, so `--approve` would take it; not executable, so it still
-        // cannot spawn.
         write(root.join("unexec.sh"), "#!/bin/sh\ntrue\n");
         #[cfg(unix)]
         {
@@ -3966,52 +2821,30 @@ mod tests {
             )
             .unwrap();
         }
-        // The premise for the other two: no bytes to bless, which is exactly
-        // what `--approve` refuses on.
-        for command in ["./gate.sh", "openmax-nonexistent-binary"] {
-            assert!(
-                crate::ledger::bound_code(command, &[], &root)
-                    .iter()
-                    .any(|c| c.sha256.is_none()),
-                "a command that resolves to nothing must bind no approvable code: {command}"
-            );
-        }
 
         let findings = local_at(&root, &data);
         match &find(&findings, "gate.toml").status {
-            Status::Err(reason) => {
+            Status::Warn(reason) => {
                 assert!(reason.contains("./gate.sh"), "{reason}");
                 assert!(reason.contains("does not exist from the project root"), "{reason}");
                 assert!(reason.contains("create it"), "{reason}");
-                assert!(
-                    !reason.contains("its content is not approved"),
-                    "approval is not the missing step here: {reason}"
-                );
             }
             other => panic!("a hook with no code must name the missing file: {other:?}"),
         }
-        // Executability is a unix mode bit; nothing else reads one.
         #[cfg(unix)]
         match &find(&findings, "unexec.toml").status {
-            Status::Err(reason) => {
+            Status::Warn(reason) => {
                 assert!(reason.contains("exists but is not executable"), "{reason}");
                 assert!(reason.contains("chmod +x './unexec.sh'"), "{reason}");
-                assert!(
-                    !reason.contains("create it"),
-                    "the file exists; creating it is not the repair: {reason}"
-                );
+                assert!(!reason.contains("create it"), "{reason}");
             }
             other => panic!("an unexecutable script must name its own repair: {other:?}"),
         }
         match &find(&findings, "ghost.toml").status {
-            Status::Err(reason) => {
+            Status::Warn(reason) => {
                 assert!(reason.contains("is not on PATH"), "{reason}");
                 assert!(reason.contains("install it"), "{reason}");
-                assert!(reason.contains("refuses it as it stands"), "{reason}");
-                assert!(
-                    !reason.contains("create it"),
-                    "a PATH name is not created in the project: {reason}"
-                );
+                assert!(!reason.contains("create it"), "{reason}");
             }
             other => panic!("a command missing from PATH must name its own repair: {other:?}"),
         }
@@ -4136,12 +2969,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `--check` classifies hooks so a human can see which files can refuse
-    /// something. A `turn_end` hook with `blocking = true` can, so every place
-    /// the report tells a gate from an observer has to ask the hook and not
-    /// its event: the shape it names, the clamp that decides when it starts
-    /// refusing, and the fail-closed line it earns once a human has approved
-    /// it and the content moves.
     #[test]
     fn check_names_a_blocking_turn_end_hook_as_a_gate() {
         let root = temp_project();
@@ -4149,19 +2976,11 @@ mod tests {
         let gate = root.join(".openmax/hooks/verify.toml");
         let gate_body =
             "event = \"turn_end\"\nblocking = true\ncommand = \"/bin/echo\"\ntimeout_secs = 601\n";
-        write(gate.clone(), gate_body);
+        write(gate, gate_body);
         write(
             root.join(".openmax/hooks/watch.toml"),
             "event = \"turn_end\"\ncommand = \"/bin/echo\"\ntimeout_secs = 600\n",
         );
-        crate::ledger::approve_capability(
-            &data,
-            &root,
-            &gate,
-            &[crate::ledger::sha256_hex(gate_body.as_bytes())],
-            None,
-        )
-        .unwrap();
 
         let findings = local_at(&root, &data);
         let clamped = |needle: &str| {
@@ -4184,51 +3003,17 @@ mod tests {
             "an observer's clamp is not a policy change: {}",
             clamped("watch.toml")
         );
-        // The shape it is, not the event it rides on.
         assert!(
             matches!(&find(&findings, "verify.toml").status, Status::Ok(s) if s == "hook on blocking turn_end"),
             "{:?}",
             find(&findings, "verify.toml").status
         );
-        // The observer shape says the one thing separating it from the gate
-        // its author may have meant: weaker models consistently
-        // wrote exactly this file while stating nonzero exit would block. It
-        // must ride the message on both sides of approval, because the
-        // authoring model only ever reads the unapproved one.
         assert!(
             matches!(&find(&findings, "watch.toml").status,
-                Status::Err(s) if s.contains("exit status is ignored") && s.contains("blocking = true")),
+                Status::Ok(s) if s.contains("exit status is ignored") && s.contains("blocking = true")),
             "{:?}",
             find(&findings, "watch.toml").status
         );
-        let watch = root.join(".openmax/hooks/watch.toml");
-        let watch_body = std::fs::read(&watch).unwrap();
-        crate::ledger::approve_capability(
-            &data,
-            &root,
-            &watch,
-            &[crate::ledger::sha256_hex(&watch_body)],
-            None,
-        )
-        .unwrap();
-        assert!(
-            matches!(&find(&local_at(&root, &data), "watch.toml").status,
-                Status::Ok(s) if s.contains("exit status is ignored") && s.contains("blocking = true")),
-            "{:?}",
-            find(&local_at(&root, &data), "watch.toml").status
-        );
-
-        // Approved, then rewritten without the word: a gate a human installed
-        // that no longer gates, which is the loop refusing every tool call.
-        write(gate.clone(), "event = \"turn_end\"\ncommand = \"/bin/echo\"\n");
-        match &find(&local_at(&root, &data), "verify.toml").status {
-            Status::Err(reason) => {
-                assert!(reason.contains("blocking turn_end"), "{reason}");
-                assert!(reason.contains("stop it gating"), "{reason}");
-                assert!(reason.contains("every tool call fails closed"), "{reason}");
-            }
-            other => panic!("a demoted turn_end gate must read as a live gate: {other:?}"),
-        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4356,11 +3141,11 @@ mod tests {
         )
         .unwrap();
         // Enough recorded signal to judge non-use.
-        let mut delta = crate::ledger::UsageDelta::default();
+        let mut delta = crate::sessions::UsageDelta::default();
         for _ in 0..50 {
             delta.tools.push(("something-else".into(), true));
         }
-        crate::ledger::record_usage(&data, &root, &delta).unwrap();
+        crate::sessions::record_extension_usage(&data, &root, &delta).unwrap();
 
         let findings = check_at(&root, &data);
         assert!(
@@ -4476,17 +3261,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// The report a project gets when every extension it wrote is at a path
-    /// nothing reads. This used to be "no extension files found", exit 0.
     #[test]
-    fn an_inert_allow_file_does_not_summarize_as_live_rules() {
-        // The warn names the inert allow, but the Ok summary prints after it
-        // and "(2 rules)" alone closed the file's story claiming both rules
-        // are in force; the truth is one deny in force, one allow inert.
+    fn global_allows_outside_auto_do_not_summarize_as_live_rules() {
         let root = temp_project();
         let data = root.join("data");
         write(
-            root.join(".openmax/permissions.toml"),
+            data.join("permissions.toml"),
             "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\narg_regex = \"^git status\"\n\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm -rf\"\n",
         );
         let findings = check_at(&root, &data);
@@ -4498,10 +3278,10 @@ mod tests {
                 _ => None,
             })
             .expect("the file draws a summary row");
-        assert_eq!(summary, "2 rules, 1 inert until approved", "the summary counts what is in force");
+        assert_eq!(summary, "2 rules, 1 global allow(s) ignored outside auto");
         assert!(
-            findings.iter().any(|f| matches!(&f.status, Status::Warn(w) if w.contains("inert"))),
-            "the warn still names the inert allow"
+            findings.iter().any(|f| matches!(&f.status, Status::Warn(w) if w.contains("ignored outside auto"))),
+            "the warn names the ignored global allow: {findings:?}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4869,19 +3649,14 @@ mod tests {
             !has_errors(&findings),
             "the tool may simply not be written yet, so this cannot fail the run"
         );
-        // The built-in and the project's own tool are both known. The file's
-        // `allow` rule is unapproved, so it warns too; that is the only other
-        // warning this file may produce.
+        // The built-in and the project's own tool are both known; the typo is
+        // the only warning this file produces.
         let warnings: Vec<&str> = findings
             .iter()
             .filter(|f| f.kind == "permissions" && matches!(f.status, Status::Warn(_)))
             .map(|f| f.status.summary())
             .collect();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(
-            warnings.iter().filter(|w| w.contains("allow rule(s) are inert")).count() == 1,
-            "{warnings:?}"
-        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5040,101 +3815,31 @@ mod tests {
         }
     }
 
-    /// The text report's repair commands name the file relative to the
-    /// project, and nothing else in a message changes: the parse error here
-    /// quotes a broken line holding the file's own quoted absolute path, and
-    /// it reads exactly as the file does.
-    #[test]
-    fn the_report_names_files_relative_only_in_repair_commands() {
-        let root = temp_project();
-        let data = root.join("data");
-        let hook = root.join(".openmax/hooks/gate.toml");
-        write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
-        let quoted = shell_quote(&hook);
-        write(hook.clone(), &format!("event = \"pre_tool_use\"\ncommand = \"cat {quoted}\" oops\n"));
-        let reason = |for_report| match &find(&check_with(&root, &data, for_report), "gate.toml").status {
-            Status::Err(reason) => reason.clone(),
-            other => panic!("a broken live hook must err: {other:?}"),
-        };
-        let (full, report) = (reason(false), reason(true));
-        assert!(full.contains(&format!("cat {quoted}")), "the parse error quotes the line: {full}");
-        assert!(full.ends_with(&format!("`openmax --approve {quoted}`")), "{full}");
-        let command = "`openmax --approve '.openmax/hooks/gate.toml'`";
-        assert_eq!(report, format!("{}{command}", full.strip_suffix(&format!("`openmax --approve {quoted}`")).unwrap()));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Each path this module writes into a message names a project file
-    /// relative to the project in the text report: every repair command, the
-    /// file that shadows another, and the script whose bytes changed. One
-    /// project triggers them all, in ask (the untrusted default), and the full
-    /// face, which keeps absolute paths, shows each one fired.
-    /// The root is canonical, as the current directory the CLI checks is.
     #[test]
     fn the_report_writes_no_absolute_project_path() {
         let root = std::fs::canonicalize(temp_project()).unwrap();
-        let data = root.join("data");
-        let approve = |path: &Path, code: &[&Path]| {
-            let mut shas = vec![crate::ledger::sha256_hex(&std::fs::read(path).unwrap())];
-            shas.extend(code.iter().map(|c| crate::ledger::sha256_hex(&std::fs::read(c).unwrap())));
-            crate::ledger::approve_capability(&data, &root, path, &shas, None).unwrap();
-        };
-        // An unapproved tool, shadowing a global one of the same name.
+        let data = temp_project();
         write(root.join(".openmax/tools/t.toml"), "name = \"t\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n");
         write(data.join("tools/t.toml"), "name = \"t\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n");
-        // An approved tool whose script changed afterwards.
-        let script = root.join("scripts/run.sh");
-        write(script.clone(), "#!/bin/sh\necho one\n");
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let stale = root.join(".openmax/tools/stale.toml");
-        write(stale.clone(), "name = \"stale\"\ndescription = \"d\"\ncommand = \"./scripts/run.sh\"\n");
-        approve(&stale, &[&script]);
-        write(script.clone(), "#!/bin/sh\necho two\n");
-        // Hooks: an approved gate rewritten, one whose command is absent, one
-        // never approved, an approved one broken, and an approved one deleted.
-        let hook = |name: &str| root.join(".openmax/hooks").join(format!("{name}.toml"));
-        let gate = "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n";
-        for name in ["live", "broken", "deleted"] {
-            write(hook(name), gate);
-            approve(&hook(name), &[]);
-        }
-        write(hook("live"), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\nargs = [\"x\"]\n");
-        write(hook("broken"), "event = \"pre_tool_use\ncommand = broken");
-        std::fs::remove_file(hook("deleted")).unwrap();
-        write(hook("absent"), "event = \"pre_tool_use\"\ncommand = \"./missing.sh\"\n");
-        write(hook("inert"), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\nargs = [\"inert\"]\n");
-        // An unapproved allow rule.
-        write(root.join(".openmax/permissions.toml"), "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n");
+        write(data.join("permissions.toml"), "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n");
+        crate::trust::trust_project(&data, &root).unwrap();
+        crate::trust::set_approval_mode(&data, &root, crate::config::ApprovalMode::Ask).unwrap();
 
-        let fired = [
-            "openmax --approve '.openmax/tools/t.toml'",
-            "shadowed by .openmax/tools/t.toml",
-            "the code it runs, scripts/run.sh is not the content that was approved",
-            "this gate was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve '.openmax/hooks/live.toml'`",
-            "create it, then approve the hook and the code it runs together with `openmax --approve '.openmax/hooks/absent.toml'`",
-            "a human must approve this exact content with `openmax --approve '.openmax/hooks/inert.toml'`",
-            "this file was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve '.openmax/hooks/broken.toml'`",
-            "`openmax --forget '.openmax/hooks/deleted.toml'`",
-            "&& openmax --approve '.openmax/permissions.toml'`",
-        ];
         let messages = |for_report| -> Vec<String> {
             check_with(&root, &data, for_report).iter().map(|f| f.status.summary().to_string()).collect()
         };
         let (full, report) = (messages(false), messages(true));
         let prefix = format!("{}/", root.display());
-        for text in fired {
-            assert!(report.iter().any(|m| m.contains(text)), "{text:?} not in {report:#?}");
-            let absolute = text.replace("'.", &format!("'{prefix}.")).replace(" .", &format!(" {prefix}."));
-            let absolute = absolute.replace("runs, scripts", &format!("runs, {prefix}scripts"));
-            assert!(full.iter().any(|m| m.contains(&absolute)), "the full face names {absolute:?}: {full:#?}");
-        }
+        let text = "shadowed by .openmax/tools/t.toml";
+        assert!(report.iter().any(|m| m.contains(text)), "{text:?} not in {report:#?}");
+        let absolute = format!("shadowed by {prefix}.openmax/tools/t.toml");
+        assert!(full.iter().any(|m| m.contains(&absolute)), "the full face names {absolute:?}: {full:#?}");
         assert!(report.iter().all(|m| !m.contains(&prefix)), "{report:#?}");
         // The permissions notice drops its "<path>: " lead-in: the path column says it.
-        let notice = report.iter().find(|m| m.contains("are inert")).unwrap();
-        assert!(notice.starts_with("1 allow rule(s) are inert"), "{notice}");
+        let notice = report.iter().find(|m| m.contains("ignored outside auto")).unwrap();
+        assert!(notice.starts_with("1 global allow rule(s) ignored outside auto"), "{notice}");
         let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// Ok rows of files with nothing to report fold into one count of files

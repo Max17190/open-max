@@ -2040,12 +2040,11 @@ fn an_accepted_steer_the_turn_cannot_send_is_carried_by_the_next_turn() {
 }
 
 /// The approval mode in force is read at each boundary before the steers
-/// waiting there are judged, as before every other gate. A mode chosen while
-/// a tool runs therefore picks the hooks that judge a steer sent with it: in
-/// `ask` a project hook no human approved is inert, where `auto` ran it on
-/// the steer's text. The model reads the tool result, the steer, then the new
-/// mode's note, which follows the saved steer as a message of its own, so
-/// the transcript on disk is exactly what request 2 carried, then the reply.
+/// waiting there are judged, as before every other gate. A valid project hook
+/// runs on the steer in `ask` as well as `auto`, and the model reads the tool
+/// result, the steer, then the new mode's note, which follows the saved steer
+/// as a message of its own, so the transcript on disk is exactly what request 2
+/// carried, then the reply.
 #[test]
 fn a_steer_sent_with_a_mode_change_is_judged_by_the_new_mode() {
     let marker = "1' >> ran.log; while [ ! -f gate ]; do sleep 0.01; done; echo '";
@@ -2060,7 +2059,7 @@ fn a_steer_sent_with_a_mode_change_is_judged_by_the_new_mode() {
     let gate = env.project.join("gate");
     let (events, log) = steered_turn(&env, &|| env.ran_log().contains('1'), &[r#"{"cmd":"approval_mode","mode":"ask"}"#, STEER], &mut |_| std::fs::write(&gate, "").unwrap());
     assert_eq!(events.last().unwrap()["stop_reason"], "stop", "{log}");
-    assert!(!env.project.join("steer-judged").exists(), "an unapproved hook ran on a steer sent after ask was chosen:\n{log}");
+    assert!(env.project.join("steer-judged").exists(), "the hook must run on the steer in ask:\n{log}");
     assert!(events.iter().any(|e| e["type"] == "steer_accepted"), "{log}");
     let requests = request_messages(&env);
     assert_eq!(requests.len(), 2, "{log}");

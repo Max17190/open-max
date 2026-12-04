@@ -1288,9 +1288,149 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
     }
 }
 
+/// Lifetime usage counters for one extension.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub calls: u64,
+    pub ok: u64,
+    pub err: u64,
+    pub last_used: u64,
+}
+
+/// Per-project extension usage telemetry.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UsageFile {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub total_calls: u64,
+    #[serde(default)]
+    pub tools: std::collections::BTreeMap<String, UsageEntry>,
+    #[serde(default)]
+    pub skills: std::collections::BTreeMap<String, UsageEntry>,
+}
+
+/// One turn's accumulated extension usage, merged atomically at turn end.
+#[derive(Debug, Default)]
+pub struct UsageDelta {
+    pub tools: Vec<(String, bool)>,
+    pub skills: Vec<String>,
+}
+
+impl UsageDelta {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.skills.is_empty()
+    }
+}
+
+fn extension_usage_dir(data_dir: &Path, project_root: &Path) -> PathBuf {
+    data_dir.join("ledger").join(crate::text::project_key(project_root))
+}
+
+pub fn load_extension_usage(data_dir: &Path, project_root: &Path) -> Result<UsageFile, String> {
+    let path = extension_usage_dir(data_dir, project_root).join("usage.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UsageFile::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|e| format!("{} is malformed: {e}", path.display()))
+}
+
+pub fn record_extension_usage(
+    data_dir: &Path,
+    project_root: &Path,
+    delta: &UsageDelta,
+) -> Result<(), String> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    let dir = extension_usage_dir(data_dir, project_root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("ledger.lock"))
+        .map_err(|e| format!("cannot open usage lock: {e}"))?;
+    let lock = FileLock::wait(lock).map_err(|e| format!("cannot lock usage: {e}"))?;
+    let result = (|| {
+        let mut file = load_extension_usage(data_dir, project_root).unwrap_or_default();
+        file.version = 1;
+        let ts = unix_now();
+        for (name, ok) in &delta.tools {
+            let entry = file.tools.entry(name.clone()).or_default();
+            entry.calls += 1;
+            if *ok {
+                entry.ok += 1;
+            } else {
+                entry.err += 1;
+            }
+            entry.last_used = ts;
+            file.total_calls += 1;
+        }
+        for name in &delta.skills {
+            let entry = file.skills.entry(name.clone()).or_default();
+            entry.calls += 1;
+            entry.ok += 1;
+            entry.last_used = ts;
+            file.total_calls += 1;
+        }
+        let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        write_atomic(&dir.join("usage.json"), json)
+    })();
+    drop(lock);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_usage_merges_across_turns() {
+        let base = std::env::temp_dir().join(format!("openmax-ext-usage-{}", uuid::Uuid::new_v4()));
+        let (data, root) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut delta = UsageDelta::default();
+        delta.tools.push(("deploy".into(), true));
+        delta.tools.push(("deploy".into(), false));
+        delta.skills.push("release".into());
+        record_extension_usage(&data, &root, &delta).unwrap();
+        record_extension_usage(&data, &root, &delta).unwrap();
+        let usage = load_extension_usage(&data, &root).unwrap();
+        assert_eq!(usage.total_calls, 6);
+        let deploy = &usage.tools["deploy"];
+        assert_eq!((deploy.calls, deploy.ok, deploy.err), (4, 2, 2));
+        assert_eq!(usage.skills["release"].calls, 2);
+        assert!(deploy.last_used > 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_usage_waits_for_a_raw_flock_holder() {
+        let base = std::env::temp_dir().join(format!("openmax-ext-flock-{}", uuid::Uuid::new_v4()));
+        let (data, root) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = extension_usage_dir(&data, &root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = raw_flock(&dir.join("ledger.lock")).expect("usage lock is idle");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let (data, root) = (data.clone(), root.clone());
+            std::thread::spawn(move || {
+                let delta = UsageDelta { tools: vec![("t".into(), true)], skills: Vec::new() };
+                record_extension_usage(&data, &root, &delta).unwrap();
+                done_tx.send(()).unwrap();
+            })
+        };
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        assert!(early.is_err(), "record_extension_usage ran while lock was held");
+        drop(older);
+        writer.join().unwrap();
+        assert_eq!(load_extension_usage(&data, &root).unwrap().total_calls, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// Every write that can fail before the transcript rewrite leaves the
     /// live transcript and its replay boundaries exactly as they were. What a

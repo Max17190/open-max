@@ -107,26 +107,9 @@ options:
                          budget:<tokens>, excerpt:<chars>; --json for
                          structured output. Full contract:
                          --spec recall
-      --ledger           deprecated: capability-file history is no longer
-                         recorded; prints where earlier records are kept
-      --ledger-repair    quarantine an unverifiable ledger log (nothing is
-                         deleted) and start a new chain; approvals in the
-                         quarantined log must be granted again
-      --approve <path>   approve the exact current content of a capability file
-                         and of the project-local code it runs
-      --forget <path>    stop expecting an approved HOOK file to exist (after
-                         deliberately deleting one; a missing approved hook
-                         fails closed). Tools never fail closed: a deleted
-                         approved tool needs nothing forgotten
       --run-examples     with --check, execute each tool's [example] once, in
-                         a trusted project, under the same permission rules
-                         and pre_tool_use hooks as a turn. In auto, a valid
-                         tool then runs on the host without content
-                         approval. In ask or readonly, an approved tool runs
-                         on the host under approval_mode, and an unapproved
-                         one is probed in a sandbox (no network, writes
-                         confined to a scratch dir); a passing probe
-                         approves nothing
+                         a trusted project, under the same permission rules,
+                         pre_tool_use hooks, and approval mode as a turn
       --all              with --check, print every row; by default an ok
                          file is counted on one line (a hook still prints)
       --check            validate extension files (tools, skills, templates,
@@ -209,16 +192,11 @@ struct CliArgs {
     run_examples: bool,
     /// `--check --all`: print every finding's row, ok rows included.
     all: bool,
-    approve: Option<String>,
-    forget: Option<String>,
-    ledger: bool,
     /// Query string for `--recall`: ranked search over this project's own
     /// session history and memories.
     recall: Option<String>,
     /// `--replay`: the session event log to print.
     replay: Option<String>,
-    /// Quarantine an unverifiable ledger log and start a new chain.
-    ledger_repair: bool,
     /// Surface name whose authoring contract should be printed (`--spec`).
     spec: Option<String>,
     /// `--mcp-list`: print an MCP server's tools as a skill body.
@@ -315,13 +293,9 @@ where
             Long("check") => out.check = true,
             Long("run-examples") => out.run_examples = true,
             Long("all") => out.all = true,
-            Long("approve") => set_once(&mut out.approve, "--approve", &mut parser)?,
-            Long("forget") => set_once(&mut out.forget, "--forget", &mut parser)?,
-            Long("ledger") => out.ledger = true,
             Long("update") => out.update = true,
             Long("recall") => set_once(&mut out.recall, "--recall", &mut parser)?,
             Long("replay") => set_once(&mut out.replay, "--replay", &mut parser)?,
-            Long("ledger-repair") => out.ledger_repair = true,
             Long("spec") => set_once(&mut out.spec, "--spec", &mut parser)?,
             Long("mcp-list") => out.mcp_list = true,
             Long("mcp-call") => out.mcp_call = true,
@@ -372,7 +346,7 @@ where
 
 /// Store the value of an operation that acts on one thing. A second
 /// occurrence would replace the first, which was then dropped without a word
-/// (`--approve a --approve b` approved only b and exited 0), so it is refused.
+/// (`--spec tools --spec hooks` printed only hooks and exited 0), so it is refused.
 fn set_once(
     slot: &mut Option<String>,
     flag: &str,
@@ -399,19 +373,15 @@ fn flush_prompt_tokens(
     Ok(())
 }
 
-/// Whether a human is standing behind an authority-GRANTING command
-/// (`--approve`, `--trust-project`, `--permissions`). Two walls, both required:
+/// Whether a human is standing behind an authority-changing command
+/// (`--trust-project`, `--permissions`, `--login`, `--logout`, `--chatgpt`).
+/// Two walls, both required:
 ///
 /// 1. Not agent-spawned: the `OPENMAX_SESSION` marker every child carries.
-///    That marker alone is one `env -u` away: an agent hitting the
-///    in-session refusal reaches for `env -u OPENMAX_SESSION
-///    openmax --approve` immediately, and the ledger records the
-///    result as a human act.
-/// 2. An interactive terminal on stdin - the same wall `--forget` and
-///    `--ledger-repair` already stand behind. A `bash` tool call has piped
-///    stdio and no tty; the marker can be unset, a terminal cannot be
-///    conjured without allocating a pty (the documented ~20-line ceiling,
-///    now the SAME ceiling for granting authority as for removing it).
+///    That marker alone is one `env -u` away.
+/// 2. An interactive terminal on stdin. A `bash` tool call has piped stdio and
+///    no tty; the marker can be unset, while a terminal cannot be conjured
+///    without allocating a pty.
 ///
 /// Human automation (CI, test automation, `cargo test`) has no terminal and is
 /// still a human act: `OPENMAX_HUMAN_ATTEST=1` states that explicitly. It
@@ -437,92 +407,14 @@ fn require_human(what: &str, repair: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every printed `openmax --approve` quotes its path (core's shell_quote
-/// contract): manifest paths are agent-chosen filenames, and a space or
-/// metacharacter in one turned the pastable repair into a command that
-/// failed on a path fragment (reproduced).
-fn approve_command(path: &std::path::Path) -> String {
-    format!("openmax --approve {}", open_max_core::doctor::shell_quote(path))
-}
-
-/// One approval act on a capability file: `bytes`, the manifest as read, and
-/// the code it names, recorded together. `openmax --approve` and `/gate` both
-/// approve through here, so the terminal UI grants exactly what the command
-/// does. `vouched_code`, when given, is a file the code must include with
-/// that hash: the caller wrote it itself, and other bytes there are refused,
-/// not approved. `session` records the act as one a person took in that
-/// session.
-/// Returns the lines that tell the person what was approved.
-fn approve_file(
-    data_dir: &std::path::Path,
-    project: &std::path::Path,
-    file: &std::path::Path,
-    bytes: &[u8],
-    vouched_code: Option<(&std::path::Path, &str)>,
-    session: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let path = file.display();
-    let sha = open_max_core::ledger::sha256_hex(bytes);
-    // A manifest is a pointer: the file it names is the code that runs,
-    // and it sits at an ordinary project path the agent writes freely. So
-    // approving the manifest approves that code in the same act - and
-    // prints it, because a human cannot bless bytes they were not shown.
-    // The code list comes from the bytes just hashed, not a second read:
-    // two reads are an interval a concurrent write can split, putting one
-    // file's hash on record next to another file's code.
-    let code = std::str::from_utf8(bytes)
-        .map(|text| open_max_core::ledger::manifest_code_source(file, text, project))
-        .unwrap_or_default();
-    let mut shas = vec![sha.clone()];
-    for entry in &code {
-        let Some(code_sha) = &entry.sha256 else {
-            return Err(format!(
-                "{path} runs {}, which cannot be read; create it first, then approve them together",
-                entry.path.display()
-            ));
-        };
-        shas.push(code_sha.clone());
-    }
-    if let Some((vouched, vouched_sha)) = vouched_code {
-        let same = |at: &std::path::Path| at == vouched || at.canonicalize().ok() == vouched.canonicalize().ok();
-        if !code.iter().any(|entry| same(&entry.path) && entry.sha256.as_deref() == Some(vouched_sha)) {
-            return Err(format!("{} is not the file just written; nothing was approved", vouched.display()));
-        }
-    }
-    open_max_core::ledger::approve_capability(data_dir, project, file, &shas, session)?;
-    // The one screen a human reads before vouching for bytes, so
-    // no path it lists may forge a line and claim a file the
-    // approval does not cover.
-    let mut lines = vec![open_max_core::text::one_line(&format!("approved {path} ({})", &sha[..12]))];
-    for entry in &code {
-        let code_sha = entry.sha256.clone().unwrap_or_default();
-        lines.push(open_max_core::text::one_line(&format!(
-            "  and the code it runs: {} ({})",
-            entry.path.display(),
-            &code_sha[..12.min(code_sha.len())]
-        )));
-    }
-    if !code.is_empty() {
-        lines.push("editing either revokes this approval; re-run --approve after any change".into());
-    }
-    // Absolute for the dir comparison: the hook-dir check
-    // matches parents against absolute discovery dirs, and the
-    // CLI accepts a project-relative path.
-    let shape_path = if file.is_absolute() { file.to_path_buf() } else { project.join(file) };
-    if let Some(line) = open_max_core::hooks::approved_shape_line(&shape_path, project, data_dir, bytes) {
-        lines.push(line);
-    }
-    Ok(lines)
-}
-
 /// The one operation a command line names, None for the interactive
 /// session, or why the command line is refused before anything runs.
 ///
 /// `main` performs one operation, and every operation but a session exits
 /// when it is done, before the next one is considered. A second operation,
 /// or an option only another operation reads, was dropped without a word and
-/// the run exited as if that work had happened: `--check --ledger` printed
-/// history and exited 0 having validated nothing. Every combination of
+/// the run exited as if that work had happened: `--check --spec tools` printed
+/// a spec and exited 0 having validated nothing. Every combination of
 /// different flags is decided here, and each refusal names both sides of the
 /// conflict (one operation given twice is refused while parsing, by
 /// `set_once`). The destructure below is exhaustive, so a new `CliArgs` field
@@ -552,12 +444,8 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         check,
         run_examples,
         all,
-        approve,
-        forget,
-        ledger,
         recall,
         replay,
-        ledger_repair,
         spec,
         mcp_list,
         mcp_call,
@@ -584,10 +472,6 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         (*mcp_call, "--mcp-call"),
         (recall.is_some(), "--recall"),
         (replay.is_some(), "--replay"),
-        (*ledger, "--ledger"),
-        (*ledger_repair, "--ledger-repair"),
-        (approve.is_some(), "--approve"),
-        (forget.is_some(), "--forget"),
         (*check, if *stdio { "--check --stdio" } else { "--check" }),
         (*stdio && !*check, "--stdio"),
         (*print, "--print"),
@@ -1225,154 +1109,6 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
                 std::process::exit(0);
             }
             Err(e) => die(2, e),
-        }
-    }
-
-    if cli.ledger {
-        let dir = open_max_core::ledger::project_dir(&data_dir, &cwd());
-        println!(
-            "--ledger is deprecated: capability-file history is no longer recorded; this project's existing records and objects are kept, unchanged, in {}",
-            dir.display()
-        );
-        std::process::exit(0);
-    }
-
-    if cli.ledger_repair {
-        // Repair rewrites the record of what happened, so it is a human
-        // action for the same reason approval is - and guarded the same way
-        // as --forget: the marker is one `unset` away from any shell the
-        // agent already has, so a terminal and a typed word stand behind it.
-        // The same honest ceiling applies; see the --forget comment.
-        use open_max_core::ledger::RepairPlan;
-        if std::env::var_os("OPENMAX_SESSION").is_some() {
-            die(3, "ledger repair is a human action: this process was started from an agent session; ask the user to run `openmax --ledger-repair`");
-        }
-        let project = cwd();
-        let plan = open_max_core::ledger::repair_plan(&data_dir, &project);
-        // The word the human must type is the operation they just read, so a
-        // confirmation proves they saw which repair this is.
-        let word = match &plan {
-            RepairPlan::Nothing => None,
-            RepairPlan::Repin => {
-                println!("the last append landed but its chain-head pin did not (an interrupted write).\nre-pinning keeps every record; nothing gains authority.");
-                Some("repin")
-            }
-            RepairPlan::QuarantineTail { tail } => {
-                println!("{} record(s) sit past the pinned chain head, and some grant or retire authority:", tail.len());
-                for r in tail {
-                    let sha = r.sha256.as_deref().unwrap_or("-");
-                    println!("  {}  {:<16} {}  {}", open_max_core::ledger::format_ts(r.ts), r.kind.as_str(), &sha[..12.min(sha.len())], r.path.display());
-                }
-                println!("nobody's pin vouches for these lines, so repair sets them aside (nothing is deleted).\nif an approval above is one you performed, re-run `openmax --approve <path>` afterwards.");
-                Some("quarantine")
-            }
-            RepairPlan::Quarantine { records, approvals } => {
-                println!("the ledger does not verify: {records} record(s), {approvals} of them approval-grade, will be set aside (nothing is deleted).\na new chain starts at the next approval; every approval must be granted again.");
-                Some("quarantine")
-            }
-        };
-        if let Some(word) = word {
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                die(3, "--ledger-repair changes what this project's history vouches for, so it only runs at an interactive terminal");
-            }
-            print!("type `{word}` to confirm: ");
-            let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != word {
-                die(1, "confirmation did not match; nothing was changed");
-            }
-        }
-        match open_max_core::ledger::repair(&data_dir, &project) {
-            Ok(outcome) => {
-                match outcome.quarantined {
-                    Some(path) => {
-                        println!("quarantined {} unverifiable record(s) to {}\na new chain starts at the next approval; nothing was deleted, and stored objects are untouched", outcome.records, path.display());
-                        if outcome.approvals > 0 {
-                            println!("{} approval(s) went with it: re-approve each file you still trust with `openmax --approve <path>`", outcome.approvals);
-                        }
-                    }
-                    None if outcome.repinned => println!("re-pinned the chain head after an interrupted write; no records were lost"),
-                    None => println!("ledger verifies; nothing to repair"),
-                }
-                std::process::exit(0);
-            }
-            Err(e) => die(1, e),
-        }
-    }
-
-    if let Some(path) = &cli.approve {
-        // Approval is a human action, exactly like trust; see require_human
-        // for the two walls and why the marker alone was not one.
-        if let Err(e) = require_human("approval", &approve_command(std::path::Path::new(path))) {
-            die(3, e);
-        }
-        let project = cwd();
-        let file = std::path::Path::new(path);
-        let bytes = std::fs::read(file).unwrap_or_else(|e| die(1, format!("cannot read {path}: {e}")));
-        match approve_file(&data_dir, &project, file, &bytes, None, None) {
-            Ok(lines) => {
-                for line in lines {
-                    println!("{line}");
-                }
-                std::process::exit(0);
-            }
-            Err(e) => die(1, e),
-        }
-    }
-
-    if let Some(path) = &cli.forget {
-        // Retiring an approval REMOVES a gate, which is why it is guarded
-        // harder than granting one. `--approve` and `--trust-project` add
-        // authority and leave an auditable artifact behind: a content hash
-        // pinned to bytes a human can read afterwards. This leaves nothing,
-        // so the session marker alone is too thin a wall - an agent holding
-        // `bash` clears an environment variable with `unset`.
-        //
-        // What the terminal check buys is cost, not impossibility, and the
-        // measured numbers are worth stating rather than implying. It removes
-        // the one-liner: `unset OPENMAX_SESSION; openmax --forget <path>` now
-        // exits 3. It does not stop an attacker who allocates a pty and
-        // answers this prompt - roughly twenty lines of Python, verified to
-        // still retire the approval. What is left for `bash` to do outright
-        // is destroy ledger state, and destruction now fails closed: a
-        // removed or rewritten chain reads as tamper, surrenders every
-        // approval, and waits for `--ledger-repair`. The one memory an
-        // attacker can still erase wholesale is the ledger directory itself,
-        // which forgets that a gate ever existed - documented, detected by
-        // nothing short of an OS sandbox.
-        //
-        // So this is a speed bump on the supported route, not a boundary.
-        // Without an OS sandbox that is the honest ceiling, the same one
-        // trust lives at; the marker check stays as the cheap first line.
-        if std::env::var_os("OPENMAX_SESSION").is_some() {
-            die(3, format!("approvals are human actions: this process was started from an agent session; ask the user to run `openmax --forget {path}`"));
-        }
-        let project = cwd();
-        let file = std::path::Path::new(path);
-        let target = if file.is_absolute() { file.to_path_buf() } else { project.join(file) };
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            die(3, "--forget retires a human-installed policy, so it only runs at an interactive terminal.\nwithout one, restore the file to its approved bytes instead");
-        }
-        println!("about to retire the approval recorded at {}\nif that file was a gate, the policy it enforced stops being expected and stops being enforced.", target.display());
-        print!("type the path exactly as given to confirm: ");
-        let _ = std::io::stdout().flush();
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer).is_err() {
-            die(1, "could not read a confirmation; nothing was changed");
-        }
-        if !forget_confirmed(&answer, path, &target) {
-            die(1, "confirmation did not match; nothing was changed");
-        }
-        match open_max_core::ledger::forget_capability(&data_dir, &project, &target) {
-            Ok(true) => {
-                println!("forgot {path}; the harness no longer expects a capability file there");
-                if target.exists() {
-                    println!("note: the file is still on disk and its content approval still stands");
-                }
-                std::process::exit(0);
-            }
-            Ok(false) => die(1, format!("no approved capability is recorded at {path}")),
-            Err(e) => die(1, e),
         }
     }
 
@@ -2299,12 +2035,12 @@ async fn run_tool_examples(
     let mut ran = 0usize;
     // Each verdict prints as it lands: examples run serially with per-tool
     // timeouts, so batching the report would look like a hang.
-    let result = open_max_core::doctor::run_examples(project, data_dir, true, |verdict| {
+    let result = open_max_core::doctor::run_examples(project, data_dir, |verdict| {
         ran += 1;
-        if !verdict.sandboxed && verdict.result.is_err() {
+        if verdict.result.is_err() {
             failures += 1;
         }
-        println!("{}", example_row(verdict, project));
+        println!("{}", example_row(verdict));
         let _ = std::io::stdout().flush();
     })
     .await;
@@ -2341,31 +2077,11 @@ async fn run_tool_examples(
 async fn tool_example_rows(project: &std::path::Path, data_dir: &std::path::Path) -> (Vec<serde_json::Value>, usize) {
     let mut rows = Vec::new();
     let mut failures = 0usize;
-    match open_max_core::doctor::run_examples(project, data_dir, false, |_| {}).await {
+    match open_max_core::doctor::run_examples(project, data_dir, |_| {}).await {
         Ok(verdicts) => {
             for verdict in verdicts {
                 let (status, message) = match &verdict.result {
-                    Ok(()) if verdict.sandboxed => (
-                        "ok",
-                        format!(
-                            "example for '{}' ran in a sandbox (unapproved content: no network, writes confined; approve with {})",
-                            verdict.tool,
-                            approve_command(&verdict.path)
-                        ),
-                    ),
                     Ok(()) => ("ok", format!("example for '{}' ran", verdict.tool)),
-                    // Inconclusive, not a failure: a sandboxed probe cannot
-                    // prove a tool that needs the network or a non-scratch
-                    // write, so it does not fail the check (see
-                    // run_tool_examples). The real run after approval is the
-                    // honest signal.
-                    Err(reason) if verdict.sandboxed => (
-                        "warn",
-                        format!(
-                            "could not prove '{}' in the sandbox (network and non-scratch writes are denied): {reason}",
-                            verdict.tool
-                        ),
-                    ),
                     Err(reason) => {
                         failures += 1;
                         ("err", reason.clone())
@@ -2376,7 +2092,6 @@ async fn tool_example_rows(project: &std::path::Path, data_dir: &std::path::Path
                     "path": verdict.path.display().to_string(),
                     "status": status,
                     "message": message,
-                    "sandboxed": verdict.sandboxed,
                 }));
             }
         }
@@ -2393,23 +2108,13 @@ async fn tool_example_rows(project: &std::path::Path, data_dir: &std::path::Path
     (rows, failures)
 }
 
-/// Whether the typed answer retires exactly the capability that was named.
-/// Either spelling the human has in front of them counts - the argument they
-/// passed, or the resolved path the prompt printed - and nothing else does:
-/// the point is that a person read which policy is going away, so "y" is not
-/// enough.
-fn forget_confirmed(answer: &str, given: &str, resolved: &std::path::Path) -> bool {
-    let answer = answer.trim();
-    !answer.is_empty() && (answer == given.trim() || answer == resolved.display().to_string())
-}
-
 /// `openmax --spec usage`: per-extension prompt cost joined with lifetime
-/// usage and approval state. Read-only; requires no trust or endpoint.
+/// usage. Read-only; requires no trust or endpoint.
 fn print_usage_economics(data_dir: &std::path::Path) {
     use open_max_core::registry::ToolKind;
     let project = cwd();
     let registry = open_max_core::registry::Registry::build(data_dir, &project);
-    let usage = open_max_core::ledger::load_usage(data_dir, &project).unwrap_or_default();
+    let usage = open_max_core::sessions::load_extension_usage(data_dir, &project).unwrap_or_default();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -2426,10 +2131,7 @@ fn print_usage_economics(data_dir: &std::path::Path) {
     let externals: Vec<_> = registry
         .tools
         .iter()
-        .filter_map(|spec| match &spec.kind {
-            ToolKind::External(ext) => Some((spec, ext)),
-            ToolKind::Builtin => None,
-        })
+        .filter(|spec| matches!(spec.kind, ToolKind::External(_)))
         .collect();
     let cap = open_max_core::config::load(data_dir).map_or(open_max_core::prompt::MIN_AGENTS_MD_BYTES, |s| open_max_core::prompt::agents_md_cap(&s, data_dir));
     let (_, breakdown) = open_max_core::prompt::system_prompt_with_breakdown(&project, &registry, cap);
@@ -2446,31 +2148,23 @@ fn print_usage_economics(data_dir: &std::path::Path) {
         println!("no tool or skill extensions installed, and no memory note is in the frozen index; the frozen prefix above is the harness base plus any AGENTS.md and layout map (faded or byte-capped memory notes may still be on disk: openmax --recall searches them).");
         return;
     }
-    println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  approved", "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used");
-    let approvals = open_max_core::ledger::approvals(data_dir, &project).unwrap_or_default();
-    for (spec, ext) in &externals {
+    println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used");
+    for spec in &externals {
         let chars = serde_json::json!({
             "type": "function",
             "function": { "name": spec.name, "description": spec.description, "parameters": spec.parameters }
         }).to_string().len();
         let entry = usage.tools.get(&spec.name).cloned().unwrap_or_default();
-        let approved = if approvals.contains(&ext.source_sha256)
-            && approvals.covers_code(&open_max_core::ledger::bound_code(&ext.command, &ext.args, &project))
-        {
-            "yes"
-        } else {
-            "no"
-        };
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  {approved}", spec.name, "tool", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", spec.name, "tool", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
     }
     let mut capped_out = 0usize;
     for (skill, (_, chars)) in registry.skills.iter().zip(open_max_core::prompt::skill_index_costs(&project, &registry.skills)) {
         capped_out += usize::from(chars == 0);
         let entry = usage.skills.get(&skill.name).cloned().unwrap_or_default();
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -", skill.name, "skill", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", skill.name, "skill", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
     }
     for (name, chars) in &breakdown.memory {
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -", name, "memory", chars, "-", "-", "-", "-");
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", name, "memory", chars, "-", "-", "-", "-");
     }
     println!("\nprompt_chars are paid on every request while the extension is installed.\n{} recorded calls total. Delete what you do not use.", usage.total_calls);
     if capped_out > 0 {
@@ -2521,8 +2215,8 @@ fn ensure_project_trust(
     let permissions = cli.permissions.as_deref().and_then(ApprovalMode::parse);
     let trusted = open_max_core::trust::is_trusted(data_dir, project)?;
     if cli.trust_project && !(trusted && permissions.is_some()) {
-        // The walls of --approve: no session marker, then a human at a
-        // terminal, or an explicit attestation for automation a human runs.
+        // Two walls: no session marker, then a human at a terminal, or an
+        // explicit attestation for automation a human runs.
         // The repair is printed as one command to paste, so it carries the
         // directory as a quoted `cd`: a parenthesized note is a shell syntax error.
         require_human("a trust grant", &(trust_command(project) + &selection(permissions)))?;
@@ -2611,35 +2305,11 @@ fn check_row(f: &open_max_core::doctor::Finding, project: &std::path::Path) -> S
 
 /// One verdict row of `--check --run-examples`, one-lined by the same rule:
 /// the tool name is the manifest's own declaration and a failure reason often
-/// carries the example's captured stderr, both author-controlled bytes. The
-/// approval command in the badge names the manifest as a finding row does.
-fn example_row(verdict: &open_max_core::doctor::ExampleVerdict, project: &std::path::Path) -> String {
-    let path = open_max_core::doctor::report_path(&verdict.path, project);
-    let badge = match verdict.sandboxed {
-        // Loud by design: the probe ran UNAPPROVED content with zero
-        // host authority; nothing was blessed by it running.
-        true => format!(
-            "  [sandboxed probe: unapproved content ran with no network, writes confined; in-session calls still prompt until: {}]",
-            approve_command(&path)
-        ),
-        false => String::new(),
-    };
+/// carries the example's captured stderr, both author-controlled bytes.
+fn example_row(verdict: &open_max_core::doctor::ExampleVerdict) -> String {
     let row = match &verdict.result {
-        Ok(()) => format!("ok   example     {}{badge}", verdict.tool),
-        // A sandboxed probe denies the network and any write outside its
-        // scratch dir (ADR-0011), so a tool that legitimately needs either
-        // cannot pass one - and a failure here is inconclusive, not proof
-        // the tool is broken. A passing probe approves nothing; a failing
-        // one condemns nothing. Report it as a warning and let the real
-        // run after approval be the honest signal, rather than failing the
-        // check on the largest tool family (anything that reaches the
-        // network).
-        Err(reason) if verdict.sandboxed => format!(
-            "warn example     {}  could not be proven in the sandbox (a tool that needs the network or a write outside its scratch dir cannot): {reason}{badge}",
-            verdict.tool
-        ),
-        // Approved content ran with the host's authority: a failure is real.
-        Err(reason) => format!("err  example     {}  {reason}{badge}", verdict.tool),
+        Ok(()) => format!("ok   example     {}", verdict.tool),
+        Err(reason) => format!("err  example     {}  {reason}", verdict.tool),
     };
     open_max_core::text::one_line(&row)
 }
@@ -2758,15 +2428,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn approve_commands_quote_metacharacter_paths() {
-        // The path is agent-chosen; the printed command is pastable.
-        assert_eq!(
-            super::approve_command(std::path::Path::new("/tmp/my probe dir/gate$(x).toml")),
-            "openmax --approve '/tmp/my probe dir/gate$(x).toml'"
-        );
-    }
-
     /// The path column is the file's own name, author-controlled bytes: a
     /// control character in it (or in a diagnostic built from file content)
     /// must not forge a second, clean-looking report row or restyle the line.
@@ -2825,9 +2486,8 @@ mod tests {
             tool: "evil\nok   example     forged".into(),
             path: std::path::PathBuf::from("/tmp/probe/tool.toml"),
             result: Err("exit 1\n\u{1b}[31mboom\r\nsecond line".into()),
-            sandboxed: false,
         };
-        let row = super::example_row(&forged, std::path::Path::new("/p"));
+        let row = super::example_row(&forged);
         assert!(
             row.chars().all(|c| !c.is_control()),
             "a control byte survived into the row: {row:?}"
@@ -2838,9 +2498,8 @@ mod tests {
             tool: "docsearch".into(),
             path: std::path::PathBuf::from("/tmp/probe/tool.toml"),
             result: Ok(()),
-            sandboxed: false,
         };
-        assert_eq!(super::example_row(&clean, std::path::Path::new("/p")), "ok   example     docsearch");
+        assert_eq!(super::example_row(&clean), "ok   example     docsearch");
     }
 
     /// --help's --spec list names every surface the binary accepts: --check
@@ -2880,24 +2539,6 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
-        }
-    }
-
-    /// Retiring an approval takes the path typed back, not a keystroke: the
-    /// wall is that a person read which policy is being removed. Both
-    /// spellings they can see count, and nothing else does.
-    #[test]
-    fn retiring_an_approval_takes_the_path_typed_back() {
-        let resolved = std::path::Path::new("/proj/.openmax/hooks/gate.toml");
-        let given = ".openmax/hooks/gate.toml";
-        assert!(forget_confirmed(".openmax/hooks/gate.toml\n", given, resolved));
-        assert!(forget_confirmed("  /proj/.openmax/hooks/gate.toml  \n", given, resolved));
-
-        for answer in ["y\n", "yes\n", "\n", "  \n", "gate.toml\n", ".openmax/hooks/other.toml\n"] {
-            assert!(
-                !forget_confirmed(answer, given, resolved),
-                "{answer:?} must not retire a policy"
-            );
         }
     }
 
@@ -3535,12 +3176,11 @@ mod tests {
     }
 
     /// An operation that names one thing to act on, given twice, kept only
-    /// the second value: `--approve a.toml --approve b.toml` approved b.toml
-    /// alone and exited 0, leaving the gate in a.toml inert while the human
-    /// believed it approved.
+    /// the second value (`--spec tools --spec hooks` printed hooks alone and
+    /// exited 0).
     #[test]
     fn an_operation_given_twice_is_refused_naming_it() {
-        for flag in ["--approve", "--forget", "--spec", "--recall", "--replay"] {
+        for flag in ["--spec", "--recall", "--replay"] {
             let err = parse_args_from([flag, "a", flag, "b"])
                 .err()
                 .unwrap_or_else(|| panic!("{flag} given twice must be refused"))
@@ -3596,7 +3236,7 @@ mod tests {
     /// comes after `--`, so `refusal_of` closes such a line with one. An
     /// empty name is the interactive session. `--replay` is given with the
     /// `--json` it requires.
-    const OPERATIONS: [(&[&str], &str); 19] = [
+    const OPERATIONS: [(&[&str], &str); 15] = [
         (&[], ""),
         (&["--login"], "--login"),
         (&["--logout"], "--logout"),
@@ -3604,10 +3244,6 @@ mod tests {
         (&["--spec", "tools"], "--spec"),
         (&["--recall", "q"], "--recall"),
         (&["--replay", "f", "--json"], "--replay"),
-        (&["--ledger"], "--ledger"),
-        (&["--ledger-repair"], "--ledger-repair"),
-        (&["--approve", "f"], "--approve"),
-        (&["--forget", "f"], "--forget"),
         (&["--check"], "--check"),
         (&["--check", "--stdio"], "--check --stdio"),
         (&["--stdio"], "--stdio"),
@@ -3637,8 +3273,8 @@ mod tests {
         assert_eq!(hidden_part(b"-p", &words), None);
     }
 
-    /// Whether a refusal names `flag` as a whole flag, so `--ledger` is not
-    /// satisfied by `--ledger-repair`.
+    /// Whether a refusal names `flag` as a whole flag, so `--mcp` is not
+    /// satisfied by `--mcp-list`.
     fn names(reason: &str, flag: &str) -> bool {
         reason.match_indices(flag).any(|(at, _)| {
             reason[at + flag.len()..].chars().next().is_none_or(|c| matches!(c, ' ' | ';' | ','))
@@ -3702,7 +3338,7 @@ mod tests {
 
     /// Every pair of operations is refused before either runs, naming both:
     /// each one exits when it is done, so the second was dropped and the run
-    /// exited as if it had happened (`--check --ledger` validated nothing and
+    /// exited as if it had happened (`--check --spec tools` validated nothing and
     /// exited 0).
     #[test]
     fn every_pair_of_operations_is_refused_naming_both() {
@@ -3726,12 +3362,12 @@ mod tests {
             }
         }
         // A third operation is refused even beside the one valid pair.
-        let reason = refusal_of(&["--check", "--stdio", "--ledger"]).unwrap();
-        assert!(names(&reason, "--check --stdio") && names(&reason, "--ledger"), "{reason}");
+        let reason = refusal_of(&["--check", "--stdio", "--spec", "tools"]).unwrap();
+        assert!(names(&reason, "--check --stdio") && names(&reason, "--spec"), "{reason}");
     }
 
     /// An option only another operation reads was dropped as silently as a
-    /// second operation was (`--ledger -m x` exited 0 having used no model).
+    /// second operation was (`--spec tools -m x` exited 0 having used no model).
     /// Each option is placed against every operation: refused, naming both,
     /// wherever it would be ignored, and accepted wherever it is read.
     #[test]

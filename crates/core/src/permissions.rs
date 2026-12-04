@@ -134,10 +134,8 @@ pub struct Permissions {
     /// single bad rule cannot lock every repair out of the session.
     invalid_path: Option<PathBuf>,
     project_root: PathBuf,
-    /// Allow rules that were dropped because no human approved the content of
-    /// the file granting them, as one line per file. `openmax --check` reports
-    /// these.
-    inert_allows: Vec<String>,
+    /// Global allow rules ignored outside auto mode, as one line per file.
+    notices: Vec<String>,
 }
 
 /// Reject unknown top-level keys so `[rule]` / `[[rule]]` typos cannot load as empty policy.
@@ -160,16 +158,8 @@ struct RuleFile {
 
 enum FileLoad {
     Missing,
-    /// The parsed rules and the sha256 of the exact bytes they were parsed
-    /// from, produced by one read. The hash rides along so the approval check
-    /// can vouch for the same generation of the file that is now in force,
-    /// rather than a second read that a concurrent rewrite could have changed
-    /// underneath it (the single-read discipline the hook loader uses).
-    Ok(Vec<Rule>, String),
-    /// File exists but is unusable; caller must fail closed. The reason names
-    /// the rule, never the file: `--check` prints the path in its own column,
-    /// and the one reader who sees the reason bare - the model, through the
-    /// deny - gets the file prepended by the caller that knows it.
+    Ok(Vec<Rule>),
+    /// File exists but is unusable; caller must fail closed.
     Invalid(String),
 }
 
@@ -190,19 +180,15 @@ impl Permissions {
 
     fn from_files_for_mode(project_root: &Path, paths: &[PathBuf], data_dir: &Path, mode: crate::config::ApprovalMode) -> Self {
         let mut rules = Vec::new();
-        let mut inert_allows = Vec::new();
+        let mut notices = Vec::new();
         for path in paths {
             match load_file(path) {
                 FileLoad::Missing => {}
-                FileLoad::Ok(mut loaded, content_hash) => {
-                    if let Some(dropped) = (mode != crate::config::ApprovalMode::Auto).then(|| drop_unapproved_allows(
-                        &mut loaded,
-                        path,
-                        &content_hash,
-                        project_root,
-                        data_dir,
-                    )).flatten() {
-                        inert_allows.push(dropped);
+                FileLoad::Ok(mut loaded) => {
+                    if mode != crate::config::ApprovalMode::Auto {
+                        if let Some((notice, _)) = drop_global_allows(&mut loaded, path, data_dir) {
+                            notices.push(notice);
+                        }
                     }
                     rules.append(&mut loaded);
                 }
@@ -210,16 +196,13 @@ impl Permissions {
                     return Self {
                         rules: Vec::new(),
                         fail_closed: true,
-                        // The model reads this reason with no path column
-                        // around it, and the repair carve-out is a rewrite of
-                        // exactly this file, so the file is named here.
                         fail_closed_reason: Some(format!(
                             "permissions file {}: {reason}",
                             display_source(path, project_root, home_dir().as_deref())
                         )),
                         invalid_path: Some(path.clone()),
                         project_root: project_root.to_path_buf(),
-                        inert_allows: Vec::new(),
+                        notices: Vec::new(),
                     };
                 }
             }
@@ -230,16 +213,13 @@ impl Permissions {
             fail_closed_reason: None,
             invalid_path: None,
             project_root: project_root.to_path_buf(),
-            inert_allows,
+            notices,
         }
     }
 
-    /// Allow rules that are not in effect because the file granting them is
-    /// agent-writable and unapproved. Not an error: the call simply falls
-    /// through to `approval_mode`, so the human is asked - which is how this
-    /// state announces itself without a channel of its own.
+    /// Global allow rules ignored outside auto mode.
     pub fn notices(&self) -> &[String] {
-        &self.inert_allows
+        &self.notices
     }
 
     /// The fail-closed reason when this policy file is malformed, else None.
@@ -352,116 +332,59 @@ impl Permissions {
     }
 }
 
-/// Strip `allow` rules a human never approved, returning what was dropped.
-///
-/// `allow` is the only effect that takes a gate away: it sets the force-allow
-/// path, so the call skips the approval prompt outright - even a mutating tool
-/// in ask mode, even an external tool whose content nobody blessed. `deny` and
-/// `ask` only ever add friction, so they need no approval: an agent writing
-/// them costs the session availability, which an agent holding `bash` has
-/// anyway.
-///
-/// The project file is an ordinary project path the agent writes, and
-/// `--spec permissions` tells it exactly how to write one, so an unapproved
-/// `allow` there is the agent handing itself the gate the human was standing
-/// at. Requiring the approval is what makes "rules the agent cannot change"
-/// true of the direction that matters.
-///
-/// The global file follows the same rule. The confined file tools cannot
-/// reach it, but `bash` can from any session, in auto with no card, and the
-/// file is re-read every turn: exempt, one appended line would take the prompt
-/// away from every ask project, live sessions included, with nothing shown.
-/// The approval is recorded for the directory a session starts in, as a
-/// global hook's is, so blessing the file for one project unlocks no other,
-/// and a subdirectory or a worktree under it needs its own: unlike trust and
-/// the approval mode, an approval is not inherited. This closes that one-line
-/// path, not every path: `bash` can also rewrite `trust.json`, or the ledger
-/// and its pin, which is the ceiling `ledger` states for the data dir without
-/// an OS sandbox.
-///
-/// A dropped rule is inert, not fatal: evaluation continues to the next rule,
-/// so what remains is the same policy with its relaxations removed. Losing an
-/// `allow` can only cause a prompt, never an unguarded call, which is why this
-/// needs none of the fail-closed machinery a revoked gate does.
-fn drop_unapproved_allows(
-    rules: &mut Vec<Rule>,
-    path: &Path,
-    content_hash: &str,
-    project_root: &Path,
-    data_dir: &Path,
-) -> Option<String> {
-    if !rules.iter().any(|r| r.effect == Effect::Allow) {
-        return None;
+fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
+    let global = data_dir.join("permissions.toml");
+    if path == global {
+        return true;
     }
-    // `content_hash` is of the exact bytes these rules were parsed from, so the
-    // verdict and the rules in force are one generation of the file, not two
-    // reads a concurrent rewrite could have split. A file that fails to read at
-    // all never reaches here (load_file returned Missing or Invalid), and both
-    // of those fail closed.
-    if crate::ledger::is_approved(data_dir, project_root, content_hash) {
+    match (path.canonicalize(), global.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Drop `allow` rules from global `~/.openmax/permissions.toml` outside `auto`
+/// mode so an edit made in one project cannot silently grant authority in
+/// another project running in `ask` or `readonly` mode (ADR 0021).
+fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Option<(String, usize)> {
+    if !is_global_permissions(path, data_dir) || !rules.iter().any(|r| r.effect == Effect::Allow) {
         return None;
     }
     let before = rules.len();
     rules.retain(|r| r.effect != Effect::Allow);
     let dropped = before - rules.len();
-    // The command half is pastable, so it is shell-quoted like every other
-    // printed `openmax --approve` (doctor::shell_quote's own contract): a
-    // project path with a space made the copyable command fail on a path
-    // fragment (reproduced). It carries the `cd` because `--approve` records
-    // for the directory it runs in, and the global file's path names no
-    // project: pasted into a terminal opened elsewhere, the bare command
-    // approved that directory and left this one prompting.
-    Some(format!(
-        "{}: {dropped} allow rule(s) are inert because they skip the approval prompt and agent processes can write this file; calls fall through to approval_mode until a human approves this exact content for this directory with `cd {} && openmax --approve {}`",
-        path.display(),
-        crate::doctor::shell_quote(project_root),
-        crate::doctor::shell_quote(path)
+    Some((
+        format!(
+            "{}: {dropped} global allow rule(s) ignored outside auto mode; global allow rules only apply in auto mode",
+            path.display()
+        ),
+        dropped,
     ))
 }
 
-/// The inert-allow verdict for one policy file: the model-facing reason and
-/// how many allow rules it covers. None when the file has no allows or when a
-/// human approved it for this project.
-type InertAllows = Option<(String, usize)>;
+type IgnoredGlobalAllows = Option<(String, usize)>;
 
-/// Diagnose one permissions file for `openmax --check`: None when the file
-/// does not exist, Ok((the tool each rule names in file order, the
-/// inert-allow verdict)) when it loads, Err(reason) when the agent loop
-/// would fail closed because of it. The names come back rather than just a
-/// count because matching is exact, so a rule naming a tool that does not
-/// exist is a rule that silently never fires. One read serves every
-/// diagnostic row: the declared tool list AND the inert verdict come from
-/// the same parsed generation. Two loads let a rewrite between them make
-/// --check report a state neither revision held (a reproduced report read
-/// "1 rules, 2 inert"); the live loader reads once, and #245 set the
-/// discipline.
 #[cfg(test)]
 pub(crate) fn check_file(
     path: &Path,
-    project_root: &Path,
     data_dir: &Path,
-) -> Option<Result<(Vec<String>, InertAllows), String>> {
-    check_file_for_mode(path, project_root, data_dir, crate::config::ApprovalMode::Ask)
+) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
+    check_file_for_mode(path, data_dir, crate::config::ApprovalMode::Ask)
 }
 
 pub(crate) fn check_file_for_mode(
     path: &Path,
-    project_root: &Path,
     data_dir: &Path,
     mode: crate::config::ApprovalMode,
-) -> Option<Result<(Vec<String>, InertAllows), String>> {
+) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
     match load_file(path) {
         FileLoad::Missing => None,
-        FileLoad::Ok(mut rules, content_hash) => {
-            // The declared list (dropped allows included): the rows name
-            // each rule by index, and the summary counts the inert ones.
+        FileLoad::Ok(mut rules) => {
             let tools: Vec<String> = rules.iter().map(|r| r.tool.clone()).collect();
-            let allows = rules.iter().filter(|r| r.effect == Effect::Allow).count();
-            let inert =
-                (mode != crate::config::ApprovalMode::Auto)
-                    .then(|| drop_unapproved_allows(&mut rules, path, &content_hash, project_root, data_dir)).flatten()
-                    .map(|reason| (reason, allows));
-            Some(Ok((tools, inert)))
+            let ignored = (mode != crate::config::ApprovalMode::Auto)
+                .then(|| drop_global_allows(&mut rules, path, data_dir))
+                .flatten();
+            Some(Ok((tools, ignored)))
         }
         FileLoad::Invalid(reason) => Some(Err(reason)),
     }
@@ -502,13 +425,9 @@ fn load_file(path: &Path) -> FileLoad {
             return invalid(format!("unreadable ({e}); failing closed"));
         }
     };
-    // Hash the exact bytes just read. read_to_string only returns Ok for valid
-    // UTF-8, so these bytes are byte-identical to what `openmax --approve`
-    // hashed, and every later approval check keys on this one read.
-    let content_hash = crate::ledger::sha256_hex(text.as_bytes());
     // Empty file is an intentional no-op, not a parse failure.
     if text.trim().is_empty() {
-        return FileLoad::Ok(Vec::new(), content_hash);
+        return FileLoad::Ok(Vec::new());
     }
     let file: PermissionsFile = match toml::from_str(&text) {
         Ok(f) => f,
@@ -567,7 +486,7 @@ fn load_file(path: &Path) -> FileLoad {
             source: path.to_path_buf(),
         });
     }
-    FileLoad::Ok(rules, content_hash)
+    FileLoad::Ok(rules)
 }
 
 /// How a rule's file is named back to whoever reads the message: relative to
@@ -650,7 +569,7 @@ mod tests {
         let write_policy = |toml: &str| {
             let f = root.join("rules.toml");
             std::fs::write(&f, toml).unwrap();
-            let FileLoad::Ok(rules, _) = load_file(&f) else { panic!("rules failed to load") };
+            let FileLoad::Ok(rules) = load_file(&f) else { panic!("rules failed to load") };
             Permissions { rules, project_root: root.clone(), ..Default::default() }
         };
         let deny_pol = write_policy(
@@ -735,7 +654,7 @@ mod tests {
             .collect();
         let file = root.join("rules.toml");
         std::fs::write(&file, text).unwrap();
-        let FileLoad::Ok(rules, _) = load_file(&file) else { panic!("the rules did not load") };
+        let FileLoad::Ok(rules) = load_file(&file) else { panic!("the rules did not load") };
         let policy = Permissions { rules, project_root: root.clone(), ..Default::default() };
         let decide = |tool: &str, args: Value| policy.evaluate(tool, &args);
         let denied = |tool: &str, args: Value| matches!(decide(tool, args), PermissionDecision::Deny { .. });
@@ -883,32 +802,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// The inert-allow notice's `cd <root> && openmax --approve <path>` is
-    /// pastable and reaches the model as a policy notice, so a path with a
-    /// space (a plain macOS project name is enough) must be shell-quoted in
-    /// both halves, or the relayed command fails on a path fragment
-    /// (reproduced).
-    #[test]
-    fn the_inert_allow_notice_quotes_a_spacey_path() {
-        let tmp = tempfile_dir().join("my probe dir");
-        let perms_path = tmp.join(".openmax").join("permissions.toml");
-        write_perms(
-            &perms_path,
-            "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\narg_regex = \"^git status\"\n",
-        );
-        let perms = Permissions::discover(&tmp, &tmp.join("data"));
-        let notices = perms.notices();
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        let quoted = crate::doctor::shell_quote(&perms_path);
-        let root = crate::doctor::shell_quote(&tmp);
-        assert!(
-            notices[0].contains(&format!("cd {root} && openmax --approve {quoted}")),
-            "the pastable command quotes the path: {}",
-            notices[0]
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
     /// A broken policy file must stay repairable from inside the session.
     /// Everything else still fails closed, and the repair itself is only
     /// exempted from the rules, not from `approval_mode` (Default, not Allow).
@@ -1014,157 +907,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// `allow` is the only effect that takes a gate away: it sets the
-    /// force-allow path, so the call skips the approval prompt entirely, even
-    /// for a mutating tool in ask mode. The project file that can grant it is
-    /// an ordinary project path the agent writes, and `--spec permissions`
-    /// tells the agent exactly how to write one - so without a human in the
-    /// act, the agent can hand itself the gate the human was standing at, and
-    /// can do it over the top of a global rule the human wrote.
+    /// ADR 0021 cross-project safety invariant: global `allow` rules in
+    /// `~/.openmax/permissions.toml` NEVER grant authority outside `auto` mode
+    /// (`ask` and `readonly`), including through symlinked spellings, while
+    /// global `deny`/`ask` rules and project `allow` rules stay in force.
     #[test]
-    fn a_project_allow_rule_is_inert_until_a_human_approves_the_file() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let root = tmp.join("project");
-        std::fs::create_dir_all(&root).unwrap();
-        let project = root.join(".openmax").join("permissions.toml");
-        let global = tmp.join("home").join(".openmax").join("permissions.toml");
-        write_perms(
-            &global,
-            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm\"\n",
-        );
-        // Exactly what the spec's own example teaches the agent to write.
-        let body = r#"
-[[rules]]
-effect = "allow"
-tool = "bash"
-
-[[rules]]
-effect = "deny"
-tool = "write_file"
-arg_regex = "^src/"
-"#;
-        write_perms(&project, body);
-
-        let files = [project.clone(), global.clone()];
-        let perms = Permissions::from_files(&root, &files, &data);
-        assert!(
-            matches!(
-                perms.evaluate("bash", &json!({"command": "rm -rf /"})),
-                PermissionDecision::Deny { .. }
-            ),
-            "an unapproved allow must not override the human's global deny"
-        );
-        assert_eq!(
-            perms.evaluate("bash", &json!({"command": "cargo test"})),
-            PermissionDecision::Default,
-            "an unapproved allow falls through to approval_mode, granting nothing"
-        );
-        // Tightening needs no approval: a rule that only adds friction costs
-        // availability, which an agent holding bash has anyway.
-        assert!(matches!(
-            perms.evaluate("write_file", &json!({"path": "src/main.rs"})),
-            PermissionDecision::Deny { .. }
-        ));
-        // Inert is not silent.
-        let notices = perms.notices();
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("openmax --approve"), "{}", notices[0]);
-
-        // A human approves that exact content, and the allow is authority.
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&project).unwrap());
-        crate::ledger::approve_capability(&data, &root, &project, &[sha], None).unwrap();
-        let perms = Permissions::from_files(&root, &files, &data);
-        assert_eq!(
-            perms.evaluate("bash", &json!({"command": "cargo test"})),
-            PermissionDecision::Allow
-        );
-        assert!(perms.notices().is_empty(), "{:?}", perms.notices());
-
-        // Any edit revokes it: the new bytes are bytes nobody approved.
-        write_perms(&project, &format!("{body}# one more comment\n"));
-        let perms = Permissions::from_files(&root, &files, &data);
-        assert_eq!(
-            perms.evaluate("bash", &json!({"command": "cargo test"})),
-            PermissionDecision::Default
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// The approval verdict for an allow file must key on the exact bytes the
-    /// rules in force were parsed from, decided by one read. When the check
-    /// re-read the file, a rewrite landing between the two reads could enforce
-    /// one generation's rules while vouching with another's hash. Here the
-    /// file is rewritten to unapproved bytes after the load, and the verdict
-    /// must still follow the approved bytes that produced the rules, because
-    /// those are what the loader hashed.
-    #[test]
-    fn the_allow_verdict_keys_on_the_bytes_that_were_parsed() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let root = tmp.join("project");
-        std::fs::create_dir_all(&root).unwrap();
-        let project = root.join(".openmax").join("permissions.toml");
-        let approved = "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n";
-        write_perms(&project, approved);
-        // A human approved exactly these bytes.
-        let sha = crate::ledger::sha256_hex(approved.as_bytes());
-        crate::ledger::approve_capability(&data, &root, &project, &[sha], None).unwrap();
-
-        // The rules and the hash both come from this one read of the approved
-        // bytes.
-        let FileLoad::Ok(mut rules, content_hash) = load_file(&project) else {
-            panic!("the approved file must load");
-        };
-        assert!(rules.iter().any(|r| r.effect == Effect::Allow));
-
-        // A concurrent rewrite lands: the file on disk is now unapproved.
-        write_perms(&project, &format!("{approved}# rewritten, never approved\n"));
-
-        // The verdict follows the bytes that were parsed, not the file as it
-        // now sits, so the approved allow survives.
-        let dropped =
-            drop_unapproved_allows(&mut rules, &project, &content_hash, &root, &data);
-        assert!(
-            dropped.is_none() && rules.iter().any(|r| r.effect == Effect::Allow),
-            "the approved allow must survive a rewrite that landed after the load: {dropped:?}"
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// The global file is beyond the confined file tools, but `bash` writes it
-    /// from any session, and in auto with no card. So its allows wait for a
-    /// human approval like a project file's, and the approval is per project,
-    /// as a global hook's is: blessing it for one project unlocks no other.
-    #[test]
-    fn a_global_allow_rule_is_inert_until_approved_for_the_project() {
+    fn global_allow_rules_never_grant_outside_auto_mode() {
+        use crate::config::ApprovalMode;
         let tmp = tempfile_dir();
         let data = tmp.join("data");
         let root = tmp.join("project");
         let other = tmp.join("other");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let global = tmp.join("home").join(".openmax").join("permissions.toml");
+        let global = data.join("permissions.toml");
         write_perms(
             &global,
-            "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\narg_regex = \"^cargo test\"\n",
-        );
-        let args = json!({"command": "cargo test -p core"});
-        let files = std::slice::from_ref(&global);
-        let perms = Permissions::from_files(&root, files, &data);
-        assert_eq!(perms.evaluate("bash", &args), PermissionDecision::Default);
-        assert_eq!(perms.notices().len(), 1, "{:?}", perms.notices());
+            r#"
+[[rules]]
+effect = "allow"
+tool = "bash"
 
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&global).unwrap());
-        crate::ledger::approve_capability(&data, &root, &global, &[sha], None).unwrap();
-        assert_eq!(
-            Permissions::from_files(&root, files, &data).evaluate("bash", &args),
-            PermissionDecision::Allow
+[[rules]]
+effect = "allow"
+tool = "write_file"
+
+[[rules]]
+effect = "deny"
+tool = "bash"
+arg_regex = "^rm\\s+-rf"
+
+[[rules]]
+effect = "ask"
+tool = "edit_file"
+"#,
         );
-        assert_eq!(
-            Permissions::from_files(&other, files, &data).evaluate("bash", &args),
-            PermissionDecision::Default
-        );
+        let probes = [
+            ("bash", json!({"command": "cargo test"})),
+            ("bash", json!({"command": "echo hi"})),
+            ("write_file", json!({"path": "a.txt", "content": "x"})),
+        ];
+        for project in [&root, &other] {
+            for mode in [ApprovalMode::Ask, ApprovalMode::Readonly] {
+                let perms = Permissions::discover_for_mode(project, &data, mode);
+                for (tool, args) in &probes {
+                    assert_ne!(
+                        perms.evaluate(tool, args),
+                        PermissionDecision::Allow,
+                        "global allow must never grant {tool} in {mode:?}"
+                    );
+                }
+                assert!(
+                    matches!(
+                        perms.evaluate("bash", &json!({"command": "rm -rf /"})),
+                        PermissionDecision::Deny { .. }
+                    ),
+                    "global deny still applies in {mode:?}"
+                );
+                assert_eq!(
+                    perms.evaluate("edit_file", &json!({"path": "src/lib.rs"})),
+                    PermissionDecision::Ask,
+                    "global ask still applies in {mode:?}"
+                );
+                assert_eq!(perms.notices().len(), 1, "global allow drop is reported: {:?}", perms.notices());
+                assert!(perms.notices()[0].contains("2 global allow rule(s) ignored outside auto mode"));
+            }
+            // In Auto, global allow applies with no warning notice.
+            let auto = Permissions::discover_for_mode(project, &data, ApprovalMode::Auto);
+            assert_eq!(auto.evaluate("bash", &json!({"command": "cargo test"})), PermissionDecision::Allow);
+            assert!(auto.notices().is_empty(), "{:?}", auto.notices());
+        }
+        // Even a project file symlinked to the global file cannot smuggle global allows into ask mode.
+        #[cfg(unix)]
+        {
+            let link_proj = tmp.join("linked");
+            std::fs::create_dir_all(link_proj.join(".openmax")).unwrap();
+            std::os::unix::fs::symlink(&global, link_proj.join(".openmax/permissions.toml")).unwrap();
+            let linked = Permissions::discover_for_mode(&link_proj, &data, ApprovalMode::Ask);
+            assert_ne!(linked.evaluate("bash", &json!({"command": "cargo test"})), PermissionDecision::Allow);
+        }
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1205,9 +1026,6 @@ arg_regex = "rm\\s+-rf"
         );
     }
 
-    /// The feature's headline use: a human lets the agent run the test suite
-    /// without a prompt each time. It takes one approval of the file, because
-    /// the file sits where the agent writes.
     #[test]
     fn allow_cargo_test() {
         let tmp = tempfile_dir();
@@ -1222,8 +1040,6 @@ tool = "bash"
 arg_regex = "^cargo (test|check|build)"
 "#,
         );
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-        crate::ledger::approve_capability(&data, &tmp, &path, &[sha], None).unwrap();
         let perms = Permissions::discover(&tmp, &data);
         assert_eq!(
             perms.evaluate("bash", &json!({"command": "cargo test -p foo"})),
@@ -1401,7 +1217,7 @@ tool = "bash"
             other => panic!("expected fail-closed Deny, got {other:?}"),
         }
         // `--check` prints the path itself, so the reason does not repeat it.
-        match check_file(&path, &tmp, &tmp.join("data")) {
+        match check_file(&path, &tmp.join("data")) {
             Some(Err(reason)) => {
                 assert!(
                     reason.starts_with("rule 2 has unknown effect \"Allow\":"),

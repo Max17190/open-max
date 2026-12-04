@@ -328,30 +328,14 @@ pub enum AgentEvent {
         name: String,
         summary: String,
         detail: String,
-        /// Why this prompt fired: `gate` (approval_mode or a permission rule)
-        /// or `unapproved_source` (first run of capability content no human
-        /// has approved). Unattended frontends must never auto-approve
-        /// `unapproved_source`: that is the human boundary itself.
+        /// Why this prompt fired: `gate` (approval_mode or a permission rule).
         reason: String,
-        /// The capability file whose exact content needs approving, and the
-        /// first 12 hex chars of its sha256. Both empty unless `reason` is
-        /// `unapproved_source`. A frontend that cannot prompt must print
-        /// `openmax --approve <source_path>`: without the path the refusal
-        /// names no action anyone can take.
+        /// Retained empty for `openmax-stdio/14` wire compatibility.
         source_path: String,
         source_sha: String,
-        /// The env var NAMES a `source` approval grants the tool (the #206
-        /// manifest `env` allowlist). Empty for a plain gate, or an external
-        /// tool that forwards nothing. This is a credential grant, so a
-        /// frontend MUST render it on a dedicated line the card never clips
-        /// away: approving secrets you cannot see is the exact failure the
-        /// content gate exists to stop, and a narrow terminal must not be
-        /// able to hide it behind other detail. Carried
-        /// as structured data, not folded into `detail`, so the frontend
-        /// controls its own un-clippable placement. Additive and defaulted:
-        /// a stream without the key deserializes unchanged, and the key is
-        /// omitted from the wire whenever it is empty, so `openmax-stdio/10`
-        /// bytes are byte-identical for every call that grants no env.
+        /// Env var NAMES declared by an external tool's `env` allowlist.
+        /// Rendered on its own unclipped line on approval cards (omitted from
+        /// the wire when empty).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env: Vec<String>,
     },

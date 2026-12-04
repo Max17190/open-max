@@ -51,9 +51,7 @@ terminal grants trust as
 
 The hook is global, so every session you start loads it. It judges only a
 turn that `run_task.py` started: any other session has no `RUN_TASK_DIR` in
-its environment, and the hook exits 0 at once. A project in `ask` or
-`readonly` reports the hook as unapproved until you approve it from that
-project with `openmax --approve ~/.openmax/hooks/run-task-checks.toml`.
+its environment, and the hook exits 0 at once.
 
 `run_task.py` runs `openmax --check --json` first and exits 2 unless the hook
 loads in the repository and is the file this example ships: a hook of the

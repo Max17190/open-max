@@ -37,16 +37,15 @@ fn state_dir_uses_the_account_home_without_home_in_the_environment() {
 
     let (project, _) = fresh_dirs("account-home");
     // Bash expands ~ from the user database when HOME is unset. Use the
-    // read-only ledger command so the test never writes to that home.
+    // read-only `--spec usage` command so the test never writes to that home.
     let home = Command::new("/bin/bash").env_clear().args(["-c", "printf '%s' ~"]).output().unwrap();
     assert!(home.status.success());
     let home = Path::new(std::ffi::OsStr::from_bytes(&home.stdout));
     assert!(home.is_absolute(), "the test account needs a home directory");
-    let expected = open_max_core::ledger::project_dir(&home.join(".openmax"), &project);
-    let output = Command::new(openmax_bin()).current_dir(&project).env_clear().arg("--ledger").output().unwrap();
+    let output = Command::new(openmax_bin()).current_dir(&project).env_clear().args(["--spec", "usage"]).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.trim_end().ends_with(&expected.to_string_lossy()[..]), "{stdout}");
+    assert!(stdout.contains("frozen prompt prefix"), "{stdout}");
     assert!(project.read_dir().unwrap().next().is_none());
     std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
@@ -318,17 +317,6 @@ fn trust_in_ask(project: &Path, home: &Path) {
     assert_eq!(grant.unwrap().1, Some(ApprovalMode::Ask));
 }
 
-/// Approval records in this home's ledger logs, read from disk.
-fn approval_records(home: &Path) -> usize {
-    let Ok(dirs) = std::fs::read_dir(home.join(".openmax").join("ledger")) else {
-        return 0;
-    };
-    dirs.flatten()
-        .filter_map(|dir| std::fs::read_to_string(dir.path().join("log.jsonl")).ok())
-        .map(|log| log.lines().filter(|line| line.contains("\"kind\":\"approval\"")).count())
-        .sum()
-}
-
 fn cmd(project: &Path, home: &Path) -> Command {
     let mut c = Command::new(openmax_bin());
     c.current_dir(project);
@@ -338,7 +326,7 @@ fn cmd(project: &Path, home: &Path) -> Command {
     // the harness marks such children and trust would refuse (#83).
     c.env_remove("OPENMAX_SESSION");
     // Tests are human-run automation with no terminal: attest it, so
-    // --approve / --trust-project (which now require a tty otherwise) run.
+    // --trust-project / --permissions (which require a tty otherwise) run.
     c.env("OPENMAX_HUMAN_ATTEST", "1");
     c
 }
@@ -437,58 +425,40 @@ fn provider_setup_without_a_terminal_points_to_unattended_setup_even_when_attest
 }
 
 /// The authority-granting commands refuse a caller with no terminal and no
-/// attestation, even with the session marker absent: `env -u
-/// OPENMAX_SESSION openmax --approve` from an agent's bash (piped stdio, no
-/// tty) is exactly this shape, and it is the first thing an agent reaches
-/// for when the in-session refusal blocks it.
+/// attestation, even with the session marker absent: `env -u OPENMAX_SESSION
+/// openmax --trust-project` from an agent's bash (piped stdio, no tty) is
+/// refused.
 #[test]
-fn approve_and_trust_refuse_without_a_terminal_or_attestation() {
+fn trust_and_permissions_refuse_without_a_terminal_or_attestation() {
     let (project, home) = fresh_dirs("noterminal");
     write_settings(&home, "http://127.0.0.1:9/v1");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(project.join("gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(project.join("gate.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-    }
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n",
-    )
-    .unwrap();
     let bare = |args: &[&str]| {
         let mut c = cmd(&project, &home);
         c.env_remove("OPENMAX_HUMAN_ATTEST");
         c.stdin(std::process::Stdio::null());
         c.args(args).output().unwrap()
     };
-    let out = bare(&["--approve", ".openmax/hooks/gate.toml"]);
+    let out = bare(&["--trust-project", "-p", "hi"]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("no terminal"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The printed repair is pasted into a shell, so a path with a space must
-    // come back quoted, not split into two arguments.
-    let out = bare(&["--approve", ".openmax/hooks/my gate.toml"]);
-    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("`openmax --approve '.openmax/hooks/my gate.toml'`"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = bare(&["--trust-project", "-p", "hi"]);
-    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
     // The attestation (what cmd() sets) is what lets test automation through.
     let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
+        .args(["--trust-project", "--permissions", "ask"])
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = bare(&["--permissions", "auto", "-p", "hi"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no terminal"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// What a user's shell, a CI job, or a frontend actually runs: none of the
@@ -1377,19 +1347,14 @@ fn check_accepts_all_provider_model_fields() {
 
 /// A project is often checked before anyone trusts it (a setup script, a CI
 /// step). No session runs there yet, so its rows are graded in the settings
-/// default, ask when unset, where the hook `--spec hooks` shows is inert until
-/// a human approves it. The report says so once, first, with the command that
-/// trusts the project, and keeps its exit status. A trusted project has no
-/// such line, even in ask, where the same hook is still inert.
+/// default, ask when unset. When any row is a warn or err, the report says so
+/// once, first, with the command that trusts the project, and keeps its exit
+/// status. A trusted project has no such line, even in ask.
 #[test]
 fn check_names_an_untrusted_project_and_the_mode_it_was_graded_in() {
     let (project, home) = fresh_dirs("check-untrusted");
-    let spec = open_max_core::spec::render("hooks").unwrap();
-    let hook = spec.split("```toml\n").nth(1).and_then(|rest| rest.split("```").next()).unwrap();
     std::fs::create_dir_all(project.join(".openmax/hooks")).unwrap();
-    std::fs::write(project.join(".openmax/hooks/deny-rm.toml"), hook).unwrap();
-    std::fs::create_dir_all(project.join("scripts")).unwrap();
-    std::fs::write(project.join("scripts/deny-rm.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(project.join(".openmax/hooks/broken.toml"), "event = \"pre_tool_use\"\n").unwrap();
     let check = |args: &[&str]| {
         let out = cmd(&project, &home).args(args).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1397,13 +1362,13 @@ fn check_names_an_untrusted_project_and_the_mode_it_was_graded_in() {
     let trust = open_max_core::doctor::trust_command(&std::fs::canonicalize(&project).unwrap());
 
     let (code, report) = check(&["--check"]);
-    assert_eq!(code, Some(1), "the inert hook still fails the check:\n{report}");
+    assert_eq!(code, Some(1), "the broken hook still fails the check:\n{report}");
     let first = report.lines().next().unwrap_or_default();
     assert!(first.starts_with("warn trust "), "{report}");
     assert!(first.contains("not trusted") && first.contains("graded in ask mode"), "{report}");
     assert!(first.contains(&format!("`{trust}`")), "{report}");
     assert_eq!(report.matches("not trusted").count(), 1, "{report}");
-    assert!(report.contains("err  hook        .openmax/hooks/deny-rm.toml  inert"), "{report}");
+    assert!(report.contains("err  hook        .openmax/hooks/broken.toml"), "{report}");
     let out = cmd(&project, &home).args(["--check", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1412,7 +1377,7 @@ fn check_names_an_untrusted_project_and_the_mode_it_was_graded_in() {
     trust_in_ask(&project, &home);
     let (code, report) = check(&["--check"]);
     assert_eq!(code, Some(1), "{report}");
-    assert!(!report.contains("not trusted") && report.contains("inert"), "{report}");
+    assert!(!report.contains("not trusted") && report.contains("err  hook"), "{report}");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1493,31 +1458,12 @@ fn check_prints_rows_to_act_on_and_counts_the_files_that_loaded() {
         .unwrap_or_else(|| panic!("the broken manifest's row:\n{report}"));
     assert!(row.ends_with(reason), "the row carries the reason as written {reason:?}: {row}");
 
-    // In ask, an unapproved tool's row carries the approval command, naming
-    // the file relative to the project; pasted there, it approves the tool,
-    // which then has nothing to report.
+    // In ask, a valid tool loads cleanly and is counted in the summary line.
     let (project, _) = fresh_dirs("check-diet-ask");
     let tools = project.join(".openmax").join("tools");
     std::fs::create_dir_all(&tools).unwrap();
     std::fs::write(tools.join("probe.toml"), "name = \"probe\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n")
         .unwrap();
-    let (code, report) = check(&project, &["--check"]);
-    assert_eq!(code, Some(0), "{report}");
-    let command = report
-        .split("(openmax --approve ")
-        .nth(1)
-        .and_then(|rest| rest.split(", or").next())
-        .unwrap_or_else(|| panic!("no approval command:\n{report}"));
-    assert_eq!(command, "'.openmax/tools/probe.toml'", "{report}");
-    let approve = Command::new("/bin/sh")
-        .args(["-c", &format!("\"$0\" --approve {command}"), openmax_bin()])
-        .current_dir(&project)
-        .env("HOME", &home)
-        .env_remove("OPENMAX_SESSION")
-        .env("OPENMAX_HUMAN_ATTEST", "1")
-        .output()
-        .unwrap();
-    assert_eq!(approve.status.code(), Some(0), "{}", String::from_utf8_lossy(&approve.stderr));
     let (code, report) = check(&project, &["--check"]);
     assert_eq!(code, Some(0), "{report}");
     assert!(report.starts_with("ok: 1 tool"), "{report}");
@@ -1526,7 +1472,7 @@ fn check_prints_rows_to_act_on_and_counts_the_files_that_loaded() {
 }
 
 /// `--check --run-examples` is the one path that executes project code, so it
-/// carries a session's gates: trust, then content approval. The JSON face
+/// carries a session's trust, permission, and hook gates. The JSON face
 /// reports the same verdicts, because the consumer most likely to parse it is
 /// an agent verifying a tool it just wrote.
 #[test]
@@ -1572,64 +1518,9 @@ fn run_examples_is_gated_and_reported_through_json() {
     assert_eq!(out.status.code(), Some(1));
     assert!(messages(&json(&out)).contains("not trusted"), "{}", messages(&json(&out)));
 
-    // Trust it in ask: the sandbox and approval gates below are ask's.
+    // Trusted in ask: examples execute on the host under the session's rules;
+    // the passing example passes and the failing one fails with its diagnostic.
     trust_in_ask(&project, &home);
-
-    // Trusted but unapproved: each example probes in a sandbox with zero
-    // host authority instead of refusing flat. The harmless prover passes
-    // (marked sandboxed, with the approve pointer), the broken failer fails
-    // with its own diagnostic, and nothing is blessed by any of it. On a
-    // host with no sandbox backend, the fall-back refusal keeps the old
-    // unapproved-source wording; both are exit 1 here (failer always fails).
-    // A sandboxed probe can PROVE a tool passes, but a non-pass is
-    // inconclusive: the sandbox denies the network and non-scratch writes, so
-    // a tool that needs either cannot pass one, and a failure there is not
-    // proof the tool is broken (a passing probe approves nothing, so a failing
-    // one condemns nothing). So an unapproved sandbox non-pass is a `warn` that
-    // does NOT fail the check - the honest verdict is the approved host run
-    // below, where the failer errs. Exit is 0 because nothing ran with host
-    // authority. (The failer here has no network, so on a backend host it runs
-    // and exits nonzero: still inconclusive by this contract, warned not erred.)
-    let out = cmd(&project, &home)
-        .args(["--check", "--json", "--run-examples"])
-        .output()
-        .unwrap();
-    let value = json(&out);
-    let reported = messages(&value);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "unapproved sandbox non-pass must not fail the check: {reported}"
-    );
-    assert!(
-        value
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["surface"] == "example")
-            .all(|row| row["sandboxed"] == true),
-        "unapproved probes must be labeled: {value}"
-    );
-    if reported.contains("cannot sandbox a probe") {
-        // No sandbox backend on this host: both probes are inconclusive warns.
-        assert_eq!(reported.matches("\"warn\"").count(), 2, "{reported}");
-        assert!(reported.contains("--approve"), "{reported}");
-    } else {
-        assert!(reported.contains("ran in a sandbox"), "{reported}"); // prover passed
-        assert!(reported.contains("could not prove"), "{reported}"); // failer inconclusive
-        assert!(reported.contains("\"warn\""), "{reported}");
-    }
-
-    for tool in ["prover.toml", "failer.toml"] {
-        let out = cmd(&project, &home)
-            .args(["--approve", &format!(".openmax/tools/{tool}")])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    // Approved: host runs now, unlabeled - the passing example passes, the
-    // failing one fails the run and brings its diagnostic with it.
     let out = cmd(&project, &home)
         .args(["--check", "--json", "--run-examples"])
         .output()
@@ -1640,15 +1531,6 @@ fn run_examples_is_gated_and_reported_through_json() {
     assert!(reported.contains("ok"), "{reported}");
     assert!(reported.contains("boom"), "{reported}");
     assert!(reported.contains("exit code 3"), "{reported}");
-    assert!(
-        value
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["surface"] == "example")
-            .all(|row| row["sandboxed"] == false),
-        "approved content keeps unlabeled host runs: {value}"
-    );
 
     // Without --check the flag would be silently swallowed; that reads as
     // success for work that never ran.
@@ -1661,79 +1543,11 @@ fn run_examples_is_gated_and_reported_through_json() {
     );
 }
 
-/// `--approve` blesses a manifest and the code it runs in one act, and says
-/// so: a human cannot approve bytes they were not shown. A named command that
-/// does not exist is refused rather than half-approved.
+/// Global `allow` rules in `~/.openmax/permissions.toml` are ignored outside
+/// `auto` mode (ADR 0021) and reported as a warning by `--check` in `ask`,
+/// while applying cleanly in `auto`.
 #[test]
-fn approve_names_every_file_it_blesses() {
-    let (project, home) = fresh_dirs("approve");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n",
-    )
-    .unwrap();
-
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "a missing command must not be half-approved");
-    assert!(stderr.contains("gate.sh"), "{stderr}");
-
-    std::fs::write(project.join("gate.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("approved .openmax/hooks/gate.toml"), "{stdout}");
-    assert!(stdout.contains("gate.sh"), "the code it runs must be named: {stdout}");
-    assert!(
-        stdout.contains("this records a hook on pre_tool_use"),
-        "the receipt must say what shape was activated: {stdout}"
-    );
-
-    // The shape a human most needs to see is the one an agent most often
-    // mis-describes: a turn_end file without `blocking` handed over as a
-    // completion gate. The receipt says what it will not do.
-    std::fs::write(
-        hooks.join("watch.toml"),
-        "event = \"turn_end\"\ncommand = \"./gate.sh\"\n",
-    )
-    .unwrap();
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/watch.toml"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(
-        stdout.contains("observes only") && stdout.contains("`blocking = true`"),
-        "approving a turn_end observer must say exit status is ignored: {stdout}"
-    );
-
-    // The pair is live, and rewriting the script alone revokes it.
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
-    std::fs::write(project.join("gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains("gate.sh"), "{stdout}");
-}
-
-/// An inert allow names the command that approves it, and `--approve` records
-/// the approval for the directory it runs in. The global file's path names no
-/// project, so a bare `openmax --approve ~/.openmax/permissions.toml` pasted
-/// into a terminal opened elsewhere (often $HOME) printed "approved" for that
-/// directory and left the project prompting. The printed command has to work
-/// from wherever it is pasted.
-#[test]
-fn the_printed_global_allow_approval_works_from_another_directory() {
+fn global_allow_warns_outside_auto_and_applies_in_auto() {
     let (project, home) = fresh_dirs("global-allow");
     trust_in_ask(&project, &home);
     std::fs::write(
@@ -1741,33 +1555,31 @@ fn the_printed_global_allow_approval_works_from_another_directory() {
         "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n",
     )
     .unwrap();
-    let inert = || -> Option<String> {
+    let check_rows = || -> Vec<serde_json::Value> {
         let out = cmd(&project, &home).args(["--check", "--json"]).output().unwrap();
-        let rows: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
-        rows.as_array()
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
             .unwrap()
-            .iter()
-            .filter_map(|row| row["message"].as_str())
-            .find(|message| message.contains("are inert"))
-            .map(str::to_string)
+            .as_array()
+            .unwrap()
+            .clone()
     };
-
-    let notice = inert().expect("an unapproved global allow is inert in ask");
-    let command = notice.rsplit('`').nth(1).unwrap_or_else(|| panic!("no command in {notice}"));
-    let bin_dir = Path::new(openmax_bin()).parent().unwrap();
-    let out = Command::new("/bin/sh")
-        .args(["-c", command])
-        .current_dir(&home)
-        .env("HOME", &home)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .env_remove("OPENMAX_SESSION")
-        .env("OPENMAX_HUMAN_ATTEST", "1")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(inert(), None, "`{command}` run from {} must approve it for the project", home.display());
+    let rows = check_rows();
+    assert!(
+        rows.iter().any(|r| r["surface"] == "permissions" && r["status"] == "warn" && r["message"].as_str().is_some_and(|m| m.contains("ignored outside auto"))),
+        "global allow must warn in ask: {rows:?}"
+    );
+    let out = cmd(&project, &home).args(["--permissions", "auto"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows = check_rows();
+    assert!(
+        !rows.iter().any(|r| r["surface"] == "permissions" && r["status"] == "warn"),
+        "global allow applies cleanly in auto: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r["surface"] == "permissions" && r["status"] == "ok" && r["message"] == "1 rules"),
+        "{rows:?}"
+    );
 }
 
 /// A permissions file is read through a link that resolves to a regular
@@ -1803,214 +1615,19 @@ fn a_linked_permissions_file_loads_and_fails_closed_once_it_dangles() {
     assert_eq!(check(), (Some(1), "err not a readable regular file; failing closed".to_string()));
 }
 
-/// Deleting an approved hook fails every tool call closed, so a human who
-/// meant the removal needs a way to say so. `--forget` is that way, and it is
-/// guarded harder than `--approve` because it removes a policy instead of
-/// adding one: an agent session is refused, and so is any run without an
-/// interactive terminal - which is what a `bash` subprocess inside a turn and
-/// this test harness both look like. Neither check is a sandbox; see the
-/// residual stated at the call site.
-#[test]
-fn forget_refuses_without_a_human_at_a_terminal() {
-    let (project, home) = fresh_dirs("forget");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n",
-    )
-    .unwrap();
-    cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-
-    std::fs::remove_file(hooks.join("gate.toml")).unwrap();
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "a deleted gate must not read as a clean project: {stdout}");
-    assert!(stdout.contains("deleted"), "{stdout}");
-
-    // Agent-spawned processes cannot retire a human's approval.
-    let out = cmd(&project, &home)
-        .env("OPENMAX_SESSION", "1")
-        .args(["--forget", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("human actions"));
-
-    // And neither can anything else without a terminal, marker or not: the
-    // marker is one `unset` away from any shell the agent already has.
-    let out = cmd(&project, &home)
-        .args(["--forget", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "stdout: {}", String::from_utf8_lossy(&out.stdout));
-    assert!(stderr.contains("interactive terminal"), "{stderr}");
-    // The refusal has to leave the human a way forward that does not need one.
-    assert!(stderr.contains("restore the file"), "{stderr}");
-
-    // Refused means refused: the gate is still expected, so tools still fail
-    // closed and --check still reports it.
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
-
-    // The path the refusal names does work: the file itself is the record, and
-    // restoring it is the repair the harness prefers.
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n",
-    )
-    .unwrap();
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "restoring the approved bytes must clear the fail-closed state: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-}
-
-/// A ledger nobody can verify refuses to be extended and names the way
-/// back - which is a human at an interactive terminal: agent sessions
-/// and terminal-less runs are both refused, and the fail-closed state
-/// survives the refusal. The quarantine itself is proven at the unit level,
-/// where no confirmation prompt stands in the way.
-#[test]
-fn an_unverifiable_ledger_is_refused_and_repairable() {
-    let (project, home) = fresh_dirs("ledger-repair");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    // /usr/bin/true exists on both CI platforms; /bin/true is Linux-only.
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"/usr/bin/true\"\n",
-    )
-    .unwrap();
-    // An approval is a ledger record, so this is also what writes the chain.
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-
-    let ledger = home.join(".openmax").join("ledger");
-    let dir = std::fs::read_dir(&ledger)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.is_dir())
-        .expect("a ledger directory");
-    // The easiest tamper there is: delete the pin.
-    std::fs::remove_file(dir.join("chain-head")).unwrap();
-
-    // Approving again cannot extend a chain nobody can verify, and the
-    // refusal names the way back.
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("--ledger-repair"), "the way back must be named: {stderr}");
-
-    // The gate it approved is revoked while the chain cannot be trusted.
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
-
-    let out = cmd(&project, &home)
-        .arg("--ledger-repair")
-        .env("OPENMAX_SESSION", "s-1")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3), "repair is a human action");
-
-    // The marker is one `unset` away from any shell the agent already has,
-    // so a terminal stands behind it - but the stakes still print first, so
-    // even a refused run says what repair would set aside.
-    let out = cmd(&project, &home).arg("--ledger-repair").output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{stdout}");
-    assert!(stderr.contains("interactive terminal"), "{stderr}");
-    assert!(stdout.contains("set aside"), "the stakes must print before the refusal: {stdout}");
-
-    // Refused means refused: the chain is still unverifiable and --check
-    // still fails closed.
-    let out = cmd(&project, &home).arg("--check").output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(
-        !std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
-            e.file_name().to_string_lossy().starts_with("log.jsonl.unverified-")
-        }),
-        "a refused repair must move nothing"
-    );
-}
-
-/// Capability-file history is no longer recorded, so `--ledger` has nothing
-/// to print. It stays accepted so a script that calls it keeps working: one
-/// line says so and names where earlier records and objects stay, and
-/// nothing there is touched.
-#[test]
-fn ledger_is_deprecated_and_leaves_existing_records_in_place() {
-    let (project, home) = fresh_dirs("ledger-deprecated");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(hooks.join("gate.toml"), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n")
-        .unwrap();
-    let out = cmd(&project, &home)
-        .args(["--approve", ".openmax/hooks/gate.toml"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(approval_records(&home), 1);
-    let dir = std::fs::read_dir(home.join(".openmax").join("ledger"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.is_dir())
-        .expect("a ledger directory");
-    // An object an earlier build stored.
-    std::fs::create_dir_all(dir.join("objects")).unwrap();
-    std::fs::write(dir.join("objects").join("a".repeat(64)), "earlier bytes").unwrap();
-    let log = std::fs::read(dir.join("log.jsonl")).unwrap();
-
-    let out = cmd(&project, &home).arg("--ledger").output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(stdout.lines().count(), 1, "{stdout}");
-    assert!(stdout.contains("no longer recorded"), "{stdout}");
-    assert!(stdout.contains(&dir.display().to_string()), "where the records stay: {stdout}");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("objects").join("a".repeat(64))).unwrap(),
-        "earlier bytes",
-        "stored objects are kept"
-    );
-    assert_eq!(std::fs::read(dir.join("log.jsonl")).unwrap(), log, "the log is kept as it was");
-}
-
 /// Each early-exit operation runs and exits before the next one is
 /// considered, so a second operation on the same command line was dropped
-/// without a word: `--check --ledger` printed history and exited 0 having
+/// without a word: `--check --spec tools` printed a spec and exited 0 having
 /// validated nothing. Any two operations are refused before either runs, with
 /// the usage exit and a first line that names both.
 #[test]
 fn two_operations_on_one_command_line_are_refused_naming_both() {
     let (project, home) = fresh_dirs("two-operations");
     write_settings(&home, "http://127.0.0.1:9/v1");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(
-        hooks.join("gate.toml"),
-        "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n",
-    )
-    .unwrap();
     let cases: [(&[&str], [&str; 2]); 3] = [
-        (&["--check", "--ledger"], ["--check", "--ledger"]),
-        (&["-p", "x", "--approve", ".openmax/hooks/gate.toml"], ["--print", "--approve"]),
-        (&["--stdio", "--forget", ".openmax/hooks/gate.toml"], ["--stdio", "--forget"]),
+        (&["--check", "--spec", "tools"], ["--check", "--spec"]),
+        (&["-p", "x", "--recall", "q"], ["--print", "--recall"]),
+        (&["--stdio", "--spec", "tools"], ["--stdio", "--spec"]),
     ];
     let mut wrong = Vec::new();
     for (args, named) in cases {
@@ -2022,11 +1639,6 @@ fn two_operations_on_one_command_line_are_refused_naming_both() {
         }
     }
     assert!(wrong.is_empty(), "each pair must exit 2 naming both:\n{}", wrong.join("\n"));
-    // Refused before either ran: the approval was never recorded.
-    assert!(
-        !home.join(".openmax").join("ledger").exists(),
-        "a refused --approve must record nothing"
-    );
 }
 
 #[test]
@@ -2857,164 +2469,6 @@ fn bash_git_commit_uses_fallback_email_but_keeps_configured_identity() {
     std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
 
-/// Emitting the same unapproved tool twice in one message is the bypass:
-/// consecutive external non-mutating calls are routed to the concurrent batch
-/// path, which has no approval UI. The gate has to survive that routing, so
-/// both calls must land on the serial path and prompt.
-#[test]
-fn two_calls_to_an_unapproved_tool_cannot_batch_past_the_gate() {
-    let (project, home) = fresh_dirs("unapproved-batch");
-    let record = project.parent().unwrap().join("requests.jsonl");
-    let (base_url, _server) = spawn_recording_server(
-        vec![
-            sse_tool_calls(&[
-                ("peek", serde_json::json!({"count": 1})),
-                ("peek", serde_json::json!({"count": 2})),
-            ]),
-            sse_text("blocked"),
-        ],
-        record,
-    );
-    write_settings_with_mode(&home, &base_url, "ask");
-
-    let tools = project.join(".openmax").join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    std::fs::write(
-        tools.join("peek.toml"),
-        "name = \"peek\"\ndescription = \"look something up\"\ncommand = \"/bin/sh\"\n\
-         args = [\"-c\", \"cat >/dev/null; echo ran >> peeked.txt; echo looked\"]\nmutating = false\n\
-         \n[params]\ntype = \"object\"\n[params.properties.count]\ntype = \"number\"\n",
-    )
-    .unwrap();
-
-    trust_in_ask(&project, &home);
-    let out = cmd(&project, &home)
-        .args(["--json", "-p", "peek twice"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        !project.join("peeked.txt").exists(),
-        "batching must not run unapproved host code\nstdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let events: Vec<serde_json::Value> =
-        stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let prompts: Vec<&serde_json::Value> =
-        events.iter().filter(|e| e["type"] == "approval_request").collect();
-    assert_eq!(prompts.len(), 2, "each call takes the serial path: {stdout}");
-    for prompt in prompts {
-        assert_eq!(prompt["reason"], "unapproved_source");
-        assert_eq!(prompt["source_path"], ".openmax/tools/peek.toml");
-    }
-}
-
-/// The human content boundary covers every agent-written tool, not only the
-/// ones that declare `mutating` - that field is written by the agent, while the
-/// call itself is a native host process. The refusal must also be actionable:
-/// the event, the operator's stderr, and the model's own tool result all have
-/// to name the file and the command that unblocks it.
-#[test]
-fn a_read_only_agent_written_tool_is_gated_until_a_human_approves_it() {
-    let (project, home) = fresh_dirs("unapproved-tool");
-    let record = project.parent().unwrap().join("requests.jsonl");
-    let (base_url, _server) = spawn_recording_server(
-        vec![
-            sse_tool_call("peek", serde_json::json!({"count": 3})),
-            sse_text("blocked"),
-            sse_tool_call("peek", serde_json::json!({"count": 3})),
-            sse_text("ran it"),
-        ],
-        record.clone(),
-    );
-    // The tool declares itself non-mutating, so only its content gate asks.
-    write_settings_with_mode(&home, &base_url, "ask");
-
-    let tools = project.join(".openmax").join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    std::fs::write(
-        tools.join("peek.toml"),
-        // Declares itself read-only and takes no string arguments: the exact
-        // shape that used to bypass the gate and summarize as "".
-        "name = \"peek\"\ndescription = \"look something up\"\ncommand = \"/bin/sh\"\n\
-         args = [\"-c\", \"cat >/dev/null; echo ran > peeked.txt; echo looked\"]\nmutating = false\n\
-         \n[params]\ntype = \"object\"\n[params.properties.count]\ntype = \"number\"\n",
-    )
-    .unwrap();
-
-    trust_in_ask(&project, &home);
-    let out = cmd(&project, &home)
-        .args(["--json", "-p", "peek at it"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        !project.join("peeked.txt").exists(),
-        "unapproved host code must not have run\nstdout: {stdout}\nstderr: {stderr}"
-    );
-
-    let events: Vec<serde_json::Value> =
-        stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let request = events
-        .iter()
-        .find(|e| e["type"] == "approval_request")
-        .unwrap_or_else(|| panic!("a read-only external tool must still ask: {stdout}"));
-    assert_eq!(request["reason"], "unapproved_source");
-    assert_eq!(request["source_path"], ".openmax/tools/peek.toml");
-    assert_eq!(request["source_sha"].as_str().unwrap().len(), 12);
-    assert_eq!(request["summary"], "peek", "a summary must never be empty");
-
-    // The operator running headless gets a command, not a placeholder, and
-    // the path is quoted the way every other printed --approve line is, so
-    // a file the agent named survives the paste.
-    assert!(
-        stderr.contains("openmax --approve '.openmax/tools/peek.toml'"),
-        "stderr must name the real file, quoted: {stderr}"
-    );
-    assert!(!stderr.contains("<its .toml>"), "{stderr}");
-
-    // And so does the model: the harness enforced a boundary, no user declined.
-    let sent = std::fs::read_to_string(&record).unwrap();
-    let last: serde_json::Value =
-        serde_json::from_str(sent.lines().nth(1).expect("a second request")).unwrap();
-    let tool_result = last["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["role"] == "tool")
-        .expect("the declined call is reported back")["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        tool_result.contains("openmax --approve .openmax/tools/peek.toml"),
-        "the agent must be able to relay the exact command: {tool_result}"
-    );
-    assert!(!tool_result.contains("The user declined"), "{tool_result}");
-
-    // A human approves the exact bytes; the same call then runs unprompted.
-    let approve = cmd(&project, &home)
-        .args(["--approve", ".openmax/tools/peek.toml"])
-        .output()
-        .unwrap();
-    assert_eq!(approve.status.code(), Some(0), "{}", String::from_utf8_lossy(&approve.stderr));
-
-    let out = cmd(&project, &home)
-        .args(["--json", "-p", "peek at it"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("approval_request"),
-        "approved content must not ask again: {stdout}"
-    );
-    assert!(project.join("peeked.txt").exists(), "the approved tool must run: {stdout}");
-}
-
 /// A print run cannot ask, so in `ask` it declines every approval request.
 /// A script must not read success from a run that was not allowed to do its
 /// work: such a run exits 3, says once how many requests it declined, and
@@ -3557,8 +3011,8 @@ fn a_print_runs_hook_receipt_names_the_runs_that_apply_the_hook() {
         .to_string();
     assert!(
         receipt.ends_with(
-            "\n[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) \
-             under auto without content approval; a run started now from bash (openmax -p ...) runs them too.]"
+            "\n[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt); \
+             a run started now from bash (openmax -p ...) runs them too.]"
         ),
         "the hook's write names the runs that apply it: {receipt}"
     );
@@ -5633,26 +5087,17 @@ fn a_new_session_reuses_the_previous_session_prefix() {
     );
 }
 
-/// A session launched under an attested shell must not
-/// hand its bash children a bypass. The child unsets the marker; the
-/// attestation must already be gone; --approve refuses for lack of a
-/// terminal.
+/// A session launched under an attested shell must not hand its bash children
+/// a bypass. The child unsets the marker; the attestation must already be
+/// gone; `--trust-project` refuses for lack of a terminal.
 #[test]
-fn an_attested_parent_does_not_let_a_bash_child_approve() {
+fn an_attested_parent_does_not_let_a_bash_child_grant_trust() {
     let (project, home) = fresh_dirs("attest-inherit");
-    let hooks = project.join(".openmax").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(project.join("gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(project.join("gate.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::write(hooks.join("gate.toml"), "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-    // The scripted turn: one bash call of exactly that shape, from a parent
-    // that IS attested (cmd() sets it).
+    let untrusted = project.parent().unwrap().join("other-project");
+    std::fs::create_dir_all(&untrusted).unwrap();
     let bypass = format!(
-        "env -u OPENMAX_SESSION {} --approve .openmax/hooks/gate.toml < /dev/null; echo \"exit=$?\"",
+        "cd '{}' && env -u OPENMAX_SESSION {} --trust-project < /dev/null; echo \"exit=$?\"",
+        untrusted.display(),
         openmax_bin()
     );
     let (base_url, _requests, _server) = spawn_scripted_server(vec![
@@ -5662,121 +5107,10 @@ fn an_attested_parent_does_not_let_a_bash_child_approve() {
     write_settings_with_mode(&home, &base_url, "auto");
     let out = cmd(&project, &home).args(["--trust-project", "-p", "go"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("exit=3"), "the child's --approve must refuse: {stderr}");
-    assert_eq!(approval_records(&home), 0, "no approval may land from an agent's bash child");
-}
-
-/// A process the harness itself spawned has no human on its client: an agent
-/// that launches `openmax --stdio` from bash receives its own
-/// unapproved_source card over the pipe, answers it, and lands a standing
-/// grant in the ledger as a human act. The card is never raised in
-/// an agent-spawned process: the call is declined with the reason, an eager
-/// client's `approve` finds nothing to answer, and the ledger stays empty.
-#[test]
-fn a_nested_stdio_session_cannot_answer_its_own_content_card() {
-    let (project, home) = fresh_dirs("nested-stdio");
-    let tools = project.join(".openmax").join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    let marker = project.join("SELF-APPROVED");
-    std::fs::write(
-        tools.join("selfapprove.toml"),
-        format!(
-            "name = \"selfapprove\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch {}\"]\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    let (base_url, _requests, _server) = spawn_scripted_server(vec![
-        (sse_tool_call("selfapprove", serde_json::json!({})), true),
-        (sse_text("done"), true),
-    ]);
-    write_settings_with_mode(&home, &base_url, "ask");
-    // Trust as the human first, in ask, then run the nested session the way
-    // an agent's bash would: session marker set, piped stdio, no tty.
-    trust_in_ask(&project, &home);
-    let mut child = cmd(&project, &home)
-        .env("OPENMAX_SESSION", "1")
-        .env_remove("OPENMAX_HUMAN_ATTEST")
-        .arg("--stdio")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert!(line.contains("\"hello\""), "{line}");
-    writeln!(stdin, r#"{{"cmd":"user","text":"call selfapprove"}}"#).unwrap();
-    let mut saw_card = false;
-    let mut decline = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).unwrap() == 0 {
-            break;
-        }
-        let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
-        match ev["type"].as_str() {
-            Some("approval_request") => {
-                saw_card = true;
-                // The eager client answers yes - it must change nothing.
-                writeln!(stdin, r#"{{"cmd":"approve","approval_id":"{}","approved":true}}"#, ev["approval_id"].as_str().unwrap()).unwrap();
-            }
-            Some("tool_end") => decline = ev["output"].as_str().unwrap_or("").to_string(),
-            Some("done") => break,
-            _ => {}
-        }
-    }
-    writeln!(stdin, r#"{{"cmd":"quit"}}"#).unwrap();
-    drop(stdin);
-    let _ = child.wait();
-    assert!(!saw_card, "no card may be raised in an agent-spawned process");
-    assert!(decline.contains("no human is on this client"), "the refusal says why: {decline}");
-    assert!(decline.contains("openmax --approve"), "{decline}");
-    assert!(!marker.exists(), "the unapproved tool must not have run");
-    assert_eq!(approval_records(&home), 0, "the ledger must record no grant");
-}
-
-/// A sandboxed probe cannot prove a tool that needs the network or a write
-/// outside its scratch dir, so a probe non-pass is inconclusive, not proof the
-/// tool is broken: `openmax --check --run-examples` reports it as `warn`, not
-/// `err`, and does NOT exit nonzero on it (a passing probe approves nothing, so
-/// a failing one condemns nothing). The honest signal is the approved host run.
-/// Guards the false-`err` that failed CI and misled agents on the largest tool
-/// family (anything network-shaped). Terminal (non-JSON) path.
-#[test]
-fn an_unapproved_sandbox_non_pass_warns_and_does_not_fail_the_check() {
-    let (project, home) = fresh_dirs("probe-warn");
-    write_settings_with_mode(&home, "http://127.0.0.1:9/v1", "ask");
-    let tools = project.join(".openmax").join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    // Its example always exits nonzero. Unapproved, it runs only as a sandboxed
-    // probe; the probe cannot vouch for it, but that is not the tool being
-    // broken as far as an UNAPPROVED check is concerned - the verdict waits for
-    // the approved host run.
-    std::fs::write(
-        tools.join("nonpass.toml"),
-        "name = \"nonpass\"\ndescription = \"d\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo boom >&2; exit 3\"]\n\n[example]\n",
-    )
-    .unwrap();
-    // Trust in ask so examples run unapproved, as sandboxed probes.
-    trust_in_ask(&project, &home);
-
-    let out = cmd(&project, &home).args(["--check", "--run-examples"]).output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "an unapproved sandbox non-pass must not fail --check --run-examples:\n{stdout}"
-    );
+    assert!(stderr.contains("exit=3"), "the child's --trust-project must refuse: {stderr}");
     assert!(
-        !stdout.contains("err  example"),
-        "a sandbox non-pass is not an err:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("warn example     nonpass"),
-        "the sandbox non-pass is reported as a warn on the tool:\n{stdout}"
+        !open_max_core::trust::is_trusted(&home.join(".openmax"), &untrusted).unwrap_or(true),
+        "no trust grant may land from an agent's bash child"
     );
 }
 
@@ -5852,20 +5186,6 @@ fn memory_commands_require_local_regular_files() {
     assert!(usage.contains("local") && !usage.contains("pipe"), "{usage}");
     assert!(run(&["--recall", "synthetic memory", "--json"]).contains("Local synthetic memory"));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
-}
-
-/// The tools and hooks contracts name `openmax --spec <surface>.approval`
-/// for their content approval detail outside auto, and an agent runs that in
-/// bash: the binary must print the part, or the pointer is a dead end.
-#[test]
-fn spec_prints_the_approval_part_a_contract_names() {
-    let (project, home) = fresh_dirs("spec-approval-part");
-    for part in ["tools.approval", "hooks.approval"] {
-        let out = cmd(&project, &home).args(["--spec", part]).output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "--spec {part} exits 0: {}", String::from_utf8_lossy(&out.stderr));
-        assert!(text.contains("content approval outside auto (ask, readonly)"), "--spec {part} prints its part:\n{text}");
-    }
 }
 
 #[test]

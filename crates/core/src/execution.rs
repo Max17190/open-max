@@ -62,19 +62,11 @@ pub(crate) struct ProcessRequest {
     pub timeout: Duration,
     pub idle_watch: IdleWatch,
     pub capture: CaptureSpec,
-    /// Optional OS containment for unapproved probe runs (`None` preserves host environment).
-    pub sandbox: Option<SandboxPolicy>,
     /// `None` = full host env with `GIT_TERMINAL_PROMPT=0`; `Some(names)` = baseline + named vars.
     pub env_allowlist: Option<Vec<String>>,
-    /// Prepend self-link dir to `PATH` (agent shell only; never hooks/tools/probes).
+    /// Prepend self-link dir to `PATH` (agent shell only; never hooks/tools).
     pub self_link: bool,
     pub env: Vec<(OsString, OsString)>,
-}
-
-/// Probe containment: no network, read-only host FS, writes confined to `rw_scratch` (also `HOME`).
-#[derive(Clone, Debug)]
-pub(crate) struct SandboxPolicy {
-    pub rw_scratch: PathBuf,
 }
 
 pub(crate) enum StdinMode {
@@ -162,7 +154,6 @@ pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<Stri
 pub(crate) enum ProcessError {
     Spawn(io::Error),
     Wait(io::Error),
-    SandboxUnavailable(String),
 }
 
 impl std::fmt::Display for ProcessError {
@@ -170,7 +161,6 @@ impl std::fmt::Display for ProcessError {
         match self {
             Self::Spawn(e) => write!(f, "failed to spawn process: {e}"),
             Self::Wait(e) => write!(f, "failed while supervising process: {e}"),
-            Self::SandboxUnavailable(r) => write!(f, "no sandbox backend available on this host: {r}"),
         }
     }
 }
@@ -645,54 +635,13 @@ async fn drain_stream<R: AsyncRead + Unpin>(
     }
 }
 
-fn apply_sandbox(request: &ProcessRequest, policy: &SandboxPolicy) -> Result<(OsString, Vec<OsString>), ProcessError> {
-    let (program, args) = (&request.program, &request.args);
-    #[cfg(target_os = "macos")]
-    {
-        let exec = Path::new("/usr/bin/sandbox-exec");
-        if !exec.exists() { return Err(ProcessError::SandboxUnavailable("/usr/bin/sandbox-exec is missing".into())); }
-        let canonical = policy.rw_scratch.canonicalize().unwrap_or_else(|_| policy.rw_scratch.clone());
-        let scratch = canonical.to_string_lossy();
-        if scratch.contains('"') { return Err(ProcessError::SandboxUnavailable("scratch path contains a quote, unrepresentable in a sandbox profile".into())); }
-        let profile = format!(
-            "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n\
-             (allow file-write* (subpath \"{scratch}\"))\n\
-             (allow file-write-data (literal \"/dev/null\"))\n\
-             (allow file-write-data (literal \"/dev/dtracehelper\"))\n"
-        );
-        let mut wrapped: Vec<OsString> = vec!["-p".into(), profile.into(), program.clone()];
-        wrapped.extend(args.iter().cloned());
-        Ok((exec.as_os_str().to_os_string(), wrapped))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Some(bwrap) = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"].iter().map(Path::new).find(|p| p.exists()) else {
-            return Err(ProcessError::SandboxUnavailable("bubblewrap (bwrap) is not installed".into()));
-        };
-        let (cwd, scr) = (request.cwd.as_os_str().to_os_string(), policy.rw_scratch.as_os_str().to_os_string());
-        let mut wrapped: Vec<OsString> = vec![
-            "--die-with-parent".into(), "--unshare-all".into(), "--ro-bind".into(), "/".into(), "/".into(),
-            "--dev".into(), "/dev".into(), "--proc".into(), "/proc".into(), "--tmpfs".into(), "/tmp".into(),
-            "--ro-bind".into(), cwd.clone(), cwd.clone(), "--bind".into(), scr.clone(), scr,
-            "--chdir".into(), cwd, "--".into(), program.clone(),
-        ];
-        wrapped.extend(args.iter().cloned());
-        Ok((bwrap.as_os_str().to_os_string(), wrapped))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (program, args, policy);
-        Err(ProcessError::SandboxUnavailable("no sandbox backend for this platform".into()))
-    }
-}
-
 /// Private per-account/per-build dir holding only `openmax -> current_exe()` for shell PATH.
 #[cfg(unix)]
 fn self_link_dir() -> Option<PathBuf> {
     static TARGET: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
     let (exe, dir) = TARGET.get_or_init(|| {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let digest = crate::ledger::sha256_hex(exe.as_os_str().as_encoded_bytes());
+        let digest = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
         let uid = unsafe { libc::geteuid() };
         let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
         Some((exe, base.join(format!("openmax-{uid}-{}", &digest[..16]))))
@@ -767,16 +716,9 @@ pub(crate) async fn run_process_watching(
     wake_on_exit: Vec<(u32, u64)>,
     progress: Option<Progress>,
 ) -> Result<ProcessOutput, ProcessError> {
-    let (program, args) = match &request.sandbox {
-        None => (request.program.clone(), request.args.clone()),
-        Some(policy) => apply_sandbox(&request, policy)?,
-    };
-    let mut command = Command::new(&program);
-    command.args(&args).current_dir(&request.cwd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-    if let Some(policy) = &request.sandbox {
-        command.env_clear();
-        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("HOME", &policy.rw_scratch).env("TMPDIR", &policy.rw_scratch).env("TERM", "dumb").env("LANG", "C.UTF-8");
-    } else if let Some(names) = &request.env_allowlist {
+    let mut command = Command::new(&request.program);
+    command.args(&request.args).current_dir(&request.cwd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    if let Some(names) = &request.env_allowlist {
         command.env_clear();
         for name in ["PATH", "HOME", "LANG", "TERM"].into_iter().chain(names.iter().map(String::as_str)) {
             if let Some(v) = std::env::var_os(name) { command.env(name, v); }
@@ -787,13 +729,11 @@ pub(crate) async fn run_process_watching(
     for (name, value) in &request.env { command.env(name, value); }
     // Mark every child as agent-spawned and strip human attestation unconditionally.
     command.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
-    if request.sandbox.is_none() {
-        command_defaults(&mut command);
-        if request.self_link { if let Some(path) = child_path() { command.env("PATH", path); } }
-        if let Ok(exe) = std::env::current_exe() { command.env("OPENMAX_BIN", exe); }
-    }
+    command_defaults(&mut command);
+    if request.self_link { if let Some(path) = child_path() { command.env("PATH", path); } }
+    if let Ok(exe) = std::env::current_exe() { command.env("OPENMAX_BIN", exe); }
     #[cfg(target_os = "linux")]
-    let call_tag = (request.self_link && request.sandbox.is_none() && request.env_allowlist.is_none()).then(|| {
+    let call_tag = (request.self_link && request.env_allowlist.is_none()).then(|| {
         static CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let tag = format!("{}-{}", std::process::id(), CALL_SEQ.fetch_add(1, Ordering::Relaxed));
         command.env("OPENMAX_CALL_ID", &tag);
@@ -802,7 +742,7 @@ pub(crate) async fn run_process_watching(
     #[cfg(not(target_os = "linux"))]
     let call_tag: Option<String> = None;
     command.stdin(match request.stdin { StdinMode::Null => std::process::Stdio::null(), StdinMode::Bytes(_) => std::process::Stdio::piped() });
-    configure_process_group(command.as_std_mut(), request.sandbox.is_none());
+    configure_process_group(command.as_std_mut());
     #[cfg(all(test, unix))]
     hold_before_exec(&mut command);
 
@@ -1356,20 +1296,19 @@ async fn terminate_remaining_group(pid: Option<u32>) -> bool {
 
 /// Put child in its own process group (and session when `new_session`), resetting SIGINT/SIGQUIT.
 #[cfg(unix)]
-fn configure_process_group(command: &mut std::process::Command, new_session: bool) {
+fn configure_process_group(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     unsafe {
         command.pre_exec(move || {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            let ok = if new_session { libc::setsid() != -1 } else { libc::setpgid(0, 0) != -1 };
-            if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+            if libc::setsid() != -1 { Ok(()) } else { Err(io::Error::last_os_error()) }
         });
     }
 }
 
 #[cfg(not(unix))]
-fn configure_process_group(_: &mut std::process::Command, _: bool) {}
+fn configure_process_group(_: &mut std::process::Command) {}
 
 static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SPAWNING: Mutex<()> = Mutex::new(());
@@ -1537,7 +1476,7 @@ fn start_lifeline(record: &Path, own_start: u64) {
         std::os::unix::process::CommandExt::arg0(&mut watcher, "openmax");
         watcher.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string()).stdin(reader)
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir("/").env_clear();
-        configure_process_group(&mut watcher, true);
+        configure_process_group(&mut watcher);
         watcher.spawn().ok().map(|_| writer)
     });
 }
@@ -1819,8 +1758,7 @@ impl PausedSpawn {
                 timeout: Duration::from_secs(30),
                 idle_watch: IdleWatch::Off,
                 capture: CaptureSpec { head_bytes: 64, tail_bytes: 64, spill_dir: None, spill_bytes_per_stream: 1024, redraws: false },
-                sandbox: None,
-                env_allowlist: None,
+                    env_allowlist: None,
                 self_link: false,
                 env: Vec::new(),
             };
@@ -1941,7 +1879,6 @@ mod tests {
                 spill_bytes_per_stream: 1024,
                 redraws: false,
             },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
@@ -2003,7 +1940,7 @@ mod tests {
         set(3);
         let mut command = Command::new("/bin/sh");
         command.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
-        configure_process_group(command.as_std_mut(), true);
+        configure_process_group(command.as_std_mut());
         let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
         let pid = child.id();
         let cancel = CancelToken::default();
@@ -2043,7 +1980,7 @@ mod tests {
         std::fs::write(&counter, "oom_kill 5\n").unwrap();
         let mut command = Command::new("/bin/sh");
         command.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
-        configure_process_group(command.as_std_mut(), true);
+        configure_process_group(command.as_std_mut());
         let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
         let pid = child.id();
         let cancel = CancelToken::default();
@@ -2108,7 +2045,6 @@ mod tests {
                 spill_bytes_per_stream: 0,
                 redraws: false,
             },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
@@ -2927,7 +2863,6 @@ mod tests {
             timeout: Duration::from_secs(5),
             idle_watch: IdleWatch::Off,
             capture: CaptureSpec { head_bytes: 64, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
@@ -2951,7 +2886,6 @@ mod tests {
             timeout: Duration::from_secs(5),
             idle_watch: IdleWatch::Off,
             capture: CaptureSpec { head_bytes: 4096, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
@@ -3041,178 +2975,6 @@ mod tests {
             .map(|output| String::from_utf8_lossy(&output.stdout.head).into_owned())
             .unwrap_or_default();
         assert!(!stdout.contains("planted-ran"), "a name planted beside the self link ran");
-    }
-
-    /// A bash heredoc (and process substitution) writes a temp file; a
-    /// probe whose sandbox denies /tmp turned that into a false negative on
-    /// correct code. TMPDIR is the scratch, so ordinary shell idioms work.
-    #[tokio::test]
-    async fn a_sandboxed_probe_can_use_bash_heredocs() {
-        let base = std::env::temp_dir().join(format!("omx-sbx-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let script = "bash -c 'cat <<EOF\nheredoc-ok\nEOF\n' && printf %s \"$TMPDIR\"";
-        let Some(output) = run_sandboxed(sandboxed_request(&base, script)).await else {
-            return;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout.head).to_string();
-        assert!(stdout.contains("heredoc-ok"), "heredoc must work in the probe: {stdout} / {}", String::from_utf8_lossy(&output.stderr.head));
-        assert!(
-            stdout.contains(base.file_name().unwrap().to_str().unwrap()),
-            "TMPDIR points into the scratch: {stdout}"
-        );
-        let _ = std::fs::remove_dir_all(base);
-    }
-
-    fn sandboxed_request(scratch: &Path, script: &str) -> ProcessRequest {
-        ProcessRequest {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), script.into()],
-            cwd: scratch.to_path_buf(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(10),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec {
-                head_bytes: 4096,
-                tail_bytes: 4096,
-                spill_dir: None,
-                spill_bytes_per_stream: 0,
-                redraws: false,
-            },
-            sandbox: Some(SandboxPolicy { rw_scratch: scratch.to_path_buf() }),
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        }
-    }
-
-    /// Run a sandboxed request, or - on a host with no backend - assert the
-    /// fail-closed error and skip the behavioral half. Never silently green.
-    async fn run_sandboxed(request: ProcessRequest) -> Option<ProcessOutput> {
-        match run_process(request, Arc::new(CancelToken::default())).await {
-            Ok(output) => Some(output),
-            Err(ProcessError::SandboxUnavailable(reason)) => {
-                eprintln!("sandbox backend unavailable here ({reason}); fail-closed path verified");
-                None
-            }
-            Err(other) => panic!("sandboxed spawn failed unexpectedly: {other}"),
-        }
-    }
-
-    /// A probe of a project under /tmp sees its own working directory. The
-    /// sandbox mounts a private, empty /tmp over the host's, so without a
-    /// bind of its own the project is gone inside it and a relative command
-    /// such as `./tool.sh` does not exist. The working directory is bound
-    /// read-only after that /tmp and before the scratch (so a scratch inside
-    /// the project stays writable), and the probe starts in it. Checked on
-    /// the argument list, so it holds on a host that cannot start the
-    /// sandbox too.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_probe_under_tmp_sees_its_working_directory() {
-        let (project, scratch) = ("/tmp/omx-project", "/tmp/omx-project/.scratch");
-        let mut request = sandboxed_request(Path::new(scratch), "./tool.sh");
-        request.cwd = PathBuf::from(project);
-        let policy = request.sandbox.clone().unwrap();
-        let args = match apply_sandbox(&request, &policy) {
-            Ok((_, args)) => args,
-            Err(ProcessError::SandboxUnavailable(reason)) => {
-                eprintln!("sandbox backend unavailable here ({reason}); fail-closed path verified");
-                return;
-            }
-            Err(other) => panic!("wrapping the probe failed unexpectedly: {other}"),
-        };
-        let args: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
-        let at = |run: &[&str]| args.windows(run.len()).position(|window| window == run);
-        let tmp = at(&["--tmpfs", "/tmp"]).expect("a private /tmp");
-        let writable = at(&["--bind", scratch, scratch]).expect("a writable scratch");
-        let bound = at(&["--ro-bind", project, project]);
-        assert!(
-            bound.is_some_and(|at| tmp < at && at < writable),
-            "the working directory is bound read-only after the private /tmp and before the scratch: {args:?}"
-        );
-        let program = args.iter().position(|arg| *arg == "--").expect("the end of the options");
-        assert!(
-            at(&["--chdir", project]).is_some_and(|at| at < program),
-            "the probe starts in its working directory: {args:?}"
-        );
-    }
-
-    /// The probe's write authority ends at its scratch: an escape attempt
-    /// fails and leaves nothing behind, while a scratch write succeeds.
-    #[tokio::test]
-    async fn a_sandboxed_probe_writes_only_inside_its_scratch() {
-        let base = std::env::temp_dir().join(format!("omx-sbx-{}", uuid::Uuid::new_v4()));
-        let scratch = base.join("scratch");
-        let outside = base.join("outside");
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let script = format!(
-            "echo probed > inside.txt; echo escaped > {}/escape.txt",
-            outside.display()
-        );
-        let Some(output) = run_sandboxed(sandboxed_request(&scratch, &script)).await else {
-            return;
-        };
-        assert!(scratch.join("inside.txt").exists(), "scratch write must succeed");
-        assert!(
-            !outside.join("escape.txt").exists(),
-            "a write outside the scratch must be denied"
-        );
-        match output.termination {
-            Termination::Exited(status) => assert!(!status.success(), "the escape must fail loudly"),
-            _ => panic!("probe should run to completion"),
-        }
-        let _ = std::fs::remove_dir_all(base);
-    }
-
-    /// The probe has no network: a loopback connect to a live listener fails
-    /// under the sandbox. The listener is provably alive (bound in-process),
-    /// so a pass can only mean the sandbox cut the network.
-    #[tokio::test]
-    async fn a_sandboxed_probe_has_no_network() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let base = std::env::temp_dir().join(format!("omx-sbx-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let script = format!(
-            "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2); print(\"CONNECTED\")'"
-        );
-        let Some(output) = run_sandboxed(sandboxed_request(&base, &script)).await else {
-            return;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout.head).to_string();
-        assert!(
-            !stdout.contains("CONNECTED"),
-            "a sandboxed probe reached the network: {stdout}"
-        );
-        drop(listener);
-        let _ = std::fs::remove_dir_all(base);
-    }
-
-    /// The probe's environment is scrubbed - a secret in the parent env never
-    /// reaches it - while the agent-spawned marker survives the scrub and
-    /// HOME points into the scratch.
-    #[tokio::test]
-    async fn a_sandboxed_probe_env_is_scrubbed() {
-        // Set on the test process; an unsandboxed child would inherit it.
-        std::env::set_var("OPENMAX_TEST_SECRET_ZZZ", "leak");
-        let base = std::env::temp_dir().join(format!("omx-sbx-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let script = "printf '%s|%s|%s' \"$OPENMAX_TEST_SECRET_ZZZ\" \"$OPENMAX_SESSION\" \"$HOME\"";
-        let Some(output) = run_sandboxed(sandboxed_request(&base, script)).await else {
-            std::env::remove_var("OPENMAX_TEST_SECRET_ZZZ");
-            return;
-        };
-        std::env::remove_var("OPENMAX_TEST_SECRET_ZZZ");
-        let stdout = String::from_utf8_lossy(&output.stdout.head).to_string();
-        let parts: Vec<&str> = stdout.split('|').collect();
-        assert_eq!(parts[0], "", "parent env must not leak into a probe: {stdout}");
-        assert_eq!(parts[1], "1", "the session marker survives the scrub: {stdout}");
-        assert!(
-            parts[2].contains(base.file_name().unwrap().to_str().unwrap()),
-            "HOME points into the scratch: {stdout}"
-        );
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
@@ -4201,8 +3963,7 @@ mod tests {
                         spill_bytes_per_stream: 0,
                         redraws: false,
                     },
-                    sandbox: None,
-                    env_allowlist: None,
+                            env_allowlist: None,
                     self_link: false,
                     env: Vec::new(),
                 },
@@ -4282,8 +4043,7 @@ mod tests {
                         spill_bytes_per_stream: 0,
                         redraws: false,
                     },
-                    sandbox: None,
-                    env_allowlist: None,
+                            env_allowlist: None,
                     self_link: false,
                     env: vec![(RAISE.into(), sig.into())],
                 },
@@ -4321,7 +4081,6 @@ mod tests {
                 spill_bytes_per_stream: 0,
                 redraws: false,
             },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
@@ -4404,7 +4163,6 @@ mod tests {
                 spill_bytes_per_stream: 0,
                 redraws: false,
             },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),

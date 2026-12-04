@@ -67,7 +67,7 @@ pub(super) fn serialize_with_prefix(
                 if let Some(last) = input.last() {
                     hash_message(&mut at, last);
                 }
-                if stored["prefix"] == crate::ledger::hex(at.finish().as_ref()) {
+                if stored["prefix"] == crate::text::hex(at.finish().as_ref()) {
                     if let Some(content) = stored["content"]
                         .as_array()
                         .filter(|content| visible_matches(content, message))
@@ -187,7 +187,7 @@ pub(super) fn stamp_prefix(
     let Some(content) = reply.reasoning_details.take() else {
         return Ok(());
     };
-    let hex = crate::ledger::hex(prefix.as_ref());
+    let hex = crate::text::hex(prefix.as_ref());
     let mut wrapped = String::with_capacity(24 + hex.len() + content.get().len());
     wrapped.push_str("{\"prefix\":\"");
     wrapped.push_str(&hex);

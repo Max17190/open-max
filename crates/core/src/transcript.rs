@@ -2,11 +2,10 @@
 //! needs it, with the repairs a killed process can leave owing, taken by a
 //! turn under a guard that puts it back, and saved as the turn goes.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::ApprovalMode;
 use crate::notes::{rehydrate_approval_mode, rehydrate_policy_notices};
 use crate::prompt::{session_context, trailing_note, PromptBreakdown};
 use crate::registry::Registry;
@@ -14,26 +13,8 @@ use crate::sessions;
 use crate::state::{Core, SessionData};
 use crate::types::ChatMessage;
 
-/// The approval events a new session counts as already seen: every one on
-/// record, so its first turn narrates only what happens after it starts.
-/// Auto never asks the chain anything, so a session built there is seeded
-/// by its first turn in another mode instead (`narrate_outside_approvals`).
-fn seen_approval_events(core: &Core, project_root: &Path) -> Option<HashSet<u64>> {
-    if core.approval_mode(project_root) == ApprovalMode::Auto {
-        return None;
-    }
-    Some(
-        crate::ledger::approval_events(&core.data_dir, project_root)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.id)
-            .collect(),
-    )
-}
-
 pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<SessionData, String> {
     sessions::ensure_owned(core, session_id)?;
-    let seen_ledger_events = seen_approval_events(core, project_root);
     let make_data = |messages, registry, note: Option<String>, breakdown, persisted_count, edits, notices, mode| SessionData {
         messages,
         registry,
@@ -45,7 +26,6 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
         schemas_over_budget_reported: false,
         reported_policy_notices: notices,
         reported_approval_mode: mode,
-        seen_ledger_events,
         prompt_ratio: None,
         image_bytes: None,
     };

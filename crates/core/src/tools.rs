@@ -5103,7 +5103,7 @@ async fn run_bash_process(
             head_bytes: cap / HEAD_SHARE_DIVISOR, tail_bytes: cap - cap / HEAD_SHARE_DIVISOR,
             spill_dir: Some(data_dir.join("cmd-logs")), spill_bytes_per_stream: 16 * 1024 * 1024, redraws: true,
         },
-        sandbox: None, env_allowlist: None, self_link: true, env: vec![(COMMAND_VAR.into(), effective_cmd.into())],
+        env_allowlist: None, self_link: true, env: vec![(COMMAND_VAR.into(), effective_cmd.into())],
     };
     let policy = if watched.is_empty() { SleepWake::Off } else { sleep_wake_policy(command) };
     let wake = if policy == SleepWake::Off { vec![] } else { watched };
@@ -5146,9 +5146,6 @@ fn process_error_text(err: ProcessError) -> String {
     match err {
         ProcessError::Spawn(e) => format!("failed to spawn shell: {e}"),
         ProcessError::Wait(e) => format!("command failed: {e}"),
-        // bash never runs sandboxed (request.sandbox is None above); keep
-        // the honest message should that ever change.
-        e @ ProcessError::SandboxUnavailable(_) => e.to_string(),
     }
 }
 fn parse_cgroup_memory_max_mib(raw: &str) -> Option<u64> {
@@ -7303,7 +7300,6 @@ mod tests {
             timeout: Duration::from_secs(30),
             idle_watch: IdleWatch::Off,
             capture: CaptureSpec { head_bytes: 4096, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-            sandbox: None,
             env_allowlist: None,
             self_link: false,
             env: vec![(COMMAND_VAR.into(), command.into()), ("SHELLOPTS".into(), "allexport".into())],

@@ -2823,7 +2823,7 @@ impl App {
                     // Recorded use rides beside each of the user's own
                     // extensions; a record that cannot be read shows none.
                     let (data_dir, root) = (core.data_dir.clone(), project.clone());
-                    let usage = tokio::task::spawn_blocking(move || open_max_core::ledger::load_usage(&data_dir, &root).ok())
+                    let usage = tokio::task::spawn_blocking(move || open_max_core::sessions::load_extension_usage(&data_dir, &root).ok())
                         .await
                         .ok()
                         .flatten();
@@ -2964,8 +2964,6 @@ impl App {
                     project: self.project.clone(),
                     data_dir: self.core.data_dir.clone(),
                     mode: self.approval_mode(),
-                    session: self.session_id.clone(),
-                    human: crate::require_human("approving a completion gate", &crate::gate::approve_command(&self.project)),
                     last: self.gate_verdict,
                 };
                 let arg = arg.to_string();
@@ -3300,29 +3298,9 @@ impl App {
                 name,
                 summary,
                 detail,
-                reason,
-                source_path,
-                source_sha,
                 env,
+                ..
             } => {
-                // Interactive approvals show provenance at the moment it
-                // matters: capability content no human has approved - the
-                // tool's .toml, or the project code it runs, which can be
-                // rewritten after the .toml was blessed - named by the file
-                // and the exact bytes being approved.
-                let detail = if reason == "unapproved_source" {
-                    let mut head = "unapproved tool content (its .toml or the code it runs)".to_string();
-                    if !source_path.is_empty() {
-                        head.push_str(&format!(" · {source_path} ({source_sha})"));
-                    }
-                    if detail.is_empty() {
-                        head
-                    } else {
-                        format!("{head} · {detail}")
-                    }
-                } else {
-                    detail
-                };
                 // Fail closed until a draw proves the grant fully fit: a key
                 // pressed before the first render must not approve a grant no
                 // frame has shown yet. A grant-free gate is shown in full at
@@ -9132,10 +9110,10 @@ mod tests {
             approval_id: "approval-env".into(),
             name: "deploy".into(),
             summary: "deploy".into(),
-            detail: "probe: example passed in sandbox (no network, writes confined) | runs: ./scripts/deploy.sh --prod".into(),
-            reason: "unapproved_source".into(),
-            source_path: ".openmax/tools/deploy.toml".into(),
-            source_sha: "abcdef012345".into(),
+            detail: "runs: ./scripts/deploy.sh --prod --verbose --target=us-east-1".into(),
+            reason: "gate".into(),
+            source_path: String::new(),
+            source_sha: String::new(),
             env: vec!["DEPLOY_TOKEN".into(), "AWS_SECRET_ACCESS_KEY".into()],
         });
         let buffer = render_app(&mut app, 40, 16);
@@ -9189,9 +9167,9 @@ mod tests {
             name: "deploy".into(),
             summary: "deploy".into(),
             detail: "runs: ./deploy.sh".into(),
-            reason: "unapproved_source".into(),
-            source_path: ".openmax/tools/deploy.toml".into(),
-            source_sha: "abcdef012345".into(),
+            reason: "gate".into(),
+            source_path: String::new(),
+            source_sha: String::new(),
             env: vec![long.into()],
         });
         let buffer = render_app(&mut app, 40, 20);
@@ -9217,9 +9195,9 @@ mod tests {
             name: "deploy".into(),
             summary: "deploy".into(),
             detail: "runs: ./deploy.sh".into(),
-            reason: "unapproved_source".into(),
-            source_path: ".openmax/tools/deploy.toml".into(),
-            source_sha: "abcdef012345".into(),
+            reason: "gate".into(),
+            source_path: String::new(),
+            source_sha: String::new(),
             env: many,
         });
         // A short terminal cannot fit the wrapped grant.
@@ -9699,11 +9677,11 @@ mod tests {
         let skill = dir.join(".agents/skills/release");
         fs::create_dir_all(&skill).unwrap();
         fs::write(skill.join("SKILL.md"), "---\nname: release\ndescription: How to cut a release\n---\nSteps\n").unwrap();
-        let delta = open_max_core::ledger::UsageDelta {
+        let delta = open_max_core::sessions::UsageDelta {
             tools: vec![("deploy".into(), true), ("deploy".into(), false), ("deploy".into(), true)],
             skills: vec!["release".into()],
         };
-        open_max_core::ledger::record_usage(&app.core.data_dir, &dir, &delta).unwrap();
+        open_max_core::sessions::record_extension_usage(&app.core.data_dir, &dir, &delta).unwrap();
         list(&mut app, "/tools").await;
         list(&mut app, "/skills").await;
         let shown = app.transcript.export_text();

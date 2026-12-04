@@ -75,28 +75,8 @@ Max in the repository.
 
 ## Outside auto mode
 
-`y` at the trust prompt saves `auto`, where a valid hook runs without
-approval. In `ask` and `readonly` a hook is inert until a person approves its
-exact content, and `openmax --check` reports it as `err ... inert because its
-content is not approved`. Approve it from a shell in the project root:
-
-```sh
-openmax --approve .openmax/hooks/done-gate.toml
-```
-
-That approves the manifest and the script it runs in one act and prints both
-hashes. `/gate <check>` typed in the terminal UI approves the files it writes
-the same way, through the same code, unless the session was started by an
-agent, where `openmax --approve` refuses too; then it names this command.
-`/gate off` leaves an approved gate in place and names `openmax --forget`,
-since deleting it would fail closed as below.
-
-An edit to either file revokes the approval, and an approved gate that
-changed fails closed: tool calls are refused and every turn ends `unverified`
-until the approved content is back or you approve the new content. So in `ask` an edit that swaps your check for one that passes
-turns every end `unverified` instead of passing. In `auto` no approval is
-consulted, and the model may edit any file the gate reads, the hook files among
-them; see the limits below.
+The hook runs in `auto`, `ask`, and `readonly` alike from the next turn, and
+`/gate off` removes both files.
 
 ## When the check cannot pass
 
@@ -129,12 +109,9 @@ It copies these files into throwaway repositories as above and drives the
 binary against a scripted model on 127.0.0.1: a `Done.` while the test fails is
 refused with the test's output, and the end after the fix is recorded as
 `turn_verified`; a check that keeps failing ends the turn `unverified` after
-three refusals; and in `ask` the gate is inert until `openmax --approve`, then
-refuses, then verifies once a person fixes the code, and an edit to the
-approved hook makes the next end `unverified`.
+three refusals; and in `ask` the gate refuses until its refusals are spent,
+then verifies once a person fixes the code.
 
 `cargo test -p openmax --test frame_io gate` drives `/gate` in the terminal UI
-the same way, on a pseudo-terminal: in `auto` a failing end is refused and the
-end after the fix is verified; in `ask` the gate typed there is approved,
-refuses until its refusals are spent, and verifies once the code is fixed; and
-in a session an agent started it is written but not approved.
+the same way, on a pseudo-terminal: in `auto` and `ask` a failing end is
+refused, the end after the fix is verified, and `/gate off` removes the gate.

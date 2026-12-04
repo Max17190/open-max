@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 pub enum ApprovalMode {
     /// Skip confirmation and extension content grants; retain deny rules and validation.
     Auto,
-    /// Prompt for mutating tools and unapproved external content.
+    /// Prompt for mutating tools and permission `ask` rules.
     Ask,
     /// Block mutating tools and calls requiring approval.
     Readonly,

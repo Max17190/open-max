@@ -751,19 +751,8 @@ pub fn validate_line(line: &str) -> Result<String, String> {
         // An event envelope carries a flattened session_id plus the event.
         _ => {
             require_strings(obj, &format!("event '{ty}'"), &["session_id"])?;
-            let event = serde_json::from_value::<AgentEvent>(value.clone())
+            let _event = serde_json::from_value::<AgentEvent>(value.clone())
                 .map_err(|e| format!("bad event '{ty}': {e}"))?;
-            // Well-typed is not enough for the one event a human must act on:
-            // an unapproved_source prompt without its file names no command
-            // anyone can run, which is the failure this field exists to fix.
-            if let AgentEvent::ApprovalRequest { reason, source_path, .. } = &event {
-                if reason == "unapproved_source" && source_path.is_empty() {
-                    return Err(
-                        "approval_request with reason 'unapproved_source' has an empty 'source_path'"
-                            .to_string(),
-                    );
-                }
-            }
             return Ok(format!("event {ty}"));
         }
     }
@@ -927,20 +916,7 @@ mod tests {
         )
         .is_err());
 
-        // An unapproved_source prompt is only conformant when it names the
-        // file to approve; the human boundary needs a runnable command.
-        assert_eq!(
-            validate_line(
-                r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"danger","summary":"danger","detail":"","reason":"unapproved_source","source_path":".openmax/tools/danger.toml","source_sha":"0123456789ab"}"#
-            )
-            .unwrap(),
-            "event approval_request"
-        );
-        assert!(validate_line(
-            r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"danger","summary":"danger","detail":"","reason":"unapproved_source","source_path":"","source_sha":""}"#
-        )
-        .is_err());
-        // The ordinary gate carries no file and stays valid without one.
+        // The gate approval_request carries empty source fields for wire compatibility.
         assert_eq!(
             validate_line(
                 r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"bash","summary":"ls","detail":"ls","reason":"gate","source_path":"","source_sha":""}"#
