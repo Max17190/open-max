@@ -5,7 +5,7 @@ Prebuilt binaries support **macOS** and **Linux** (`x86_64` and `arm64`; Linux a
 | Method | Command | Notes |
 | --- | --- | --- |
 | **Homebrew** | `brew install Max17190/tap/openmax` | macOS and Linux |
-| **Shell installer** | `curl -fsSL https://useopenmax.dev/install.sh \| sh` | Verifies SHA-256 (`sha256sum` or `shasum -a 256`), installs to `~/.openmax/bin`, updates shell profile (`source ~/.openmax/bin/env` in current shell), prints first command |
+| **Shell installer** | `curl -fsSL https://useopenmax.dev/install.sh \| sh` | Verifies SHA-256 with `sha256sum` or `shasum -a 256` (skips with a message if neither exists; use the manual tarball method below if verification is required), installs to `~/.openmax/bin`, updates shell profile (`source ~/.openmax/bin/env` in current shell), prints first command |
 | **bun / npm** | `bun install -g openmax-cli` or `npm install -g openmax-cli` | Package is `openmax-cli`, binary is `openmax`; launcher runs under `node` or `bun` and fetches/caches native binary on first run |
 | **Cargo** | `cargo install openmax --locked` | Requires [Rust](https://rustup.rs) >= 1.89 |
 | **From source** | `git clone https://github.com/Max17190/open-max.git && cd open-max && cargo install --path crates/tui --locked` | Or `cargo run --release -p openmax` |

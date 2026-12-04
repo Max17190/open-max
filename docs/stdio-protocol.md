@@ -71,7 +71,7 @@ Every event carries flattened `session_id`, `type`, and its fields (matching `op
 | `hook_failed` | `hook`, `event`, `detail` — observe/load error, unstartable `user_prompt_submit` or blocking `turn_end` in `auto`, or fail-closed hook file |
 | `turn_refused` | `hook`, `reason` (persisted as user message before emit — render it), `continuation`, `continuations_left` |
 | `turn_verified` | `hooks` — ordered stems of passing blocking `turn_end` gates before `done` (absent if no blocking gate ran, `unverified`, or non-model end) |
-| `steer_accepted` | `text` — expanded steer persisted at iteration boundary before next request (survives cancel/budget/compaction error for next turn) |
+| `steer_accepted` | `text` — expanded steer accepted at iteration boundary before next request (when persistence succeeds it survives cancel/budget/compaction error for next turn; a failed save emits `error` first, so `steer_accepted` alone does not prove the text reached disk) |
 | `steer_blocked` | `text`, `reason` — steer rejected by `user_prompt_submit` gate (enters nothing) |
 | `done` | `stop_reason` |
 | `error` | `message` |

@@ -99,11 +99,11 @@ Use `--help`/`--version` (not `help`/`version`), `--continue`/`--session` (not `
 ## Sub-agents
 
 ```sh
-openmax --subagent "make the flaky retry test deterministic" --worktree [--json] [--effort low]
-openmax --subagent "summarize the failing tests" --readonly [--effort low]
+openmax --subagent "make the flaky retry test deterministic" --worktree --json --effort low
+openmax --subagent "summarize the failing tests" --readonly --effort low
 ```
 
-One command runs one child turn (`openmax --spec subagent`; adds zero bytes to model prompts; run longer/parallel jobs inside `tmux` since `bash` `timeout_secs` caps at 600 s).
+`--json` and `--effort` are optional. One command runs one child turn (`openmax --spec subagent`; adds zero bytes to model prompts; run longer/parallel jobs inside `tmux` since `bash` `timeout_secs` caps at 600 s).
 
 - **Modes:** `--worktree` checks out `HEAD` at `.worktrees/<name>` on branch `subagent/<name>` (adds `.worktrees/` to `.git/info/exclude`; ignores uncommitted/gitignored files; clears `git rev-parse --local-env-vars`); `--readonly` runs in place in `readonly` mode without requiring git. Refuses untrusted projects (exit 3), missing git/HEAD or bad flags (exit 2), or worktree creation failure (exit 1).
 - **Policy:** inherits project trust (never prompts) and project approval mode or any stricter mode saved under `.worktrees/` (`ask` declines writes and exits 3).

@@ -70,7 +70,7 @@ Check exit code first, then the final `done.stop_reason` in `--json` (an interru
 | `--effort <level>` | Reasoning effort (`default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `--second-look` | Post-run verification for a single `-p` in `auto` exiting `0`: forks/runs a clean checker session, restores any checker edits, verifies failing commands, and runs a bounded repair hand-back + recheck ([Print mode](usage.md#print-mode)) |
 | `--check-effort <level>` | With `--second-look`, overrides checker reasoning effort |
-| `--no-recovery` | Accepted with `--second-look` (disables post-hand-back recovery) |
+| `--no-recovery` | Accepted with `--second-look` for compatibility; has no effect |
 
 - **Stopping & resuming:** send `SIGTERM` while draining stdout (3 s settle window; [Signals and cancellation](execution.md#signals-and-cancellation)). Keep `$HOME/.openmax` to resume with `openmax --session <id> -p "<follow-up>"` or replay `$HOME/.openmax/sessions/<id>.events.jsonl` via `openmax --replay <file> --json` ([Sessions and replay](usage.md#sessions-and-replay)).
 - **Tool environment:** tools have no controlling terminal; preconfigure credentials and Git `user.name`. Defaults `GIT_TERMINAL_PROMPT=0`, `EMAIL=openmax@localhost`, `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`, `PYTHONUNBUFFERED=1`, `DEBIAN_FRONTEND=noninteractive` apply when unset ([Native execution](execution.md)).
