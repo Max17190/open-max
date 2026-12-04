@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<h3 align="center">A high-performance, self-extensible coding agent harness in Rust, optimized for prompt caching</h3>
+<h3 align="center">The Rust coding agent for your terminal</h3>
 
 <p align="center">
-  One terminal binary that works with any OpenAI-compatible, Anthropic, or local model.<br>
-  Keep the core small, write new tools and skills as files, and call them on the next step.
+  One MIT binary for any model. Its prompt is under 700 tokens and keeps your cache warm during long sessions.<br>
+  <a href="https://useopenmax.dev">Website</a> · <a href="https://useopenmax.dev/docs">Docs</a> · <a href="https://useopenmax.dev/compare">Compare</a>
 </p>
 
 <p align="center">
@@ -38,6 +38,7 @@ Open Max is one Rust binary: an agent loop, seven tools, a terminal UI that stre
 curl -fsSL https://useopenmax.dev/install.sh | sh    # macOS and Linux
 brew install Max17190/tap/openmax                    # Homebrew
 npm install -g openmax-cli                           # or: bun install -g openmax-cli
+cargo install openmax --locked                       # from crates.io
 ```
 
 The script adds `openmax` to your `PATH` for new shells; open one, or run `source ~/.openmax/bin/env`.

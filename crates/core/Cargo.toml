@@ -1,12 +1,14 @@
 [package]
 name = "open-max-core"
-description = "Open Max core: agent harness and native process supervision"
+description = "Core runtime and agent loop for Open Max, an MIT Rust terminal coding agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 readme = "../../README.md"
 keywords = ["ai", "agent", "coding-agent", "llm", "cli"]
 categories = ["command-line-utilities", "development-tools"]

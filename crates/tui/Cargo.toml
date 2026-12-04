@@ -1,12 +1,14 @@
 [package]
 name = "openmax"
-description = "A high-performance, self-extensible coding agent harness in Rust, optimized for prompt caching"
+description = "MIT Rust terminal coding agent for any model"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 readme = "../../README.md"
 keywords = ["ai", "agent", "coding-agent", "llm", "tui"]
 categories = ["command-line-utilities", "development-tools"]

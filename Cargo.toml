@@ -9,6 +9,8 @@ rust-version = "1.89"
 license = "MIT"
 authors = ["Open Max contributors"]
 repository = "https://github.com/Max17190/open-max"
+homepage = "https://useopenmax.dev"
+documentation = "https://useopenmax.dev/docs"
 
 [workspace.dependencies]
 open-max-core = { version = "2026.12.13", path = "crates/core" }
