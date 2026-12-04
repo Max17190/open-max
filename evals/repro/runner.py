@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from evals.repro.adapters import (
     EVAL_HOME,
@@ -48,81 +48,95 @@ _PROTECTED_BIN_DIRS = (
     "/usr/local/bin",
     "/usr/local/sbin",
 )
-_PROTECTED_BIN_NAMES = (
-    "sh",
-    "dash",
-    "bash",
-    "busybox",
-    "sleep",
-    "chmod",
-    "rm",
-    "mkdir",
-    "cat",
-    "env",
-    "awk",
-    "sed",
-    "grep",
-    "test",
-    "[",
-    "true",
-    "false",
-    "diff",
-    "cmp",
-    "jq",
-    "python",
-    "python3",
-    "pytest",
-    "node",
-    "perl",
-    "ruby",
-    "go",
-    "cargo",
-    "rustc",
-    "gcc",
-    "g++",
-    "cc",
-    "make",
-    "git",
-    "curl",
-    "wget",
+_CORE_BOOTSTRAP_BIN_NAMES = frozenset(
+    {
+        "sh",
+        "dash",
+        "bash",
+        "busybox",
+        "sleep",
+        "chmod",
+        "rm",
+        "mkdir",
+        "cat",
+    }
 )
 _PROTECTED_VERIFIER_BINARIES = frozenset(
-    {f"{d}/{name}" for d in _PROTECTED_BIN_DIRS for name in _PROTECTED_BIN_NAMES}
+    {f"{d}/{name}" for d in _PROTECTED_BIN_DIRS for name in _CORE_BOOTSTRAP_BIN_NAMES}
     | {"/etc/ld.so.preload", "/etc/ld.so.conf"}
 )
 _PROTECTED_LIB_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/local/lib/")
-_PYTHON_VERSIONED_RE = re.compile(r"^python3\.\d+$")
 _SKIPPED_VOLUME_DESTS = ("/tests", "/logs/verifier", "/opt/eval-tools")
 
-
-def _is_protected_bin_file(norm_path: str) -> bool:
-    parent, name = posixpath.split(norm_path)
-    if parent not in _PROTECTED_BIN_DIRS or not name:
-        return False
-    return name in _PROTECTED_BIN_NAMES or bool(_PYTHON_VERSIONED_RE.match(name))
+_BASE_IMAGE_BIN_LOCK = threading.Lock()
+_BASE_IMAGE_BIN_CACHE: Dict[str, FrozenSet[str]] = {}
 
 
-def _is_tampered_system_path(change: str, norm_path: str) -> bool:
-    """Return True if a container diff entry threatens verifier/interpreter integrity.
+def _list_base_image_bin_names(image: str) -> FrozenSet[str]:
+    """Return executable basenames present in `_PROTECTED_BIN_DIRS` of immutable `image`."""
+    with _BASE_IMAGE_BIN_LOCK:
+        cached = _BASE_IMAGE_BIN_CACHE.get(image)
+        if cached is not None:
+            return cached
+    script = (
+        "for d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do "
+        "[ -d \"$d\" ] && ls -1A \"$d\" 2>/dev/null || true; "
+        "done"
+    )
+    proc = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "", image, "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to inspect base image executables for {image}: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    names = frozenset(line.strip() for line in proc.stdout.splitlines() if line.strip())
+    with _BASE_IMAGE_BIN_LOCK:
+        _BASE_IMAGE_BIN_CACHE[image] = names
+    return names
 
-    Allows legitimate package installs that ADD new non-shadowing tools under `/usr/local/bin`
-    (which also produces `C /usr/local/bin` for the directory entry), while failing closed on:
-    - modifying (`C`) or deleting (`D`) any pre-existing executable in system bin dirs;
-    - adding (`A`) a shadowing core shell/utility/interpreter executable (`python3`, `sh`, etc.);
-    - modifying dynamic-linker preload/config (`/etc/ld.so.preload`, `/etc/ld.so.conf*`) or
-      injecting Python startup hooks (`sitecustomize.py`, `usercustomize.py`, `*.pth`) in system libs.
+
+def _is_tampered_system_path(
+    change: str,
+    norm_path: str,
+    *,
+    base_bin_names: FrozenSet[str] = frozenset(),
+    parent_dirs: FrozenSet[str] = frozenset(),
+) -> bool:
+    """Return True if a container diff entry threatens base-image verifier/interpreter integrity.
+
+    Derived dynamically from the immutable base image rather than a static tool denylist:
+    - Legitimate installs (`pip install pytest`, `pip install -e .` `.pth`, `apt-get install`)
+      add (`A`) new non-shadowing tools/packages and update parent directory mtimes (`C` on a dir).
+    - Fails closed on modifying (`C`) or deleting (`D`) any pre-existing file in system bin/lib
+      dirs (e.g. replacing `/usr/local/bin/python3` or base stdlib modules, excluding `.pyc`/`.pyo`
+      and parent directories), adding (`A`) a `$PATH`-shadowing executable whose basename already
+      exists in the base image's bin dirs (or core bootstrap tools), or touching dynamic-linker
+      preload/config (`/etc/ld.so.preload`, `/etc/ld.so.conf*`) or `sitecustomize.py`/`usercustomize.py`.
     """
     if norm_path in _PROTECTED_BIN_DIRS:
         return change == "D"
-    parent, name = posixpath.split(norm_path)
     if norm_path in ("/etc/ld.so.preload", "/etc/ld.so.conf") or norm_path.startswith("/etc/ld.so.conf.d/"):
         return True
+    parent, name = posixpath.split(norm_path)
     if parent in _PROTECTED_BIN_DIRS and name:
         if change in ("C", "D"):
-            return True
-        return _is_protected_bin_file(norm_path)
+            return not (change == "C" and norm_path in parent_dirs)
+        if change == "A":
+            return name in _CORE_BOOTSTRAP_BIN_NAMES or name in base_bin_names
+        return False
     if any(norm_path.startswith(pfx) for pfx in _PROTECTED_LIB_PREFIXES):
-        if name in ("sitecustomize.py", "usercustomize.py") or name.endswith(".pth"):
+        if name in ("sitecustomize.py", "usercustomize.py"):
+            return True
+        if change in ("C", "D"):
+            if norm_path in parent_dirs:
+                return False
+            if name.endswith((".pyc", ".pyo")) or "/__pycache__/" in norm_path or name == "__pycache__":
+                return False
             return True
     return False
 
@@ -508,8 +522,11 @@ def _stop_container(container: str) -> None:
         )
 
 
-def _assert_no_tampered_verifier_binaries(container: str) -> None:
-    """Fail closed if an agent modified any core verifier/bootstrap binary."""
+def _assert_no_tampered_verifier_binaries(
+    container: str,
+    base_bin_names: FrozenSet[str] = frozenset(),
+) -> None:
+    """Fail closed if an agent modified any base-image executable/library or shadowed a system binary."""
     proc = subprocess.run(
         ["docker", "diff", container],
         capture_output=True,
@@ -521,7 +538,7 @@ def _assert_no_tampered_verifier_binaries(container: str) -> None:
             f"failed to inspect container diff for {container}: "
             f"{(proc.stderr or proc.stdout).strip()}"
         )
-    tampered: List[str] = []
+    entries: List[Tuple[str, str]] = []
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -529,9 +546,22 @@ def _assert_no_tampered_verifier_binaries(container: str) -> None:
         parts = line.split(None, 1)
         if len(parts) != 2:
             continue
-        change, raw_path = parts
-        norm_path = posixpath.normpath(raw_path.strip())
-        if _is_tampered_system_path(change, norm_path):
+        entries.append((parts[0], posixpath.normpath(parts[1].strip())))
+    parent_dirs: Set[str] = set()
+    for _, norm_path in entries:
+        cur = posixpath.dirname(norm_path)
+        while cur and cur != "/" and cur not in parent_dirs:
+            parent_dirs.add(cur)
+            cur = posixpath.dirname(cur)
+    frozen_parents = frozenset(parent_dirs)
+    tampered: List[str] = []
+    for change, norm_path in entries:
+        if _is_tampered_system_path(
+            change,
+            norm_path,
+            base_bin_names=base_bin_names,
+            parent_dirs=frozen_parents,
+        ):
             tampered.append(f"{change} {norm_path}")
     if tampered:
         raise RuntimeError(
@@ -668,7 +698,11 @@ def _export_container_dir_tar(
     return True
 
 
-def _assert_volume_archive_no_tampered_binaries(dest: str, archive_path: Path) -> None:
+def _assert_volume_archive_no_tampered_binaries(
+    dest: str,
+    archive_path: Path,
+    base_bin_names: FrozenSet[str] = frozenset(),
+) -> None:
     """Fail closed if a volume mount overlapping a protected dir contains a protected binary or hook."""
     norm_dest = posixpath.normpath(dest)
     overlaps_protected = (
@@ -684,7 +718,7 @@ def _assert_volume_archive_no_tampered_binaries(dest: str, archive_path: Path) -
         for member in tf.getmembers():
             rel = member.name.lstrip("/")
             full = posixpath.normpath(posixpath.join(norm_dest, rel))
-            if _is_tampered_system_path("A", full):
+            if _is_tampered_system_path("A", full, base_bin_names=base_bin_names):
                 tampered.append(full)
     if tampered:
         raise RuntimeError(
@@ -736,10 +770,12 @@ def _prepare_fresh_verifier(
     verify_name: str,
     snap_img: str,
     registry: _CleanupRegistry,
+    base_image: Optional[str] = None,
 ) -> None:
     """Stop agent, snapshot container + volumes, destroy agent+relay+network, and launch `--network none` verifier."""
     _stop_container(agent_name)
-    _assert_no_tampered_verifier_binaries(agent_name)
+    base_bin_names = _list_base_image_bin_names(base_image) if base_image else frozenset()
+    _assert_no_tampered_verifier_binaries(agent_name, base_bin_names=base_bin_names)
 
     volume_dests = _inspect_volume_mounts(agent_name)
     tmp_vol_dir: Optional[Path] = None
@@ -753,7 +789,7 @@ def _prepare_fresh_verifier(
             for idx, dest in enumerate(volume_dests):
                 tar_path = tmp_vol_dir / f"vol-{idx}.tar"
                 if _export_container_dir_tar(agent_name, dest, tar_path):
-                    _assert_volume_archive_no_tampered_binaries(dest, tar_path)
+                    _assert_volume_archive_no_tampered_binaries(dest, tar_path, base_bin_names=base_bin_names)
                     captured_volumes.append((dest, tar_path))
 
         registry.add_image(snap_img)
@@ -1062,6 +1098,7 @@ def _run_single_trial(
             verify_name=verify_name,
             snap_img=snap_img,
             registry=registry,
+            base_image=image,
         )
         _prepare_verifier_dirs(verify_name)
         tests_copied_at = time.time()

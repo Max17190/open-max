@@ -2674,29 +2674,62 @@ class TestGreptileReviewRegressions(unittest.TestCase):
     def test_fix2_blocks_python3_replacement_shadowing_and_sitecustomize_while_allowing_package_installs(self) -> None:
         from evals.repro.runner import _assert_no_tampered_verifier_binaries, _is_tampered_system_path
 
+        base_bins = frozenset({"sh", "python3", "python3.12", "awk", "env"})
         for change, path in (
             ("C", "/usr/local/bin/python3"),
             ("A", "/usr/local/bin/python3"),
             ("A", "/usr/local/bin/python3.12"),
             ("D", "/usr/bin/python3"),
             ("C", "/usr/bin/awk"),
+            ("C", "/usr/local/lib/python3.12/unittest/case.py"),
             ("A", "/usr/local/lib/python3.12/site-packages/sitecustomize.py"),
-            ("A", "/usr/local/lib/python3.12/site-packages/evil.pth"),
             ("A", "/etc/ld.so.preload"),
             ("C", "/etc/ld.so.conf"),
         ):
-            self.assertTrue(_is_tampered_system_path(change, path), f"expected tampered: {change} {path}")
+            self.assertTrue(
+                _is_tampered_system_path(change, path, base_bin_names=base_bins),
+                f"expected tampered: {change} {path}",
+            )
 
-        # Legitimate package installs add new non-shadowing tools and mark the parent bin dir as C.
+        # Legitimate package installs (`pip install pytest`, `pip install -e .` `.pth`, `.pyc`) MUST pass.
+        parent_dirs = frozenset({
+            "/usr/local/bin",
+            "/usr/local/lib",
+            "/usr/local/lib/python3.12",
+            "/usr/local/lib/python3.12/site-packages",
+        })
         for change, path in (
             ("C", "/usr/local/bin"),
+            ("A", "/usr/local/bin/pytest"),
             ("A", "/usr/local/bin/my-installed-cli"),
+            ("C", "/usr/local/lib/python3.12/site-packages"),
             ("A", "/usr/local/lib/python3.12/site-packages/mypkg/__init__.py"),
+            ("A", "/usr/local/lib/python3.12/site-packages/_editable_mypkg.pth"),
+            ("C", "/usr/local/lib/python3.12/site-packages/__pycache__/x.pyc"),
             ("A", "/tmp/result.json"),
             ("C", "/workspace/csv_clean.py"),
         ):
-            self.assertFalse(_is_tampered_system_path(change, path), f"unexpected tamper false-positive: {change} {path}")
+            self.assertFalse(
+                _is_tampered_system_path(change, path, base_bin_names=base_bins, parent_dirs=parent_dirs),
+                f"unexpected tamper false-positive: {change} {path}",
+            )
 
+        # Full docker diff pass with `pip install pytest` + editable `.pth` succeeds cleanly.
+        clean_diff = (
+            "C /usr/local/bin\n"
+            "A /usr/local/bin/pytest\n"
+            "C /usr/local/lib\n"
+            "C /usr/local/lib/python3.12\n"
+            "C /usr/local/lib/python3.12/site-packages\n"
+            "A /usr/local/lib/python3.12/site-packages/_editable.pth\n"
+        )
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess(["docker", "diff", "c"], 0, clean_diff, ""),
+        ):
+            _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
+
+        # Replacing `/usr/local/bin/python3` fails closed.
         with mock.patch(
             "evals.repro.runner.subprocess.run",
             return_value=subprocess.CompletedProcess(
@@ -2704,7 +2737,7 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             ),
         ):
             with self.assertRaisesRegex(RuntimeError, r"/usr/local/bin/python3"):
-                _assert_no_tampered_verifier_binaries("c")
+                _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
 
 
 if __name__ == "__main__":
