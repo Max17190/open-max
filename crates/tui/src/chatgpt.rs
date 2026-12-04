@@ -1,6 +1,7 @@
-//! Explicit account setup before loading any project or granting trust.
-use open_max_core::chatgpt;
 use std::path::Path;
+use std::process::{Command, Stdio};
+
+use open_max_core::{chatgpt, text::one_line};
 
 pub async fn run(dir: &Path, action: &str, account: &str) -> Result<(), String> {
     match action {
@@ -15,19 +16,19 @@ pub async fn run(dir: &Path, action: &str, account: &str) -> Result<(), String> 
         }
         "logout" => println!("{}", chatgpt::logout(dir, account).await?),
         "login" => {
+            let open = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
             let result = chatgpt::login(dir, account, |url| {
                 println!("Continue with ChatGPT in your browser:\n{url}");
-                #[cfg(target_os = "macos")]
-                let command = "open";
-                #[cfg(not(target_os = "macos"))]
-                let command = "xdg-open";
-                if let Ok(mut child) = std::process::Command::new(command)
-                    .arg(url)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
+                let mut cmd = Command::new(open);
+                cmd.arg(url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
@@ -49,13 +50,12 @@ async fn refresh_models(dir: &Path, account: &str) -> Result<(), String> {
     let catalog = chatgpt::models(dir, account).await?;
     let models = chatgpt::save_catalog(dir, account, &catalog).await?;
     println!("Available models for chatgpt-{account}:");
-    for model in &models {
-        println!(
-            "  {}  {}  context: {}",
-            open_max_core::text::one_line(&model.id),
-            open_max_core::text::one_line(model.name.as_deref().unwrap_or("")),
-            model.context_tokens.map_or("not reported".into(), |n| n.to_string())
-        );
+    for m in &models {
+        let ctx = m
+            .context_tokens
+            .map_or_else(|| "not reported".into(), |n| n.to_string());
+        let (id, name) = (one_line(&m.id), one_line(m.name.as_deref().unwrap_or("")));
+        println!("  {id}  {name}  context: {ctx}");
     }
     println!("Select chatgpt-{account} with /model, or run openmax --provider chatgpt-{account} --model <model-id>.");
     if models.iter().any(|m| m.context_tokens.is_none()) {

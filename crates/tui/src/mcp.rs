@@ -1,110 +1,33 @@
-//! `openmax --mcp-list` and `openmax --mcp-call`: a one-shot MCP client over
-//! stdio, run as its own process and never inside the agent loop.
-//!
-//! An MCP server becomes a proxy tool plus a skill (`openmax --spec mcp`);
-//! this module is the protocol half of that recipe, so the proxy needs no
-//! interpreter on the host. Each run starts the server, performs the
-//! initialize handshake, makes one request (all pages of tools/list, or one
-//! tools/call), and stops the server. Nothing stays resident and no schema
-//! reaches the frozen prompt.
-
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use open_max_core::text::one_line;
 use serde_json::{json, Value};
 
-/// The default bound on each wait for a server reply, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-/// The largest `--mcp-timeout` accepted, in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
 
-/// The initialize-based protocol revisions this client speaks, newest first;
-/// the first is the one it asks for.
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-/// One message, or the call read on stdin. A server that writes a longer
-/// line without ending it would otherwise grow this process without bound.
 const MAX_MESSAGE_BYTES: u64 = 64 << 20;
-/// tools/list pages followed before the server is judged to be looping.
+const MAX_MIB: u64 = MAX_MESSAGE_BYTES >> 20;
 const MAX_PAGES: usize = 1000;
-/// How long a server gets to exit after its stdin closes, and again after
-/// SIGTERM, before the next, harder step.
 const STOP_GRACE: Duration = Duration::from_secs(2);
-/// Tool descriptions are cut to this many characters in the list; the full
-/// text is in `--mcp-list --json`.
 const MAX_DESCRIPTION_CHARS: usize = 300;
 
-/// `--mcp-list`: print the server's tools as a skill body, or with `json` the
-/// full definitions. Returns the exit code.
-pub fn list(server: &[OsString], timeout: Duration, json: bool) -> i32 {
-    let run = || -> Result<String, String> {
-        let mut session = Session::start(server, timeout)?;
-        let init = session.initialize()?;
-        let tools = session.list_tools()?;
-        if json {
-            return serde_json::to_string_pretty(&tools).map_err(|e| e.to_string());
-        }
-        render_list(&init, &tools)
-    };
-    match run() {
-        Ok(text) => {
-            println!("{}", text.trim_end());
-            0
-        }
-        Err(reason) => {
-            eprintln!("openmax: {reason}");
-            1
-        }
-    }
-}
-
-fn read_call_stdin() -> Result<(String, Value), String> {
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        return Err(r#"--mcp-call reads the call on stdin, as {"tool": "<name>", "arguments": {...}}"#.into());
-    }
-    let mut input = Vec::new();
-    stdin
-        .lock()
-        .take(MAX_MESSAGE_BYTES + 1)
-        .read_to_end(&mut input)
-        .map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
-    if input.len() as u64 > MAX_MESSAGE_BYTES {
-        return Err(format!("--mcp-call reads at most {} MiB on stdin", MAX_MESSAGE_BYTES >> 20));
-    }
-    let input = String::from_utf8(input).map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
-    parse_call(&input)
-}
-
-/// `--mcp-call`: read `{"tool", "arguments"}` on stdin, call that tool, and
-/// print the result's text. Returns 2 on input error, 1 on server/tool error.
-pub fn call(server: &[OsString], timeout: Duration) -> i32 {
-    let (tool, arguments) = match read_call_stdin() {
-        Ok(call) => call,
-        Err(reason) => {
-            eprintln!("openmax: {reason}");
-            return 2;
-        }
-    };
-    let run = || -> Result<String, String> {
-        let mut session = Session::start(server, timeout)?;
-        session.initialize()?;
-        let result = session.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
-        let text = render_content(&result)?;
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            return Err(format!(
-                "the server's {} tool reported an error: {text}",
-                open_max_core::text::one_line(&tool)
-            ));
-        }
-        Ok(text)
-    };
-    match run() {
+fn run_cli(
+    server: &[OsString],
+    timeout: Duration,
+    f: impl FnOnce(&mut Session, Value) -> Result<String, String>,
+) -> i32 {
+    match Session::connect(server, timeout).and_then(|(mut s, init)| f(&mut s, init)) {
         Ok(text) => {
             if !text.is_empty() {
-                println!("{}", text.trim_end_matches('\n'));
+                println!("{text}");
             }
             0
         }
@@ -115,10 +38,60 @@ pub fn call(server: &[OsString], timeout: Duration) -> i32 {
     }
 }
 
-/// The call the proxy tool writes: a tool name and an arguments object, and
-/// nothing else. An unknown key is refused rather than dropped, because the
-/// likeliest one is a misspelled `arguments`, which would otherwise call the
-/// tool with none.
+pub fn list(server: &[OsString], timeout: Duration, json: bool) -> i32 {
+    run_cli(server, timeout, |session, init| {
+        let tools = session.list_tools()?;
+        let out = if json {
+            serde_json::to_string_pretty(&tools).map_err(|e| e.to_string())?
+        } else {
+            render_list(&init, &tools)?
+        };
+        Ok(out.trim_end().to_string())
+    })
+}
+
+fn read_call_stdin() -> Result<(String, Value), String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(
+            r#"--mcp-call reads the call on stdin, as {"tool": "<name>", "arguments": {...}}"#
+                .into(),
+        );
+    }
+    let mut input = Vec::new();
+    stdin
+        .lock()
+        .take(MAX_MESSAGE_BYTES + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
+    if input.len() as u64 > MAX_MESSAGE_BYTES {
+        return Err(format!("--mcp-call reads at most {MAX_MIB} MiB on stdin"));
+    }
+    let text =
+        String::from_utf8(input).map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
+    parse_call(&text)
+}
+
+pub fn call(server: &[OsString], timeout: Duration) -> i32 {
+    let (tool, arguments) = match read_call_stdin() {
+        Ok(call) => call,
+        Err(reason) => {
+            eprintln!("openmax: {reason}");
+            return 2;
+        }
+    };
+    run_cli(server, timeout, |session, _| {
+        let result =
+            session.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
+        let text = render_content(&result)?;
+        if result["isError"].as_bool() == Some(true) {
+            let t = one_line(&tool);
+            return Err(format!("the server's {t} tool reported an error: {text}"));
+        }
+        Ok(text.trim_end_matches('\n').to_string())
+    })
+}
+
 fn parse_call(input: &str) -> Result<(String, Value), String> {
     const SHAPE: &str = r#"--mcp-call expects {"tool": "<name>", "arguments": {...}} on stdin"#;
     let value: Value = serde_json::from_str(input).map_err(|e| format!("{SHAPE}: {e}"))?;
@@ -127,16 +100,26 @@ fn parse_call(input: &str) -> Result<(String, Value), String> {
     };
     let tool = match fields.remove("tool") {
         Some(Value::String(tool)) if !tool.trim().is_empty() => tool,
-        Some(other) => return Err(format!("{SHAPE}: tool must be a non-empty string, not {}", kind(&other))),
+        Some(o) => {
+            return Err(format!(
+                "{SHAPE}: tool must be a non-empty string, not {}",
+                kind(&o)
+            ))
+        }
         None => return Err(format!("{SHAPE}: tool is missing")),
     };
     let arguments = match fields.remove("arguments") {
         None | Some(Value::Null) => json!({}),
-        Some(arguments @ Value::Object(_)) => arguments,
-        Some(other) => return Err(format!("{SHAPE}: arguments must be an object, not {}", kind(&other))),
+        Some(args @ Value::Object(_)) => args,
+        Some(o) => {
+            return Err(format!(
+                "{SHAPE}: arguments must be an object, not {}",
+                kind(&o)
+            ))
+        }
     };
     if let Some(key) = fields.keys().next() {
-        return Err(format!("{SHAPE}: unknown key '{}'", open_max_core::text::one_line(key)));
+        return Err(format!("{SHAPE}: unknown key '{}'", one_line(key)));
     }
     Ok((tool, arguments))
 }
@@ -152,15 +135,8 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
-/// One running server, with a writer thread feeding its stdin and a reader
-/// thread turning its stdout into lines. The thread that waits touches
-/// neither pipe, so each wait is bounded by the timeout whatever the server
-/// does: one that stops reading cannot hold a request larger than the pipe
-/// buffer forever.
 struct Session {
     child: Child,
-    /// The writer thread's queue; dropping it closes the server's stdin once
-    /// the queue drains.
     writes: Option<mpsc::Sender<Vec<u8>>>,
     lines: mpsc::Receiver<Result<Vec<u8>, String>>,
     timeout: Duration,
@@ -168,11 +144,10 @@ struct Session {
 }
 
 impl Session {
-    fn start(server: &[OsString], timeout: Duration) -> Result<Self, String> {
+    fn connect(server: &[OsString], timeout: Duration) -> Result<(Self, Value), String> {
         let Some((program, args)) = server.split_first() else {
             return Err("no MCP server command was given after --".into());
         };
-        // stderr is inherited: a server's diagnostics are the caller's to read.
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -180,191 +155,170 @@ impl Session {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
-                format!(
-                    "cannot start the MCP server {}: {e}",
-                    open_max_core::text::one_line(&program.to_string_lossy())
-                )
+                let p = one_line(&program.to_string_lossy());
+                format!("cannot start the MCP server {p}: {e}")
             })?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stdin = child.stdin.take().expect("stdin is piped");
-        let (writes, rx) = mpsc::channel();
-        // Both detached: a server can leave a descendant holding its stdout
-        // open, or stop reading its stdin, and the run must not wait on
-        // either to end.
-        let lines = spawn_reader(stdout);
-        std::thread::spawn(move || write_lines(stdin, rx));
-        Ok(Self { child, writes: Some(writes), lines, timeout, next_id: 1 })
-    }
-
-    /// The handshake: ask for the newest revision this client speaks, accept
-    /// any revision it speaks that the server answers with, then confirm.
-    /// Returns the initialize result (server info and instructions).
-    fn initialize(&mut self) -> Result<Value, String> {
-        let result = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSIONS[0],
-                "capabilities": {},
-                "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        )?;
-        let Some(version) = result.get("protocolVersion").and_then(Value::as_str) else {
+        let lines = spawn_reader(child.stdout.take().expect("stdout is piped"));
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let (writes, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for line in rx {
+                if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut session = Self {
+            child,
+            writes: Some(writes),
+            lines,
+            timeout,
+            next_id: 1,
+        };
+        let client = json!({"name": "openmax", "version": env!("CARGO_PKG_VERSION")});
+        let init_params = json!({"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}, "clientInfo": client});
+        let init = session.request("initialize", init_params)?;
+        let Some(version) = init["protocolVersion"].as_str() else {
             return Err("the server's initialize result has no protocolVersion".into());
         };
         if !PROTOCOL_VERSIONS.contains(&version) {
+            let (v, known) = (one_line(version), PROTOCOL_VERSIONS.join(", "));
             return Err(format!(
-                "the server speaks MCP protocol revision {}; this client speaks {}",
-                open_max_core::text::one_line(version),
-                PROTOCOL_VERSIONS.join(", ")
+                "the server speaks MCP protocol revision {v}; this client speaks {known}"
             ));
         }
-        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), "notifications/initialized")?;
-        Ok(result)
+        session.send(
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            "notifications/initialized",
+        )?;
+        Ok((session, init))
     }
 
-    /// Every page of tools/list, following `nextCursor` until the server
-    /// stops returning one.
     fn list_tools(&mut self) -> Result<Vec<Value>, String> {
-        let mut tools = Vec::new();
-        let mut cursors = std::collections::HashSet::new();
-        let mut params = json!({});
+        let (mut tools, mut cursors, mut params) = (Vec::new(), HashSet::new(), json!({}));
         loop {
             let page = self.request("tools/list", params)?;
-            let Some(items) = page.get("tools").and_then(Value::as_array) else {
+            let Some(items) = page["tools"].as_array() else {
                 return Err("a tools/list result has no tools array".into());
             };
             tools.extend(items.iter().cloned());
-            // An empty cursor ends the list too: clients that test the
-            // cursor for truth stop there, and servers rely on it.
             let cursor = match page.get("nextCursor") {
                 None | Some(Value::Null) => break,
-                Some(Value::String(cursor)) if cursor.is_empty() => break,
-                Some(Value::String(cursor)) => cursor.clone(),
-                Some(other) => return Err(format!("a tools/list nextCursor is {}, not a string", kind(other))),
+                Some(Value::String(c)) if c.is_empty() => break,
+                Some(Value::String(c)) => c.clone(),
+                Some(o) => {
+                    return Err(format!(
+                        "a tools/list nextCursor is {}, not a string",
+                        kind(o)
+                    ))
+                }
             };
             if !cursors.insert(cursor.clone()) || cursors.len() > MAX_PAGES {
-                return Err(format!(
-                    "tools/list is still paging after {} pages; the server repeats or never ends its cursors",
-                    cursors.len()
-                ));
+                let n = cursors.len();
+                return Err(format!("tools/list is still paging after {n} pages; the server repeats or never ends its cursors"));
             }
             params = json!({"cursor": cursor});
         }
         Ok(tools)
     }
 
-    /// Send one request and wait, within the timeout, for its response.
-    /// Notifications are ignored and requests from the server are answered
-    /// while waiting, so neither side blocks on the other.
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}), method)?;
-        let deadline = Instant::now() + self.timeout;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(&req, method)?;
+        let (deadline, secs) = (Instant::now() + self.timeout, self.timeout.as_secs());
+        let silent = || {
+            format!("the MCP server did not answer {method} within {secs}s (raise --mcp-timeout for a server that is slow to start)")
+        };
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(self.silent(method));
+                return Err(silent());
             }
             let line = match self.lines.recv_timeout(remaining) {
                 Ok(Ok(line)) => line,
                 Ok(Err(reason)) => return Err(reason),
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(self.silent(method)),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(silent()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.closed(method)),
             };
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim();
+            let raw = String::from_utf8_lossy(&line);
+            let text = raw.trim();
             if text.is_empty() {
                 continue;
             }
             let value: Value = serde_json::from_str(text)
                 .map_err(|e| malformed(method, text, &format!("not JSON ({e})")))?;
-            // A batch is one line holding several messages; answer each.
             let messages = match value {
-                Value::Array(messages) => messages,
-                message => vec![message],
+                Value::Array(batch) => batch,
+                single => vec![single],
             };
-            for message in messages {
-                if let Some(outcome) = self.handle(method, id, text, message)? {
+            for msg in messages {
+                if let Some(outcome) = self.handle(method, id, text, msg)? {
                     return outcome;
                 }
             }
         }
     }
 
-    /// One message read while waiting on request `id`: Some(outcome) when it
-    /// is that request's response.
     fn handle(
         &mut self,
         method: &str,
         id: u64,
         line: &str,
-        message: Value,
+        msg: Value,
     ) -> Result<Option<Result<Value, String>>, String> {
-        let Value::Object(message) = message else {
+        if !msg.is_object() {
             return Err(malformed(method, line, "not a JSON-RPC object"));
-        };
-        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        }
+        if msg["jsonrpc"].as_str() != Some("2.0") {
             return Err(malformed(method, line, "not JSON-RPC 2.0"));
         }
-        if let Some(request) = message.get("method").and_then(Value::as_str) {
-            // A request from the server carries an id and needs an answer;
-            // a notification (log lines, progress) needs none. This client
-            // declares no capabilities, so ping is the one request it serves.
-            if let Some(request_id) = message.get("id") {
-                let reply = match request {
-                    "ping" => json!({"jsonrpc": "2.0", "id": request_id, "result": {}}),
-                    _ => json!({"jsonrpc": "2.0", "id": request_id, "error": {
+        if let Some(req) = msg["method"].as_str() {
+            if let Some(req_id) = msg.get("id") {
+                let reply = match req {
+                    "ping" => json!({"jsonrpc": "2.0", "id": req_id, "result": {}}),
+                    _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {
                         "code": -32601,
-                        "message": format!("method not found: {request} (this client declares no capabilities)"),
+                        "message": format!("method not found: {req} (this client declares no capabilities)"),
                     }}),
                 };
                 self.send(&reply, method)?;
             }
             return Ok(None);
         }
-        // An error about a request the server could not read carries a null
-        // id, and only one request is ever open, so it is that request's.
-        let unread = message.get("id") == Some(&Value::Null) && message.contains_key("error");
-        if message.get("id") != Some(&json!(id)) && !unread {
-            // A response to no request this client has open.
+        let unread = msg.get("id") == Some(&Value::Null) && msg.get("error").is_some();
+        if msg.get("id") != Some(&json!(id)) && !unread {
             return Ok(None);
         }
-        if let Some(error) = message.get("error") {
-            let text = error.get("message").and_then(Value::as_str).unwrap_or("no message");
-            let code = error.get("code").map(Value::to_string).unwrap_or_else(|| "none".into());
+        if let Some(err) = msg.get("error") {
+            let text = one_line(err["message"].as_str().unwrap_or("no message"));
+            let code = one_line(
+                &err.get("code")
+                    .map_or_else(|| "none".into(), Value::to_string),
+            );
             return Ok(Some(Err(format!(
-                "the server answered {method} with an error: {} (code {})",
-                open_max_core::text::one_line(text),
-                open_max_core::text::one_line(&code)
+                "the server answered {method} with an error: {text} (code {code})"
             ))));
         }
-        match message.get("result") {
+        match msg.get("result") {
             Some(result) => Ok(Some(Ok(result.clone()))),
-            None => Err(malformed(method, line, "a response with neither result nor error")),
+            None => Err(malformed(
+                method,
+                line,
+                "a response with neither result nor error",
+            )),
         }
     }
 
-    /// Queue one message for the writer thread. It fails only once the
-    /// writer has stopped, which a failed write to the server causes.
     fn send(&mut self, message: &Value, method: &str) -> Result<(), String> {
-        let mut line = message.to_string();
-        line.push('\n');
+        let line = format!("{message}\n").into_bytes();
         match &self.writes {
-            Some(writes) if writes.send(line.into_bytes()).is_ok() => Ok(()),
+            Some(writes) if writes.send(line).is_ok() => Ok(()),
             _ => Err(self.closed(method)),
         }
     }
 
-    fn silent(&self, method: &str) -> String {
-        format!(
-            "the MCP server did not answer {method} within {}s (raise --mcp-timeout for a server that is slow to start)",
-            self.timeout.as_secs()
-        )
-    }
-
-    /// The server closed its output or its input: name how it ended, when
-    /// it has.
     fn closed(&mut self, method: &str) -> String {
         match self.exit_within(Duration::from_millis(500)) {
             Some(status) => format!("the MCP server exited ({status}) before answering {method}"),
@@ -372,13 +326,14 @@ impl Session {
         }
     }
 
-    /// The server's exit status once it has exited, waiting up to `grace`.
     fn exit_within(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + grace;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
                 _ => return None,
             }
         }
@@ -386,24 +341,17 @@ impl Session {
 }
 
 impl Drop for Session {
-    /// Stop the server the way the stdio transport defines: close its stdin,
-    /// then SIGTERM, then SIGKILL, each after a grace period, and reap it.
-    /// Closing the queue closes stdin once the writer drains it; a writer
-    /// stuck on a server that stopped reading is freed when the server dies.
     fn drop(&mut self) {
         drop(self.writes.take());
         if self.exit_within(STOP_GRACE).is_some() {
             return;
         }
         #[cfg(unix)]
-        {
-            if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
-                // SAFETY: the pid is this process's own unreaped child, so it
-                // cannot have been reused by another process.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                if self.exit_within(STOP_GRACE).is_some() {
-                    return;
-                }
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: pid belongs to this process's own unreaped child.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            if self.exit_within(STOP_GRACE).is_some() {
+                return;
             }
         }
         let _ = self.child.kill();
@@ -411,188 +359,162 @@ impl Drop for Session {
     }
 }
 
-/// Write each queued message to the server's stdin, ending when the queue
-/// closes (which closes stdin) or a write fails.
-fn write_lines(mut stdin: ChildStdin, rx: mpsc::Receiver<Vec<u8>>) {
-    for line in rx {
-        if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
-            return;
-        }
-    }
-}
-
-/// Start the thread that reads the server's stdout, and return its lines.
-/// The queue holds nothing: the reader hands over one line and reads the
-/// next only once that one is taken. Each line is capped but their number is
-/// not, so a queue that buffered ahead would let a server that floods its
-/// output (a notification loop) grow this process while the session is busy
-/// or stopping it; held back, the server blocks on its own stdout instead.
+// Rendezvous channel (cap 0) stalls a flooding server on its own stdout pipe.
 fn spawn_reader(stdout: impl Read + Send + 'static) -> mpsc::Receiver<Result<Vec<u8>, String>> {
     let (tx, lines) = mpsc::sync_channel(0);
-    std::thread::spawn(move || read_lines(stdout, tx));
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            let res = (&mut reader)
+                .take(MAX_MESSAGE_BYTES + 1)
+                .read_until(b'\n', &mut line);
+            let item = match res {
+                Ok(0) => return,
+                Ok(_) if line.len() as u64 > MAX_MESSAGE_BYTES => Err(format!(
+                    "the MCP server wrote a line longer than {MAX_MIB} MiB"
+                )),
+                Ok(_) => Ok(line),
+                Err(e) => Err(format!("reading the MCP server's stdout failed: {e}")),
+            };
+            let stop = item.is_err();
+            if tx.send(item).is_err() || stop {
+                return;
+            }
+        }
+    });
     lines
 }
 
-/// Forward the server's stdout one line at a time, ending at EOF, at a read
-/// error, or at a line longer than any message may be.
-fn read_lines(stdout: impl Read, tx: mpsc::SyncSender<Result<Vec<u8>, String>>) {
-    let mut reader = BufReader::new(stdout);
-    loop {
-        let mut line = Vec::new();
-        match (&mut reader).take(MAX_MESSAGE_BYTES + 1).read_until(b'\n', &mut line) {
-            Ok(0) => return,
-            Ok(_) if line.len() as u64 > MAX_MESSAGE_BYTES => {
-                let _ = tx.send(Err(format!(
-                    "the MCP server wrote a line longer than {} MiB",
-                    MAX_MESSAGE_BYTES >> 20
-                )));
-                return;
-            }
-            Ok(_) => {
-                if tx.send(Ok(line)).is_err() {
-                    return;
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(Err(format!("reading the MCP server's stdout failed: {e}")));
-                return;
-            }
-        }
-    }
-}
-
-/// A reply that is not the protocol: quote the start of the line, flattened,
-/// so the reason fits one line and shows what the server actually wrote.
 fn malformed(method: &str, line: &str, what: &str) -> String {
-    let shown = truncated(&open_max_core::text::one_line(line), 200);
-    format!("the MCP server sent a malformed reply to {method}, {what}: {shown}")
+    let sample = truncated(&one_line(line), 200);
+    format!("the MCP server sent a malformed reply to {method}, {what}: {sample}")
 }
 
-/// The skill body: a header naming the server and how to call it, the
-/// server's own instructions when it gives any, and one line per tool.
 fn render_list(init: &Value, tools: &[Value]) -> Result<String, String> {
     let info = &init["serverInfo"];
     let server = [info["name"].as_str(), info["version"].as_str()]
         .into_iter()
         .flatten()
-        .map(open_max_core::text::one_line)
+        .map(one_line)
         .collect::<Vec<_>>()
         .join(" ");
+    let prefix = if server.is_empty() {
+        String::new()
+    } else {
+        format!("{server} ")
+    };
     let version = init["protocolVersion"].as_str().unwrap_or_default();
+    let (n, s) = (tools.len(), if tools.len() == 1 { "" } else { "s" });
     let mut out = format!(
-        "MCP server {}(protocol {version}): {} tool{}. Call one through this server's proxy tool \
+        "MCP server {prefix}(protocol {version}): {n} tool{s}. Call one through this server's proxy tool \
          with {{\"tool\": \"<name>\", \"arguments\": {{...}}}}. In each line `?` marks an optional \
          argument; `openmax --mcp-list --json -- <server command>` prints the full schemas.\n",
-        if server.is_empty() { String::new() } else { format!("{server} ") },
-        tools.len(),
-        if tools.len() == 1 { "" } else { "s" },
     );
-    if let Some(instructions) = init["instructions"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        // Quoted line by line: instructions are usually markdown, and their
-        // own `- ` bullets would otherwise read as tool lines.
+    if let Some(instr) = init["instructions"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str("\nServer instructions:\n");
-        for line in instructions.lines() {
-            out.push_str(format!("> {}", open_max_core::text::one_line(line)).trim_end());
-            out.push('\n');
+        for line in instr.lines() {
+            let _ = writeln!(out, "{}", format!("> {}", one_line(line)).trim_end());
         }
     }
     out.push('\n');
     for tool in tools {
-        let Some(name) = tool.get("name").and_then(Value::as_str) else {
-            return Err(format!("a tools/list entry has no name: {}", truncated(&tool.to_string(), 200)));
+        let Some(name) = tool["name"].as_str() else {
+            return Err(format!(
+                "a tools/list entry has no name: {}",
+                truncated(&tool.to_string(), 200)
+            ));
         };
-        out.push_str(&format!(
-            "- {}({})",
-            open_max_core::text::one_line(name),
-            argument_summary(tool.get("inputSchema"))
-        ));
-        let description = compact(tool.get("description").and_then(Value::as_str).unwrap_or_default());
-        if !description.is_empty() {
-            out.push_str(": ");
-            out.push_str(&truncated(&description, MAX_DESCRIPTION_CHARS));
+        let args = argument_summary(tool.get("inputSchema"));
+        let _ = write!(out, "- {}({args})", one_line(name));
+        let desc = one_line(tool["description"].as_str().unwrap_or_default())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !desc.is_empty() {
+            let _ = write!(out, ": {}", truncated(&desc, MAX_DESCRIPTION_CHARS));
         }
         out.push('\n');
     }
     Ok(out)
 }
 
-/// `name: type` per argument, required ones first, each group in name order,
-/// with `?` after an optional name. Nested objects stay `object`; the full
-/// schema is one `--json` away.
 fn argument_summary(schema: Option<&Value>) -> String {
-    let Some(schema) = schema else { return String::new() };
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+    let Some(props) = schema.and_then(|s| s["properties"].as_object()) else {
         return String::new();
     };
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
+    let req: Vec<&str> = schema
+        .and_then(|s| s["required"].as_array())
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let (first, rest): (Vec<_>, Vec<_>) =
-        properties.iter().partition(|(name, _)| required.contains(&name.as_str()));
+        props.iter().partition(|(n, _)| req.contains(&n.as_str()));
+    let fmt = |opt, (n, s): (&String, &Value)| format!("{}{opt}: {}", one_line(n), type_of(s, 0));
     first
-        .iter()
-        .map(|(name, schema)| format!("{}: {}", open_max_core::text::one_line(name), type_of(schema, 0)))
-        .chain(rest.iter().map(|(name, schema)| {
-            format!("{}?: {}", open_max_core::text::one_line(name), type_of(schema, 0))
-        }))
+        .into_iter()
+        .map(|e| fmt("", e))
+        .chain(rest.into_iter().map(|e| fmt("?", e)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// A compact type for one argument schema: the declared type, `T[]` for an
-/// array, a `|` union for alternatives, and the literal values of an enum.
 fn type_of(schema: &Value, depth: usize) -> String {
     if depth > 4 {
         return "any".into();
     }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        let mut shown: Vec<String> =
-            values.iter().take(8).map(|v| open_max_core::text::one_line(&v.to_string())).collect();
-        if values.len() > 8 {
+    if let Some(vals) = schema["enum"].as_array() {
+        let mut shown: Vec<_> = vals
+            .iter()
+            .take(8)
+            .map(|v| one_line(&v.to_string()))
+            .collect();
+        if vals.len() > 8 {
             shown.push("…".into());
         }
         return shown.join("|");
     }
-    if let Some(value) = schema.get("const") {
-        return open_max_core::text::one_line(&value.to_string());
+    if let Some(v) = schema.get("const") {
+        return one_line(&v.to_string());
     }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(alternatives) = schema.get(key).and_then(Value::as_array) {
-            let mut types: Vec<String> = Vec::new();
-            for alternative in alternatives {
-                let ty = type_of(alternative, depth + 1);
-                if !types.contains(&ty) {
-                    types.push(ty);
-                }
+    if let Some(alts) = schema["anyOf"]
+        .as_array()
+        .or_else(|| schema["oneOf"].as_array())
+    {
+        let mut types = Vec::new();
+        for alt in alts {
+            let ty = type_of(alt, depth + 1);
+            if !types.contains(&ty) {
+                types.push(ty);
             }
-            return types.join("|");
         }
+        return types.join("|");
     }
     match schema.get("type") {
-        Some(Value::String(ty)) if ty == "array" => match schema.get("items") {
-            Some(items) => {
+        Some(Value::String(ty)) if ty == "array" => schema.get("items").map_or_else(
+            || "array".into(),
+            |items| {
                 let item = type_of(items, depth + 1);
-                if item.contains('|') { format!("({item})[]") } else { format!("{item}[]") }
-            }
-            None => "array".into(),
-        },
-        Some(Value::String(ty)) => open_max_core::text::one_line(ty),
-        Some(Value::Array(types)) => types
+                if item.contains('|') {
+                    format!("({item})[]")
+                } else {
+                    format!("{item}[]")
+                }
+            },
+        ),
+        Some(Value::String(ty)) => one_line(ty),
+        Some(Value::Array(ts)) => ts
             .iter()
             .filter_map(Value::as_str)
-            .map(open_max_core::text::one_line)
+            .map(one_line)
             .collect::<Vec<_>>()
             .join("|"),
         _ if schema.get("properties").is_some() => "object".into(),
         _ => "any".into(),
     }
-}
-
-/// One line with runs of whitespace collapsed.
-fn compact(text: &str) -> String {
-    open_max_core::text::one_line(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncated(text: &str, max_chars: usize) -> String {
@@ -602,12 +524,6 @@ fn truncated(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// A tools/call result as text: each content item on its own line, text as
-/// written, and binary items described rather than dumped. A result with no
-/// content falls back to its structured content; beside content it is not
-/// repeated, because the protocol asks a tool that returns structured content
-/// to return it as text too, and printing both would double such a result.
-/// Content that is not a list is a malformed reply, not an empty result.
 fn render_content(result: &Value) -> Result<String, String> {
     let items = match result.get("content") {
         None => &[][..],
@@ -618,34 +534,36 @@ fn render_content(result: &Value) -> Result<String, String> {
         }
     };
     if items.is_empty() {
-        return Ok(match result.get("structuredContent") {
-            Some(structured) if !structured.is_null() => structured.to_string(),
-            _ => String::new(),
-        });
+        return Ok(result
+            .get("structuredContent")
+            .filter(|v| !v.is_null())
+            .map_or_else(String::new, Value::to_string));
     }
     Ok(items
         .iter()
         .map(|item| {
-            let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+            let field = |k: &str| item[k].as_str().unwrap_or_default();
             match field("type") {
                 "text" => field("text").to_string(),
-                "image" => match handed_image(field("data")) {
-                    Some(name) => format!("[image {name}, {}, {} bytes]", field("mimeType"), base64_len(field("data"))),
-                    None => format!("[image {}, {} bytes]", field("mimeType"), base64_len(field("data"))),
-                },
-                media @ "audio" => {
-                    format!("[{media} {}, {} bytes]", field("mimeType"), base64_len(field("data")))
+                "image" => {
+                    let (data, mime) = (field("data"), field("mimeType"));
+                    let name = handed_image(data).map_or(String::new(), |n| format!("{n}, "));
+                    format!("[image {name}{mime}, {} bytes]", base64_len(data))
                 }
+                "audio" => format!(
+                    "[audio {}, {} bytes]",
+                    field("mimeType"),
+                    base64_len(field("data"))
+                ),
                 "resource" => {
-                    let resource = &item["resource"];
-                    let uri = resource["uri"].as_str().unwrap_or_default();
-                    match (resource["text"].as_str(), resource["blob"].as_str()) {
+                    let r = &item["resource"];
+                    let uri = r["uri"].as_str().unwrap_or_default();
+                    match (r["text"].as_str(), r["blob"].as_str()) {
                         (Some(text), _) => format!("[resource {uri}]\n{text}"),
-                        (None, Some(blob)) => format!(
-                            "[resource {uri} {}, {} bytes]",
-                            resource["mimeType"].as_str().unwrap_or_default(),
-                            base64_len(blob)
-                        ),
+                        (None, Some(blob)) => {
+                            let mime = r["mimeType"].as_str().unwrap_or_default();
+                            format!("[resource {uri} {mime}, {} bytes]", base64_len(blob))
+                        }
                         (None, None) => format!("[resource {uri}]"),
                     }
                 }
@@ -657,28 +575,25 @@ fn render_content(result: &Value) -> Result<String, String> {
         .join("\n"))
 }
 
-/// Hand an image result to the harness, which shows it to the model with
-/// this call's result: with `image_input` on, the harness names a folder in
-/// `OPENMAX_IMAGE_DIR` and takes every image file left there. Off (or the
-/// bridge run by hand), or in a format the model would not be sent, nothing is
-/// written and the line only describes the image. Files are numbered so the
-/// harness keeps the server's order, and the line names its file, which a
-/// note the harness adds names again if the image is not shown.
 fn handed_image(data: &str) -> Option<String> {
     use base64::Engine;
-    static HANDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HANDED: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::var_os(open_max_core::tools::IMAGE_DIR_ENV)?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim_end()).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim_end())
+        .ok()?;
     open_max_core::tools::image_mime(&bytes)?;
-    let name = format!("{:04}", HANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    open_max_core::sessions::write_atomic(&std::path::Path::new(&dir).join(&name), bytes).ok().map(|_| name)
+    let name = format!("{:04}", HANDED.fetch_add(1, Ordering::Relaxed));
+    open_max_core::sessions::write_atomic(&std::path::Path::new(&dir).join(&name), bytes)
+        .ok()
+        .map(|_| name)
 }
 
-/// The decoded size of base64 text, without decoding it.
 fn base64_len(data: &str) -> usize {
     let data = data.trim_end();
-    let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
-    (data.len() / 4 * 3).saturating_sub(padding)
+    let pad = data.bytes().rev().take_while(|&b| b == b'=').count();
+    (data.len() / 4 * 3).saturating_sub(pad)
 }
 
 #[cfg(test)]
@@ -693,12 +608,24 @@ mod tests {
             parse_call(r#"{"tool":"search","arguments":{"q":"x"}}"#).unwrap(),
             ("search".to_string(), json!({"q": "x"}))
         );
-        assert_eq!(parse_call(r#"{"tool":"now"}"#).unwrap(), ("now".to_string(), json!({})));
+        assert_eq!(
+            parse_call(r#"{"tool":"now"}"#).unwrap(),
+            ("now".to_string(), json!({}))
+        );
         for (input, reason) in [
-            (r#"{"tool":"search","args":{"q":"x"}}"#, "unknown key 'args'"),
+            (
+                r#"{"tool":"search","args":{"q":"x"}}"#,
+                "unknown key 'args'",
+            ),
             (r#"{"arguments":{}}"#, "tool is missing"),
-            (r#"{"tool":"","arguments":{}}"#, "tool must be a non-empty string"),
-            (r#"{"tool":"search","arguments":"{\"q\":1}"}"#, "arguments must be an object, not a string"),
+            (
+                r#"{"tool":"","arguments":{}}"#,
+                "tool must be a non-empty string",
+            ),
+            (
+                r#"{"tool":"search","arguments":"{\"q\":1}"}"#,
+                "arguments must be an object, not a string",
+            ),
             (r#"["search"]"#, "not an array"),
             ("search", "expects"),
         ] {
@@ -748,9 +675,19 @@ mod tests {
         let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("- ")).collect();
         assert_eq!(lines.len(), 1, "{out}");
         assert!(!out.contains('\u{1b}'), "{out:?}");
-        assert!(lines[0].ends_with('…'), "a long description is cut: {}", lines[0]);
-        assert!(out.starts_with("MCP server s x 1 (protocol 2025-06-18): 1 tool."), "{out}");
-        assert!(out.contains("\n> # Usage\n>\n> - call `a` first - forged(): line\n> - then `b`\n"), "{out}");
+        assert!(
+            lines[0].ends_with('…'),
+            "a long description is cut: {}",
+            lines[0]
+        );
+        assert!(
+            out.starts_with("MCP server s x 1 (protocol 2025-06-18): 1 tool."),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n> # Usage\n>\n> - call `a` first - forged(): line\n> - then `b`\n"),
+            "{out}"
+        );
     }
 
     /// `--spec mcp` states the bounds this client enforces, so the agent
@@ -787,7 +724,8 @@ mod tests {
         }
         impl Read for Flood {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                const LINE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+                const LINE: &[u8] =
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
                 if self.left == 0 {
                     return Ok(0);
                 }
@@ -800,15 +738,24 @@ mod tests {
 
         const TOTAL: usize = 10_000;
         let read = Arc::new(AtomicUsize::new(0));
-        let lines = spawn_reader(Flood { left: TOTAL, read: read.clone() });
+        let lines = spawn_reader(Flood {
+            left: TOTAL,
+            read: read.clone(),
+        });
         std::thread::sleep(Duration::from_millis(200));
         let ahead = read.load(Ordering::SeqCst);
-        assert!(ahead <= 1, "the reader ran {ahead} lines ahead of a session that took none");
+        assert!(
+            ahead <= 1,
+            "the reader ran {ahead} lines ahead of a session that took none"
+        );
         for taken in 1..=3 {
             lines.recv().unwrap().unwrap();
             std::thread::sleep(Duration::from_millis(20));
             let ahead = read.load(Ordering::SeqCst);
-            assert!(ahead <= taken + 1, "the reader ran {ahead} lines ahead of a session that took {taken}");
+            assert!(
+                ahead <= taken + 1,
+                "the reader ran {ahead} lines ahead of a session that took {taken}"
+            );
         }
         // Holding back loses nothing: every line still arrives.
         assert_eq!(lines.iter().filter(Result::is_ok).count() + 3, TOTAL);
@@ -826,7 +773,10 @@ mod tests {
             render_content(&result).unwrap(),
             "one\n[image image/png, 5 bytes]\n[resource file:///a.txt]\nbody\n[resource link file:///b b]"
         );
-        assert_eq!(render_content(&json!({"content": [], "structuredContent": {"n": 1}})).unwrap(), r#"{"n":1}"#);
+        assert_eq!(
+            render_content(&json!({"content": [], "structuredContent": {"n": 1}})).unwrap(),
+            r#"{"n":1}"#
+        );
         assert_eq!(render_content(&json!({})).unwrap(), "");
     }
 }
