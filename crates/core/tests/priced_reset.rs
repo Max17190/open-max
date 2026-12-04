@@ -233,7 +233,7 @@ async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_mileston
     let ms = milestones(&transcript);
     assert_eq!(ms.len(), 2);
     assert!(ms[0].starts_with("[epoch milestone 1 ") && ms[1].starts_with("[epoch milestone 2 "));
-    assert_eq!(reqs[2]["messages"][2]["content"].as_str(), reqs[21]["messages"][2]["content"].as_str());
+    assert_eq!(reqs[2]["messages"][2]["content"].as_str().unwrap(), reqs[21]["messages"][2]["content"].as_str().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
