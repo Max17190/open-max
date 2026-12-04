@@ -124,7 +124,7 @@ fn default_max_agent_iterations() -> usize {
 }
 
 fn default_max_parallel_tools() -> usize {
-    4
+    12
 }
 
 impl Default for Settings {
@@ -436,7 +436,7 @@ mod tests {
     fn load_validation_omitted_defaults_and_atomic_save() {
         let dir = temp_dir("load");
         let missing = load(&dir).unwrap();
-        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (300, 4));
+        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (300, 12));
         let bytes = save_bytes(&dir, &Settings { model: "one".into(), ..Settings::default() }).unwrap();
         let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         for key in ["temperature", "request_budget", "compaction_tokens", "compaction_keep_tokens", "compaction_max_resets"] {

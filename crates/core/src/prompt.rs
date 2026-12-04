@@ -77,7 +77,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Prefer read_file/edit_file(files[],verify=<cmd>)/write_file; chain bash; stop without repeating file contents."
+        Run independent read_file(files[])/grep/glob in parallel; prefer edit_file(files[],verify=<cmd>)/write_file; chain bash; stop without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -92,7 +92,14 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     if let Some((idx, rows)) = memory { push("memory index", MEMORY_SECTION_HEADER, &idx); breakdown.memory = rows; }
     if let Some(g) = project_grounding(project_root) { push("project grounding", "\n\nEnv: ", &g); }
     if let Some(m) = project_map(project_root) { push("project layout map", "\nFiles:\n", &m); }
-    if let Some(s) = skills_section(project_root, &registry.skills, registry.skills_omitted) { push("skills index", SKILLS_SECTION_HEADER, &s); }
+    if !registry.skills.is_empty() {
+        let (mut out, mut omitted) = (String::new(), registry.skills_omitted);
+        for (line, ok) in skill_index_lines(project_root, &registry.skills) {
+            if ok { out.push_str(&line); } else { omitted += 1; }
+        }
+        if omitted > 0 { out.push_str(&format!("… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n")); }
+        push("skills index", SKILLS_SECTION_HEADER, &out);
+    }
     if registry.tools_omitted > 0 { push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted)); }
     breakdown.add_registry(registry, project_root);
     let index = PromptIndex {
@@ -167,14 +174,13 @@ fn changed_tools(registry: &Registry) -> (Vec<String>, Vec<String>) {
     let lines = registry.tools.iter()
         .filter_map(|s| match &s.kind { ToolKind::External(e) => Some((s, e)), ToolKind::Builtin => None })
         .filter(|(s, _)| !sent.iter().any(|c| **c == crate::registry::schema_entry(s)))
-        .map(|(s, e)| tool_line(s, e))
+        .map(|(s, e)| {
+            let t = if e.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS { format!(", timeout_secs {}", e.timeout_secs) } else { String::new() };
+            format!("- {}: {} {}; bash{t}: printf '%s\\n' '<JSON arguments>' | {}\n", s.name, crate::text::one_line(&s.description), s.parameters, e.command_line())
+        })
         .collect();
     let removed = sent.iter().map(|e| crate::registry::entry_name(e)).filter(|n| registry.get(n).is_none()).map(str::to_string).collect();
     (lines, removed)
-}
-fn tool_line(spec: &crate::registry::ToolSpec, ext: &crate::registry::ExternalTool) -> String {
-    let timeout = if ext.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS { format!(", timeout_secs {}", ext.timeout_secs) } else { String::new() };
-    format!("- {}: {} {}; bash{timeout}: printf '%s\\n' '<JSON arguments>' | {}\n", spec.name, crate::text::one_line(&spec.description), spec.parameters, ext.command_line())
 }
 struct Note { text: String, components: Vec<(String, usize)>, left: usize, dropped: usize }
 impl Note {
@@ -201,7 +207,7 @@ impl Note {
             self.text.push_str(&piece);
             self.components.push(("note trailer".into(), piece.len()));
         }
-        if self.components.len() == 1 { (None, Vec::new()) } else { (Some(self.text), self.components) }
+        if self.components.len() > 1 { (Some(self.text), self.components) } else { (None, Vec::new()) }
     }
 }
 fn line_id(line: &str) -> u64 {
@@ -211,19 +217,10 @@ fn line_id(line: &str) -> u64 {
 fn tools_trailer(omitted: usize) -> String {
     format!("… {omitted} more tools were discovered but not loaded ({}-tool cap): consolidate or delete files in .openmax/tools and ~/.openmax/tools; openmax --check names them.\n", crate::registry::MAX_EXTERNAL_TOOLS)
 }
-fn skills_section(project_root: &Path, skills: &[SkillSpec], beyond_cap: usize) -> Option<String> {
-    if skills.is_empty() { return None; }
-    let (mut out, mut omitted) = (String::new(), beyond_cap);
-    for (line, ok) in skill_index_lines(project_root, skills) {
-        if ok { out.push_str(&line); } else { omitted += 1; }
-    }
-    if omitted > 0 { out.push_str(&format!("… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n")); }
-    Some(out)
-}
 fn skill_index_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, bool)> {
     let (mut spent, mut out) = (0usize, Vec::with_capacity(skills.len()));
     for s in skills {
-        let name: String = if s.name.chars().count() > MAX_SKILL_NAME_SHOWN { s.name.chars().take(MAX_SKILL_NAME_SHOWN).collect::<String>() + "…" } else { s.name.clone() };
+        let name = if s.name.chars().count() > MAX_SKILL_NAME_SHOWN { s.name.chars().take(MAX_SKILL_NAME_SHOWN).collect::<String>() + "…" } else { s.name.clone() };
         let line = format!("- {}: {} — {}\n", name, s.description, skill_shown_path(project_root, &s.path));
         let ok = spent + line.len() <= MAX_SKILLS_BYTES;
         if ok { spent += line.len(); }
@@ -273,10 +270,10 @@ fn capped_agents_md(text: &str, cap: usize) -> String {
     dropped.retain(|h| !h.is_empty());
     let joined = dropped.join("; ");
     let secs = crate::compaction::take_note_bytes(&joined, 600);
-    let secs = if secs.is_empty() { String::new() } else { format!(" Sections not shown: {secs}.") };
+    let secs = if !secs.is_empty() { format!(" Sections not shown: {secs}.") } else { Default::default() };
     format!("{shown}{close}\n[AGENTS.md cut: {} of {} bytes shown.{secs} read_file AGENTS.md for the rest.]", shown.len(), text.len())
 }
-const MAX_BIN_HINT_BYTES: usize = 32;
+const MAX_BIN_HINT_BYTES: usize = 64;
 fn project_grounding(project_root: &Path) -> Option<String> {
     type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
@@ -293,12 +290,8 @@ fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::
     project_grounding_with_bin(project_root, path_bin_hint(path_env))
 }
 fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<String> {
-    const MANIFESTS: &[(&str, &str)] = &[
-        ("Cargo.toml", "cargo"), ("go.mod", "go"), ("pyproject.toml", "python"), ("setup.py", "python"),
-        ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("package.json", "npm"),
-        ("CMakeLists.txt", "cmake"), ("Makefile", "make"), ("pom.xml", "maven"), ("build.gradle", "gradle"), ("build.gradle.kts", "gradle"),
-    ];
-    let manifest = MANIFESTS.iter().find_map(|&(f, t)| project_root.join(f).is_file().then_some(t));
+    const MANIFESTS: &str = "Cargo.toml:cargo go.mod:go pyproject.toml:python setup.py:python pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun package.json:npm CMakeLists.txt:cmake Makefile:make pom.xml:maven build.gradle:gradle build.gradle.kts:gradle";
+    let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| project_root.join(f).is_file().then_some(t));
     let test = test_runner_hint(project_root);
     let test_head = test.and_then(|c| c.split_whitespace().next());
     let mut parts = Vec::with_capacity(4);
@@ -323,7 +316,10 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
     let head = |n: &str| { let mut s = f(n).then(String::new)?; std::fs::File::open(root.join(n)).ok()?.take(64 * 1024).read_to_string(&mut s).ok()?; Some(s) };
     if f("Cargo.toml") { return Some("cargo test"); }
     if f("go.mod") { return Some("go test"); }
-    if head("pyproject.toml").is_some_and(|t| t.contains("[tool.pytest")) { return Some("pytest"); }
+    let has_pytest = |n: &str| head(n).is_some_and(|t| t.contains("[pytest]") || t.contains("[tool:pytest]"));
+    if f("pytest.ini") || f("conftest.py") || head("pyproject.toml").is_some_and(|t| t.contains("[tool.pytest")) || has_pytest("setup.cfg") || has_pytest("tox.ini") {
+        return Some("pytest");
+    }
     if let Some(raw) = head("package.json")
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v["scripts"]["test"].as_str().map(str::to_ascii_lowercase))
@@ -481,13 +477,13 @@ mod tests {
         assert!(!discovered.contains("\n\nSkills (") && !discovered.contains("\n\nAGENTS.md:\n") && !discovered.contains("Memory ("));
         assert!(!builtin.contains("openmax --spec") && BASH_DESCRIPTION.lines().count() == 1);
 
-        // Frozen prompt byte budget ratchet (CAP = 2,376).
+        // Frozen prompt byte budget ratchet (CAP = 2,651).
         let base_chars: usize = breakdown.components.iter().filter(|(n, _)| n == "base rules").map(|(_, c)| *c).sum();
         let path_free = base_chars - dir.path().to_string_lossy().len();
         let builtins: Vec<_> = reg.tool_schemas_json().as_array().unwrap().iter().zip(&reg.tools)
             .filter(|(_, s)| matches!(s.kind, crate::registry::ToolKind::Builtin)).map(|(e, _)| e).collect();
         let total = path_free + serde_json::to_string(&builtins).unwrap().len();
-        const CAP: usize = 2_376;
+        const CAP: usize = 2_651;
         assert!(total <= CAP, "frozen prompt budget exceeded: {total} > {CAP}");
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -599,5 +595,25 @@ mod tests {
             std::fs::write(nonexec.join("python3"), "x").unwrap();
             assert_eq!(path_bin_hint(Some(nonexec.path().as_os_str())), "bin:no-python3");
         }
+    }
+
+    #[test]
+    fn apex_v11_pytest_hints_and_bin_budget() {
+        assert_eq!(MAX_BIN_HINT_BYTES, 64);
+        for (file, body) in [
+            ("pytest.ini", "[pytest]\n"),
+            ("conftest.py", "import pytest\n"),
+            ("setup.cfg", "[tool:pytest]\naddopts = -q\n"),
+            ("setup.cfg", "[pytest]\n"),
+            ("tox.ini", "[pytest]\n"),
+            ("tox.ini", "[tool:pytest]\n"),
+        ] {
+            let p = TempProj::bare("py");
+            std::fs::write(p.join(file), body).unwrap();
+            assert_eq!(test_runner_hint(p.path()), Some("pytest"), "{file}: {body}");
+        }
+        let non_py = TempProj::bare("nopy");
+        std::fs::write(non_py.join("setup.cfg"), "[metadata]\nname = foo\n").unwrap();
+        assert_eq!(test_runner_hint(non_py.path()), None);
     }
 }
