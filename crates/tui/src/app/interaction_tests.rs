@@ -420,3 +420,202 @@ async fn a_session_resumed_before_its_usage_event_arrives_counts_the_request_onc
     let _ = th.join();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn find_scans_only_surviving_matches_per_keystroke() {
+    use crate::ui::transcript::find_scans;
+    let (mut app, dir) = app_fixture();
+    let words = ["zeta omega", "ledger entry", "silver", "leak check", "ledges"];
+    for i in 0..3000 { app.transcript.push_assistant(vec![Line::from(format!("{} {i}", words[i % 5]))]); }
+    let n = app.transcript.block_count();
+    let at = find_scans();
+    assert_eq!(app.transcript.filter_matches("ledge").len(), 1200);
+    assert_eq!(find_scans() - at, n, "a plain full scan examines every block");
+    press(&mut app, ctrl('f')).await;
+    let mut per_key = Vec::new();
+    for c in "ledge".chars() {
+        let (at, prev) = (find_scans(), app.scroll_search.as_ref().unwrap().2.len());
+        press(&mut app, key(KeyCode::Char(c))).await;
+        per_key.push((find_scans() - at, prev));
+    }
+    let scanned: Vec<_> = per_key.iter().map(|k| k.0).collect();
+    eprintln!("MEASURE find_scans_only_surviving_matches_per_keystroke blocks scanned per key typing \"ledge\" over {n} blocks: before={:?} after={scanned:?}", [n; 5]);
+    assert_eq!(scanned, [n, 2400, 1800, 1200, 1200]);
+    assert!(per_key.iter().skip(1).all(|&(s, prev)| s == prev), "{per_key:?}");
+    let at = find_scans();
+    for _ in 0..4 { press(&mut app, key(KeyCode::Backspace)).await; }
+    assert_eq!((find_scans() - at, app.scroll_search.as_ref().unwrap().2.len()), (0, 2400));
+    for c in "edge".chars() { press(&mut app, key(KeyCode::Char(c))).await; }
+    let at = find_scans();
+    app.transcript.push_assistant(vec![Line::from("LEDGE new")]);
+    app.refilter_scroll_search(true);
+    assert_eq!((find_scans() - at, app.scroll_search.as_ref().unwrap().2.len()), (1, 1201));
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.focus = Focus::Scrollback;
+    let at = find_scans();
+    press(&mut app, key(KeyCode::Char('n'))).await;
+    assert_eq!(find_scans() - at, 0, "n reuses the closed find's set");
+
+    let mut t = crate::ui::transcript::Transcript::new();
+    for s in ["ας", "ασα", "aς", "x"] { t.push_assistant(vec![Line::from(s)]); }
+    assert_eq!((t.find_matches("ΑΣ"), t.find_matches("ΑΣΑ")), (vec![0], vec![1]), "final sigma lowers by context");
+    assert_eq!((t.find_matches("ΑΣ"), t.find_matches("Σ"), t.find_matches("ς")), (vec![0], vec![1], vec![0, 2]));
+    let long = "ab".repeat(20);
+    for i in 0..long.len() { t.push_assistant(vec![Line::from(long[..=i].to_string())]); }
+    for n in (1..=long.len()).chain((1..long.len()).rev()).chain(1..=long.len()) {
+        assert_eq!(t.find_matches(&long[..n]), t.filter_matches(&long[..n]), "deep stack at {n}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn text(&mut self, max: usize, breaks: bool) -> String {
+        const BITS: [&str; 24] = [
+            "a", "A", "b", "B", "k", "K", "i", "I", "\u{212A}", "\u{130}", "σ", "Σ", "ς", "ß", "ǅ", "é",
+            " ", "\t", "\x1b[31m", "\x1b[0m", "\x1b", "ab", "led", "\n",
+        ];
+        (0..self.below(max + 1)).map(|_| BITS[self.below(if breaks { 24 } else { 23 })]).collect()
+    }
+    fn line(&mut self, breaks: bool) -> Line<'static> {
+        Line::from((0..self.below(3)).map(|_| ratatui::text::Span::raw(self.text(5, breaks))).collect::<Vec<_>>())
+    }
+}
+
+// (user block, search text, unstripped text whose lines the previews show)
+type Rec = (bool, String, String);
+
+fn plain(lines: &[Line<'_>]) -> String {
+    lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+fn push_random(app: &mut App, rng: &mut Rng, recs: &mut Vec<Rec>) {
+    use crate::ui::text::strip_escapes;
+    if rng.below(3) == 0 {
+        let compact: Vec<Line<'static>> = (0..rng.below(3)).map(|_| rng.line(false)).collect();
+        let (out, head) = (rng.text(14, true), plain(&compact));
+        let join = |o: &str| if head.is_empty() { o.to_string() } else { format!("{head}\n{o}") };
+        recs.push((false, join(&strip_escapes(&out)), join(&out)));
+        app.transcript.push_tool(compact, out, rng.below(2) == 0);
+    } else {
+        let mut lines: Vec<Line<'static>> = (0..rng.below(3)).map(|_| { let breaks = rng.below(9) == 0; rng.line(breaks) }).collect();
+        lines.push(Line::from(format!("{}z", rng.text(4, false))));
+        let (user, text) = (rng.below(3) == 0, plain(&lines));
+        recs.push((user, text.clone(), text));
+        if user { app.transcript.push_user(lines) } else { app.transcript.push_assistant(lines) }
+    }
+}
+
+fn want_matches(recs: &[Rec], q: &str) -> Vec<usize> {
+    let q = q.to_lowercase();
+    (0..recs.len()).filter(|&i| recs[i].1.to_lowercase().contains(&q)).collect()
+}
+
+fn want_preview(r: &Rec, q: &str) -> String {
+    let (q, low) = (q.trim().to_lowercase(), r.1.to_lowercase());
+    let hit = low.find(&q).filter(|_| !q.is_empty()).map(|at| low[..at].matches('\n').count());
+    let k = hit.or_else(|| r.1.split('\n').position(|l| !l.trim().is_empty()));
+    let line = k.and_then(|k| r.2.split('\n').nth(k));
+    line.map(|l| crate::ui::text::strip_escapes(l).replace('\t', " ").trim().to_string()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn find_narrowing_matches_full_scan_under_random_edits() {
+    let queries = ["a", "k", "K", "\u{212A}", "i", "\u{130}", "i\u{307}", "σ", "Σ", "ς", "ß", "ǅ", "ǆ", "é", " ", "\t", "[", "led", "aΣ", "\n"];
+    let mut checked = (0, 0);
+    for seed in 1..=48u64 {
+        crate::ui::transcript::set_piece_bytes([Some(0), Some(1), Some(3), Some(8), Some(64), None][seed as usize % 6]);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (mut app, dir) = app_fixture();
+        let mut recs: Vec<Rec> = Vec::new();
+        for _ in 0..1 + rng.below(30) { push_random(&mut app, &mut rng, &mut recs); }
+        press(&mut app, ctrl('f')).await;
+        let (mut q, mut sel, mut hits) = (String::new(), recs.len() - 1, (0..recs.len()).collect::<Vec<_>>());
+        for step in 0..150 {
+            let live = match rng.below(15) {
+                0..=4 => {
+                    let c = queries[rng.below(queries.len() - 1)].chars().next().unwrap();
+                    q.push(c);
+                    press(&mut app, key(KeyCode::Char(c))).await;
+                    Some(false)
+                }
+                5..=6 => {
+                    q.pop();
+                    press(&mut app, key(KeyCode::Backspace)).await;
+                    Some(false)
+                }
+                7 => {
+                    let pick = queries[rng.below(queries.len())];
+                    q = match rng.below(3) { 0 => String::new(), 1 => format!("{q}{pick}"), _ => pick.repeat(1 + rng.below(2)) };
+                    app.scroll_search.as_mut().unwrap().0 = q.clone();
+                    app.refilter_scroll_search(false);
+                    Some(false)
+                }
+                8..=9 => {
+                    push_random(&mut app, &mut rng, &mut recs);
+                    app.refilter_scroll_search(true);
+                    Some(true)
+                }
+                10 if recs.len() > 1 => {
+                    if let Some(u) = recs.iter().rposition(|r| r.0) { recs.remove(u); }
+                    app.transcript.pop_last_user();
+                    app.refilter_scroll_search(true);
+                    Some(true)
+                }
+                11..=12 => {
+                    let up = rng.below(2) == 0;
+                    press(&mut app, key(if up { KeyCode::Up } else { KeyCode::Down })).await;
+                    if !hits.is_empty() { sel = (sel + if up { hits.len() - 1 } else { 1 }) % hits.len(); }
+                    None
+                }
+                _ => {
+                    press(&mut app, key(KeyCode::Esc)).await;
+                    app.focus = Focus::Scrollback;
+                    let (fwd, all, cur) = (rng.below(2) == 0, want_matches(&recs, &q), app.transcript.selected());
+                    press(&mut app, key(KeyCode::Char(if fwd { 'n' } else { 'N' }))).await;
+                    if app.transcript.block_count() > recs.len() {
+                        let note = plain(&super::note_lines(["no matches"]));
+                        recs.push((false, note.clone(), note));
+                    }
+                    if !q.is_empty() && !all.is_empty() {
+                        let next = match cur.and_then(|c| all.iter().position(|&b| b == c)) {
+                            Some(p) => (p + if fwd { 1 } else { all.len() - 1 }) % all.len(),
+                            None if fwd => all.iter().position(|&b| cur.is_none_or(|c| b >= c)).unwrap_or(0),
+                            None => all.iter().rposition(|&b| cur.is_none_or(|c| b <= c)).unwrap_or(all.len() - 1),
+                        };
+                        assert_eq!(app.transcript.selected(), Some(all[next]), "seed {seed} step {step} n/N {q:?}");
+                    }
+                    press(&mut app, ctrl('f')).await;
+                    for c in q.chars() { press(&mut app, key(KeyCode::Char(c))).await; }
+                    Some(false)
+                }
+            };
+            let ctx = format!("seed {seed} step {step} q {q:?}");
+            if let Some(live) = live {
+                let kept = hits.get(sel).copied().filter(|_| live);
+                hits = want_matches(&recs, &q);
+                sel = kept.and_then(|b| hits.iter().position(|&m| m == b)).unwrap_or(hits.len().saturating_sub(1));
+            }
+            let (got_q, got_sel, got) = app.scroll_search.clone().unwrap();
+            assert_eq!((got_q.as_str(), got_sel, &got), (q.as_str(), sel, &hits), "{ctx}");
+            assert_eq!(app.transcript.selected(), hits.get(sel).copied(), "{ctx}");
+            for (bi, rec) in recs.iter().enumerate() {
+                assert_eq!(app.transcript.block_preview(bi, &q).unwrap(), want_preview(rec, &q), "{ctx} block {bi}");
+            }
+            if step % 5 == 0 {
+                frame(&mut app, 60, 20);
+                for (bi, p) in &app.chrome.find_previews { assert_eq!(p, &want_preview(&recs[*bi], &q).replace('\n', " "), "{ctx}"); }
+            }
+            checked = (checked.0 + 1, checked.1 + hits.len());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    crate::ui::transcript::set_piece_bytes(None);
+    assert!(checked.1 > checked.0, "the random queries match something: {checked:?}");
+}

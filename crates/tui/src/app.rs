@@ -1735,7 +1735,7 @@ impl App {
         };
         self.chrome.find_previews.clear();
         let kept = matches.get(*selected).copied().filter(|_| live);
-        *matches = self.transcript.filter_matches(query);
+        *matches = self.transcript.find_matches(query);
         *selected = kept
             .and_then(|block| matches.iter().position(|&m| m == block))
             .unwrap_or(matches.len().saturating_sub(1));
@@ -1768,7 +1768,7 @@ impl App {
         let Some(query) = self.scroll_search_last.as_deref().filter(|q| !q.is_empty()) else {
             return;
         };
-        let matches = self.transcript.filter_matches(query);
+        let matches = self.transcript.find_matches(query);
         if matches.is_empty() {
             return self.note("no matches");
         }

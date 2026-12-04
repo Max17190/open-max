@@ -44,6 +44,8 @@ struct Block {
 
 const CHUNK_LINES: usize = 128;
 const CHUNK_BYTES: usize = 16 * 1024;
+const PIECE_BYTES: usize = 16 * 1024;
+const FIND_DEPTH: usize = 32;
 const WRAP_BUDGET: usize = 10_000;
 
 static SPACER: Line<'static> = Line {
@@ -57,6 +59,26 @@ thread_local! {
     static CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static ROWS_WRAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_WRAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PIECE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn find_scans() -> usize {
+    FIND_SCANS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn set_piece_bytes(bytes: Option<usize>) {
+    PIECE_OVERRIDE.with(|cell| cell.set(bytes));
+}
+
+fn piece_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = PIECE_OVERRIDE.with(std::cell::Cell::get) {
+        return bytes;
+    }
+    PIECE_BYTES
 }
 
 #[cfg(test)]
@@ -413,6 +435,59 @@ impl Block {
         }
     }
 
+    // The search text in whole-line pieces from `from` (a header or raw line, then a byte offset into the
+    // output), each given with where it starts and its unstripped output; stops once `f` is true.
+    fn search_pieces(
+        &self,
+        from: Resume,
+        buf: &mut String,
+        mut f: impl FnMut(&mut String, Resume, Option<&str>) -> bool,
+    ) -> bool {
+        let (lines, output) = match &self.full_output {
+            Some(out) => (self.compact.as_deref().unwrap_or_default(), Some(out.as_str())),
+            None => (&self.raw[..], None),
+        };
+        let header = output.is_none()
+            || lines.len() > 1
+            || lines.iter().flat_map(|l| &l.spans).any(|s| !s.content.is_empty());
+        let (piece, mut start) = (piece_bytes(), None);
+        buf.clear();
+        for (at, line) in lines.iter().enumerate().skip(from.0).filter(|_| header) {
+            if start.is_some() {
+                buf.push('\n');
+            }
+            line.spans.iter().for_each(|s| buf.push_str(&s.content));
+            let first = *start.get_or_insert((at, 0));
+            if buf.len() >= piece {
+                if f(buf, first, None) {
+                    return true;
+                }
+                buf.clear();
+                start = None;
+            }
+        }
+        if start.is_some_and(|at| f(buf, at, None)) {
+            return true;
+        }
+        let (Some(out), mut off) = (output, from.1) else {
+            return false;
+        };
+        loop {
+            let rest = &out[off..];
+            let cut = rest.as_bytes().get(piece..).and_then(|t| t.iter().position(|&b| b == b'\n'));
+            let end = cut.map_or(rest.len(), |c| piece + c);
+            buf.clear();
+            push_stripped(buf, &rest[..end]);
+            if f(buf, (lines.len(), off), Some(&rest[..end])) {
+                return true;
+            }
+            if cut.is_none() {
+                return false;
+            }
+            off += end + 1;
+        }
+    }
+
     fn ensure_cache(&mut self, width: u16) {
         if self.is_wrapped_at(width) {
             return;
@@ -676,6 +751,7 @@ pub struct Transcript {
     text_selection: Option<Selection<TextPoint>>,
     selectable_built: Vec<u64>,
     view: (usize, usize),
+    finds: Vec<FindSet>,
     #[cfg(test)]
     pub(crate) rewraps: u64,
     #[cfg(test)]
@@ -1442,17 +1518,53 @@ impl Transcript {
         Some(copy_text_without_chrome(&b.raw))
     }
 
+    #[cfg(test)]
     pub fn filter_matches(&self, query: &str) -> Vec<usize> {
         if query.is_empty() {
             return (0..self.blocks.len()).collect();
         }
+        self.scan_from(&mut Find::new(query), 0).into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn scan_from(&self, find: &mut Find, start: usize) -> Vec<(usize, Resume)> {
+        let blocks = &self.blocks;
+        (start..blocks.len()).filter_map(|i| Some((i, find.search(&blocks[i], (0, 0), false)?))).collect()
+    }
+
+    // Blocks matching `query`, narrowed from the newest cached set whose needle the new one contains.
+    pub fn find_matches(&mut self, query: &str) -> Vec<usize> {
         let mut find = Find::new(query);
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| find.first_match_line(b).is_some())
-            .map(|(i, _)| i)
-            .collect()
+        if find.needle.is_empty() {
+            return (0..self.blocks.len()).collect();
+        }
+        while self.finds.last().is_some_and(|s| !find.needle.contains(s.needle.as_str())) {
+            self.finds.pop();
+        }
+        let blocks = &self.blocks;
+        let (hits, exact) = match self.finds.last() {
+            None => (self.scan_from(&mut find, 0), false),
+            Some(set) => {
+                let exact = set.needle == find.needle;
+                let tail = blocks.partition_point(|b| b.id < set.upto);
+                let (mut hits, mut lo) = (Vec::new(), 0);
+                for &(id, from) in &set.hits {
+                    let Ok(at) = blocks[lo..tail].binary_search_by_key(&id, |b| b.id) else {
+                        continue;
+                    };
+                    lo += at + 1;
+                    let from = if exact { Some(from) } else { find.search(&blocks[lo - 1], from, false) };
+                    hits.extend(from.map(|from| (lo - 1, from)));
+                }
+                hits.extend(self.scan_from(&mut find, tail));
+                (hits, exact)
+            }
+        };
+        if exact || self.finds.len() == FIND_DEPTH {
+            self.finds.remove(if exact { self.finds.len() - 1 } else { 0 });
+        }
+        let kept = hits.iter().map(|&(i, from)| (blocks[i].id, from)).collect();
+        self.finds.push(FindSet { needle: find.needle, hits: kept, upto: self.next_id });
+        hits.into_iter().map(|(i, _)| i).collect()
     }
 
     #[cfg(test)]
@@ -1480,21 +1592,21 @@ impl Transcript {
         let q = query.trim();
         let mut find = Find::new(q);
         if !q.is_empty() {
-            if let Some(line_idx) = find.first_match_line(b) {
-                if let Some(line) = search_text_line(b, line_idx) {
+            let set = self.finds.iter().rev().find(|s| s.needle == find.needle);
+            let at = set.and_then(|s| s.hits.binary_search_by_key(&b.id, |h| h.0).ok().map(|at| s.hits[at].1));
+            if find.search(b, at.unwrap_or_default(), true).is_some() {
+                if let Some(line) = find.line.take() {
                     return Some(preview_text(&line));
                 }
             }
-        } else {
-            b.search_text_into(&mut find.text);
         }
-        let first_content = find.text.split('\n').position(|l| !l.trim().is_empty());
-        Some(
-            first_content
-                .and_then(|idx| search_text_line(b, idx))
-                .map(|l| preview_text(&l))
-                .unwrap_or_default(),
-        )
+        let mut first = None;
+        b.search_pieces((0, 0), &mut find.text, |piece, _, raw| {
+            let at = piece.split('\n').position(|l| !l.trim().is_empty());
+            first = at.and_then(|at| raw.unwrap_or(piece).split('\n').nth(at).map(preview_text));
+            first.is_some()
+        });
+        Some(first.unwrap_or_default())
     }
 
     pub fn last_tool_output(&self) -> Option<&str> {
@@ -1827,42 +1939,110 @@ fn plain_chars(lines: &[Line<'static>]) -> usize {
     chars + lines.len().saturating_sub(1)
 }
 
+// Where a block's search resumes: a header or raw line, then a byte offset into the tool output.
+type Resume = (usize, usize);
+
+// Block ids are never reused and a block's search text never changes after push, so the set stays
+// exact for every block with an id below `upto`; blocks removed since simply drop out. Each hit keeps
+// the piece holding its first match: a longer needle's first match is on that line or later.
+struct FindSet {
+    needle: String,
+    hits: Vec<(u64, Resume)>,
+    upto: u64,
+}
+
 struct Find {
     needle: String,
     ascii: bool,
+    probe: Option<u8>,
     text: String,
     lowered: String,
+    line: Option<String>,
 }
 
 impl Find {
     fn new(query: &str) -> Self {
         let needle = query.to_lowercase();
+        // Only U+212A and U+0130 lower into ASCII ('k', 'i'), so any other ASCII letter or digit of the
+        // needle must be in the raw text in one case or the other.
+        let rank = |b: &u8| b"etaonsrhldcumfpgwybvxjqz".iter().position(|r| r == b).unwrap_or(24);
+        let probe = needle
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() && !matches!(b, b'k' | b'i'))
+            .max_by_key(rank);
         Self {
             ascii: needle.is_ascii(),
             needle,
+            probe,
             text: String::new(),
             lowered: String::new(),
+            line: None,
         }
     }
 
-    fn first_match_line(&mut self, b: &Block) -> Option<usize> {
-        b.search_text_into(&mut self.text);
-        let (text, at) = if self.ascii && !lowers_any_into_ascii(&self.text) {
-            lowercase_ascii(&mut self.text);
-            let at = self.text.find(&self.needle)?;
-            (&self.text, at)
-        } else {
-            lowercase_into(&self.text, &mut self.lowered);
-            let at = self.lowered.find(&self.needle)?;
-            (&self.lowered, at)
-        };
-        Some(
-            text.as_bytes()[..at]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count(),
-        )
+    // Where the piece holding the first match from `from` starts; with `keep`, `line` gets the
+    // unstripped line of that match.
+    fn search(&mut self, b: &Block, from: Resume, keep: bool) -> Option<Resume> {
+        #[cfg(test)]
+        FIND_SCANS.with(|c| c.set(c.get() + 1));
+        let Self { needle, ascii, probe, text, lowered, line } = self;
+        if needle.contains('\n') {
+            b.search_text_into(text);
+            let at = match_line(text, lowered, needle, *ascii, None, keep)?;
+            if keep {
+                *line = search_text_line(b, at);
+            }
+            return Some((0, 0));
+        }
+        let mut found = None;
+        b.search_pieces(from, text, |piece, start, raw| {
+            let Some(at) = match_line(piece, lowered, needle, *ascii, *probe, keep) else {
+                return false;
+            };
+            if keep {
+                *line = raw.unwrap_or(piece).split('\n').nth(at).map(str::to_string);
+            }
+            found = Some(start);
+            true
+        });
+        found
     }
+}
+
+// Lowercases `text` (in place unless `lines`) and finds `needle`: the lines before it, or Some(0) for
+// any match unless `lines`. Pieces split at line breaks lower as the whole does: final sigma never looks
+// across one.
+fn match_line(
+    text: &mut String,
+    lowered: &mut String,
+    needle: &str,
+    ascii: bool,
+    probe: Option<u8>,
+    lines: bool,
+) -> Option<usize> {
+    if let Some(p) = probe {
+        let (bytes, up) = (text.as_bytes(), p.to_ascii_uppercase());
+        if !bytes.contains(&p) && (up == p || !bytes.contains(&up)) {
+            return None;
+        }
+        if needle.len() == 1 && !lines {
+            return Some(0);
+        }
+    }
+    // ASCII lowering differs only where U+212A or U+0130 lower to 'k' or 'i'.
+    let special = needle.contains(['k', 'i']) && lowers_any_into_ascii(text);
+    let low: &str = if ascii && !lines && !special {
+        lowercase_ascii(text);
+        text
+    } else {
+        lowercase_into(text, lowered);
+        lowered
+    };
+    if !lines {
+        return low.contains(needle).then_some(0);
+    }
+    let at = low.find(needle)?;
+    Some(low.as_bytes()[..at].iter().filter(|&&byte| byte == b'\n').count())
 }
 
 // Only non-ASCII chars whose `to_lowercase` emits ASCII: U+212A (K -> k), U+0130 (İ -> i\u{307}).
