@@ -1363,9 +1363,11 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
         }
     }
 
-    // (3) Long bash exploration pacing (>= 1 timeout OR >= 240s cumulative since last edit) -> LONG_BASH_PACE_NOTE once.
+    // (3) Long bash exploration pacing (>= 240s cumulative OR >= 2 timeouts & >= 120s OR >= 3 timeouts) -> LONG_BASH_PACE_NOTE once.
     let mut tcc = ClosingCheck::new(&project);
     tcc.observe_bash_time(std::time::Duration::from_secs(60), "Error: timed out after 60s");
+    assert!(tcc.take_loop_hint().is_none(), "single 60s timeout must not fire LONG_BASH_PACE_NOTE");
+    tcc.observe_bash_time(std::time::Duration::from_secs(90), "Error: timed out after 90s");
     assert_eq!(tcc.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
     tcc.observe_bash_time(std::time::Duration::from_secs(90), "Error: timed out after 90s");
     assert!(tcc.take_loop_hint().is_none(), "LONG_BASH_PACE_NOTE fires once per edit cycle");

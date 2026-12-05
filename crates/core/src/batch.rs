@@ -237,7 +237,7 @@ impl ToolRoundCtx<'_, '_> {
         st.ef |= matches!(n, "write_file" | "edit_file") && !o.ok;
         let Some((pre, dt)) = ran_info else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
         let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
-        if n == "bash" && !mutated { self.cl.observe_bash_time(dt, &o.output); }
+        if n == "bash" && !mutated { self.cl.observe_bash_time(dt, if o.ok { "" } else { &o.output }); }
         count_usage(self.usage, self.reg, self.root, n, &args, o.ok);
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
         st.edited |= mutated;

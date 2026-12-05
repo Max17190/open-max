@@ -77,7 +77,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Run independent read_file(files[])/grep/glob in parallel; prefer edit_file(files[],verify=<cmd>)/write_file; chain bash; stop without repeating file contents."
+        Parallel read_file(files[])/grep/glob; prefer edit_file(files[],verify=<cmd>)/write_file; chain bash. Act concisely without preambles or recaps; reply answer-first without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -477,13 +477,13 @@ mod tests {
         assert!(!discovered.contains("\n\nSkills (") && !discovered.contains("\n\nAGENTS.md:\n") && !discovered.contains("Memory ("));
         assert!(!builtin.contains("openmax --spec") && BASH_DESCRIPTION.lines().count() == 1);
 
-        // Frozen prompt byte budget ratchet (CAP = 2,651).
+        // Frozen prompt byte budget ratchet (CAP = 2,710).
         let base_chars: usize = breakdown.components.iter().filter(|(n, _)| n == "base rules").map(|(_, c)| *c).sum();
         let path_free = base_chars - dir.path().to_string_lossy().len();
         let builtins: Vec<_> = reg.tool_schemas_json().as_array().unwrap().iter().zip(&reg.tools)
             .filter(|(_, s)| matches!(s.kind, crate::registry::ToolKind::Builtin)).map(|(e, _)| e).collect();
         let total = path_free + serde_json::to_string(&builtins).unwrap().len();
-        const CAP: usize = 2_651;
+        const CAP: usize = 2_710;
         assert!(total <= CAP, "frozen prompt budget exceeded: {total} > {CAP}");
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

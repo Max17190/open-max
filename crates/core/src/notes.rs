@@ -11,11 +11,11 @@ pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 pub(crate) const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
 pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
-pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 2+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
+pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
 pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
 pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 pub(crate) const SINGLE_EDIT_BATCH_NOTE: &str = "[harness: 3+ consecutive single-file edit_file calls. Batch multi-file edits with edit_file.files[] and pass verify=\"<cmd>\" to check in the same turn.]";
-pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: before finishing, do 1 concise final check: (1) re-read the original request verbatim for any missed naming, format, boundary, default, omitted-arg, or unstated assumption; (2) verify with an independent reference/tool or edge-case script (never solely your own helper, without re-running slow already-passing suites); (3) remove any stray output files left outside /tmp/openmax-scratch by verification runs; (4) fix any gap and re-verify, or reply immediately if clean.]";
+pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: before finishing, re-read the request verbatim for every exact format, naming, boundary, default, API/exception, and domain constraint, and verify outputs against an independent reference or perturbed/unseen test input (never solely your own helper/inverse script, without re-running slow already-passing suites). Fix any gap and re-verify; then reply concisely.]";
 pub(crate) const EDIT_BASH_VERIFY_NOTE: &str = "[harness: alternating edit_file and bash turns. Pass verify=\"<cmd>\" on edit_file to edit and check in one turn.]";
 pub(crate) const BASH_EDIT_BYPASS_NOTE: &str = "[harness: 3+ workspace file edits via bash. Prefer edit_file (with edits[] / files[] and verify=\"<cmd>\") for safer, cleaner edits.]";
 pub(crate) const LONG_BASH_PACE_NOTE: &str = "[harness: long bash exploration or timeout since the last workspace edit. Apply your best validated finding to disk and run a concise end-to-end check.]";
@@ -759,15 +759,13 @@ fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
         let ws = shell_words(clean_seg(raw));
         let (mut w, mut r) = seg_cmd_slice(&ws);
         while matches!(w, "npx" | "timeout" | "uv") {
-            match w {
-                "npx" => (w, r) = seg_cmd_slice(r),
-                "timeout" => {
-                    let k = r.iter().position(|x| !x.starts_with('-')).map_or(r.len(), |i| (i + 1).min(r.len()));
-                    (w, r) = seg_cmd_slice(&r[k..]);
-                }
-                "uv" if r.first() == Some(&"run") => (w, r) = seg_cmd_slice(&r[1..]),
+            let next = match w {
+                "npx" => r,
+                "timeout" => &r[r.iter().position(|x| !x.starts_with('-')).map_or(r.len(), |i| (i + 1).min(r.len()))..],
+                "uv" if r.first() == Some(&"run") => &r[1..],
                 _ => break,
-            }
+            };
+            (w, r) = seg_cmd_slice(next);
         }
         if matches!(w, "python" | "python3") {
             let m = r.windows(2).position(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest"));
@@ -807,11 +805,12 @@ pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     const ERRS: &str = "AssertionError|NameError|SyntaxError|ImportError|ModuleNotFoundError|TypeError|ValueError|AttributeError|KeyError|RuntimeError|ZeroDivisionError|IndexError|FileNotFoundError|ReferenceError";
     const SUB: &str = "panicked at|AddressSanitizer|Aborted (core dumped)|Floating point exception";
     let last = output.lines().rev().find(|l| !l.trim().is_empty()).map_or("", str::trim);
-    let has_pytest = output.contains("==== test session starts ====") || output.contains("collected ");
-    let ok = last == "OK" || last.starts_with("OK (")
-        || (last.contains("test result: ok.") && last.contains("0 failed") && !output.contains("test result: FAILED"))
-        || (((has_pytest && last.contains(" passed in ")) || last.starts_with("ok\t") || last.starts_with("ok  ") || (last.contains("Tests:") && last.contains("passed")))
-            && !last.contains("failed") && !last.contains("error") && !output.contains("FAILED ("));
+    let pt = (output.contains("==== test session starts ====") || output.contains("collected ")) && last.contains(" passed in ");
+    let go = last.starts_with("ok\t") || last.starts_with("ok  ");
+    let rs = last.contains("test result: ok.") && last.contains("0 failed") && !output.contains("test result: FAILED");
+    let js = last.contains("Tests:") && last.contains("passed");
+    let clean_tail = !last.contains("failed") && !last.contains("error") && !output.contains("FAILED (");
+    let ok = last == "OK" || last.starts_with("OK (") || rs || ((pt || go || js) && clean_tail);
     !ok && output.lines().map(str::trim).any(|l| {
         let segv = l.split_once("Segmentation fault").is_some_and(|(a, b)| {
             let pid = a.trim_end().rsplit_once(": ").is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()));
@@ -856,7 +855,7 @@ pub(crate) struct ClosingState {
     round_executed: bool,
     edit_cycle: u32,
     unverified_asked_cycle: Option<u32>,
-    asked: [bool; 4],
+    asked: [bool; 5],
     emitted_count: u8,
     nudge_counts: [u8; 7],
     edited_after_bash: bool,
@@ -873,7 +872,7 @@ pub(crate) struct ClosingState {
     insp: (u8, usize),
     single_edit: (u8, usize),
     post_verify_ro: u8,
-    audit_turns: (Opt<u32>, u8, Opt<u32>),
+    audit_turns: (Opt<u32>, u8, Opt<u32>, Opt<u32>),
     round_mutated: bool,
     pub(crate) spec_audited: bool,
     edit_bash: (bool, u8, usize),
@@ -927,10 +926,15 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn is_clean_verified(&self) -> bool {
         self.st.had_passing_bash && !self.is_dirty() && !self.st.last_bash_failed
     }
-    pub(crate) fn is_spec_audited(&self) -> bool { self.st.spec_audited && self.st.audit_turns.0 == Some(self.st.edit_cycle) }
+    pub(crate) fn is_spec_audited(&self) -> bool {
+        let s = &self.st;
+        !self.is_dirty() && s.spec_audited && s.audit_turns.0 == Some(s.edit_cycle)
+    }
     pub(crate) fn observe_bash_time(&mut self, elapsed: std::time::Duration, output: &str) {
-        self.st.bash_pace.0 = self.st.bash_pace.0.saturating_add(elapsed.as_millis() as u64);
-        self.st.bash_pace.1 = self.st.bash_pace.1.saturating_add(u8::from(output.contains("timed out after ")));
+        let b = &mut self.st.bash_pace;
+        let to = output.lines().next().unwrap_or("").contains("timed out after ");
+        b.0 = b.0.saturating_add(elapsed.as_millis() as u64);
+        b.1 = b.1.saturating_add(to as u8);
     }
     pub(crate) fn note_thought_cut(&mut self, iter: usize) -> bool {
         self.st.thought_cut_iters.retain(|&at| iter.saturating_sub(at) < 15);
@@ -1001,9 +1005,10 @@ impl<'a> ClosingCheck<'a> {
         let one_ed = unv_ed && first_arg.as_ref().is_some_and(|a| a.get("files").is_none());
         let (clean, ws_ed) = (!self.is_dirty(), self.has_ws_edit());
         let s = &mut self.st;
-        let ok_v = ws_ed && s.edit_cycle > 0 && s.had_passing_bash && !s.last_bash_failed;
-        let post = all_ro && ok_v && clean;
-        let post_aud = !mut_flag && !calls.is_empty() && s.audit_turns.0 == Some(s.edit_cycle) && clean;
+        let (rf, cyc) = (std::mem::take(&mut s.asked[4]), Some(s.edit_cycle));
+        let ok_r = !rf && s.failed_test_cmd.is_none() && s.had_passing_bash && !s.last_bash_failed;
+        let post = all_ro && clean && ws_ed && s.edit_cycle > 0 && ok_r;
+        let post_aud = !mut_flag && !calls.is_empty() && s.audit_turns.0 == cyc && clean && ok_r;
         s.single_ro.0 = u8::from(micro) * s.single_ro.0.saturating_add(1);
         s.insp.0 = u8::from(insp) * s.insp.0.saturating_add(1);
         s.single_edit.0 = u8::from(one_ed) * s.single_edit.0.saturating_add(1);
@@ -1049,7 +1054,8 @@ impl<'a> ClosingCheck<'a> {
             if ok { (*st, *nx, *c) = (0, r + k, *c + 1); }
             ok
         };
-        if (s.bash_pace.1 >= 1 || s.bash_pace.0 >= 240_000) && s.bash_pace.2 != Some(s.edit_cycle) {
+        let (ms, to, cyc) = s.bash_pace;
+        if (ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000)) && cyc != Some(s.edit_cycle) {
             s.bash_pace.2 = Some(s.edit_cycle);
             return Some(LONG_BASH_PACE_NOTE.into());
         }
@@ -1072,14 +1078,14 @@ impl<'a> ClosingCheck<'a> {
                 (s.insp, s.single_ro.0, *c2) = ((0, r + 6), 0, *c2 + 1);
                 return Some(note(n, &format!("`{h}`")));
             }
-            if s.insp.0 >= 2 && *c3 < CAP {
+            if s.insp.0 >= 3 && *c3 < CAP {
                 let n = s.insp.0;
                 (s.insp, s.single_ro.0, s.cmd_streak, *c3) = ((0, r + 6), 0, None, *c3 + 1);
                 return Some(note(n, "bash inspection"));
             }
         }
         if f(&mut s.single_edit.0, &mut s.single_edit.1, (3, 8), c4) { return Some(SINGLE_EDIT_BATCH_NOTE.into()); }
-        if r >= 3 && f(&mut s.single_ro.0, &mut s.single_ro.1, (2, 6), c5) {
+        if r >= 3 && f(&mut s.single_ro.0, &mut s.single_ro.1, (3, 6), c5) {
             s.insp.0 = 0;
             return Some(MICRO_STEP_NOTE.into());
         }
@@ -1105,7 +1111,8 @@ impl<'a> ClosingCheck<'a> {
     }
     fn mark_bash_fail(&mut self, clear_edited: bool) {
         let s = &mut self.st;
-        (s.had_streak_failure, s.last_bash_failed, s.asked[0], s.post_verify_ro) = (true, true, false, 0);
+        (s.had_streak_failure, s.last_bash_failed, s.asked[0]) = (true, true, false);
+        (s.post_verify_ro, s.audit_turns.1) = (0, 0);
         s.edited_after_bash &= !clear_edited;
     }
     fn observe_test_cmd(&mut self, cmd: &str, ok: bool, clean_pass: bool) {
@@ -1144,6 +1151,7 @@ impl<'a> ClosingCheck<'a> {
         if !r { return false; }
         let (name, args, output, pre) = (n, a, o, p);
         self.st.round_executed = true;
+        if !ok { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
         let triv = crate::compaction::is_trivial_inspect_bash;
         if matches!(name, "edit_file" | "write_file") && ok {
             (self.st.bash_repeat, self.st.last_ws) = (None, None);
@@ -1203,7 +1211,8 @@ impl<'a> ClosingCheck<'a> {
             post_ws = Some(after);
         }
         let (segs, was_dirty, changed) = (split_shell_segments(&cmd), self.is_dirty(), del || !chg.is_empty());
-        let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !has_unhandled_crash_output(output);
+        let crash = has_unhandled_crash_output(output);
+        let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !crash;
         let pa_seg = |(s, _): &(&str, ShellOp)| {
             let c = clean_seg(s);
             c.is_empty() || matches!(cmd_head(c).0, "perl" | "awk") || is_pure_file_write_cmd(c)
@@ -1214,7 +1223,7 @@ impl<'a> ClosingCheck<'a> {
         let ok_a = clean_pass && !del && !chg.is_empty() && all_art;
         let art = ok_a && !trv && !pure_wr && !(was_dirty && redir);
         let ws_code = !art && chg.iter().any(|(p, _)| !is_scratch(&p.to_string_lossy()) && !is_artifact_path(p));
-        for (p, st) in chg { if art { self.st.mutated.insert(p, st); } else { self.bump_edit(p, st); } }
+        for (p, st) in chg { if art { self.st.mutated.insert(p, st); self.st.audit_turns.3 = None; } else { self.bump_edit(p, st); } }
         if del_tr { self.st.last_ws = None; } else if post_ws.is_some() { self.st.last_ws = post_ws; }
         if changed {
             self.st.round_mutated = true;
@@ -1244,6 +1253,7 @@ impl<'a> ClosingCheck<'a> {
         let t = output.trim();
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         let non_triv = !trv && !pure_wr && !rec;
+        if crash { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
         self.observe_test_cmd(&cmd, ok, clean_pass);
         if !ok {
             let ro_triv = self.st.mutated.is_empty() && !changed && trv;
@@ -1252,11 +1262,13 @@ impl<'a> ClosingCheck<'a> {
                 self.mark_bash_fail(!changed);
             }
         } else {
-            self.st.had_non_triv_bash |= non_triv;
+            let s = &mut self.st;
+            s.had_non_triv_bash |= non_triv;
+            let unb = !changed && non_triv && !crash && !s.last_bash_failed;
             if clean_pass {
                 if (art && !was_dirty) || (changed && trailing_v) || (!changed && non_triv) { self.mark_verified(); }
-                else if self.st.mutated.is_empty() && !trv && !rec { self.st.last_bash_failed = false; }
-            }
+                else if s.mutated.is_empty() && !trv && !rec { s.last_bash_failed = false; }
+            } else if unb && s.unverified_asked_cycle == Some(s.edit_cycle) { s.audit_turns.3 = Some(s.edit_cycle); }
         }
         changed
     }
@@ -1280,23 +1292,23 @@ impl<'a> ClosingCheck<'a> {
         let zero_ed = !self.st.asked[2] && self.st.executed_rounds >= 5
             && self.st.mutated.is_empty() && looks_incomplete_reply(reply) && !self.has_workspace_changes();
         let s = &mut self.st;
+        let (r, cyc) = (s.executed_rounds, Some(s.edit_cycle));
         let pre = s.emitted_count.saturating_sub(u8::from(s.spec_audited)) < 2;
-        let unv = pre && s.executed_rounds >= 3 && dirty && s.unverified_asked_cycle != Some(s.edit_cycle);
+        let unv = pre && r >= 3 && dirty && s.unverified_asked_cycle != cyc;
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
         let debt = pre && !s.asked[3] && s.failed_test_cmd.is_some();
-        let audit = !dirty && ws_ed && !s.last_bash_failed && !s.spec_audited
-            && (s.executed_rounds >= 5 || (s.executed_rounds >= 3 && s.tool_edited.len() >= 2));
+        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && r >= 5;
         let mut note = if unv && (s.edited_after_bash || !fail) {
-            s.unverified_asked_cycle = Some(s.edit_cycle);
+            s.unverified_asked_cycle = cyc;
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if fail {
-            (s.asked[0], s.unverified_asked_cycle) = (true, Some(s.edit_cycle));
+            (s.asked[0], s.unverified_asked_cycle) = (true, cyc);
             Some(FAILING_BASH_NOTE.into())
         } else if debt {
             s.asked[3] = true;
             let c = crate::text::one_line(s.failed_test_cmd.as_deref().unwrap_or(""));
             Some(format!("[harness: earlier failing test suite (`{}`) has not been re-run to green yet; run the full failing test command before finishing.]", crate::compaction::take_note_bytes(&c, 120)))
-        } else if pre && s.executed_rounds >= 3 && !s.asked[1] {
+        } else if pre && r >= 3 && !s.asked[1] {
             let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1)).then(|| format!("{} (pid {})", d.2, d.0));
             let ds: Vec<_> = s.daemons.iter().filter_map(dead).collect();
             (!ds.is_empty()).then(|| { s.asked[1] = true; format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", ds.join(", ")) })
@@ -1305,7 +1317,7 @@ impl<'a> ClosingCheck<'a> {
             s.asked[2] = true;
             note = Some(ZERO_EDIT_STOP_NOTE.into());
         } else if note.is_none() && audit {
-            (s.spec_audited, s.audit_turns, s.round_mutated) = (true, (Some(s.edit_cycle), 0, None), false);
+            (s.spec_audited, s.audit_turns, s.round_mutated) = (true, (Some(s.edit_cycle), 0, None, None), false);
             note = Some(SPEC_AUDIT_NOTE.into());
         }
         if note.is_some() { s.emitted_count = s.emitted_count.saturating_add(1); }
@@ -1358,19 +1370,17 @@ pub(crate) fn iter_wrapup_note(max: usize, used: usize, noted: &mut usize) -> Op
 }
 #[inline(never)]
 pub(crate) fn round_budget_note(b: &mut OU, p: Opt<f64>, u: usize, m: usize, n: &mut usize) -> Os {
-    let max_iters = m;
     if let Some(c) = p.filter(|_| b.is_none()) {
         let set = ((c * u as f64).ceil() as usize).max(u + 1);
-        *b = Some(set);
-        *n = 0;
+        (*b, *n) = (Some(set), 0);
         return Some(request_budget_start_note(set, u, n));
     }
     match *b {
         Some(budget) => request_budget_note(budget, u, n).or_else(|| {
-            let urgent = budget > max_iters && (u.saturating_mul(100) >= max_iters.saturating_mul(95) || max_iters.saturating_sub(u) <= 3);
-            urgent.then(|| iter_wrapup_note(max_iters, u, n)).flatten()
+            (budget > m && (u.saturating_mul(100) >= m.saturating_mul(95) || m.saturating_sub(u) <= 3))
+                .then(|| iter_wrapup_note(m, u, n)).flatten()
         }),
-        None => iter_wrapup_note(max_iters, u, n),
+        None => iter_wrapup_note(m, u, n),
     }
 }
 pub(crate) fn request_budget_note(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
@@ -2230,7 +2240,7 @@ mod tests {
         rec_bash(&mut cc1, "perl -ne 'die unless /x/' app.py", true, "", || {});
         assert!(!cc1.is_dirty());
         assert_eq!(cc1.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert!(SPEC_AUDIT_NOTE.contains("1 concise") && SPEC_AUDIT_NOTE.contains("/tmp/openmax-scratch") && SPEC_AUDIT_NOTE.contains("reply immediately if clean"));
+        assert!(SPEC_AUDIT_NOTE.contains("verbatim") && SPEC_AUDIT_NOTE.contains("perturbed/unseen test input") && SPEC_AUDIT_NOTE.contains("without re-running slow already-passing suites") && SPEC_AUDIT_NOTE.contains("reply concisely"));
 
         // Bug 2: asked_failure & asked_daemon independence.
         #[cfg(target_os = "linux")]
@@ -2267,7 +2277,7 @@ mod tests {
             assert!(cc2b.st.asked[1]);
         }
 
-        // Bug 3: FAILING_BASH_NOTE at executed_rounds == 2, non-file mutating bash failure, and multi-file early SPEC_AUDIT_NOTE.
+        // Bug 3: FAILING_BASH_NOTE at executed_rounds == 2 and non-file mutating bash failure; short multi-file tasks (< 5 rounds) skip early SPEC_AUDIT_NOTE.
         let mut cc3 = ClosingCheck::new(&dir);
         cc3.st.executed_rounds = 2;
         rec_bash(&mut cc3, "docker build .", false, "Error: exit code 1\nDockerfile missing", || {});
@@ -2278,7 +2288,33 @@ mod tests {
         rec_edit(&mut cc3m, "edit_file", "app.py", None, "ok");
         rec_edit(&mut cc3m, "edit_file", "helper.py", None, "ok");
         rec_bash(&mut cc3m, "python3 app.py", true, "ok", || {});
-        assert_eq!(cc3m.note_if_due_with_env(3, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc3m.note_if_due_with_env(3, 20, false, None), None);
+
+        // Residual masked-verify dirty state after UNVERIFIED_EDIT_NOTE must not starve SPEC_AUDIT_NOTE,
+        // while subsequent unhandled crash clears unblock and is_spec_audited stays false while dirty.
+        let mut cc_unb = ClosingCheck::new(&dir);
+        cc_unb.st.executed_rounds = 5;
+        rec_edit(&mut cc_unb, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?", true, "exit=0", || {});
+        assert_eq!(cc_unb.note_if_due_with_env(5, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+        rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?; cmp a b && echo OK", true, "OK", || {});
+        rec_bash(&mut cc_unb, "python3 app.py | head -5", true, "Traceback (most recent call last):\nRuntimeError: x", || {});
+        assert_eq!(cc_unb.note_if_due_with_env(6, 20, false, None), None);
+        rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?; cmp a b && echo OK", true, "OK", || {});
+        assert_eq!(cc_unb.note_if_due_with_env(7, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert!(!cc_unb.is_spec_audited(), "dirty audit must not disable proactive EOQ compaction");
+
+        // LONG_BASH_PACE_NOTE: single 60s timeout stays quiet; 2x60s, 3x30s, or 240s wait fires; line-2 stdout spoof stays quiet.
+        let mut lb1 = ClosingCheck::new(&dir);
+        lb1.observe_bash_time(std::time::Duration::from_secs(60), "command timed out after 60s");
+        assert_eq!(lb1.take_loop_hint(), None);
+        lb1.observe_bash_time(std::time::Duration::from_secs(60), "grep match\ntimed out after 60s");
+        assert_eq!(lb1.take_loop_hint(), None);
+        lb1.observe_bash_time(std::time::Duration::from_secs(60), "command timed out after 60s");
+        assert_eq!(lb1.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
+        let mut lb3 = ClosingCheck::new(&dir);
+        for _ in 0..3 { lb3.observe_bash_time(std::time::Duration::from_secs(20), "command timed out after 20s"); }
+        assert_eq!(lb3.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
 
         // Bug 4: failed_test_cmd debt survives narrow -k / single test path / python -c, clears on full pass.
         let mut cc4 = ClosingCheck::new(&dir);
@@ -2348,28 +2384,44 @@ mod tests {
             if turn < 4 { assert_ne!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
             else { assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
         }
-        // Lowered threshold: MICRO_STEP_NOTE (once rounds >= 3, preserving 2-round read-then-list tasks) and insp_streak trigger at 2.
+        // MICRO_STEP_NOTE and insp_streak both align at 3 (preserving 2-step read/bash recon).
         let mut ms = ClosingCheck::new(&dir);
-        ms.end_round(true);
-        ms.observe_round(&[mk_tc("list_dir", serde_json::json!({"path": "."}))]);
-        ms.end_round(true);
-        ms.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py"}))]);
-        assert!(ms.take_loop_hint().is_none()); // round 2 stays quiet
-        ms.st.executed_rounds = 4;
-        ms.st.single_ro.0 = 0;
-        ms.end_round(true);
-        ms.observe_round(&[mk_tc("list_dir", serde_json::json!({"path": "."}))]);
-        assert!(ms.take_loop_hint().is_none());
-        ms.end_round(true);
-        ms.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py"}))]);
-        assert_eq!(ms.take_loop_hint().as_deref(), Some(MICRO_STEP_NOTE));
+        ms.st.executed_rounds = 3;
+        for (i, tc) in [
+            mk_tc("list_dir", serde_json::json!({"path": "."})),
+            mk_tc("read_file", serde_json::json!({"path": "app.py"})),
+            mk_tc("grep", serde_json::json!({"pattern": "x"})),
+        ].into_iter().enumerate() {
+            ms.end_round(true);
+            ms.observe_round(&[tc]);
+            let h = ms.take_loop_hint();
+            if i < 2 { assert!(h.is_none()); } else { assert_eq!(h.as_deref(), Some(MICRO_STEP_NOTE)); }
+        }
+
+        // Post-audit failure (silent exit-1, failed edit, masked crash, or unpaid test debt) suppresses CLEAN_PASS_CONVERGE_NOTE.
+        let mut cc7f = ClosingCheck::new(&dir);
+        cc7f.st.executed_rounds = 5;
+        rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc7f, "python3 app.py", true, "ok", || {});
+        assert_eq!(cc7f.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        for _ in 0..3 {
+            cc7f.end_round(true);
+            cc7f.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
+        }
+        rec_bash(&mut cc7f, "pip install pkg", false, "Error: exit code 1", || {});
+        cc7f.end_round(true);
+        cc7f.observe_round(&[mk_tc("bash", serde_json::json!({"command": "pip install pkg"}))]);
+        assert_ne!(cc7f.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
 
         let mut ins2 = ClosingCheck::new(&dir);
-        ins2.end_round(true);
-        ins2.observe_round(&[mk_tc("bash", serde_json::json!({"command": "ls -la"}))]);
-        ins2.end_round(true);
-        ins2.observe_round(&[mk_tc("bash", serde_json::json!({"command": "wc -l app.py"}))]);
-        assert!(ins2.take_loop_hint().unwrap().contains("2 consecutive single-command bash inspection calls"));
+        ins2.st.executed_rounds = 3;
+        for (i, cmd) in ["ls -la", "wc -l app.py", "stat app.py"].into_iter().enumerate() {
+            ins2.end_round(true);
+            ins2.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
+            let h = ins2.take_loop_hint();
+            if i < 2 { assert!(h.is_none()); }
+            else { assert!(h.unwrap().contains("3 consecutive single-command bash inspection calls")); }
+        }
 
         // Blind-Challenger H7 / M3.3 / M3.4 / L2 regressions:
         assert!(!is_pure_file_write_cmd("awk -vi=1 '$1==i' app.py"));
