@@ -44,10 +44,10 @@ Fields (single-file scripts default `name` to stem and `command` to interpreter)
 - `description` (required): one line, capped at 200 chars in schema.
 - `command` (required): executable spawned in project root (`write_file` creates non-exec files, so use an interpreter or single-file script).
 - `params` (`"parameters"` alias in `.json`/`@openmax`): JSON Schema (`type = "object"`, <=4096B), shorthand `{"path":"string","limit?":"integer"}`, or auto-synthesized from `.py` `def run(...)` annotations/defaults.
-- `args`, `protocol` (`oneshot`|`python`|`python_script`|`node`|`ndjson`|`mcp`; single-file `.py`->`python` `run(**args)`, `.js`/`.mjs`->`node` `run(args)`, `.sh`/`.bash`->`oneshot`), `isolate` (bool, force cold one-shot), `timeout_secs` (1..300, default 60), `mutating` (bool), `env` (<=16 forwarded past PATH/HOME/LANG/TERM; rest scrubbed).
-- `[example]`: optional smoke test with `args = { ... }` (default `{}`) and optional `expect_regex = "..."` — run via `openmax --check --run-examples`.
+- `args`, `protocol` (`oneshot`|`python`|`python_script`|`node`|`ndjson`|`mcp`; single-file `.py`->`python` `run(**args)`, `.js`/`.mjs`->`node` `run(args)`, `.sh`/`.bash`->`oneshot`), `isolate` (bool, force cold OS fork — NOT needed for `env` scrubbing), `timeout_secs` (1..300, default 60), `mutating` (bool), `env` (<=16 forwarded past PATH/HOME/LANG/TERM; rest scrubbed identically in warm and isolated modes).
+- `[example]`: optional smoke test with `args = { ... }` (default `{}`) and optional `expect_regex = "..."` — works in TOML/JSON and `# @openmax` headers; run via `openmax --check --run-examples`.
 Runtime contract:
-- `oneshot` (and legacy `.toml`/`.json` `python3`/`python` `.py` scripts, which auto-warm in-process unless `protocol = "oneshot"` or `isolate = true`): receives one JSON line of tool arguments on `stdin`, returns output on `stdout` (combined with `stderr`), and exits `0` on success (nonzero fails with `exit code N`); optional images written to `$OPENMAX_IMAGE_DIR` attach when `image_input` is enabled.
+- `oneshot` (stdin JSON -> stdout/stderr -> exit 0, nonzero fails with `exit code N`; optional `$OPENMAX_IMAGE_DIR` images): `.toml`/`.json` `python3` scripts auto-warm in-process (`270x` faster, same stdin/env/cwd isolation) unless `isolate = true`.
 - Warm `python`/`node` hot-reload on file edit and support `$OPENMAX_IMAGE_DIR`; `ndjson` exchanges `{"tool","args"}`<->`{"ok","stdout","stderr","exit_code"}`; `mcp` holds a persistent JSON-RPC 2.0 session.
 TOML manifest (`.openmax/tools/todo_scan.toml`):
 ```toml
@@ -97,7 +97,7 @@ const HOOKS: &str = r#"# Hooks
 `.openmax/hooks/<name>.{toml,json,py,sh,bash,js,mjs}` (project) or `~/.openmax/hooks/` (global). Scripts need `# @openmax {...}` / `// @openmax {...}` in first 32 lines (helpers ignored). Precedence: project > global; `.toml` > `.json` > script; cap 32/event; unknown keys rejected.
 - `event` (required): `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `session_start`, `compaction`, `turn_end`.
 - `command` (required): executable spawned in project root (omitted for declarative `match` or single-file scripts).
-- `args`, `tool` or `tools = [...]`, `match = { field?, regex }` + `deny` (zero-fork gate on `pre_tool_use`/`user_prompt_submit`), `protocol`/`isolate` (single-file `.py`/`.js`/`.mjs` run `check(event)` warm; legacy `.toml`/`.json` `python3`/`python` `.py` hooks auto-warm unless `protocol = "oneshot"` or `isolate = true`), `timeout_secs` (1..60, default 10; up to 600 for blocking `turn_end`), `blocking` & `max_refusals` (1..8, `turn_end` only).
+- `args`, `tool` or `tools = [...]`, `match = { field?, regex }` + `deny` (zero-fork gate on `pre_tool_use`/`user_prompt_submit`), `protocol`/`isolate` (single-file `.py`/`.js`/`.mjs` run `check(event)` warm; `.toml`/`.json` `python3` hooks auto-warm unless `isolate = true`), `timeout_secs` (1..60, default 10; up to 600 for blocking `turn_end`), `blocking` & `max_refusals` (1..8, `turn_end` only).
 Gates (`pre_tool_use`, `user_prompt_submit`, blocking `turn_end`) block on nonzero exit (reason capped at 500 chars keeping head + tail); malformed/over-cap gates fail closed (`write_file`/`edit_file` on offending file exempt).
 Stdin JSON payload keys:
 - Common: `event`, `session_id`, `cwd`.

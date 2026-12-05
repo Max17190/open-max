@@ -1327,8 +1327,13 @@ async fn legacy_toml_python_script_auto_warms_respects_env_exit_buffer_argv_and_
     let b_fail = reg.execute("buf_exit", &json!({"k": "boom", "fail": true}), &t.data, &t.root, caps(false), cancel()).await;
     assert!(!b_fail.ok && b_fail.output.starts_with("exit code 2\n") && b_fail.output.contains("bad_buf_err"), "b_fail={}:{}", b_fail.ok, b_fail.output);
 
-    // Verify explicit protocol="oneshot", isolate=true, and unsafe flags (-I) STILL spawn fresh cold PIDs.
-    for cold_tool in ["explicit_oneshot", "isolated", "unsafe_flag"] {
+    // Explicit protocol="oneshot" STILL auto-warms python3 scripts unless isolate=true (same stdin/stdout/exit contract!).
+    let eo1 = reg.execute("explicit_oneshot", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let eo2 = reg.execute("explicit_oneshot", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(eo1.ok && eo2.ok && eo1.output.trim() == eo2.output.trim(), "explicit_oneshot should auto-warm: {} vs {}", eo1.output, eo2.output);
+
+    // Verify isolate=true and unsafe flags (-I) STILL spawn fresh cold PIDs.
+    for cold_tool in ["isolated", "unsafe_flag"] {
         let c1 = reg.execute(cold_tool, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
         let c2 = reg.execute(cold_tool, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
         assert!(c1.ok && c2.ok, "{cold_tool}: c1={} c2={}", c1.output, c2.output);

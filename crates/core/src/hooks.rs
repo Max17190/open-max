@@ -507,7 +507,15 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
             _ if !script && registry::python_script_target(&cmd, &args, false).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
-        let proto = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(dp) };
+        let proto = if file.isolate {
+            ToolProtocol::Oneshot
+        } else {
+            match file.protocol {
+                None | Some(ToolProtocol::Oneshot) if dp == ToolProtocol::PythonScript => ToolProtocol::PythonScript,
+                Some(p) => p,
+                None => dp,
+            }
+        };
         (None, cmd, args, proto)
     };
     Ok(HookSpec {

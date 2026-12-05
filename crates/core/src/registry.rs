@@ -871,7 +871,15 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
             _ if !script && python_script_target(&cmd, &file.args, false).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
-        let protocol = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(def_p) };
+        let protocol = if file.isolate {
+            ToolProtocol::Oneshot
+        } else {
+            match file.protocol {
+                None | Some(ToolProtocol::Oneshot) if def_p == ToolProtocol::PythonScript => ToolProtocol::PythonScript,
+                Some(p) => p,
+                None => def_p,
+            }
+        };
         (cmd, file.args, protocol)
     };
     let mut description = crate::text::one_line(file.description.trim());
