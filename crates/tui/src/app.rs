@@ -465,6 +465,10 @@ pub struct App {
     turn_started: Option<Instant>,
     first_token: Option<Instant>,
     stream_chars: usize,
+    /// When the reply being written last grew: none while a tool runs or a reply is awaited.
+    last_token: Option<Instant>,
+    /// How long the model has spent writing this turn, for the rate shown.
+    stream_time: Duration,
     pending_approval: Option<(String, String, String, String, Vec<String>)>,
     cache_pct: Option<u8>,
     spinner_i: usize,
@@ -776,6 +780,8 @@ impl App {
             turn_started: None,
             first_token: None,
             stream_chars: 0,
+            last_token: None,
+            stream_time: Duration::ZERO,
             pending_approval: None,
             cache_pct: None,
             spinner_i: 0,
@@ -1019,6 +1025,7 @@ impl App {
         self.tail = TailState::default();
         self.aux = TurnAux::default();
         (self.turn_started, self.first_token, self.stream_chars) = (None, None, 0);
+        (self.last_token, self.stream_time) = (None, Duration::ZERO);
         (
             self.pending_approval,
             self.model_picker,
@@ -2372,6 +2379,7 @@ impl App {
         self.turn_started = Some(Instant::now());
         self.first_token = None;
         self.stream_chars = 0;
+        (self.last_token, self.stream_time) = (None, Duration::ZERO);
         self.clear_live_tail();
         self.dirty.mark_chat();
     }
@@ -3094,11 +3102,20 @@ impl App {
     }
 
     fn on_agent_event(&mut self, event: AgentEvent) {
+        // The model writes between one piece of a reply and the next. A
+        // tool's run, and the wait for the reply after it, are not writing.
+        if !matches!(event, AgentEvent::Token { .. } | AgentEvent::Thinking { .. }) {
+            self.last_token = None;
+        }
         match event {
             AgentEvent::Token { ref text } | AgentEvent::Thinking { ref text } => {
                 let is_token = matches!(event, AgentEvent::Token { .. });
-                self.aux.reply_wait = Some(Instant::now());
-                self.first_token.get_or_insert_with(Instant::now);
+                let now = Instant::now();
+                self.aux.reply_wait = Some(now);
+                self.first_token.get_or_insert(now);
+                if let Some(last) = self.last_token.replace(now) {
+                    self.stream_time += now.saturating_duration_since(last);
+                }
                 self.stream_chars += text.len();
                 if is_token {
                     self.stream_text.push_str(text);
@@ -3962,7 +3979,7 @@ impl App {
                 .filter(|q| *q >= REPLY_QUIET_AFTER);
             if let Some(quiet) = silent {
                 let _ = write!(meta, " · no reply text for {}s", quiet.as_secs());
-            } else if toks > 0.0 {
+            } else if toks > 0.0 && self.last_token.is_some() {
                 let _ = write!(meta, " · {toks:.0} tok/s");
             }
             if silent.is_none() && self.thinking_chars > 0 && self.stream_text.is_empty() {
@@ -3981,8 +3998,10 @@ impl App {
         self.tail.len()
     }
 
+    /// The rate the model writes at, over the time it spent writing this
+    /// turn: a reply's characters at four to a token.
     fn tok_per_sec(&self) -> f64 {
-        let secs = self.first_token.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let secs = self.stream_time.as_secs_f64();
         if secs < 0.5 {
             0.0
         } else {

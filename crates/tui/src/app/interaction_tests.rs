@@ -319,7 +319,7 @@ async fn turn_events_live_tail_and_diff_precedence() {
     let mut w = 44;
     for (i, step) in steps.iter().enumerate() {
         match step {
-            Step::Ev(e) => live.on_agent_event(e.clone()),
+            Step::Ev(e) => { live.on_agent_event(e.clone()); live.stream_time = Duration::ZERO; }
             Step::Toggle => press(&mut live, ctrl('t')).await,
             Step::W(nw) => w = *nw,
         }
@@ -328,7 +328,7 @@ async fn turn_events_live_tail_and_diff_precedence() {
         init(&mut fresh);
         for s in &steps[..=i] {
             match s {
-                Step::Ev(e) => fresh.on_agent_event(e.clone()),
+                Step::Ev(e) => { fresh.on_agent_event(e.clone()); fresh.stream_time = Duration::ZERO; }
                 Step::Toggle => press(&mut fresh, ctrl('t')).await,
                 Step::W(_) => {}
             }
@@ -1119,5 +1119,40 @@ async fn a_start_abandoned_while_another_is_in_flight_releases_its_session() {
     assert!(app.parked_releases.is_empty() && app.starts_in_flight == 0);
     let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
     sessions::attach(&other, &old).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The rate shown is the model's writing speed. A tool's run and the wait
+/// for the reply after it are not counted, and no rate shows through them.
+#[test]
+fn the_token_rate_counts_only_the_time_the_model_writes() {
+    let (mut app, dir) = app_fixture();
+    app.running = true;
+    let token = || AgentEvent::Token { text: "x".repeat(400) };
+    let shown = |app: &mut App| frame(app, 80, 12).join("\n");
+
+    // Two seconds between two pieces of a reply: 200 tokens in two seconds.
+    app.on_agent_event(token());
+    app.last_token = app.last_token.and_then(|at| at.checked_sub(Duration::from_secs(2)));
+    app.on_agent_event(token());
+    let rate = app.tok_per_sec();
+    assert!((50.0..=100.0).contains(&rate), "{rate}");
+    assert!(shown(&mut app).contains("tok/s"));
+
+    // A tool starts: writing has stopped, and the line says how long, not how fast.
+    let args = serde_json::json!({"command": "sleep 300"});
+    app.on_agent_event(AgentEvent::ToolStart { call_id: "c".into(), name: "bash".into(), args });
+    let during = shown(&mut app);
+    assert!(app.last_token.is_none() && during.contains("esc to cancel") && !during.contains("tok/s"), "{during}");
+
+    // The reply after the tool starts a new stretch of writing: the time since the last one is not added.
+    let written = app.stream_time;
+    app.on_agent_event(AgentEvent::ToolEnd { call_id: "c".into(), ok: true, output: String::new(), duration_ms: Some(300_000) });
+    assert!(!shown(&mut app).contains("tok/s"));
+    app.on_agent_event(token());
+    assert_eq!(app.stream_time, written);
+    let rate = app.tok_per_sec();
+    assert!((75.0..=150.0).contains(&rate), "{rate}");
+    assert!(shown(&mut app).contains("tok/s"));
     let _ = std::fs::remove_dir_all(dir);
 }

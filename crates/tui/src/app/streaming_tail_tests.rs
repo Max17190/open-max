@@ -103,7 +103,7 @@ fn old_rebuild_tail(app: &App, t: &mut OldTail, width: u16) -> usize {
         let silent = app.aux.reply_wait.map(|t| t.elapsed()).filter(|q| *q >= REPLY_QUIET_AFTER);
         if let Some(quiet) = silent {
             let _ = write!(meta, " · no reply text for {}s", quiet.as_secs());
-        } else if toks > 0.0 {
+        } else if toks > 0.0 && app.last_token.is_some() {
             let _ = write!(meta, " · {toks:.0} tok/s");
         }
         if silent.is_none() && app.thinking_chars > 0 && app.stream_text.is_empty() {
@@ -205,7 +205,7 @@ fn the_tail_paints_the_rows_the_cloned_tail_painted() {
     let (mut steps, mut restarts, mut shrinks, mut finishes, mut unheld) = (0, 0, 0, 0, 0);
     let grown = crate::ui::markdown::GROWN.with(|n| n.get());
     crate::ui::markdown::KEEP_OVERRIDE.with(|keep| keep.set(Some(3)));
-    let pin = |app: &mut App| (app.first_token, app.aux.reply_wait, app.turn_started) = (None, None, None);
+    let pin = |app: &mut App| (app.first_token, app.aux.reply_wait, app.turn_started, app.stream_time) = (None, None, None, Duration::ZERO);
     for _ in 0..1_000 {
         let text = random_markdown(&mut rng);
         app.running = rng.below(4) != 0;
@@ -280,7 +280,7 @@ fn scrolled_frames(keep: usize) -> Vec<Frame> {
     while from < reply.len() {
         let to = next_cut(&mut rng, &reply, from);
         app.on_agent_event(AgentEvent::Token { text: reply[from..to].to_string() });
-        (app.first_token, app.aux.reply_wait, app.turn_started) = (None, None, None);
+        (app.first_token, app.aux.reply_wait, app.turn_started, app.stream_time) = (None, None, None, Duration::ZERO);
         from = to;
         match rng.below(12) {
             0 => app.transcript.scroll_up(rng.below(400) + 1),
