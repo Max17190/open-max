@@ -45,9 +45,10 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).write(true).truncate(false).open(path)
 }
 fn check_transcript(core: &Core, memo: &mut StoreMemo, id: &str, force: bool) -> Result<(), String> {
-    let seen = stamp(&session_file(core, id, "messages.json"));
+    let path = session_file(core, id, "messages.json");
+    let seen = stamp(&path);
     if force || seen.is_none() || memo.transcripts.get(id).map(|t| &t.0) != seen.as_ref() {
-        let clean = load_messages_locked(core, id)?.is_some_and(|(_, c)| c);
+        let clean = validate_messages_locked(&path)?.unwrap_or(false);
         remember_transcript(memo, id, seen.map(|s| (s, clean, false)));
     }
     Ok(())
@@ -113,30 +114,127 @@ fn write_events(core: &Core, id: &str, lines: &mut String, w: &mut Option<Stamp>
     lines.clear();
     *w = res.ok().flatten();
 }
+#[inline(always)]
+fn scan_json_str(b: &[u8], mut i: usize) -> Option<usize> {
+    let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    while i + 8 <= b.len() {
+        let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let hit = ((x | x.wrapping_sub(0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080)
+            | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
+        if hit == 0 { i += 8; continue; }
+        i += (hit.trailing_zeros() >> 3) as usize;
+        match b[i] {
+            b'"' => return Some(i + 1),
+            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => i += 2,
+            _ => return None,
+        }
+    }
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'"' => return Some(i + 1),
+            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => i += 2,
+            0x20..=0x7F => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+fn fast_json_val(b: &[u8], mut i: usize, depth: u8) -> Option<usize> {
+    match *b.get(i)? {
+        b'"' => scan_json_str(b, i + 1),
+        b'{' if depth < 64 => fast_json_obj(b, i, depth + 1),
+        b'[' if depth < 64 => {
+            i += 1;
+            if *b.get(i)? == b']' { return Some(i + 1); }
+            loop {
+                i = fast_json_val(b, i, depth + 1)?;
+                match *b.get(i)? { b',' => i += 1, b']' => return Some(i + 1), _ => return None }
+            }
+        }
+        b't' if b[i..].starts_with(b"true") => Some(i + 4),
+        b'f' if b[i..].starts_with(b"false") => Some(i + 5),
+        b'n' if b[i..].starts_with(b"null") => Some(i + 4),
+        c @ (b'-' | b'0'..=b'9') => {
+            if c == b'-' { i += 1; }
+            let s = i;
+            if *b.get(i)? == b'0' { i += 1; if b.get(i).is_some_and(u8::is_ascii_digit) { return None; } }
+            else if b[i].is_ascii_digit() { while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; } }
+            else { return None; }
+            if b.get(i) == Some(&b'.') {
+                i += 1;
+                let f = i;
+                while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+                if i == f { return None; }
+            }
+            (i - s <= 18 && !matches!(b.get(i), Some(b'e' | b'E'))).then_some(i)
+        }
+        _ => None,
+    }
+}
+fn fast_json_obj(b: &[u8], mut i: usize, depth: u8) -> Option<usize> {
+    if *b.get(i)? != b'{' { return None; }
+    i += 1;
+    if *b.get(i)? == b'}' { return Some(i + 1); }
+    loop {
+        if *b.get(i)? != b'"' { return None; }
+        i = scan_json_str(b, i + 1)?;
+        if *b.get(i)? != b':' { return None; }
+        i += 1;
+        i = if *b.get(i)? == b'"' { scan_json_str(b, i + 1)? } else { fast_json_val(b, i, depth)? };
+        match *b.get(i)? { b',' => i += 1, b'}' => return Some(i + 1), _ => return None }
+    }
+}
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
-    let mut reader = io::BufReader::new(File::open(path).map_err(unreadable)?);
+    let unwritable = |e: io::Error| format!("cannot write the replay: {e}");
+    let mut reader = io::BufReader::with_capacity(65_536, File::open(path).map_err(unreadable)?);
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).map_err(unreadable)?;
-    let hdr = serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line)).ok();
-    match hdr.as_ref().and_then(|h| h.get("format")?.as_str()) {
-        Some(EVENTS_FORMAT) => {}
-        Some(fmt) if fmt.starts_with("openmax-events/") => return Err(format!("{} is an event log in {fmt}; this build replays {EVENTS_FORMAT}", path.display())),
-        _ => return Err(format!("{} is not an openmax event log", path.display())),
-    }
-    for number in 2usize.. {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 { break; }
-        let rec = line.strip_suffix(b"\n");
-        if rec.is_none() && is_torn(&line) { break; }
-        let rec = rec.unwrap_or(&line);
-        let trimmed = rec.trim_ascii_start();
-        if trimmed.first() != Some(&b'{') || serde_json::from_slice::<serde::de::IgnoredAny>(trimmed).is_err() {
-            return Err(format!("{} is damaged at line {number}", path.display()));
+    if reader.fill_buf().map_err(unreadable)?.starts_with(EVENTS_HEADER.as_bytes()) {
+        reader.consume(EVENTS_HEADER.len());
+    } else {
+        reader.read_until(b'\n', &mut line).map_err(unreadable)?;
+        let hdr = serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line)).ok();
+        match hdr.as_ref().and_then(|h| h.get("format")?.as_str()) {
+            Some(EVENTS_FORMAT) => {}
+            Some(fmt) if fmt.starts_with("openmax-events/") => return Err(format!("{} is an event log in {fmt}; this build replays {EVENTS_FORMAT}", path.display())),
+            _ => return Err(format!("{} is not an openmax event log", path.display())),
         }
-        out.write_all(rec).and_then(|()| out.write_all(b"\n")).map_err(|e| format!("cannot write the replay: {e}"))?;
     }
-    out.flush().map_err(|e| format!("cannot write the replay: {e}"))
+    let slow_ok = |rec: &[u8]| {
+        let t = rec.trim_ascii_start();
+        t.first() == Some(&b'{') && serde_json::from_slice::<serde::de::IgnoredAny>(t).is_ok()
+    };
+    let mut number = 2usize;
+    loop {
+        let chunk = reader.fill_buf().map_err(unreadable)?;
+        if chunk.is_empty() { break; }
+        if let Some(last_nl) = memchr::memrchr(b'\n', chunk) {
+            let (end, mut pos) = (last_nl + 1, 0usize);
+            while pos < end {
+                if let Some(next) = fast_json_obj(&chunk[..end], pos, 0).filter(|&n| chunk.get(n) == Some(&b'\n')) {
+                    number += 1; pos = next + 1; continue;
+                }
+                let nl = pos + memchr::memchr(b'\n', &chunk[pos..end]).unwrap();
+                if !slow_ok(&chunk[pos..nl]) {
+                    if pos > 0 { out.write_all(&chunk[..pos]).map_err(unwritable)?; }
+                    return Err(format!("{} is damaged at line {number}", path.display()));
+                }
+                number += 1; pos = nl + 1;
+            }
+            out.write_all(&chunk[..end]).map_err(unwritable)?;
+            reader.consume(end);
+        } else {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 { break; }
+            let rec = line.strip_suffix(b"\n");
+            if rec.is_none() && is_torn(&line) { break; }
+            let rec = rec.unwrap_or(&line);
+            if !slow_ok(rec) { return Err(format!("{} is damaged at line {number}", path.display())); }
+            number += 1;
+            out.write_all(rec).and_then(|()| out.write_all(b"\n")).map_err(unwritable)?;
+        }
+    }
+    out.flush().map_err(unwritable)
 }
 pub(crate) type Stamp = (u64, u64, u64, SystemTime, (i64, i64));
 fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
@@ -177,8 +275,13 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     owners.remove(id);
 }
 fn sessions_dir(core: &Core) -> PathBuf {
+    static CREATED: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = std::sync::OnceLock::new();
     let dir = core.data_dir.join("sessions");
-    let _ = fs::create_dir_all(&dir);
+    let mut set = CREATED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if !set.contains(&dir) && fs::create_dir_all(&dir).is_ok() {
+        if set.len() >= 512 { set.clear(); }
+        set.insert(dir.clone());
+    }
     dir
 }
 fn session_file(core: &Core, id: &str, ext: &str) -> PathBuf { sessions_dir(core).join(format!("{id}.{ext}")) }
@@ -378,9 +481,18 @@ pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> 
 pub(crate) fn replace_atomic(
     path: &Path, bytes: &[u8], mode: u32, prepare: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
+    replace_atomic_opts(path, bytes, mode, true, prepare)
+}
+pub(crate) fn replace_atomic_opts(
+    path: &Path, bytes: &[u8], mode: u32, do_sync: bool, prepare: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seed = *SEED.get_or_init(|| u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap()));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut base = path.file_name().ok_or_else(|| io::Error::other("path has no file name"))?.to_string_lossy().into_owned();
     base.truncate(crate::text::floor_char_boundary(&base, 64));
-    let tmp = parent_dir(path).join(format!("{base}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = parent_dir(path).join(format!("{base}.{seed:016x}{seq:08x}.tmp"));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -391,8 +503,9 @@ pub(crate) fn replace_atomic(
     let done = (|| {
         prepare(&file)?;
         file.write_all(bytes)?;
-        sync(&file, &tmp)?;
+        if do_sync { sync(&file, &tmp)?; }
         drop(file);
+        #[cfg(not(unix))]
         if path.is_dir() { return Err(io::Error::other(format!("{} is a directory", path.display()))); }
         fs::rename(&tmp, path)
     })();
@@ -433,7 +546,15 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(messages.len() * 256);
+    let cap: usize = messages.iter().map(|m| {
+        64 + m.role.len()
+            + m.content.as_ref().map_or(0, String::len)
+            + m.reasoning.as_ref().map_or(0, String::len)
+            + m.reasoning_content.as_ref().map_or(0, String::len)
+            + m.reasoning_details.as_ref().map_or(0, |r| r.get().len())
+            + m.tool_calls.as_ref().map_or(0, |tc| tc.iter().map(|c| 64 + c.id.len() + c.function.name.len() + c.function.arguments.len()).sum())
+    }).sum();
+    let mut out = Vec::with_capacity(cap);
     for msg in messages {
         serde_json::to_writer(&mut out, msg).map_err(|e| e.to_string())?;
         out.push(b'\n');
@@ -665,27 +786,71 @@ pub fn load_messages(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, 
     let _store = lock_store(core)?;
     Ok(load_messages_locked(core, id)?.map(|(m, _)| m))
 }
-fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
-    let path = session_file(core, id, "messages.json");
+fn read_transcript_bytes(path: &Path) -> Result<Option<(Vec<u8>, usize)>, String> {
     let p = path.display();
-    let bytes = match fs::read(&path) {
+    let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("transcript {p} is unreadable: {e}; original file preserved")),
     };
     #[cfg(test)]
     TRANSCRIPT_READS.with(|r| r.set(r.get() + 1));
-    let tail = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = memchr::memrchr(b'\n', &bytes).map_or(0, |i| i + 1);
     let end = if tail < bytes.len() && is_torn(&bytes[tail..]) { tail } else { bytes.len() };
-    let text = std::str::from_utf8(&bytes[..end])
-        .map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
+    std::str::from_utf8(&bytes[..end]).map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
+    Ok(Some((bytes, end)))
+}
+fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
+    let path = session_file(core, id, "messages.json");
+    let Some((bytes, end)) = read_transcript_bytes(&path)? else { return Ok(None) };
+    let text = std::str::from_utf8(&bytes[..end]).unwrap();
     let mut parsed = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() { continue; }
-        parsed.push(serde_json::from_str(line).map_err(|e| format!("transcript {p} is damaged at line {}: {e}; original file preserved", i + 1))?);
+        parsed.push(serde_json::from_str(line).map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?);
     }
-    if parsed.is_empty() { return Err(format!("transcript {p} holds no complete record; original file preserved")); }
+    if parsed.is_empty() { return Err(format!("transcript {} holds no complete record; original file preserved", path.display())); }
     Ok(Some((parsed, bytes.ends_with(b"\n"))))
+}
+#[derive(Default)]
+struct StrCheck;
+impl<'de> serde::Deserialize<'de> for StrCheck {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = StrCheck;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a string") }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<StrCheck, E> { Ok(StrCheck) }
+        }
+        d.deserialize_str(V)
+    }
+}
+#[derive(Deserialize)]
+struct MsgCheckFn { #[serde(rename = "name")] _n: StrCheck, #[serde(rename = "arguments")] _a: StrCheck }
+#[derive(Deserialize)]
+struct MsgCheckCall { #[serde(rename = "id")] _i: StrCheck, #[serde(default, rename = "type")] _t: StrCheck, #[serde(rename = "function")] _f: MsgCheckFn, #[serde(default, rename = "extra_content")] _e: Option<serde::de::IgnoredAny> }
+#[derive(Deserialize)]
+struct MsgCheckImg { #[serde(rename = "mime")] _m: StrCheck, #[serde(rename = "data")] _d: StrCheck, #[serde(default, rename = "width")] _w: u32, #[serde(default, rename = "height")] _h: u32, #[serde(default, rename = "label")] _l: Option<StrCheck> }
+#[derive(Deserialize)]
+struct MsgCheck {
+    #[serde(rename = "role")] _r: StrCheck, #[serde(default, rename = "content")] _c: Option<StrCheck>,
+    #[serde(default, rename = "tool_calls")] _tc: Option<Vec<MsgCheckCall>>, #[serde(default, rename = "tool_call_id")] _id: Option<StrCheck>,
+    #[serde(default, rename = "reasoning_content")] _rc: Option<StrCheck>, #[serde(default, rename = "reasoning")] _rs: Option<StrCheck>,
+    #[serde(default, rename = "reasoning_details")] _rd: Option<serde::de::IgnoredAny>, #[serde(default, rename = "reasoning_origin")] _ro: Option<StrCheck>,
+    #[serde(default, rename = "effort")] _ef: Option<StrCheck>, #[serde(default, rename = "harness_note")] _hn: bool,
+    #[serde(default, rename = "archived_tool_output")] _ao: Option<StrCheck>, #[serde(default, rename = "images")] _im: Option<Vec<MsgCheckImg>>,
+}
+fn validate_messages_locked(path: &Path) -> Result<Option<bool>, String> {
+    let Some((bytes, end)) = read_transcript_bytes(path)? else { return Ok(None) };
+    let text = std::str::from_utf8(&bytes[..end]).unwrap();
+    let mut any = false;
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() { continue; }
+        serde_json::from_str::<MsgCheck>(line).map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?;
+        any = true;
+    }
+    if !any { return Err(format!("transcript {} holds no complete record; original file preserved", path.display())); }
+    Ok(Some(bytes.ends_with(b"\n")))
 }
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
     let mut run = || -> Result<(), String> {
@@ -699,14 +864,18 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         let (mut memo, _flock) = lock_store(core)?;
         flush_manifest(&mut memo, core, id);
         if !indexed_locked(&memo, core, id)? { return Ok(()); }
-        let cur_st = stamp(&path);
+        let (exists, cur_st) = match fs::metadata(&path) {
+            Ok(m) => (true, stamp_meta(&m)),
+            Err(e) if e.kind() == ErrorKind::NotFound => (false, None),
+            Err(_) => (true, None),
+        };
         let clean = cur_st.and_then(|s| {
             let &(t, ok, ours) = memo.transcripts.get(id)?;
             let aged = cfg!(unix) && s.4.0 < (unix_now() as i64).saturating_sub(1);
             (t == s && (aged || (ours && !needs_rewrite))).then_some(ok)
         });
         let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
-        if need_check && load_messages_locked(core, id)?.is_some() && !needs_rewrite {
+        if need_check && exists && validate_messages_locked(&path)?.is_some() && !needs_rewrite {
             return Err("an existing transcript must be loaded before appending".into());
         }
         let (known, wrote) = (whole || clean.is_some(), payload.is_some());
