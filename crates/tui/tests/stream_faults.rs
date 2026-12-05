@@ -1434,10 +1434,14 @@ fn steer_reaches_next_request_respects_gates_cancel_budget_and_mode_changes() {
     let h = "event = \"user_prompt_submit\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"if grep -q 'v2 API'; then touch steer-judged; fi; exit 0\"]\n";
     env.ws.write(".openmax/hooks/gate.toml", h);
     let gate = env.ws.project.join("gate");
+    // The gate opens on the mode change's own event, which the binary prints
+    // once the mode is saved and live, and it handles the steer sent ahead
+    // of it first: a budget event is already waiting to be read by then, and
+    // would open the gate before either had landed.
     let ev = env.stdio(
         &|| env.ran().contains('1'),
-        &[ASK, STEER],
-        "budget",
+        &[STEER, ASK],
+        "approval_mode",
         &mut |_| std::fs::write(&gate, "").unwrap(),
     );
     assert!(
@@ -1458,7 +1462,7 @@ fn steer_reaches_next_request_respects_gates_cancel_budget_and_mode_changes() {
     let vh = format!("event = \"turn_end\"\nblocking = true\ncommand = \"/bin/sh\"\nargs = [\"-c\", {ref_sc:?}]\n");
     env.ws.write(".openmax/hooks/verify.toml", vh);
     let (gate, refused) = (env.ws.project.join("gate"), env.ws.project.join("refused"));
-    let ev = env.stdio(&|| refused.exists(), &[ASK], "budget", &mut |_| {
+    let ev = env.stdio(&|| refused.exists(), &[ASK], "approval_mode", &mut |_| {
         std::fs::write(&gate, "").unwrap()
     });
     assert_eq!(ev.last().unwrap()["stop_reason"], "stop");
