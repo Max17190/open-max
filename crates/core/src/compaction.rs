@@ -16,7 +16,6 @@ pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 pub(crate) const MILESTONE_PREFIX: &str = "[epoch milestone ";
 pub(crate) const EPOCH_FRONTIER_WINDOW: usize = 32_768;
 pub(crate) const EOQ_MIN_TOKENS: usize = 80_000;
-#[cfg(test)]
 pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 120_000;
 pub(crate) const EOQ_MAX_TOKENS: usize = 768_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
@@ -456,6 +455,7 @@ pub(crate) fn tier2_tail_start(ms: &[Msg], t1: usize, k: usize, m: usize, f: f64
     }
     at
 }
+#[cfg(test)]
 pub(crate) fn tier2_read_tokens(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
     let t2 = &ms[t1.min(ms.len())..];
     let is_rd = |c: &crate::types::ToolCall| matches!(c.function.name.as_str(), "read_file" | "grep")
@@ -497,33 +497,60 @@ pub(crate) struct EpochController {
     pub(crate) verified_clean: bool,
     pub(crate) spec_audited: bool,
     prev_tier2_tok: Opt<usize>,
+    rd_cache: (usize, usize, usize, HashSet<String>),
 }
 impl EpochController {
+    fn tier2_read_cached(&mut self, ms: &[Msg], t1: usize, f: f64, e: Est<'_>) -> usize {
+        if self.rd_cache.0 != t1 || ms.len() < self.rd_cache.1 {
+            self.rd_cache = (t1, t1.min(ms.len()), 0, HashSet::new());
+        }
+        let (_, ref mut upto, ref mut raw, ref mut ids) = self.rd_cache;
+        for m in &ms[*upto..] {
+            if m.role == "assistant" {
+                for c in m.tool_calls.iter().flatten() {
+                    if matches!(c.function.name.as_str(), "read_file" | "grep")
+                        || (c.function.name == "bash" && serde_json::from_str::<Value>(&c.function.arguments).ok().and_then(|v| v["command"].as_str().map(is_trivial_inspect_bash)) == Some(true))
+                    {
+                        ids.insert(c.id.clone());
+                    }
+                }
+            } else if m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i)) {
+                *raw = raw.saturating_add(e(m));
+            }
+        }
+        *upto = ms.len();
+        to_real(*raw, f)
+    }
     fn epoch_turns(&self, ms: &[Msg], t1: usize) -> u32 {
         if self.folds > 0 { return self.turns_since_fold; }
         let t2 = ms[t1.min(ms.len())..].iter().filter(|m| m.role == "assistant" && m.tool_calls.is_some()).count();
         self.turns_since_fold.max(u32::try_from(t2).unwrap_or(u32::MAX))
     }
+    #[cfg(test)]
     fn metrics(&self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>) -> Metrics {
         let t1 = t1_end(ms);
+        self.metrics_with_rd(ep, (w, ed, keep_min), ms, f, e, (t1, tier2_read_tokens(ms, t1, f, e)))
+    }
+    fn metrics_with_rd(&self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>, (t1, rd): (usize, usize)) -> Metrics {
         let tail = epoch_tail_min(ms, t1, keep_min, f, e);
         let (act, t_tok) = (real_tok(&ms[t1..], f, e), real_tok(&ms[tail..], f, e));
         let r = ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio());
         let ocr = ep.prices.map_or(DEFAULT_OUTPUT_CACHE_RATIO, |p| p.output_cache_ratio());
         let ema = if self.ema_delta > 0.0 { self.ema_delta } else { 2_000.0 };
-        let (rd, la, age) = (tier2_read_tokens(ms, t1, f, e), ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1));
+        let (la, age) = (ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1));
         let decay = 1.0 - (age.saturating_sub(24) as f64 / 60.0).clamp(0.0, 1.0);
         let ws_w = if rd >= EOQ_WORKSET_READ_TOKENS { 1.0 - (age.saturating_sub(24) as f64 / 66.0).clamp(0.0, 1.0) } else { 0.0 };
         let (base_lo, peak_lo, w_hi) = if ep.context_tokens <= 200_000 {
             (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS, ws_w)
         } else {
-            let b = (w.saturating_mul(if r <= 6.0 { 40 } else { 50 }) / 100).clamp(160_000, 512_000);
-            let p = (w.saturating_mul(65) / 100).clamp(200_000, 640_000);
+            let b = (w.saturating_mul(if r <= 6.0 { 40 } else { 50 }) / 100).clamp(EOQ_LARGE_MIN_TOKENS, 512_000);
+            let p = (w.saturating_mul(65) / 100).clamp(130_000, 640_000);
             (b, p.max(b), if !ed { 1.0 } else { ws_w })
         };
-        let cap = eoq_cap(w, la, ep.compaction_tokens);
+        let hi_cap = ep.compaction_tokens.saturating_sub(32_000).max(EOQ_MIN_TOKENS).min(ep.compaction_tokens);
+        let cap = eoq_cap(w, la, hi_cap);
         let lo = base_lo + ((peak_lo - base_lo) as f64 * w_hi).round() as usize;
-        let base = eoq_calc([r, ocr, 1_000.0 + t_tok as f64, ema, rd as f64 * decay], (w, la, lo, EOQ_MAX_TOKENS.min(ep.compaction_tokens)), decay);
+        let base = eoq_calc([r, ocr, 1_000.0 + t_tok as f64, ema, rd as f64 * decay], (w, la, lo, EOQ_MAX_TOKENS.min(hi_cap)), decay);
         let scale = 1.10_f64.powi(self.folds.min(32) as i32).min(1.15);
         (t1, tail, act, t_tok, ((base as f64 * scale).round() as usize).min(cap))
     }
@@ -558,9 +585,12 @@ impl EpochController {
         let ok = ok_st && ep.context_tokens > EPOCH_FRONTIER_WINDOW && s.compaction_tokens.is_none()
             && self.soft_spent.is_none() && self.folds < lim;
         let fold = ok && self.epoch_turns(ms, t1_end(ms)) >= cd && {
-            let (t1, tail, act, tail_tok, c) = self.metrics(ep, (win, ed, keep_min), ms, f, est);
+            let t1 = t1_end(ms);
+            let rd = self.tier2_read_cached(ms, t1, f, est);
+            let (_, tail, act, tail_tok, c) = self.metrics_with_rd(ep, (win, ed, keep_min), ms, f, est, (t1, rd));
             let la = ep.prices.and_then(|p| p.long_above);
-            let c = if self.verified_clean { c.saturating_add(c / 2).min(eoq_cap(win, la, ep.compaction_tokens)) } else { c };
+            let hi_cap = ep.compaction_tokens.saturating_sub(32_000).max(EOQ_MIN_TOKENS).min(ep.compaction_tokens);
+            let c = if self.verified_clean { c.saturating_add(c / 2).min(eoq_cap(win, la, hi_cap)) } else { c };
             act >= c && tail > t1 && act > 0 && tail_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(tail_tok) * 2 >= act
         };
         (trig, keep, fold)
@@ -926,10 +956,10 @@ fn sed_ro_ok(r: &[&str]) -> bool {
 }
 pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
     use crate::notes as n;
-    const INS: &str = "ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more|file|which";
+    const INS: &str = "cd|ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf";
     const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     let t = cmd.trim();
-    if t.is_empty() || ["$(", "`", "<<", ">", "<("].iter().any(|p| t.contains(p)) { return false; }
+    if t.is_empty() || ["$(", "`", "<<", "<("].iter().any(|p| t.contains(p)) || n::has_file_redir(t) { return false; }
     let segs = n::split_shell_segments(t);
     if segs.iter().any(|(_, op)| *op == n::ShellOp::Bg) { return false; }
     fn unq(w: &str) -> &str {
@@ -941,6 +971,7 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
         match n::seg_cmd_slice(&ws) {
             ("git", r) => r.iter().all(g_ok) && git_subcommand(r).is_some_and(|s| n::has_tok("status|diff|log|show|grep", s)),
             ("find", r) => !r.iter().any(|w| n::has_tok(F_WR, unq(w))),
+            ("tree", r) => !r.iter().any(|w| *w == "--output" || w.starts_with("--output=") || (w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].contains('o'))),
             ("sed", r) => sed_ro_ok(r),
             ("grep" | "egrep" | "fgrep" | "rg", r) => !is_quiet_grep(r),
             (p, _) if !p.is_empty() => n::has_tok(INS, p),
@@ -1958,10 +1989,10 @@ pub(crate) mod tests {
         let mut m_floor = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..25 { m_floor.extend(tool_exchange(&format!("f{i}"), "bash", r#"{"command":"cargo test"}"#, &"z".repeat(10_000))); }
         let ec_old = EpochController { folds: 0, turns_since_fold: 90, ..Default::default() };
-        assert_eq!(ec_old.metrics(&ds_300, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
+        assert_eq!(ec_old.metrics(&ds_300, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 150_000);
         assert_eq!(ec_old.metrics(&ds_300, (300_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 195_000);
-        assert_eq!(ec_old.metrics(&ds_300, (400_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 240_000);
-        assert_eq!(ec_old.metrics(&glm_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
+        assert_eq!(ec_old.metrics(&ds_300, (400_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 208_000);
+        assert_eq!(ec_old.metrics(&glm_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 120_000);
         assert_eq!(ec_old.metrics(&ds_1m, (916_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 458_000);
         assert_eq!(ec_old.metrics(&ds_1m_cliff, (916_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 176_000);
         assert_eq!(MAX_AUTO_FOLDS, 10);
@@ -2045,7 +2076,7 @@ pub(crate) mod tests {
         // 10. Low #7: high-ocr model (ocr=80, r=10) still respects proportional aged floor at age=100 as payback decays smoothly.
         let hi_ocr_ep = frontier_endpoint(300_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 16.0, cache_write: None, long_above: None, long_multiplier: None }));
         let ec_aged = EpochController { folds: 0, turns_since_fold: 100, ..Default::default() };
-        assert_eq!(ec_aged.metrics(&hi_ocr_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
+        assert_eq!(ec_aged.metrics(&hi_ocr_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 150_000);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2080,7 +2111,7 @@ pub(crate) mod tests {
             assert!(c <= prev, "non-monotonic at age={age}: {c} > {prev}");
             prev = c;
         }
-        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&glm_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 160_000);
+        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&glm_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 152_000);
         assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 190_000);
 
         // 3. is_trivial_inspect_bash uses split_shell_segments, rejects sed write flags, git -c, single-quoted find -delete, and bg &.

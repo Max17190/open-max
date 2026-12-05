@@ -77,7 +77,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file(files[])/grep/glob; prefer edit_file(files[],verify=<cmd>)/write_file; chain bash. Act concisely without preambles or recaps; reply answer-first without repeating file contents."
+        Parallel read_file(files[])/grep/glob; prefer edit_file(edits[]/files[],verify=<cmd>)/write_file; chain bash. Act concisely, answer-first without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -340,7 +340,7 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
     head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))).then_some("make test")
 }
 fn path_bin_hint(path_env: Option<&std::ffi::OsStr>) -> String {
-    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff";
+    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff|git|clang|cmake|curl|sqlite3";
     let dirs: Vec<_> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     let has = |bin: &str| dirs.iter().any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.is_file() && m.permissions().mode() & 0o111 != 0 }
@@ -377,61 +377,165 @@ fn git_head_hint(project_root: &Path) -> Option<String> {
     }
     Some(hint)
 }
+fn global_gitignore() -> Option<&'static ignore::gitignore::Gitignore> {
+    static GLOBAL: std::sync::OnceLock<Option<ignore::gitignore::Gitignore>> = std::sync::OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        let (gi, _) = ignore::gitignore::Gitignore::global();
+        (!gi.is_empty()).then_some(gi)
+    }).as_ref()
+}
+fn map_ignored(path: &Path, is_dir: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>) -> bool {
+    for gi in chain.iter().rev() {
+        let m = gi.matched(path, is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    if let Some(gi) = global {
+        let m = gi.matched(path, is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    false
+}
+fn list_map_dir(
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>,
+) -> (Vec<(bool, std::path::PathBuf)>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>) {
+    let mut local_gi = None;
+    if in_git {
+        let gi_path = dir.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
+            if !gi.is_empty() { local_gi = Some(std::sync::Arc::new(gi)); }
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return (Vec::new(), local_gi) };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") { continue; }
+        let path = entry.path();
+        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()));
+        if in_git {
+            if let Some(ref gi) = local_gi {
+                let m = gi.matched(&path, is_dir);
+                if m.is_ignore() { continue; }
+                if !m.is_whitelist() && map_ignored(&path, is_dir, chain, global) { continue; }
+            } else if map_ignored(&path, is_dir, chain, global) { continue; }
+        }
+        out.push((!is_dir, path));
+    }
+    (out, local_gi)
+}
+fn peek_single_child_dir(
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>,
+) -> Option<(std::path::PathBuf, Option<std::sync::Arc<ignore::gitignore::Gitignore>>)> {
+    let mut local_gi = None;
+    if in_git {
+        let gi_path = dir.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
+            if !gi.is_empty() { local_gi = Some(std::sync::Arc::new(gi)); }
+        }
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut only_dir = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") { continue; }
+        let path = entry.path();
+        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()));
+        if in_git {
+            if let Some(ref gi) = local_gi {
+                let m = gi.matched(&path, is_dir);
+                if m.is_ignore() { continue; }
+                if !m.is_whitelist() && map_ignored(&path, is_dir, chain, global) { continue; }
+            } else if map_ignored(&path, is_dir, chain, global) { continue; }
+        }
+        if !is_dir || only_dir.is_some() { return None; }
+        only_dir = Some(path);
+    }
+    only_dir.map(|p| (p, local_gi))
+}
 fn project_map(project_root: &Path) -> Option<String> {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    let walk = |d: &Path, depth: usize| ignore::WalkBuilder::new(d).hidden(true).git_ignore(true).git_global(true).max_depth(Some(depth)).build();
-    let mut tree: BTreeMap<PathBuf, Vec<(bool, PathBuf)>> = BTreeMap::new();
-    for e in walk(project_root, MAX_MAP_DEPTH).flatten() {
-        let Ok(rel) = e.path().strip_prefix(project_root) else { continue };
-        if !rel.as_os_str().is_empty() {
-            tree.entry(rel.parent().map(Path::to_path_buf).unwrap_or_default()).or_default().push((!e.file_type().is_some_and(|t| t.is_dir()), rel.to_path_buf()));
+    use std::sync::Arc;
+    let git_root = project_root.ancestors().find(|a| a.join(".git").exists());
+    let in_git = git_root.is_some();
+    let global = if in_git { global_gitignore() } else { None };
+    let mut base_chain: Vec<Arc<ignore::gitignore::Gitignore>> = Vec::new();
+    if let Some(gr) = git_root {
+        let excl = gr.join(".git/info/exclude");
+        if excl.is_file() {
+            let (gi, _) = ignore::gitignore::Gitignore::new(&excl);
+            if !gi.is_empty() { base_chain.push(Arc::new(gi)); }
+        }
+        let mut anc: Vec<&Path> = project_root.ancestors().take_while(|a| *a != gr).collect();
+        anc.push(gr);
+        for d in anc.into_iter().rev() {
+            if d == project_root { continue; }
+            let gi_path = d.join(".gitignore");
+            if gi_path.is_file() {
+                let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
+                if !gi.is_empty() { base_chain.push(Arc::new(gi)); }
+            }
         }
     }
     let flat = |p: &Path, sl: &str| crate::text::one_line(&format!("{}{sl}", p.display()));
-    let (mut entries, mut q) = (Vec::new(), VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]));
-    while let Some((dir_rel, depth, parent_label)) = q.pop_front() {
-        let Some(children) = tree.remove(&dir_rel) else { continue };
-        let (nd, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
-        for (is_file, mut child) in children {
-            if !is_file && nd < MAX_MAP_DEPTH {
-                for _ in 0..MAX_MAP_CHAIN_HOPS {
-                    let single_dir = match tree.get(&child) {
-                        Some(v) => (v.len() == 1 && !v[0].0).then(|| v[0].1.clone()),
-                        None if child.components().count() >= MAX_MAP_DEPTH => {
-                            let full = project_root.join(&child);
-                            let p: Vec<_> = walk(&full, 1).flatten().filter(|e| e.path() != full)
-                                .filter_map(|e| e.path().strip_prefix(project_root).ok().map(|r| (!e.file_type().is_some_and(|t| t.is_dir()), r.to_path_buf())))
-                                .collect();
-                            let next = (p.len() == 1 && !p[0].0).then(|| p[0].1.clone());
-                            tree.insert(child.clone(), p);
-                            next
-                        }
-                        None => None,
-                    };
-                    if let Some(next) = single_dir { child = next; } else { break; }
+    let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0usize, 0usize, Vec::<String>::new(), BTreeMap::<String, Vec<String>>::new(), HashSet::<String>::new());
+    type GiChain = Vec<Arc<ignore::gitignore::Gitignore>>;
+    type MapNode = (PathBuf, usize, Option<String>, GiChain);
+    type MapEntry = (bool, String, Option<String>, String, PathBuf, usize, GiChain);
+    let mut frontier: Vec<MapNode> = vec![(PathBuf::new(), 0, None, base_chain)];
+    for tier in 0u8..=(MAX_MAP_DEPTH.saturating_sub(2) as u8) {
+        if frontier.is_empty() { break; }
+        let mut tier_entries: Vec<MapEntry> = Vec::new();
+        let mut next_frontier = Vec::new();
+        let mut expand = std::mem::take(&mut frontier);
+        while let Some((dir_rel, depth, parent_label, mut chain)) = expand.pop() {
+            let full_dir = if dir_rel.as_os_str().is_empty() { project_root.to_path_buf() } else { project_root.join(&dir_rel) };
+            let (children, local_gi) = list_map_dir(&full_dir, in_git, &chain, global);
+            if let Some(gi) = local_gi { chain.push(gi); }
+            let nd = depth + 1;
+            for (is_file, mut full_child) in children {
+                let mut child_chain = chain.clone();
+                if !is_file && nd < MAX_MAP_DEPTH {
+                    for _ in 0..MAX_MAP_CHAIN_HOPS {
+                        let Some((next_dir, hop_gi)) = peek_single_child_dir(&full_child, in_git, &child_chain, global) else { break };
+                        if let Some(gi) = hop_gi { child_chain.push(gi); }
+                        full_child = next_dir;
+                    }
+                }
+                let Ok(rel) = full_child.strip_prefix(project_root) else { continue };
+                let rel_buf = rel.to_path_buf();
+                let sl = if is_file { "" } else { "/" };
+                let full_s = flat(&rel_buf, sl);
+                let name_s = flat(rel_buf.strip_prefix(&dir_rel).unwrap_or(&rel_buf), sl);
+                if tier == 0 && depth == 0 && !is_file && nd < MAX_MAP_DEPTH {
+                    expand.push((rel_buf.clone(), nd, Some(full_s.clone()), child_chain.clone()));
+                }
+                tier_entries.push((is_file, full_s, parent_label.clone(), name_s, rel_buf, nd, child_chain));
+            }
+        }
+        tier_entries.sort_by(|a, b| (a.0, &a.1, &a.2, &a.3).cmp(&(b.0, &b.1, &b.2, &b.3)));
+        for (is_file, path, parent, name, rel_buf, nd, child_chain) in tier_entries {
+            if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
+            let cost = map_name(&path).len() + 1;
+            if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+            spent += cost;
+            if !is_file {
+                shown.insert(path.clone());
+                if nd < MAX_MAP_DEPTH && !(tier == 0 && nd == 1) {
+                    next_frontier.push((rel_buf, nd, Some(path.clone()), child_chain));
                 }
             }
-            let sl = if is_file { "" } else { "/" };
-            let (full, name) = (flat(&child, sl), flat(child.strip_prefix(&dir_rel).unwrap_or(&child), sl));
-            entries.push((tier, is_file, full.clone(), parent_label.clone(), name));
-            if !is_file && nd < MAX_MAP_DEPTH { q.push_back((child, nd, Some(full))); }
+            match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(&name)), None => top.push(path) }
         }
-    }
-    entries.sort();
-    let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0, 0, Vec::new(), BTreeMap::<&str, Vec<String>>::new(), HashSet::<&str>::new());
-    for (_, is_file, path, parent, name) in &entries {
-        if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
-        let cost = map_name(path).len() + 1;
-        if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
-        spent += cost;
-        if !*is_file { shown.insert(path.as_str()); }
-        match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(name)), None => top.push(path.as_str()) }
+        if omitted > 0 && spent + 8 >= MAX_MAP_BYTES { break; }
+        frontier = next_frontier;
     }
     let mut lines = Vec::new();
-    let root: Vec<_> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(map_name).collect();
+    let root: Vec<_> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(|p| map_name(&p)).collect();
     if !root.is_empty() { lines.push(root.join(" ")); }
-    lines.extend(by_dir.into_iter().map(|(d, ns)| format!("{}: {}", map_name(d), ns.join(" "))));
+    lines.extend(by_dir.into_iter().map(|(d, ns)| format!("{}: {}", map_name(&d), ns.join(" "))));
     if omitted > 0 { lines.push(format!("… {omitted} more entries")); }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -483,7 +587,7 @@ mod tests {
         let builtins: Vec<_> = reg.tool_schemas_json().as_array().unwrap().iter().zip(&reg.tools)
             .filter(|(_, s)| matches!(s.kind, crate::registry::ToolKind::Builtin)).map(|(e, _)| e).collect();
         let total = path_free + serde_json::to_string(&builtins).unwrap().len();
-        const CAP: usize = 2_710;
+        const CAP: usize = 2_850;
         assert!(total <= CAP, "frozen prompt budget exceeded: {total} > {CAP}");
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

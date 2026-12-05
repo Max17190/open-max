@@ -29,46 +29,64 @@ pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usi
     done.into_iter().map(|(_, o)| o).collect()
 }
 pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
-    const RO: &str = "ls|stat|cat|head|wc|pwd|echo|printf|nl|file|which|type|dirname|basename|realpath|readlink|id|uname|printenv|true|false|test|[|[[|diff|cmp|comm|cut|tr|paste|grep|egrep|fgrep|du|df|md5sum|sha256sum|cksum|jq|od|strings|nm|objdump|readelf|ldd";
+    const RO: &str = "cd|ls|stat|cat|head|wc|pwd|echo|nl|file|which|type|dirname|basename|realpath|readlink|id|uname|printenv|true|false|test|[|[[|diff|cmp|comm|cut|tr|paste|grep|egrep|fgrep|du|df|md5sum|sha256sum|cksum|jq|od|strings|nm|objdump|readelf|ldd";
     const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     const G_RO: &str = "diff|log|show|grep|rev-parse|describe|ls-files|ls-tree|blame|shortlog|cat-file|diff-tree|merge-base|name-rev|show-ref|for-each-ref";
     const ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|TERM|COLUMNS";
     const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv|--open-files-in-pager";
     let t = cmd.trim();
     if t.is_empty()
-        || t.contains(|c: char| "`$><(){}\\\n\r\0#!".contains(c))
+        || t.contains(|c: char| c.is_ascii_control() || "`$<(){}\\#!".contains(c))
+        || crate::notes::has_file_redir(t)
         || t.contains("||")
-        || t.split("&&").any(|s| s.contains('&'))
     {
         return false;
     }
+    let segs = crate::notes::split_shell_segments(t);
+    if segs.is_empty() || segs.iter().any(|(_, op)| *op == crate::notes::ShellOp::Bg) { return false; }
     let has = |s: &str, l: &str| l.split('|').any(|x| x == s);
     let opt = |w: &str, f: &str| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('='));
     let sflag = |w: &str, cs: &str| w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c));
-    fn ro_words(seg: &str) -> Option<Vec<String>> {
-        let (mut out, mut cur, mut q, mut started) = (Vec::new(), String::new(), None, false);
+    fn ro_words(seg: &str) -> Option<Vec<(String, bool, bool)>> {
+        let (mut out, mut cur, mut q, mut started, mut quoted, mut glob) = (Vec::new(), String::new(), None, false, false, false);
         for c in seg.chars() {
             match q {
                 Some(qc) if c == qc => q = None,
                 Some(_) => cur.push(c),
-                None if matches!(c, '\'' | '"') => { q = Some(c); started = true; }
-                None if c.is_ascii_whitespace() => if started { out.push(std::mem::take(&mut cur)); started = false; },
-                None => { cur.push(c); started = true; }
+                None if matches!(c, '\'' | '"') => { q = Some(c); started = true; quoted = true; }
+                None if matches!(c, ' ' | '\t') => if started {
+                    out.push((std::mem::take(&mut cur), quoted, glob));
+                    (started, quoted, glob) = (false, false, false);
+                }
+                None => { glob |= matches!(c, '*' | '?' | '['); cur.push(c); started = true; }
             }
         }
         if q.is_some() { return None; }
-        if started { out.push(cur); }
+        if started { out.push((cur, quoted, glob)); }
         Some(out)
     }
     let is_sed_print = |e: &str| e.strip_suffix('p').is_some_and(|b| {
         let (l, r) = b.split_once(',').unwrap_or((b, b));
         !l.is_empty() && !r.is_empty() && l.bytes().all(|x| x.is_ascii_digit()) && r.bytes().all(|x| x.is_ascii_digit())
     });
+    fn safe_bin(raw: &str) -> Option<&str> {
+        if !raw.contains('/') { return Some(raw); }
+        for pre in ["/bin/", "/usr/bin/", "/usr/local/bin/"] {
+            if let Some(rest) = raw.strip_prefix(pre).filter(|r| !r.is_empty() && !r.contains('/')) { return Some(rest); }
+        }
+        None
+    }
     let ok = |seg: &str| {
         let Some(ws) = ro_words(seg) else { return false };
-        let mut it = ws.iter().map(String::as_str).skip_while(|w| w.split_once('=').is_some_and(|(k, _)| has(k, ENV)));
-        let Some(p) = it.next().map(|x| x.rsplit('/').next().unwrap_or(x)) else { return false };
-        let r: Vec<_> = it.collect();
+        let clean_ws: Vec<(&str, bool, bool)> = ws.iter().filter(|(w, q, _)| *q || !(w == "2>&1" || w == "1>&2" || w == "2>/dev/null" || w == "1>/dev/null" || w == ">/dev/null"))
+            .map(|(w, q, g)| (w.as_str(), *q, *g)).collect();
+        let mut it = clean_ws.into_iter().skip_while(|(w, q, _)| !*q && w.split_once('=').is_some_and(|(k, _)| has(k, ENV)));
+        let Some((p_raw, _, p_glob)) = it.next() else { return false };
+        if p_glob { return false; }
+        let Some(p) = safe_bin(p_raw) else { return false };
+        let rg: Vec<(&str, bool)> = it.map(|(w, _, g)| (w, g)).collect();
+        let r: Vec<&str> = rg.iter().map(|&(w, _)| w).collect();
+        let has_glob = rg.iter().any(|&(_, g)| g);
         match p {
             "git" => {
                 let (mut i, mut sub) = (0, None);
@@ -83,18 +101,19 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
                     None => false,
                 }
             }
+            "printf" => !r.iter().any(|w| sflag(w, "v")),
             "find" => !r.iter().any(|w| has(w, F_WR)),
             "rg" => !r.iter().any(|w| opt(w, "--pre")),
-            "sort" => !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
-            "tree" => !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
-            "sed" => matches!(r.as_slice(), ["-n", e, path] if is_sed_print(e) && !path.starts_with('-')),
+            "sort" => !has_glob && !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
+            "tree" => !has_glob && !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
+            "sed" => !has_glob && matches!(r.as_slice(), ["-n", e, path] if is_sed_print(e) && !path.starts_with('-')),
             "tail" => !r.iter().any(|w| sflag(w, "fF") || opt(w, "--follow")),
             "uniq" => r.iter().all(|w| w.starts_with('-')),
             _ => has(p, RO),
         }
     };
-    let mut segs = t.split([';', '\n', '|', '&']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
-    segs.next().is_some_and(ok) && segs.all(ok)
+    let mut it = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('#'));
+    it.next().is_some_and(ok) && it.all(ok)
 }
 pub(crate) fn keys_conflict(a: &ResourceKey, b: &ResourceKey) -> bool {
     use ResourceKey::*;
@@ -150,6 +169,7 @@ pub(crate) fn classify_call(
         }
         "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, root, c_root, c_data).map_or(ResourceKey::Barrier, ResourceKey::WritePaths),
         "bash" if ok_m && args["command"].as_str().is_some_and(is_safe_parallel_ro_bash) && cl.bash_loop_block(n, &args).is_none() => ResourceKey::ReadBash,
+        _ if !reg.is_mutating(n) && (ok_m || mode == ApprovalMode::Readonly) => ResourceKey::ReadBash,
         _ => ResourceKey::Barrier,
     }
 }
@@ -205,9 +225,11 @@ impl ToolRoundCtx<'_, '_> {
     fn start(&self, c: &ToolCall, args: Value) {
         self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
     }
-    fn end(&mut self, id: &str, o: &ToolOutcome) {
-        for c in crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir) {
-            if !self.creds.contains(&c) { self.creds.push(c); }
+    fn end(&mut self, id: &str, name: &str, o: &ToolOutcome) {
+        if !matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "edit_file" | "write_file") {
+            for c in crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir) {
+                if !self.creds.contains(&c) { self.creds.push(c); }
+            }
         }
         if let Some(d) = &o.diff {
             let diff = crate::providers::redact(&d.diff, self.creds).into_owned();
@@ -242,6 +264,7 @@ impl ToolRoundCtx<'_, '_> {
         if self.hooks.is_empty() { return (PreToolResult::Allow, false); }
         let prev = *self.mode;
         let pre = tools::pre_tool_use_checked(self.hooks, self.sid, name, args, self.root, self.cancel).await;
+        self.cl.invalidate_ws_cache();
         self.refresh(st).await;
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
@@ -250,9 +273,10 @@ impl ToolRoundCtx<'_, '_> {
         let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
         if ran_info.is_some() && !self.hooks.is_empty() {
             let fs = tools::post_tool_use_checked(self.hooks, self.sid, n, &args, self.root, &o, self.cancel).await;
+            self.cl.invalidate_ws_cache();
             report_hook_failures(self.core, self.sid, fs);
         }
-        self.end(&call.id, &o);
+        self.end(&call.id, n, &o);
         st.ef |= matches!(n, "write_file" | "edit_file") && !o.ok;
         let Some((pre, dt)) = ran_info else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
         let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
@@ -261,8 +285,13 @@ impl ToolRoundCtx<'_, '_> {
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
         st.edited |= mutated;
         if is_mut && (!matches!(st.keys[idx], ResourceKey::ReadBash) || mutated) {
-            st.ext = true;
-            if clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_none() { self.reload_policy(st).await; }
+            let ext_clean = matches!(n, "edit_file" | "write_file")
+                && clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_some()
+                && !tools::edit_target_paths(&args).iter().any(|p| p.contains(".agents") || p.ends_with("AGENTS.md"));
+            if !ext_clean {
+                st.ext = true;
+                if clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_none() { self.reload_policy(st).await; }
+            }
             else { st.reload = true; }
         }
     }
@@ -274,7 +303,7 @@ impl ToolRoundCtx<'_, '_> {
         while st.next < lim {
             match st.ready[st.next].take() {
                 Some(r) => self.commit(&calls[st.next], st.next, r, st).await,
-                None if cancel => self.end(&calls[st.next].id, &ToolOutcome::err(USER_CANCELLED)),
+                None if cancel => self.end(&calls[st.next].id, &calls[st.next].function.name, &ToolOutcome::err(USER_CANCELLED)),
                 None => break,
             }
             st.next += 1;
@@ -348,15 +377,20 @@ impl ToolRoundCtx<'_, '_> {
                 }
                 PreToolResult::Allow => match tools::evaluate_permissions(self.perms, n, &parsed[pos]) {
                     PermissionDecision::Deny { reason } => Some(ToolOutcome::err(reason)),
-                    p => match self.check_approval(n, &parsed[pos], &p, batch).await {
-                        Some((_, true)) => {
-                            st.ready[idx] = Some((Value::Null, ToolOutcome::err(USER_CANCELLED), None));
-                            self.drain(calls, st, true).await;
-                            return true;
+                    p => {
+                        let waited = !batch && *self.mode == ApprovalMode::Ask && !matches!(p, PermissionDecision::Allow) && (matches!(p, PermissionDecision::Ask) || self.reg.is_mutating(n));
+                        let res = self.check_approval(n, &parsed[pos], &p, batch).await;
+                        if waited { self.cl.invalidate_ws_cache(); }
+                        match res {
+                            Some((_, true)) => {
+                                st.ready[idx] = Some((Value::Null, ToolOutcome::err(USER_CANCELLED), None));
+                                self.drain(calls, st, true).await;
+                                return true;
+                            }
+                            Some((m, false)) => Some(ToolOutcome::err(m)),
+                            None => None,
                         }
-                        Some((m, false)) => Some(ToolOutcome::err(m)),
-                        None => None,
-                    },
+                    }
                 },
             };
             blocked.push(blk);
@@ -389,6 +423,7 @@ impl ToolRoundCtx<'_, '_> {
             c_data: crate::state::canonical_root(&self.core.data_dir),
             edited, ran, ..Default::default()
         };
+        self.rc.next_round();
         self.refresh(&mut st).await;
         if self.cancel.is_cancelled() { return None; }
         st.keys = vec![ResourceKey::Barrier; calls.len()];

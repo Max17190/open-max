@@ -394,6 +394,11 @@ async fn run_loop(
                         continue 'turns;
                     }
                     let (usual, raised) = (ep.reply_limit(used_real), roomy.is_some() || cs.raise > 0);
+                    if !length && !raised && accepted == 0 && limit >= 16_384 && limit > ep.reply_reserve {
+                        let half = (limit / 2).max(ep.reply_reserve);
+                        (ep.max_tokens, ep.reply_ceiling, client.reply_bounds.0) = (ep.max_tokens.min(half), ep.reply_ceiling.min(half), client.reply_bounds.0.min(half));
+                        continue 'turns;
+                    }
                     at_reserve = !(ep.reply_reserve < usual && usual < limit && raised);
                     if accepted > 0 && raised { client.reply_bounds.0 = client.reply_bounds.0.min(accepted); }
                     no_room = true;
@@ -423,7 +428,7 @@ async fn run_loop(
             && result.usage.is_some_and(|u| {
                 u.reasoning_tokens
                     .unwrap_or_else(|| u.completion_tokens.saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64))
-                    .saturating_mul(10) >= (limit as u64).saturating_mul(7)
+                    .saturating_mul(10) >= (limit.min(crate::providers::THOUGHT_MAX_ASK) as u64).saturating_mul(7)
             });
         let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
         let kind = if near { CutKind::Thought } else { notes::cut_kind(limit, &result) };
@@ -500,9 +505,9 @@ async fn run_loop(
             let next = to_real(st + m.iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, no_room, cut_thought);
-            let max_stalls = if thought_loop && crate::providers::is_soft_effort(ep.reasoning_effort) { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            let th_soft = thought_loop && crate::providers::is_soft_effort(ep.reasoning_effort);
             if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
-            if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iter + 1 < max_iterations {
+            if (capped && if th_soft { cs.thought_evictions < MAX_THOUGHT_LOOP_STALLS } else { cs.stalled < MAX_CUT_CONTINUATIONS } || silent && !capped && !asked) && iter + 1 < max_iterations {
                 room = grant.filter(|_| kind != CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| ep.raised_limit(next, cs.raise))).max();
                 let rep_th = capped && kind == CutKind::Thought && closing.note_thought_cut(iter) && closing.st.executed_rounds > 0;
@@ -1072,7 +1077,7 @@ mod tests {
         let keys: Vec<_> = calls.iter().map(|c| {
             classify_call(c, false, ApprovalMode::Auto, &reg, &perms, &closing, &project, &canon_root, &canon_data)
         }).collect();
-        assert_eq!(schedule_waves(&keys, true), vec![vec![0], vec![1], vec![2], vec![3, 4], vec![5], vec![6], vec![7]]);
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1], vec![2], vec![3, 4], vec![5], vec![6], vec![7]]);
         assert_eq!([0, 1, 4, 33, usize::MAX].map(parallel_tool_limit), [1, 1, 4, 32, 32]);
 
         let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
