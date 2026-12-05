@@ -152,11 +152,11 @@ async fn mega_window_below_112k_takes_zero_proactive_folds_even_after_edits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_edit_exploration_unlocks_proactive_epoch_fold_above_eoq_threshold() {
     let replies = vec![
-        tool_reply("t1", "bash", json!({"command": "true"}), 192_000),
-        text_reply("Findings: scratch exploration summary.", 192_500),
+        tool_reply("t1", "bash", json!({"command": "true"}), 208_000),
+        text_reply("Findings: scratch exploration summary.", 208_500),
         text_reply("done", 55_000),
     ];
-    let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
+    let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 34_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
 }
 
@@ -410,8 +410,8 @@ async fn read_cache_clears_archived_reads_and_preserves_fresh_tail_reads_across_
     }
     replies.extend([
         tool_reply("r_tail", "read_file", json!({"path": "tail_memo.txt"}), 170_000),
-        edit_reply("e1", "work.txt", "ok\n", 194_000),
-        text_reply("Read: old_memo.txt, tail_memo.txt. Open: reread both.", 194_500),
+        edit_reply("e1", "work.txt", "ok\n", 215_000),
+        text_reply("Read: old_memo.txt, tail_memo.txt. Open: reread both.", 215_500),
         tool_reply("r_old_2", "read_file", json!({"path": "old_memo.txt"}), 65_000),
         tool_reply("r_tail_2", "read_file", json!({"path": "tail_memo.txt"}), 65_500),
         text_reply("done", 66_000),
@@ -419,7 +419,7 @@ async fn read_cache_clears_archived_reads_and_preserves_fresh_tail_reads_across_
     let (_, events, transcript, _) = run_turn(
         RunOpts::default(),
         &[("old_memo.txt", "archived line\n"), ("tail_memo.txt", "tail line\n"), ("big.txt", &big)],
-        seed_exchanges(18, 30_000),
+        seed_exchanges(18, 34_000),
         replies,
     ).await;
     assert_eq!(compacted_count(&events), 1);

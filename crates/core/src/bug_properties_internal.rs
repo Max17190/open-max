@@ -863,9 +863,13 @@ fn prop_p4_ce4_all_six_closing_check_bugs_eliminated() {
     // CE-4e: git -C / -c option skipping and combined short -qi flags in is_trivial_inspect_bash.
     for non_trivial in [
         "git -C status reset --hard",
+        "git -c color.ui=false diff",
         "git -c user.name=x status && rm -rf build",
         "git -C /tmp push",
         "git --git-dir=status checkout -- .",
+        "sed -n '1w pwn.txt' a.py",
+        "sed -n '1e id' a.py",
+        "sed -n -f script.sed a.py",
         "grep -qi pattern file.txt",
         "grep -iqE 'foo|bar' file.txt",
         "rg -q expected out.txt",
@@ -877,7 +881,7 @@ fn prop_p4_ce4_all_six_closing_check_bugs_eliminated() {
             "CE-4e: misclassified as trivial inspect: {non_trivial:?}"
         );
     }
-    for trivial in ["git -C repo status", "git -c color.ui=false diff", "grep foo file.txt"] {
+    for trivial in ["git -C repo status", "grep foo file.txt", "grep 'foo|bar' file.txt", "sed -n '1,2p' write.txt"] {
         assert!(
             is_trivial_inspect_bash(trivial),
             "CE-4e: expected trivial inspect: {trivial:?}"
@@ -1359,14 +1363,17 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
         }
     }
 
-    // (3) Long bash exploration pacing (>= 180s AND >= 2 timeouts since last edit) -> LONG_BASH_PACE_NOTE once.
+    // (3) Long bash exploration pacing (>= 1 timeout OR >= 240s cumulative since last edit) -> LONG_BASH_PACE_NOTE once.
     let mut tcc = ClosingCheck::new(&project);
-    tcc.observe_bash_time(std::time::Duration::from_secs(95), "Error: timed out after 95s");
-    assert!(tcc.take_loop_hint().is_none(), "1 timeout < 2");
-    tcc.observe_bash_time(std::time::Duration::from_secs(90), "Error: timed out after 90s");
+    tcc.observe_bash_time(std::time::Duration::from_secs(60), "Error: timed out after 60s");
     assert_eq!(tcc.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
     tcc.observe_bash_time(std::time::Duration::from_secs(90), "Error: timed out after 90s");
     assert!(tcc.take_loop_hint().is_none(), "LONG_BASH_PACE_NOTE fires once per edit cycle");
+    let mut tcc2 = ClosingCheck::new(&project);
+    tcc2.observe_bash_time(std::time::Duration::from_secs(120), "ok");
+    assert!(tcc2.take_loop_hint().is_none(), "120s < 240s without timeout");
+    tcc2.observe_bash_time(std::time::Duration::from_secs(120), "ok");
+    assert_eq!(tcc2.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
 
     // (4) Repeat CutKind::Thought (>= 2nd within 15 turns without edit) -> script-compute escalation.
     let mut rcc = ClosingCheck::new(&project);

@@ -270,7 +270,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
     let reply = |id: &str| last_msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id).unwrap()["content"].as_str().unwrap();
 
     assert_eq!(reply("r1"), "1 alpha\n2 beta\n3 gamma\n");
-    assert_eq!(reply("r2"), "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]");
+    assert!(reply("r2").starts_with("[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"));
     assert!(reply("r3").starts_with("2 beta\n3 gamma\n"));
     assert!(reply("rc1").starts_with("1 l1\n2 l2\n"));
     assert!(reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"));
@@ -485,7 +485,7 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_turns() {
-    const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
+    const MICRO_STEP_NOTE: &str = "[harness: 2+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
     const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
     const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 
@@ -514,7 +514,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     )
     .await;
     assert_eq!(reqs.len(), 17);
-    assert_eq!(count_note(&events, MICRO_STEP_NOTE), 1);
+    assert_eq!(count_note(&events, MICRO_STEP_NOTE), 2);
     assert_eq!(count_note(&events, SLICE_SPIN_NOTE), 1);
     assert_eq!(count_note(&events, CLEAN_PASS_CONVERGE_NOTE), 1);
     assert_eq!(count_note(&events, UNVERIFIED_EDIT_NOTE), 0);
