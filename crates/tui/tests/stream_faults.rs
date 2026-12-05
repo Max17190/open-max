@@ -64,6 +64,9 @@ fn put(s: &mut TcpStream, b: &[u8]) {
     let _ = s.write_all(b);
     let _ = s.flush();
 }
+/// A prompt the app refuses the moment it reads it.
+const EMPTY_PROMPT: &str = r#"{"cmd":"user","text":" "}"#;
+
 fn gated(open: &Arc<AtomicBool>, then: String) -> Step {
     let open = open.clone();
     Step::Custom(Box::new(move |s, stop| {
@@ -406,11 +409,16 @@ impl Env {
             e["type"] == "protocol_error"
                 && e["message"].as_str().is_some_and(|m| m.contains("steer"))
         };
-        assert!(!evs.iter().any(bad));
+        assert!(!evs.iter().any(bad), "{}: a steer was refused: {evs:?}", self.tag);
         evs
     }
+    /// Sends `cmds` while the first reply is held and releases it once the
+    /// app has taken them all. Commands are taken in order and an empty
+    /// prompt is refused at once, so that refusal after them is the proof:
+    /// releasing on an earlier event could let the reply end the turn first.
     fn gated_stdio(&self, open: &Arc<AtomicBool>, cmds: &[&str]) -> Vec<Value> {
-        self.stdio(&|| self.srv.count() > 0, cmds, "budget", &mut |_| {
+        let cmds = [cmds, &[EMPTY_PROMPT]].concat();
+        self.stdio(&|| self.srv.count() > 0, &cmds, "protocol_error", &mut |_| {
             open.store(true, Ordering::SeqCst)
         })
     }
@@ -1273,14 +1281,14 @@ fn steer_reaches_next_request_respects_gates_cancel_budget_and_mode_changes() {
     const WINDOW: usize = 16384;
     const ASK: &str = r#"{"cmd":"approval_mode","mode":"ask"}"#;
 
-    // 1. Two steers + empty steer refused; ordered between tool_end and next budget.
+    // 1. Two steers + empty steer refused (the one `gated_stdio` ends with); ordered between tool_end and next budget.
     let open = Arc::new(AtomicBool::new(false));
     let env = Env::new(
         "steer",
         vec![gated(&open, sse_call("c1", "1")), ok("steered")],
     );
     let s_two = r#"{"cmd":"user","text":"and keep v1 working"}"#;
-    let ev = env.gated_stdio(&open, &[STEER, s_two, r#"{"cmd":"user","text":" "}"#]);
+    let ev = env.gated_stdio(&open, &[STEER, s_two]);
     let at =
         |k: &str, f: &str, v: &str| ev.iter().position(|e| e["type"] == k && e[f] == v).unwrap();
     let (te, s1, s2, ans) = (
@@ -1341,8 +1349,8 @@ fn steer_reaches_next_request_respects_gates_cancel_budget_and_mode_changes() {
         let started = env.ws.project.join("gate-started");
         let ev = env.stdio(
             &|| env.srv.count() > 0,
-            &[r#"{"cmd":"user","text":"/api v2"}"#],
-            "budget",
+            &[r#"{"cmd":"user","text":"/api v2"}"#, EMPTY_PROMPT],
+            "protocol_error",
             &mut |stdin| {
                 open.store(true, Ordering::SeqCst);
                 if stop == "cancelled" {
@@ -1370,8 +1378,8 @@ fn steer_reaches_next_request_respects_gates_cancel_budget_and_mode_changes() {
     let gate = env.ws.project.join("gate");
     let ev = env.stdio(
         &|| env.ran().contains('1'),
-        &[STEER, r#"{"cmd":"cancel"}"#],
-        "budget",
+        &[STEER, EMPTY_PROMPT, r#"{"cmd":"cancel"}"#],
+        "protocol_error",
         &mut |_| std::fs::write(&gate, "").unwrap(),
     );
     assert!(
