@@ -158,7 +158,7 @@ async fn tool_round_and_resume_preserve_instructions_tools_reasoning_and_approva
             assert_eq!((&req["input"][0], &req["input"][1]), (&requests[0]["input"][0], &requests[0]["input"][1]));
             assert!(req.get("previous_response_id").is_none());
         }
-        assert_eq!(requests[0]["input"][1]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(requests[0]["input"][1]["tools"].as_array().unwrap().len(), open_max_core::tools::TOOL_NAMES.len());
         for req in &requests[1..] {
             let items = req["input"].as_array().unwrap();
             assert!(items.contains(&reasoning));
@@ -182,7 +182,7 @@ async fn a_server_without_the_tools_item_runs_the_tool_round() {
     assert_eq!(requests.len(), 2);
     for req in requests.iter() {
         let tools = req["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), open_max_core::tools::TOOL_NAMES.len());
         assert!(tools.iter().all(|t| t["type"] == "function" && t["name"].is_string()));
         assert_eq!(req["tools"], requests[0]["tools"]);
     }

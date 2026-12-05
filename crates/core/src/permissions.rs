@@ -172,8 +172,14 @@ impl Permissions {
         if let Some(reason) = &self.fail_closed_reason {
             return if self.repairs_invalid_policy(tool, args) { PermissionDecision::Default } else { PermissionDecision::Deny { reason: reason.clone() } };
         }
-        let mut haystacks = None;
+        let deny_of = |r: &Rule, via: &str| PermissionDecision::Deny {
+            reason: format!("permission rule denied tool {tool}{via} (rule {} in {})", r.index, display_source(&r.source, &self.project_root, home_dir().as_deref())),
+        };
+        let (mut haystacks, mut bash_deny) = (None, None);
         for rule in &self.rules {
+            if tool == "py" && bash_deny.is_none() && rule.effect == Effect::Deny && rule.arg_regex.is_none() && rule.tools.iter().any(|t| t == "bash") {
+                bash_deny = Some(rule);
+            }
             if !rule.tools.iter().any(|t| t == "*" || t == tool) { continue; }
             if let Some(re) = &rule.arg_regex {
                 let haystacks = haystacks.get_or_insert_with(|| arg_haystacks(&self.project_root, tool, args));
@@ -187,18 +193,16 @@ impl Permissions {
                     continue;
                 }
             }
+            if let Some(bd) = bash_deny.filter(|_| !(rule.effect == Effect::Deny || (rule.effect == Effect::Allow && rule.tools.iter().any(|t| t == "py")))) {
+                return deny_of(bd, " via bash deny");
+            }
             return match rule.effect {
                 Effect::Allow => PermissionDecision::Allow,
                 Effect::Ask => PermissionDecision::Ask,
-                Effect::Deny => PermissionDecision::Deny {
-                    reason: format!(
-                        "permission rule denied tool {tool} (rule {} in {})",
-                        rule.index, display_source(&rule.source, &self.project_root, home_dir().as_deref())
-                    ),
-                },
+                Effect::Deny => deny_of(rule, ""),
             };
         }
-        PermissionDecision::Default
+        bash_deny.map_or(PermissionDecision::Default, |bd| deny_of(bd, " via bash deny"))
     }
 }
 fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
@@ -303,6 +307,7 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
     };
     match tool {
         "bash" => vec![RuleArgument::Text(arg("command"))],
+        "py" => vec![RuleArgument::Text(arg("code"))],
         "write_file" | "edit_file" | "read_file" | "list_dir" => resolved(arg("path")),
         "grep" | "glob" => {
             let (mut out, pat) = (resolved(arg("path")), arg("pattern"));
@@ -541,5 +546,39 @@ tool = \"*\"
                 assert!(matches!(p_locked.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Deny { .. }));
             }
         }
+    }
+
+    #[test]
+    fn apex_v14b_py_arg_regex_and_blanket_bash_deny_inheritance() {
+        let tmp = TempDir::new();
+        let data = tmp.join("data");
+        std::fs::create_dir_all(tmp.join(".openmax")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let ppath = tmp.join(".openmax/permissions.toml");
+
+        // 1. py arg_regex matches code.
+        std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"py\"\narg_regex = \"subprocess\"\n").unwrap();
+        let p = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
+        assert!(matches!(p.evaluate("py", &json!({"code": "import subprocess"})), PermissionDecision::Deny { .. }));
+        assert_eq!(p.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Default);
+
+        // 2. Blanket un-scoped `deny bash` blocks `py`, even when followed by `allow *` or `ask py`.
+        std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n[[rules]]\neffect = \"allow\"\ntool = \"*\"\n").unwrap();
+        let p2 = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
+        assert!(matches!(p2.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Deny { .. }));
+
+        std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n[[rules]]\neffect = \"ask\"\ntool = \"py\"\n").unwrap();
+        let p2b = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
+        assert!(matches!(p2b.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Deny { .. }));
+
+        // 3. Explicit `allow py` overrides blanket `deny bash`.
+        std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n[[rules]]\neffect = \"allow\"\ntool = \"py\"\n").unwrap();
+        let p3 = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
+        assert_eq!(p3.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Allow);
+
+        // 4. Scoped `deny bash arg_regex` does NOT block `py`.
+        std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm -rf\"\n").unwrap();
+        let p4 = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
+        assert_eq!(p4.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Default);
     }
 }
