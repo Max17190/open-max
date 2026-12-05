@@ -500,7 +500,7 @@ async fn run_loop(
             let next = to_real(st + m.iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, no_room, cut_thought);
-            let max_stalls = if thought_loop && ep.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            let max_stalls = if thought_loop && crate::providers::is_soft_effort(ep.reasoning_effort) { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
             if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
             if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iter + 1 < max_iterations {
                 room = grant.filter(|_| kind != CutKind::Thought);
@@ -1603,12 +1603,12 @@ mod tests {
             (stop, limits)
         };
         let (stop1, lim1) = run_ladder(vec![cut.clone(), cut.clone(), ok1.clone(), cut.clone(), ok2, STOP_SSE.into()]).await;
-        assert_eq!((stop1.as_str(), lim1.as_slice()), ("stop", &[16384, 32768, 65536, 32768, 65536, 32768][..]));
+        assert_eq!((stop1.as_str(), lim1.as_slice()), ("stop", &[131072, 131072, 131072, 131072, 131072, 131072][..]));
         let (stop2, lim2) = run_ladder(vec![cut.clone()]).await;
-        assert_eq!((stop2.as_str(), lim2.as_slice()), ("length", &[16384, 32768, 65536, 131072, 16384, 16384, 16384][..]));
-        // Repeated cut calls after sticky base_raise=1 (32768) still stall and terminate cleanly with "length".
-        let (stop3, lim3) = run_ladder(vec![cut.clone(), cut.clone(), ok1, cut]).await;
-        assert_eq!((stop3.as_str(), lim3.as_slice()), ("length", &[16384, 32768, 65536, 32768, 65536, 131072, 32768, 32768, 32768][..]));
+        assert_eq!((stop2.as_str(), lim2.as_slice()), ("length", &[131072, 131072, 131072, 131072][..]));
+        // Repeated cut calls at ceiling after an uncut reply still stall and terminate cleanly with "length".
+        let (stop3, lim3) = run_ladder(vec![cut.clone(), ok1, cut]).await;
+        assert_eq!((stop3.as_str(), lim3.as_slice()), ("length", &[131072, 131072, 131072, 131072, 131072, 131072][..]));
 
         // Last call of a capped reply never runs even when JSON parses, and invalid JSON is stored as "{}".
         let d = tmp_dir("capped");

@@ -36,7 +36,7 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv|--open-files-in-pager";
     let t = cmd.trim();
     if t.is_empty()
-        || t.contains(|c: char| "\"`$><(){}\\\n\r\0#!".contains(c))
+        || t.contains(|c: char| "`$><(){}\\\n\r\0#!".contains(c))
         || t.contains("||")
         || t.split("&&").any(|s| s.contains('&'))
     {
@@ -45,13 +45,28 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     let has = |s: &str, l: &str| l.split('|').any(|x| x == s);
     let opt = |w: &str, f: &str| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('='));
     let sflag = |w: &str, cs: &str| w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c));
-    fn unq(w: &str) -> Option<&str> {
-        let s = w.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).unwrap_or(w);
-        (!s.contains('\'')).then_some(s)
+    fn ro_words(seg: &str) -> Option<Vec<String>> {
+        let (mut out, mut cur, mut q, mut started) = (Vec::new(), String::new(), None, false);
+        for c in seg.chars() {
+            match q {
+                Some(qc) if c == qc => q = None,
+                Some(_) => cur.push(c),
+                None if matches!(c, '\'' | '"') => { q = Some(c); started = true; }
+                None if c.is_ascii_whitespace() => if started { out.push(std::mem::take(&mut cur)); started = false; },
+                None => { cur.push(c); started = true; }
+            }
+        }
+        if q.is_some() { return None; }
+        if started { out.push(cur); }
+        Some(out)
     }
+    let is_sed_print = |e: &str| e.strip_suffix('p').is_some_and(|b| {
+        let (l, r) = b.split_once(',').unwrap_or((b, b));
+        !l.is_empty() && !r.is_empty() && l.bytes().all(|x| x.is_ascii_digit()) && r.bytes().all(|x| x.is_ascii_digit())
+    });
     let ok = |seg: &str| {
-        let Some(ws) = seg.split_whitespace().map(unq).collect::<Option<Vec<_>>>() else { return false };
-        let mut it = ws.into_iter().skip_while(|w| w.split_once('=').is_some_and(|(k, _)| has(k, ENV)));
+        let Some(ws) = ro_words(seg) else { return false };
+        let mut it = ws.iter().map(String::as_str).skip_while(|w| w.split_once('=').is_some_and(|(k, _)| has(k, ENV)));
         let Some(p) = it.next().map(|x| x.rsplit('/').next().unwrap_or(x)) else { return false };
         let r: Vec<_> = it.collect();
         match p {
@@ -71,6 +86,8 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
             "find" => !r.iter().any(|w| has(w, F_WR)),
             "rg" => !r.iter().any(|w| opt(w, "--pre")),
             "sort" => !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
+            "tree" => !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
+            "sed" => matches!(r.as_slice(), ["-n", e, path] if is_sed_print(e) && !path.starts_with('-')),
             "tail" => !r.iter().any(|w| sflag(w, "fF") || opt(w, "--follow")),
             "uniq" => r.iter().all(|w| w.starts_with('-')),
             _ => has(p, RO),
@@ -579,12 +596,15 @@ mod tests {
         for safe in [
             "ls -la", "git log -n 5", "git diff --stat", "cat a.txt | grep foo | head -20",
             "LC_ALL=C sort a.txt | uniq -c", "wc -l src/lib.rs && head -n 5 src/lib.rs", "find . -name '*.rs'",
+            "grep -rn \"foo bar\" src/", "sed -n '10,40p' src/lib.rs", "sed -n \"5p\" a.txt", "tree -L 2 src/",
         ] {
             assert!(is_safe_parallel_ro_bash(safe), "expected safe: {safe}");
         }
         for unsafe_cmd in [
             "", "rm -rf tmp", "echo hi > a.txt", "echo $(rm a)", "echo `id`", "cat <(ls)", "echo a &",
             "find . -delete", "find . -exec rm {} +", "find . '-delete'", "find . '-exec' touch pwn '+'",
+            "find . \"-delete\"", "grep \"$HOME\" a.txt", "grep \"unterminated a.txt", "tree -o out.txt",
+            "sed -n '1w pwn.txt' a.py", "sed -n '1e id' a.py",
             "git status", "git -c core.fsmonitor=evil log", "git '-c' core.fsmonitor=evil log",
             "git diff --ext-diff", "git diff '--output=pwn.txt'", "PAGER=/tmp/evil git -p log",
             "GIT_PAGER=/tmp/evil git log", "git grep -O/tmp/evil foo",

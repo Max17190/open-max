@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn contracts_fit_bash_cap_pointers_render_and_required_fields_match() {
         let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
-        assert_eq!(cap, 10 * 1024);
+        assert_eq!(cap, 24 * 1024);
         assert!(render("nope").is_none() && render("").is_none());
         for surface in SURFACES {
             let Some(text) = render(surface) else {

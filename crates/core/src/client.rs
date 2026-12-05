@@ -226,6 +226,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const FINISHED_GRACE: Duration = Duration::from_secs(5);
+const FINISHED_USAGE_GRACE: Duration = Duration::from_millis(500);
 fn drain(mut stream: impl futures_util::Stream + Send + Unpin + 'static) {
     tokio::spawn(tokio::time::timeout(Duration::from_secs(1), async move {
         while stream.next().await.is_some() {}
@@ -809,7 +810,8 @@ async fn read_sse(
             }
             if let Some(reason) = choice.finish_reason {
                 saw_term = true;
-                deadline.get_or_insert_with(|| tokio::time::Instant::now() + idle.min(FINISHED_GRACE));
+                let g = if res.usage.is_some() { FINISHED_USAGE_GRACE } else { FINISHED_GRACE };
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + idle.min(g));
                 res.finish_reason = reason;
             }
             let delta = choice.delta.unwrap_or_default();

@@ -863,6 +863,7 @@ pub(crate) struct ClosingState {
     had_passing_bash: bool,
     had_non_triv_bash: bool,
     had_streak_failure: bool,
+    had_full_suite_pass: bool,
     pub(crate) failed_test_cmds: Vec<(&'static str, bool, String)>,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     last_ws: Opt<Stamps>,
@@ -1061,7 +1062,7 @@ impl<'a> ClosingCheck<'a> {
         }
         if f(&mut s.bash_edit.0, &mut s.bash_edit.1, (3, 8), c6) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
         if f(&mut s.edit_bash.1, &mut s.edit_bash.2, (2, 8), c0) { return Some(EDIT_BASH_VERIFY_NOTE.into()); }
-        if (s.post_verify_ro >= 6 || s.audit_turns.1 >= 4) && s.audit_turns.2 != Some(s.edit_cycle) {
+        if (s.post_verify_ro >= 6 || s.audit_turns.1 >= 3) && s.audit_turns.2 != Some(s.edit_cycle) {
             (s.audit_turns.2, s.audit_turns.1, s.post_verify_ro) = (Some(s.edit_cycle), 0, 0);
             (s.single_ro.0, s.insp.0) = (0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
@@ -1098,7 +1099,8 @@ impl<'a> ClosingCheck<'a> {
         let pager = cmd.split_whitespace().any(|w| matches!(w.rsplit('/').next(), Some("less" | "more")));
         let rep = s.bash_repeat.is_some_and(|((p, _, _), n, _)| n >= 2 && ws_digest(&cmd, true) == p);
         if !may && !pager && !rep && crate::compaction::is_trivial_inspect_bash(&cmd) { return None; }
-        Some(BashSnapshot { files: self.snap(), before_pids: may.then(proc_watch::pids) })
+        let files = if s.daemons.is_empty() { s.last_ws.clone() } else { None }.unwrap_or_else(|| self.snap());
+        Some(BashSnapshot { files, before_pids: may.then(proc_watch::pids) })
     }
     fn mark_verified(&mut self) {
         let s = &mut self.st;
@@ -1115,15 +1117,16 @@ impl<'a> ClosingCheck<'a> {
         (s.post_verify_ro, s.audit_turns.1) = (0, 0);
         s.edited_after_bash &= !clear_edited;
     }
-    fn observe_test_cmd(&mut self, cmd: &str, ok: bool, clean_pass: bool) {
+    fn observe_test_cmd(&mut self, cmd: &str, ok: bool, clean_pass: bool, verified_ok: bool) {
         let Some((rn, nr)) = test_runner_kind(cmd) else { return };
         let (fs, dig) = (&mut self.st.failed_test_cmds, ws_digest(cmd, true));
         let hit = |e: &(&str, bool, String)| e.0 == rn && (!e.1 || ws_digest(&e.2, true) == dig);
         if !ok {
-            if !nr { fs.retain(|e| e.0 != rn); }
+            if !nr { fs.retain(|e| e.0 != rn); self.st.had_full_suite_pass = false; }
             if !fs.iter().any(hit) && fs.len() < 8 { fs.push((rn, nr, cmd.trim().into())); }
             self.st.asked[3] = false;
         } else if clean_pass {
+            if !nr && verified_ok { self.st.had_full_suite_pass = true; }
             let n = fs.len();
             fs.retain(|e| e.0 != rn || (nr && (!e.1 || ws_digest(&e.2, true) != dig)));
             if fs.len() != n { self.st.asked[3] = false; }
@@ -1141,7 +1144,7 @@ impl<'a> ClosingCheck<'a> {
     }
     fn advance_edit_cycle(&mut self, reset_bash_streak: bool) {
         let s = &mut self.st;
-        (s.edit_cycle, s.edited_after_bash, s.post_verify_ro) = (s.edit_cycle.saturating_add(1), true, 0);
+        (s.edit_cycle, s.edited_after_bash, s.post_verify_ro, s.had_full_suite_pass) = (s.edit_cycle.saturating_add(1), true, 0, false);
         (s.audit_turns.1, s.bash_pace.0, s.bash_pace.1) = (0, 0, 0);
         if reset_bash_streak { s.bash_edit.0 = 0; }
         s.thought_cut_iters.clear();
@@ -1184,10 +1187,10 @@ impl<'a> ClosingCheck<'a> {
             if let Some((vc, (_, rest))) = ver {
                 if let Some(body) = rest.strip_prefix("exit 0]") {
                     let clean = !is_masked_verify_cmd(vc) && !has_unhandled_crash_output(body);
-                    self.observe_test_cmd(vc, true, clean);
+                    self.observe_test_cmd(vc, true, clean, true);
                     if clean && !triv(vc) && !is_pure_file_write_cmd(vc) && !is_recall_only_cmd(vc) { self.mark_verified(); }
                 } else if !rest.starts_with("skipped:") {
-                    self.observe_test_cmd(vc, false, false);
+                    self.observe_test_cmd(vc, false, false, false);
                     self.mark_bash_fail(true);
                 }
             }
@@ -1257,7 +1260,7 @@ impl<'a> ClosingCheck<'a> {
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         let non_triv = !trv && !pure_wr && !rec;
         if crash { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
-        self.observe_test_cmd(&cmd, ok, clean_pass);
+        self.observe_test_cmd(&cmd, ok, clean_pass, !changed || art || trailing_v);
         if !ok {
             let ro_triv = self.st.mutated.is_empty() && !changed && trv;
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1 && !q_assert) {
@@ -1300,7 +1303,7 @@ impl<'a> ClosingCheck<'a> {
         let unv = pre && r >= 3 && dirty && s.unverified_asked_cycle != cyc;
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
         let debt = pre && !s.asked[3] && !s.failed_test_cmds.is_empty();
-        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && r >= 5;
+        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && r >= 5;
         let mut note = if unv && (s.edited_after_bash || !fail) {
             s.unverified_asked_cycle = cyc;
             Some(UNVERIFIED_EDIT_NOTE.into())
@@ -1849,7 +1852,7 @@ mod tests {
         let mut cc_spec = ClosingCheck::new(&dir);
         cc_spec.st.executed_rounds = 4;
         rec_edit(&mut cc_spec, "write_file", "a.txt", None, "ok");
-        rec_bash(&mut cc_spec, "cargo test", true, "ok", || {});
+        rec_bash(&mut cc_spec, "python3 check.py", true, "ok", || {});
         assert!(cc_spec.note_if_due_with_env(4, 20, false, None).is_none());
         cc_spec.st.executed_rounds = 5;
         assert_eq!(cc_spec.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
@@ -2380,17 +2383,17 @@ mod tests {
         assert_eq!(cc6.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         let _ = fs::remove_dir_all(&outside);
 
-        // Bug 7: post_spec_audit_turns >= 4 counts bash/scratch churn after audit, resets on workspace mutation.
+        // Bug 7: post_spec_audit_turns >= 3 counts bash/scratch churn after audit, resets on workspace mutation.
         let mut cc7 = ClosingCheck::new(&dir);
         cc7.st.executed_rounds = 5;
         rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7, "python3 app.py", true, "ok", || {});
         assert_eq!(cc7.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        for turn in 1..=4 {
+        for turn in 1..=3 {
             cc7.end_round(true);
             cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": format!("python3 -c 'print({turn})'")}))]);
             let h = cc7.take_loop_hint();
-            if turn < 4 { assert_ne!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
+            if turn < 3 { assert_ne!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
             else { assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
         }
         // MICRO_STEP_NOTE and insp_streak both align at 3 (preserving 2-step read/bash recon).
@@ -2413,7 +2416,7 @@ mod tests {
         rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7f, "python3 app.py", true, "ok", || {});
         assert_eq!(cc7f.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        for _ in 0..3 {
+        for _ in 0..2 {
             cc7f.end_round(true);
             cc7f.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
         }
@@ -2441,20 +2444,34 @@ mod tests {
         assert_eq!(test_runner_kind("timeout 120 pytest"), Some(("pytest", false)));
         assert_eq!(test_runner_kind("uv run pytest tests/unit/"), Some(("pytest", true)));
         let mut debt_cc = ClosingCheck::new(&dir);
-        debt_cc.observe_test_cmd("pytest tests/test_a.py", false, false);
-        debt_cc.observe_test_cmd("pytest tests/test_b.py", true, true);
+        debt_cc.observe_test_cmd("pytest tests/test_a.py", false, false, false);
+        debt_cc.observe_test_cmd("pytest tests/test_b.py", true, true, true);
         assert!(!debt_cc.st.failed_test_cmds.is_empty(), "unrelated narrow pass must not wipe test_a debt");
-        debt_cc.observe_test_cmd("pytest tests/test_a.py", true, true);
-        assert!(debt_cc.st.failed_test_cmds.is_empty());
-        // Compile-only / list-only runs must NOT clear unpaid test failures.
-        debt_cc.observe_test_cmd("cargo test", false, false);
+        assert!(!debt_cc.st.had_full_suite_pass, "narrow test pass must not skip SPEC_AUDIT_NOTE");
+        debt_cc.observe_test_cmd("pytest tests/test_a.py", true, true, true);
+        assert!(debt_cc.st.failed_test_cmds.is_empty() && !debt_cc.st.had_full_suite_pass);
+        // Compile-only / list-only runs must NOT clear unpaid test failures or set had_full_suite_pass.
+        debt_cc.observe_test_cmd("cargo test", false, false, false);
         for dry in ["cargo test --no-run", "cargo test -- --list", "pytest --collect-only", "go test -c ./...", "ctest -N"] {
             assert_eq!(test_runner_kind(dry), None, "compile/list-only must not match runner: {dry}");
-            debt_cc.observe_test_cmd(dry, true, true);
-            assert!(!debt_cc.st.failed_test_cmds.is_empty(), "compile/list-only `{dry}` falsely cleared cargo test debt");
+            debt_cc.observe_test_cmd(dry, true, true, true);
+            assert!(!debt_cc.st.failed_test_cmds.is_empty() && !debt_cc.st.had_full_suite_pass, "compile/list-only `{dry}` falsely cleared debt");
         }
-        debt_cc.observe_test_cmd("cargo test", true, true);
-        assert!(debt_cc.st.failed_test_cmds.is_empty());
+        debt_cc.observe_test_cmd("cargo test", true, true, false);
+        assert!(!debt_cc.st.had_full_suite_pass, "unverified edit during test must not set had_full_suite_pass");
+        debt_cc.observe_test_cmd("cargo test", true, true, true);
+        assert!(debt_cc.st.failed_test_cmds.is_empty() && debt_cc.st.had_full_suite_pass);
+        // Full repo suite pass skips SPEC_AUDIT_NOTE; subsequent edit clears it and ad-hoc check still triggers SPEC_AUDIT_NOTE.
+        let suite_f = dir.join("suite.rs");
+        fs::write(&suite_f, "fn v1() {}\n").unwrap();
+        let mut scc = ClosingCheck::new(&dir);
+        scc.record("edit_file", &serde_json::json!({"path": "suite.rs"}), true, true, "ok", None);
+        scc.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "test result: ok.", None);
+        scc.st.executed_rounds = 6;
+        assert!(scc.note_if_due_with_env(6, 20, false, None).is_none(), "clean full suite pass must skip SPEC_AUDIT_NOTE");
+        scc.record("edit_file", &serde_json::json!({"path": "suite.rs"}), true, true, "ok", None);
+        scc.record("bash", &serde_json::json!({"command": "python3 check.py"}), true, true, "ok", None);
+        assert_eq!(scc.note_if_due_with_env(8, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE), "ad-hoc verify after new edit must still emit SPEC_AUDIT_NOTE");
         // L2: is_spec_audited resets on subsequent workspace edit cycle.
         assert!(cc7.is_spec_audited());
         cc7.advance_edit_cycle(true);

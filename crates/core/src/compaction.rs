@@ -18,7 +18,7 @@ pub(crate) const EPOCH_FRONTIER_WINDOW: usize = 32_768;
 pub(crate) const EOQ_MIN_TOKENS: usize = 80_000;
 #[cfg(test)]
 pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 120_000;
-pub(crate) const EOQ_MAX_TOKENS: usize = 320_000;
+pub(crate) const EOQ_MAX_TOKENS: usize = 768_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 8;
@@ -514,10 +514,12 @@ impl EpochController {
         let (rd, la, age) = (tier2_read_tokens(ms, t1, f, e), ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1));
         let decay = 1.0 - (age.saturating_sub(24) as f64 / 60.0).clamp(0.0, 1.0);
         let ws_w = if rd >= EOQ_WORKSET_READ_TOKENS { 1.0 - (age.saturating_sub(24) as f64 / 66.0).clamp(0.0, 1.0) } else { 0.0 };
-        let (base_lo, peak_lo, w_hi) = if ep.context_tokens < 256_000 {
+        let (base_lo, peak_lo, w_hi) = if ep.context_tokens <= 200_000 {
             (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS, ws_w)
         } else {
-            (if r <= 6.0 { 115_000 } else { 165_000 }, 200_000, if !ed { 1.0 } else { ws_w })
+            let b = (w.saturating_mul(if r <= 6.0 { 40 } else { 50 }) / 100).clamp(160_000, 512_000);
+            let p = (w.saturating_mul(65) / 100).clamp(200_000, 640_000);
+            (b, p.max(b), if !ed { 1.0 } else { ws_w })
         };
         let cap = eoq_cap(w, la, ep.compaction_tokens);
         let lo = base_lo + ((peak_lo - base_lo) as f64 * w_hi).round() as usize;
@@ -1658,7 +1660,7 @@ pub(crate) mod tests {
 
     #[test]
     fn eoq_120k_floor_and_epoch_controller_invariants() {
-        assert_eq!((EOQ_MIN_TOKENS, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 120_000, 320_000));
+        assert_eq!((EOQ_MIN_TOKENS, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 120_000, 768_000));
         assert_eq!(eoq_threshold(5.0, 22_000.0, 6_000.0, 0.0, 1_000_000, None), EOQ_LARGE_MIN_TOKENS);
         assert_eq!(eoq_threshold(5.0, 22_000.0, 6_000.0, 0.0, 200_000, None), EOQ_MIN_TOKENS);
         assert!(eoq_threshold(10.0, 22_000.0, 6_000.0, 25_000.0, 1_000_000, None) >= eoq_threshold(10.0, 22_000.0, 6_000.0, 0.0, 1_000_000, None));
@@ -1669,20 +1671,24 @@ pub(crate) mod tests {
         let glm_ep = frontier_endpoint(1_000_000, Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }));
         let mut msgs_190k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..19 { msgs_190k.extend(tool_exchange(&format!("b{i}"), "bash", r#"{"command":"cargo test"}"#, &"z".repeat(40_000))); }
+        let mut msgs_420k = msgs_190k.clone();
+        for i in 19..42 { msgs_420k.extend(tool_exchange(&format!("b{i}"), "bash", r#"{"command":"cargo test"}"#, &"z".repeat(40_000))); }
         let mut ctrl = EpochController::default();
         ctrl.observe_round(&msgs_190k, 1.0, &ChatMessage::estimated_tokens);
         assert!(!ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2);
         ctrl.turns_since_fold = EPOCH_FIRST_COOLDOWN_TURNS;
-        assert!(ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2);
+        // On a 1M flat window, 190k must NOT trigger a premature fold; 420k (>392k proportional floor) folds cleanly.
+        assert!(!ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2);
+        assert!(ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_420k, &ChatMessage::estimated_tokens).2);
 
         let mut c0 = EpochController { turns_since_fold: 40, ..Default::default() };
-        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 115_000);
+        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 392_000);
         c0.folds = 1;
-        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 126_500);
+        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 431_200);
         c0.folds = 2;
-        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 132_250);
+        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 450_800);
         c0.folds = 5;
-        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 132_250);
+        assert_eq!(c0.metrics(&glm_ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs_190k, 1.0, &ChatMessage::estimated_tokens).4, 450_800);
 
         let small_ep = frontier_endpoint(EPOCH_FRONTIER_WINDOW, None);
         assert!(!c0.plan(&small_ep, &settings, 26_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2);
@@ -1944,16 +1950,20 @@ pub(crate) mod tests {
             assert!(c <= prev_c, "age={age} c={c} > prev_c={prev_c}");
             prev_c = c;
         }
-        // DeepSeek r=10 floor (165k) vs pre-edit (200k) vs GLM r=5 floor (115k).
+        // Window-proportional >200k floors (r>6: 50% clamped [160k,512k]; r<=6: 40% clamped [160k,512k]; pre-edit peak: 65% clamped [200k,640k], capped by eoq_cap).
         let ds_300 = frontier_endpoint(300_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 8.0, cache_write: None, long_above: None, long_multiplier: None }));
         let glm_ep = frontier_endpoint(300_000, Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }));
+        let ds_1m = frontier_endpoint(1_000_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 8.0, cache_write: None, long_above: None, long_multiplier: None }));
+        let ds_1m_cliff = frontier_endpoint(1_000_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 8.0, cache_write: None, long_above: Some(200_000), long_multiplier: Some(2.0) }));
         let mut m_floor = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..25 { m_floor.extend(tool_exchange(&format!("f{i}"), "bash", r#"{"command":"cargo test"}"#, &"z".repeat(10_000))); }
         let ec_old = EpochController { folds: 0, turns_since_fold: 90, ..Default::default() };
-        assert_eq!(ec_old.metrics(&ds_300, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 165_000);
+        assert_eq!(ec_old.metrics(&ds_300, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
         assert_eq!(ec_old.metrics(&ds_300, (300_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 195_000);
-        assert_eq!(ec_old.metrics(&ds_300, (400_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 200_000);
-        assert_eq!(ec_old.metrics(&glm_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 115_000);
+        assert_eq!(ec_old.metrics(&ds_300, (400_000, false, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 240_000);
+        assert_eq!(ec_old.metrics(&glm_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
+        assert_eq!(ec_old.metrics(&ds_1m, (916_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 458_000);
+        assert_eq!(ec_old.metrics(&ds_1m_cliff, (916_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 176_000);
         assert_eq!(MAX_AUTO_FOLDS, 10);
 
         // 6. Oversized single 60k write_file in tail is rejected by tail_cap_tokens guard (no 78k uncached rebuild).
@@ -2032,10 +2042,10 @@ pub(crate) mod tests {
         assert!(f2_msgs[2].content.as_deref().unwrap().contains("Milestone 1 vital state."), "prior milestone 1 must survive when fold 2 notes fail");
         assert!(f2_msgs[3].content.as_deref().unwrap().starts_with("[epoch milestone 2 | folded "), "fallback milestone 2 must append beside milestone 1");
 
-        // 10. Low #7: high-ocr model (ocr=80, r=10) still respects 165k aged floor at age=100 as payback decays smoothly.
+        // 10. Low #7: high-ocr model (ocr=80, r=10) still respects proportional aged floor at age=100 as payback decays smoothly.
         let hi_ocr_ep = frontier_endpoint(300_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 16.0, cache_write: None, long_above: None, long_multiplier: None }));
         let ec_aged = EpochController { folds: 0, turns_since_fold: 100, ..Default::default() };
-        assert_eq!(ec_aged.metrics(&hi_ocr_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 165_000);
+        assert_eq!(ec_aged.metrics(&hi_ocr_ep, (300_000, true, EPOCH_KEEP_MIN_TOKENS), &m_floor, 1.0, est).4, 160_000);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2047,7 +2057,7 @@ pub(crate) mod tests {
         let ds_400 = frontier_endpoint(400_000, Some(crate::providers::Prices { input: 2.0, cached_input: 0.2, output: 8.0, cache_write: None, long_above: None, long_multiplier: None }));
         let glm_400 = frontier_endpoint(400_000, Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }));
         let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        for i in 0..30 {
+        for i in 0..38 {
             let tool = if i < 10 { ("read_file", r#"{"path":"src/lib.rs"}"#) } else { ("bash", r#"{"command":"cargo test"}"#) };
             msgs.extend(tool_exchange(&format!("a{i}"), tool.0, tool.1, &"z".repeat(28_000)));
         }
@@ -2060,7 +2070,7 @@ pub(crate) mod tests {
         let (trig, _, fold) = ctrl.plan(&glm_400, &settings, 100_000, 100, 1.0, None, true, false, &msgs, est);
         assert!(!fold && 100 + sum_tok(&msgs, est) > trig);
 
-        // 2. Smooth age floor on >= 256k: NO cliff at age 60, smoothly interpolates 200k -> 165k (r>6) and 200k -> 115k (r<=6).
+        // 2. Smooth age floor on > 200k: NO cliff at age 60, smoothly interpolates peak_lo (65%*w) -> base_lo (50% r>6 / 40% r<=6).
         let c59 = EpochController { turns_since_fold: 59, folds: 1, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4;
         let c60 = EpochController { turns_since_fold: 60, folds: 1, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4;
         assert!(c59 >= c60 && c59 - c60 <= 3_000, "cliff at age 60: c59={c59}, c60={c60}");
@@ -2070,8 +2080,8 @@ pub(crate) mod tests {
             assert!(c <= prev, "non-monotonic at age={age}: {c} > {prev}");
             prev = c;
         }
-        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&glm_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 115_000);
-        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 165_000);
+        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&glm_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 160_000);
+        assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 190_000);
 
         // 3. is_trivial_inspect_bash uses split_shell_segments, rejects sed write flags, git -c, single-quoted find -delete, and bg &.
         assert!(is_trivial_inspect_bash("grep 'a|b' f.txt && sed -n '1,10p' write.txt"));

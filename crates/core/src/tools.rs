@@ -28,19 +28,19 @@ use serde_json::{json, Value};
 use similar::{ChangeTag, DiffTag, TextDiff};
 const MAX_RESULTS: usize = 200;
 const MAX_GREP_RESULTS: usize = 100;
-const MAX_GREP_PER_FILE: usize = 8;
-const MAX_GREP_BYTES: usize = 16 * 1024;
+const MAX_GREP_PER_FILE: usize = 16;
+const MAX_GREP_BYTES: usize = 24 * 1024;
 const MAX_GREP_CONTEXT: usize = 5;
 const MAX_GREP_CONTEXT_CLAMP_HITS: usize = 15;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
-const MAX_WINDOW_OUTPUT_BYTES: usize = 10 * 1024;
-const MAX_VERIFY_OUTPUT_BYTES: usize = 4 * 1024;
+const MAX_WINDOW_OUTPUT_BYTES: usize = 24 * 1024;
+const MAX_VERIFY_OUTPUT_BYTES: usize = 8 * 1024;
 const BASH_INLINE_CAP_BYTES: usize = 8 * 1024;
 const BASH_OK_INLINE_CAP_BYTES: usize = 8 * 1024;
-const BASH_SPILL_PREVIEW_BYTES: usize = 3 * 1024;
+const BASH_SPILL_PREVIEW_BYTES: usize = 10 * 1024;
 const HEAD_SHARE_DIVISOR: usize = 4;
 const DEFAULT_READ_LINES: usize = 500;
-const LARGE_WINDOW_READ_LINES: usize = 1_000;
+const LARGE_WINDOW_READ_LINES: usize = 1_500;
 const UNRANGED_OUTLINE_LINES: usize = 450;
 const UNRANGED_OUTLINE_BYTES: usize = 16_384;
 const MAX_READ_LINES: usize = 1_500;
@@ -51,16 +51,17 @@ const GREP_SPARSE_MAX_HITS: usize = 5;
 const GREP_SPARSE_MAX_FILES: usize = 3;
 const GREP_BLOCK_MAX_LINES: usize = 35;
 const MAX_READ_BYTES: usize = 16_384;
-const MAX_BATCH_READ_BYTES: usize = 96 * 1024;
-const MAX_BATCH_FILE_READ_BYTES: usize = 32 * 1024;
+const MAX_BATCH_READ_BYTES: usize = 128 * 1024;
+const MAX_BATCH_FILE_READ_BYTES: usize = 48 * 1024;
 const EOF_CLAMP_TAIL_LINES: usize = 100;
-const MAX_LARGE_WINDOW_READ_BYTES: usize = 48 * 1024;
+const MAX_LARGE_WINDOW_READ_BYTES: usize = 64 * 1024;
 const LARGE_WINDOW_READ_THRESHOLD: usize = 128_000;
 const MAX_DIR_ENTRIES: usize = 200;
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
 const DEFAULT_STUCK_IDLE_SECS: u64 = 180;
 const MIN_STUCK_SECS: u64 = 30;
-const MAX_LINE_CHARS: usize = 500;
+const MAX_LINE_CHARS: usize = 2_000;
+const EDIT_HINT_LINE_CHARS: usize = 500;
 const MAX_FILE_BYTES: u64 = 1_500_000;
 pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
 const READ_CACHE_NARROW_LINES: usize = 60;
@@ -125,7 +126,7 @@ impl OutputCaps {
     }
     pub(crate) fn outline_limits(self, max: usize) -> (usize, usize) {
         let dl = self.default_read_lines();
-        if self.large_window { (dl, max) } else { (dl.min(UNRANGED_OUTLINE_LINES), max.min(UNRANGED_OUTLINE_BYTES)) }
+        if self.large_window { (usize::MAX, usize::MAX) } else { (dl.min(UNRANGED_OUTLINE_LINES), max.min(UNRANGED_OUTLINE_BYTES)) }
     }
 }
 #[derive(Clone, serde::Serialize)]
@@ -378,9 +379,9 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) const BASH_DESCRIPTION: &str = "60..600s; chain; narrow/fail-fast tests; bg ends, setsid keeps one. openmax --spec|--check";
+pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain; narrow/fail-fast tests; bg ends, setsid keeps one. openmax --spec|--check";
 #[cfg(not(target_os = "linux"))]
-pub(crate) const BASH_DESCRIPTION: &str = "60..600s; chain; narrow/fail-fast tests; bg ends, tmux keeps one. openmax --spec|--check";
+pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain; narrow/fail-fast tests; bg ends, tmux keeps one. openmax --spec|--check";
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
 pub(crate) const READ_FILE_DESCRIPTION: &str = "1-based";
 pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "1-based; reads PNG/JPEG/GIF/WebP images";
@@ -777,18 +778,21 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     out
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct StatStamp { dev: u64, ino: u64, len: u64, mtime: (i64, i64), ctime: (i64, i64) }
-fn stat_stamp(m: &fs::Metadata) -> Option<StatStamp> {
+pub(crate) struct StatStamp { pub(crate) dev: u64, pub(crate) ino: u64, pub(crate) len: u64, pub(crate) mtime: (i64, i64), pub(crate) ctime: (i64, i64) }
+pub(crate) fn stat_stamp_any(m: &fs::Metadata) -> Option<StatStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        (m.file_type().is_file() && m.mtime() < now.saturating_sub(1) && m.ctime() < now.saturating_sub(1)).then(|| StatStamp {
+        (m.mtime() < now.saturating_sub(1) && m.ctime() < now.saturating_sub(1)).then(|| StatStamp {
             dev: m.dev(), ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()),
         })
     }
     #[cfg(not(unix))]
     { let _ = m; None }
+}
+pub(crate) fn stat_stamp(m: &fs::Metadata) -> Option<StatStamp> {
+    m.file_type().is_file().then(|| stat_stamp_any(m)).flatten()
 }
 type StatMap = HashMap<PathBuf, (StatStamp, [u8; 32])>;
 static STAT_CACHE: OnceLock<Mutex<StatMap>> = OnceLock::new();
@@ -2415,14 +2419,15 @@ fn next_line(reader: &mut impl io::BufRead, kept: &mut Vec<u8>, keep: usize) -> 
         }
     }
 }
-fn numbered_line_sep(n: usize, sep: &str, line: &str, len: usize) -> String {
-    if len > MAX_LINE_CHARS {
-        let end = floor_char_boundary(line, MAX_LINE_CHARS);
+fn numbered_line_capped(n: usize, sep: &str, line: &str, len: usize, cap: usize) -> String {
+    if len > cap {
+        let end = floor_char_boundary(line, cap);
         format!("{n}{sep}{}… [line clipped; {} more bytes]\n", &line[..end], len - end)
     } else {
         format!("{n}{sep}{line}\n")
     }
 }
+fn numbered_line_sep(n: usize, sep: &str, line: &str, len: usize) -> String { numbered_line_capped(n, sep, line, len, MAX_LINE_CHARS) }
 fn numbered_line(n: usize, line: &str, len: usize) -> String { numbered_line_sep(n, " ", line, len) }
 const DIFF_BUDGET: Duration = Duration::from_millis(200);
 fn compact_diag(text: &str, max_lines: usize) -> Option<String> {
@@ -2831,7 +2836,7 @@ fn anchored_hint(content: &str, old: &str, until: Instant, cancel: &CancelToken)
         let mut hint = format!("old_string not found. First difference at line {}.{ws} Current text:\n", ln + 1);
         for (idx, &raw) in actual[ln..].iter().enumerate().take((expected.len() - k).clamp(3, 12)) {
             let text = strip_line_ending(raw);
-            let mut ent = numbered_line(ln + idx + 1, text, text.len());
+            let mut ent = numbered_line_capped(ln + idx + 1, " ", text, text.len(), EDIT_HINT_LINE_CHARS);
             if !raw.ends_with('\n') { ent.push_str("[no newline at end of file]\n"); }
             if idx > 0 && hint.len() + ent.len() > 2_000 { break; }
             hint.push_str(&ent);
@@ -4145,7 +4150,7 @@ pub(crate) fn bash_shell() -> &'static str {
 }
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = "eval \"unset OPENMAX_COMMAND; $OPENMAX_COMMAND\"";
-pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
+pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 180;
 pub(crate) const BASH_MAX_TIMEOUT_SECS: u64 = 600;
 const SHELL_TIMEOUT_GRACE_SECS: u64 = 10;
 const SILENT_STALL_THRESHOLD: Duration = Duration::from_secs(30);
@@ -5186,7 +5191,7 @@ mod tests {
     fn the_output_cap_follows_the_window_between_its_bounds() {
         let (floor, ceiling) = (cap_for(None, None), cap_for(None, Some(usize::MAX)));
         assert!(floor < ceiling);
-        for (window, expected) in [(16_384, floor), (24_000, 24_000 * 3 / 8), (27_307, ceiling), (1_000_000, ceiling)] {
+        for (window, expected) in [(16_384, floor), (32_000, 32_000 * 3 / 8), (65_536, ceiling), (1_000_000, ceiling)] {
             assert_eq!(cap_for(None, Some(window)), expected);
         }
         let documented = format!("three eighths of a byte per token of `context_tokens`, between {floor} and {ceiling}");
@@ -5925,27 +5930,27 @@ mod tests {
     async fn bash_asymmetric_ok_3k_cap_spills_file_dump_tip_and_detached_exited_resets() {
         let root = temp_project();
         let data = root.join("data");
-        // 400 * 30 B = 12,000 B (> 10 KiB large-window ok cap); 300 * 30 B = 9,000 B (between 8 KiB default & 10 KiB large-window).
-        let big: String = (1..=400).map(|i| format!("line_{i:04}_payload_for_testing\n")).collect();
+        // 900 * 30 B = 27,000 B (> 24 KiB large-window ok cap); 300 * 30 B = 9,000 B (between 8 KiB default & 24 KiB large-window).
+        let big: String = (1..=900).map(|i| format!("line_{i:04}_payload_for_testing\n")).collect();
         let med: String = (1..=300).map(|i| format!("line_{i:04}_payload_for_testing\n")).collect();
         std::fs::write(root.join("big.txt"), &big).unwrap();
         std::fs::write(root.join("med.txt"), &med).unwrap();
         let caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
         let small_caps = OutputCaps::default();
         let bg = SessionBackground::default();
-        // Passing 12 KiB file dump on large_window spills & previews (~3 KiB), saves exact log, and appends read_file tip.
+        // Passing 27 KiB file dump on large_window spills & previews (~10 KiB), saves exact log, and appends read_file tip.
         let ok = run_bash(&data, &root, &json!({"command": "cd . && /bin/cat big.txt"}), caps, Arc::new(CancelToken::default()), &bg).await;
-        assert!(ok.ok && ok.process_truncated && ok.output.len() < 4_200, "got len={}", ok.output.len());
+        assert!(ok.ok && ok.process_truncated && ok.output.len() < 11_500, "got len={}", ok.output.len());
         let log_path = ok.output.split("bounded output log saved to ").nth(1).and_then(|r| r.split(';').next()).unwrap();
         assert!(std::fs::read_to_string(log_path).unwrap() == big);
         assert!(ok.output.contains("use read_file(files=[{path,ranges}])"));
-        // 9 KiB stays inline on large_window (10 KiB cap) but spills on default window (8 KiB cap).
+        // 9 KiB stays inline on large_window (24 KiB cap) but spills on default window (8 KiB cap).
         let before_logs = std::fs::read_dir(data.join("cmd-logs")).unwrap().count();
         let med_lw = run_bash(&data, &root, &json!({"command": "cd . && /bin/cat med.txt"}), caps, Arc::new(CancelToken::default()), &bg).await;
         assert!(med_lw.ok && !med_lw.process_truncated && med_lw.output.len() >= 9_000);
         assert_eq!(std::fs::read_dir(data.join("cmd-logs")).unwrap().count(), before_logs);
         let med_def = run_bash(&data, &root, &json!({"command": "cd . && /bin/cat med.txt"}), small_caps, Arc::new(CancelToken::default()), &bg).await;
-        assert!(med_def.ok && med_def.process_truncated && med_def.output.len() < 4_200);
+        assert!(med_def.ok && med_def.process_truncated && med_def.output.len() < 6_500, "med_def len={}", med_def.output.len());
         // Failing 9 KiB command on large_window keeps full output untruncated.
         let fail = run_bash(&data, &root, &json!({"command": "cat med.txt; exit 1"}), caps, Arc::new(CancelToken::default()), &bg).await;
         assert!(!fail.ok && !fail.process_truncated && fail.output.len() >= 9_000, "fail len={}", fail.output.len());
@@ -5962,7 +5967,7 @@ mod tests {
         std::fs::write(&expired, "old").unwrap();
         let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
         std::fs::File::options().write(true).open(&expired).unwrap().set_modified(old_time).unwrap();
-        let _ = run_bash(&data, &root, &json!({"command": "cd . && head -n 200 big.txt && head -n 200 big.txt >&2"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        let _ = run_bash(&data, &root, &json!({"command": "cd . && head -n 450 big.txt && head -n 450 big.txt >&2"}), caps, Arc::new(CancelToken::default()), &bg).await;
         assert!(!expired.exists(), "expired cmd-ok log must be pruned on write_ok_spill_log");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5994,8 +5999,8 @@ mod tests {
         lcache.observe("read_file", &med_args, &mut r_large, false);
         let r_large_dup = lcache.lookup("read_file", &med_args).unwrap();
         assert!(r_large_dup.ok && r_large_dup.output.contains("[unchanged: med.rs"));
-        let r_1260 = super::read_file(&root, &json!({"path": "big.rs"}), large_caps, &cancel);
-        assert!(r_1260.ok && r_1260.output.contains("--- outline (lines "), "1260L file must still outline");
+        let r_1380 = super::read_file(&root, &json!({"path": "big.rs"}), large_caps, &cancel);
+        assert!(r_1380.ok && !r_1380.output.contains("--- outline (lines ") && r_1380.output.contains("pub fn fn_046()"), "large_window must stream full 1380L file without 180L outline cutoff");
 
         // 2. Exposed schema parameters & tight schema budget.
         let schemas = tool_schemas();
@@ -6156,7 +6161,7 @@ mod tests {
             "git branch new_br", "git branch -D old_br", "find . -exec rm {} +", "find . -delete",
             "find . -ok rm {} ;", "find . -fprint x", "rg --pre sh foo", "rg --pre=sh foo",
             "tail -f src/a.rs", "tail -F src/a.rs", "tail --follow src/a.rs",
-            "cat \"a.rs\"", "echo hi > out", "cat < src/a.rs", "ls $(id)", "ls `id`",
+            "cat \"$HOME\"", "echo hi > out", "cat < src/a.rs", "ls $(id)", "ls `id`",
             "cat <(ls)", "ls &", "ls || pwd", "ls\npwd", "cat src/a.rs | tee out", "rm src/a.rs",
         ] {
             assert!(!crate::batch::is_safe_parallel_ro_bash(unsafe_cmd), "must NOT be parallel-safe RO: {unsafe_cmd}");
@@ -6187,11 +6192,11 @@ mod tests {
         assert!(tl_huge.ok && tl_huge.output.contains("TAIL_ONE") && tl_huge.output.contains("TAIL_TWO") && !tl_huge.output.contains("[EOF clamp:"), "{}", tl_huge.output);
 
         // 4. grep match-centered 450-char clipping past col 300 (sparse + dense), ignore_case, fixed, glob.path.
-        let long_line = format!("{}FAR_NEEDLE_TOKEN{}", "a".repeat(700), "b".repeat(700));
+        let long_line = format!("{}FAR_NEEDLE_TOKEN{}", "a".repeat(1200), "b".repeat(1200));
         std::fs::write(root.join("src/min1.js"), format!("{long_line}\n")).unwrap();
         let g_sparse = grep_tool(&root, &json!({"pattern": "FAR_NEEDLE_TOKEN", "path": "src"}));
         assert!(g_sparse.ok && g_sparse.output.contains("FAR_NEEDLE_TOKEN") && g_sparse.output.contains("…"), "sparse clip: {}", g_sparse.output);
-        let dense_body: String = (0..8).map(|i| format!("{}FAR_NEEDLE_TOKEN_{i}{}\n", "c".repeat(700), "d".repeat(700))).collect();
+        let dense_body: String = (0..8).map(|i| format!("{}FAR_NEEDLE_TOKEN_{i}{}\n", "c".repeat(1200), "d".repeat(1200))).collect();
         std::fs::write(root.join("src/min2.js"), &dense_body).unwrap();
         let g_dense = grep_tool(&root, &json!({"pattern": "FAR_NEEDLE_TOKEN", "path": "src"}));
         assert!(g_dense.ok && g_dense.output.contains("FAR_NEEDLE_TOKEN_7") && g_dense.output.contains("…"), "dense clip: {}", g_dense.output);

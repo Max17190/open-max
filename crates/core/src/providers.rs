@@ -154,10 +154,9 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     let limit = max_tokens.max(1).min(context.saturating_sub(2048).max(1));
     (limit, limit.min((context / 8).max(4096)))
 }
-const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 16_384;
 pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 49_152;
 pub(crate) const THOUGHT_MAX_ASK: usize = 65_536;
-fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
+pub(crate) fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
@@ -172,7 +171,7 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     } else {
         reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let (ask, mult) = if !pinned && soft { (ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP), 2) } else { (base_ask, 4) };
+    let (ask, mult) = if !pinned && soft { (ceiling, 2) } else { (base_ask, 4) };
     (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
 }
 impl ActiveEndpoint {
@@ -741,9 +740,14 @@ mod tests {
 
         for effort in [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max] {
             let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, dir.path()).unwrap();
-            assert_eq!((ep.max_tokens, ep.keeps_base_ask()), (16_384, true));
+            assert_eq!((ep.max_tokens, ep.reply_ceiling, ep.keeps_base_ask()), (393_216, 393_216, false));
         }
-        let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        let undecl = resolve(&Settings { base_url: "http://t/v1".into(), model: "unknown".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (65_536, 4096, 65_536, false));
+        // Synthetic keeps_base_ask endpoint still exercises CutState step-up and sticky base_raise logic.
+        let mut ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        ep.max_tokens = 16_384;
+        ep.reply_room = 32_768;
         let mut cs = CutState::default();
         assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.on_cut();
@@ -758,7 +762,6 @@ mod tests {
         cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 1));
-        // After >=2 cuts with room, soft-effort promotes sticky base_raise=1 (32_768); no_room resets to 0.
         cs.on_uncut(false, ep.keeps_base_ask());
         assert_eq!((cs.base_raise, cs.raise, cs.stalled), (1, 1, 0));
         cs.on_uncut(true, ep.keeps_base_ask());

@@ -613,10 +613,27 @@ fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     }
     fs::metadata(&link).map(|_| ())
 }
+fn is_oneshot_sync_cmd(cmd: &str) -> bool {
+    const PURE: &[&str] = &["rustc", "rustfmt", "pytest", "gcc", "g++", "clang", "clang++", "tsc", "mypy", "ruff", "flake8", "black", "eslint", "prettier", "vitest", "jest", "ctest"];
+    if cmd.contains("$(") || cmd.contains('`') { return false; }
+    let segs = crate::notes::split_shell_segments(cmd);
+    !segs.is_empty() && segs.iter().all(|(raw, _)| {
+        let t = raw.trim();
+        if t.is_empty() || crate::compaction::is_trivial_inspect_bash(t) { return true; }
+        let ws = crate::notes::shell_words(t);
+        let mut it = ws.into_iter().skip_while(|w| matches!(*w, "env" | "command" | "time") || w.contains('='));
+        let h = it.next().map_or("", |w| w.rsplit('/').next().unwrap_or(w));
+        let sub = it.find(|w| !w.starts_with('-')).unwrap_or("");
+        PURE.contains(&h)
+            || (h == "cargo" && matches!(sub, "build" | "test" | "check" | "clippy" | "fmt" | "doc" | "bench" | "nextest" | "metadata"))
+            || (h == "go" && matches!(sub, "build" | "test" | "vet" | "fmt" | "doc" | "list"))
+            || (h == "git" && matches!(sub, "diff" | "log" | "show" | "status" | "branch" | "rev-parse" | "add" | "commit" | "checkout" | "switch" | "stash" | "restore" | "reset" | "grep" | "ls-files" | "blame"))
+    })
+}
 fn cmd_may_detach(req: &ProcessRequest) -> bool {
     let f = |v: &OsString| {
         let s = v.to_string_lossy();
-        crate::notes::has_detach_primitive(&s) || !crate::compaction::is_trivial_inspect_bash(&s)
+        crate::notes::has_detach_primitive(&s) || !is_oneshot_sync_cmd(&s)
     };
     req.env.iter().find(|(k, _)| k == "OPENMAX_COMMAND").map_or_else(|| req.args.iter().any(f), |(_, v)| f(v))
 }
@@ -2327,10 +2344,10 @@ mod tests {
             r.env.push(("OPENMAX_COMMAND".into(), c.into()));
             r
         };
-        for normal in ["git status && ls -la", "cat src/lib.rs", "head -n 20 app.py"] {
-            assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc for RO inspect: {normal}");
+        for normal in ["git status && ls -la", "cat src/lib.rs", "head -n 20 app.py", "cargo test --lib", "pytest -q tests/", "go test ./... && git diff --stat"] {
+            assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc for sync cmd: {normal}");
         }
-        for detach in ["srv &", "setsid python3 srv.py", "nohup ./run.sh", "./start_server.sh", "python3 app.py 2>&1", "systemctl start nginx", "tmux new -d", "disown"] {
+        for detach in ["srv &", "setsid python3 srv.py", "nohup ./run.sh", "./start_server.sh", "python3 app.py 2>&1", "systemctl start nginx", "tmux new -d", "disown", "cargo run --bin srv", "cargo test &", "cargo test $(./bg.sh)"] {
             assert!(cmd_may_detach(&mk_env(detach)), "must walk /proc: {detach}");
         }
     }
