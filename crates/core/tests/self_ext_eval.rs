@@ -1698,4 +1698,14 @@ async fn greptile_p1_async_py_fd0_read_custom_python_bin_and_grep_array_deny() {
     reg_args = json!({"pattern": "needle", "path": ["ok.txt"]});
     let dec_ok = open_max_core::tools::evaluate_permissions(&perms, "grep", &reg_args);
     assert!(!matches!(dec_ok, open_max_core::permissions::PermissionDecision::Deny { .. }), "safe array grep path must not be denied: {dec_ok:?}");
+
+    // 5. grep ignores the `file` alias during execution (defaulting to `.`), so permission check must NOT
+    //    substitute `file` for missing `path` and bypass a `^\.$` deny rule.
+    t.write(".openmax/permissions.toml", "[[rules]]\neffect = \"deny\"\ntool = \"grep\"\narg_regex = \"^[.]$\"\n");
+    let dot_perms = open_max_core::permissions::TurnPermissions::new(open_max_core::permissions::Permissions::discover(&t.root, &t.data));
+    let dec_file_alias = open_max_core::tools::evaluate_permissions(&dot_perms, "grep", &json!({"pattern": "needle", "file": "ok.txt"}));
+    assert!(
+        matches!(dec_file_alias, open_max_core::permissions::PermissionDecision::Deny { .. }),
+        "grep with file alias and no path must be denied against ^[.]$: {dec_file_alias:?}"
+    );
 }

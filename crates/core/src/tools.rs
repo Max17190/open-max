@@ -379,9 +379,10 @@ pub fn evaluate_permissions(permissions: &TurnPermissions, name: &str, args: &Va
     let mut dec: Option<PermissionDecision> = None;
     for (tool, val, secondary) in primary {
         let d = if matches!(tool, "read_file" | "edit_file" | "write_file" | "grep") {
-            let norm = with_canonical_path_key(&val);
+            let norm = if tool == "grep" { Cow::Borrowed(&val) } else { with_canonical_path_key(&val) };
             let mut d = permissions.evaluate(tool, &norm);
-            if let Some(rel) = file_path_arg(&norm) {
+            let path_arg = if tool == "grep" { norm.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) } else { file_path_arg(&norm) };
+            if let Some(rel) = path_arg {
                 let raw = Path::new(rel.trim());
                 if raw.is_absolute() && !raw.components().any(|c| matches!(c, Component::ParentDir)) {
                     if let Ok((canon, _)) = canonical_target(raw.to_path_buf()) {
