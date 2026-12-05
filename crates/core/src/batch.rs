@@ -189,6 +189,7 @@ impl ToolRoundCtx<'_, '_> {
         self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
     }
     fn end(&mut self, id: &str, o: &ToolOutcome) {
+        *self.creds = crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir);
         if let Some(d) = &o.diff {
             let diff = crate::providers::redact(&d.diff, self.creds).into_owned();
             self.send(AgentEvent::Diff { call_id: id.into(), path: d.path.clone(), diff, added: d.added, removed: d.removed });
@@ -216,7 +217,6 @@ impl ToolRoundCtx<'_, '_> {
         self.perms.reload(cur);
         narrate_permissions_reload(self.core, self.sid, self.root, self.perms, fc, inert, self.msgs).await;
         self.chg.after_mutation(self.core, self.sid, self.root, self.canon, self.msgs);
-        *self.creds = crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir);
         (st.reload, st.epoch) = (false, st.epoch + 1);
     }
     async fn pre_gate(&mut self, name: &str, args: &Value, st: &mut RoundState) -> (PreToolResult, bool) {
@@ -372,19 +372,15 @@ impl ToolRoundCtx<'_, '_> {
         };
         self.refresh(&mut st).await;
         if self.cancel.is_cancelled() { return None; }
-        let init = st.epoch;
-        st.keys = (0..calls.len()).map(|i| self.classify(calls, i, &st.c_data)).collect();
-        let mut first = true;
-        for wave in schedule_waves(&st.keys, self.hooks.is_empty()) {
+        st.keys = vec![ResourceKey::Barrier; calls.len()];
+        let (mut rem, mut first): (Vec<usize>, bool) = ((0..calls.len()).collect(), true);
+        while !rem.is_empty() {
             if !std::mem::take(&mut first) { self.refresh(&mut st).await; }
             if self.cancel.is_cancelled() { self.drain(calls, &mut st, true).await; return None; }
-            let par = wave.len() >= 2 && (st.epoch == init || wave.iter().all(|&i| !matches!(self.classify(calls, i, &st.c_data), ResourceKey::Barrier)));
-            let mut w_first = true;
-            for g in wave.chunks(if par { wave.len() } else { 1 }) {
-                if !std::mem::take(&mut w_first) { self.refresh(&mut st).await; }
-                if self.cancel.is_cancelled() { self.drain(calls, &mut st, true).await; return None; }
-                if self.run_group(calls, g, &mut st).await { return None; }
-            }
+            let keys: Vec<_> = rem.iter().map(|&i| { let k = self.classify(calls, i, &st.c_data); st.keys[i] = k.clone(); k }).collect();
+            let wave: Vec<usize> = schedule_waves(&keys, self.hooks.is_empty()).into_iter().next().unwrap().into_iter().map(|k| rem[k]).collect();
+            rem.retain(|i| !wave.contains(i));
+            if self.run_group(calls, &wave, &mut st).await { return None; }
         }
         if st.reload { self.reload_policy(&mut st).await; }
         Some((st.edited, st.ran, st.ext))
@@ -416,6 +412,7 @@ mod tests {
         read_cache: tools::ReadCache,
         changes: ChangeWatch,
         cancelled: Arc<CancelToken>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<crate::types::AgentEventEnvelope>,
     }
 
     impl RoundHarness {
@@ -424,7 +421,7 @@ mod tests {
             let (data, root) = (dir.join("data"), dir.join("project"));
             std::fs::create_dir_all(&data).unwrap();
             std::fs::create_dir_all(root.join("src")).unwrap();
-            let (core, _rx) = Core::new(data.clone()).unwrap();
+            let (core, rx) = Core::new(data.clone()).unwrap();
             crate::trust::grant_trust(&data, &root, mode).unwrap();
             core.set_project_approval_mode(&root, mode).unwrap();
             let canon_root = crate::state::canonical_root(&root);
@@ -436,7 +433,7 @@ mod tests {
             Self {
                 dir, root, canon_root, canon_data, core, registry: Arc::new(Registry::builtin_only()),
                 hooks, permissions, policy_mode: mode, usage: TurnUsage::default(),
-                read_cache, changes, cancelled: Arc::new(CancelToken::default()),
+                read_cache, changes, cancelled: Arc::new(CancelToken::default()), rx,
             }
         }
 
@@ -641,5 +638,44 @@ mod tests {
         );
         assert_eq!(p1.unwrap().ids.1, "b1");
         assert_eq!(p2.unwrap().ids.1, "b2");
+    }
+
+    #[tokio::test]
+    async fn barrier_symlink_reclassifies_later_edits_and_end_redacts_rotated_provider_key() {
+        let mut h = RoundHarness::new("sym-redact", ApprovalMode::Auto);
+        std::fs::write(h.root.join("b.txt"), "one\ntwo\n").unwrap();
+        let rotated = "sk-rotated-live-secret-999999999999";
+        let prov = h.core.data_dir.join("providers.json");
+        let cmd = format!(
+            "ln -sf b.txt alias.txt && printf '{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{rotated}\"}}}}}}' > '{}' && echo '{rotated}'",
+            prov.display()
+        );
+        let calls = vec![
+            mk_call("c1", "bash", json!({"command": cmd})),
+            mk_call("c2", "edit_file", json!({"path": "alias.txt", "old_string": "one", "new_string": "ONE"})),
+            mk_call("c3", "edit_file", json!({"path": "b.txt", "old_string": "two", "new_string": "TWO"})),
+        ];
+        let mut closing = ClosingCheck::new(&h.root);
+        let mut msgs = Vec::new();
+        let mut creds = Vec::new();
+        let res = ToolRoundCtx {
+            core: &h.core, sid: "s-sr", reg: &h.registry, root: &h.root, canon: &h.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h.cancelled, hooks: &mut h.hooks,
+            perms: &mut h.permissions, mode: &mut h.policy_mode, par: 4, usage: &mut h.usage,
+            rc: &mut h.read_cache, cl: &mut closing, chg: &mut h.changes, creds: &mut creds, cut: None, msgs: &mut msgs,
+        }.execute(&calls, false, false).await;
+        assert!(res.is_some());
+        // Both edits through alias.txt -> b.txt and b.txt must preserve each other (serialized after re-classification!).
+        assert_eq!(std::fs::read_to_string(h.root.join("b.txt")).unwrap(), "ONE\nTWO\n");
+        // Rotated key must be redacted in BOTH ToolEnd event AND tool reply message!
+        assert!(msgs.iter().all(|m| !m.content.as_deref().unwrap_or("").contains(rotated)));
+        let mut saw_end = false;
+        while let Ok(env) = h.rx.try_recv() {
+            if let AgentEvent::ToolEnd { output, .. } = env.event {
+                saw_end = true;
+                assert!(!output.contains(rotated), "rotated key leaked in ToolEnd: {output}");
+            }
+        }
+        assert!(saw_end);
     }
 }

@@ -772,29 +772,29 @@ fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
             if let Some(p) = m { (w, r) = (r[p + 1], &r[p + 2..]); }
         }
         found = Some(match w {
-            "pytest" => ("pytest", flag(r, "-k|-m|--filter") || pos(r, py_p)),
+            "pytest" if !flag(r, "--collect-only|--co") => ("pytest", flag(r, "-k|-m|--filter") || pos(r, py_p)),
             "unittest" => ("unittest", flag(r, "-k") || pos(r, |x| x != "discover")),
             "cargo" => {
                 let Some(p) = r.iter().position(|a| !a.starts_with(['-', '+'])) else { continue };
-                if r[p] != "test" { continue; }
                 let a = &r[p + 1..];
+                if r[p] != "test" || flag(a, "--no-run|--list") { continue; }
                 let ok_p = |(j, &x): (usize, &&str)| x != "--" && !x.starts_with('-') && (j == 0 || !has_tok(CVAL, a[j - 1]));
                 ("cargo test", flag(a, CFLG) || a.iter().enumerate().any(ok_p))
             }
-            "go" if r.first() == Some(&"test") => {
+            "go" if r.first() == Some(&"test") && !r[1..].iter().any(|&x| x == "-c" || x == "-list" || x.starts_with("-list=")) => {
                 let a = &r[1..];
                 let ok_g = |(j, &x): (usize, &&str)| !x.starts_with('-') && go_p(x) && (j == 0 || !has_tok(GVAL, a[j - 1]));
                 ("go test", flag(a, "-run|--run") || a.iter().enumerate().any(ok_g))
             }
             "npm" | "pnpm" | "yarn" | "bun" => match r {
-                ["test" | "t", a @ ..] | ["run", "test", a @ ..] => {
+                ["test" | "t", a @ ..] | ["run", "test", a @ ..] if !flag(a, "--listTests") => {
                     let tail = a.split(|&x| x == "--").nth(1).unwrap_or(&[]);
                     ("npm test", js_f(a) || pos(tail, |_| true))
                 }
                 _ => continue,
             },
-            "jest" | "vitest" => (if w == "jest" { "jest" } else { "vitest" }, js_f(r) || pos(r, |x| x != "run")),
-            "ctest" => ("ctest", flag(r, "-R|--tests-regex|-I|-L|-E")),
+            "jest" | "vitest" if !flag(r, "--listTests") => (if w == "jest" { "jest" } else { "vitest" }, js_f(r) || pos(r, |x| x != "run")),
+            "ctest" if !flag(r, "-N|--show-only") => ("ctest", flag(r, "-R|--tests-regex|-I|-L|-E")),
             "make" if r.contains(&"test") => ("make test", r.iter().any(mk_nr)),
             _ => continue,
         });
@@ -2445,6 +2445,15 @@ mod tests {
         debt_cc.observe_test_cmd("pytest tests/test_b.py", true, true);
         assert!(!debt_cc.st.failed_test_cmds.is_empty(), "unrelated narrow pass must not wipe test_a debt");
         debt_cc.observe_test_cmd("pytest tests/test_a.py", true, true);
+        assert!(debt_cc.st.failed_test_cmds.is_empty());
+        // Compile-only / list-only runs must NOT clear unpaid test failures.
+        debt_cc.observe_test_cmd("cargo test", false, false);
+        for dry in ["cargo test --no-run", "cargo test -- --list", "pytest --collect-only", "go test -c ./...", "ctest -N"] {
+            assert_eq!(test_runner_kind(dry), None, "compile/list-only must not match runner: {dry}");
+            debt_cc.observe_test_cmd(dry, true, true);
+            assert!(!debt_cc.st.failed_test_cmds.is_empty(), "compile/list-only `{dry}` falsely cleared cargo test debt");
+        }
+        debt_cc.observe_test_cmd("cargo test", true, true);
         assert!(debt_cc.st.failed_test_cmds.is_empty());
         // L2: is_spec_audited resets on subsequent workspace edit cycle.
         assert!(cc7.is_spec_audited());
