@@ -541,10 +541,20 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
             ctrl.write_all(typed).unwrap();
         });
         // The first frame is on the terminal before the question replaces it.
+        // Keys typed ahead can answer the question before this looks: that
+        // case checks afterwards that a frame showed it.
         s.wait_s(FRAME_END, 0, 10);
-        s.see("Trust this project?");
-        s.pump_ms(50);
+        if typed.is_empty() {
+            s.see("Trust this project?");
+            s.pump_ms(50);
+        }
         s
+    };
+    // Whether any frame the session painted showed the question.
+    let asked_in_a_frame = |s: &Session| {
+        let ends = s.out.windows(FRAME_END.len()).enumerate().filter(|(_, w)| *w == FRAME_END);
+        let mut ends = ends.map(|(at, _)| at + FRAME_END.len());
+        ends.any(|end| screen(&s.out[..end], s.cols, s.rows).join("\n").contains("Trust this project?"))
     };
     let trusted =
         |s: &Session| open_max_core::trust::is_trusted(&s.ws.data, &s.ws.project).unwrap();
@@ -598,7 +608,7 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
 
     let mut s = asked("ask-ahead", b"y\r");
     s.see("stub-model  auto");
-    assert!(trusted(&s));
+    assert!(trusted(&s) && asked_in_a_frame(&s));
     s.write(ANSWER);
     s.pump_ms(200);
     assert!(s.screen_now().contains("❯ Describe a task"));
