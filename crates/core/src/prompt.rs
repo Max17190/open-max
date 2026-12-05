@@ -49,6 +49,30 @@ pub struct IndexedLine {
     pub shown: bool,
     pub bytes: usize,
 }
+fn builtin_schema_len(name: &str, entry: &serde_json::Value) -> Option<usize> {
+    static CACHE: std::sync::OnceLock<(Vec<(&'static str, usize)>, usize)> = std::sync::OnceLock::new();
+    let (base, img_len) = CACHE.get_or_init(|| {
+        let (mut rows, mut img) = (Vec::new(), 0);
+        for e in crate::tools::tool_schemas().as_array().into_iter().flatten() {
+            let n = crate::registry::entry_name(e);
+            if n == "read_file" {
+                let mut c = e.clone();
+                c["function"]["description"] = crate::tools::READ_FILE_IMAGE_DESCRIPTION.into();
+                img = c.to_string().len();
+            }
+            rows.push((n, e.to_string().len()));
+        }
+        (rows, img)
+    });
+    if name == "read_file" {
+        return match entry["function"]["description"].as_str() {
+            Some(crate::tools::READ_FILE_DESCRIPTION) => base.iter().find(|&&(n, _)| n == name).map(|&(_, l)| l),
+            Some(crate::tools::READ_FILE_IMAGE_DESCRIPTION) => Some(*img_len),
+            _ => None,
+        };
+    }
+    base.iter().find(|&&(n, _)| n == name).map(|&(_, l)| l)
+}
 impl PromptBreakdown {
     pub fn from_persisted(prompt: &str, registry: &Registry, project_root: &Path) -> Self {
         let mut bd = Self { components: vec![("system prompt (persisted)".into(), prompt.len())], ..Default::default() };
@@ -63,21 +87,27 @@ impl PromptBreakdown {
     fn add_registry(&mut self, registry: &Registry, project_root: &Path) {
         for e in registry.tool_schemas_json().as_array().into_iter().flatten() {
             let n = crate::registry::entry_name(e);
-            self.tools.push((n.to_string(), e.to_string().len(), !crate::tools::TOOL_NAMES.contains(&n)));
+            let ext = !crate::tools::TOOL_NAMES.contains(&n);
+            let len = if ext { e.to_string().len() } else { builtin_schema_len(n, e).unwrap_or_else(|| e.to_string().len()) };
+            self.tools.push((n.to_string(), len, ext));
         }
         self.skills = skill_index_costs(project_root, &registry.skills);
     }
 }
 pub fn system_prompt_with_breakdown(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown) {
-    let (prompt, breakdown, _) = session_prompt(project_root, registry, agents_md_cap);
+    let (prompt, breakdown, _) = build_prompt(project_root, registry, agents_md_cap, false);
     (prompt, breakdown)
 }
 pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown, PromptIndex) {
+    build_prompt(project_root, registry, agents_md_cap, true)
+}
+fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, need_index: bool) -> (String, PromptBreakdown, PromptIndex) {
     let root = project_root.to_string_lossy();
+    let scan = RootScan::read(project_root);
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file(files[])/grep/glob; prefer edit_file(files[],verify=<cmd>)/write_file; chain bash. Act concisely without preambles or recaps; reply answer-first without repeating file contents."
+        Parallel read_file/grep/glob; edit_file/write_file; chain bash; without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -86,12 +116,16 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
         prompt.push_str(body);
         breakdown.components.push((label.into(), prompt.len() - before));
     };
-    let instructions = agents_md(project_root);
+    let instructions = if scan.has_entry("AGENTS.md") { agents_md(project_root) } else { None };
     if let Some(i) = &instructions { push("AGENTS.md", "\n\nAGENTS.md:\n", &capped_agents_md(i, agents_md_cap)); }
-    let (memory, memory_lines) = memory_index(project_root, registry);
+    let (memory, memory_lines) = if !registry.memory_scanned && !scan.has_entry(".openmax") {
+        (None, Vec::new())
+    } else {
+        memory_index(project_root, registry)
+    };
     if let Some((idx, rows)) = memory { push("memory index", MEMORY_SECTION_HEADER, &idx); breakdown.memory = rows; }
-    if let Some(g) = project_grounding(project_root) { push("project grounding", "\n\nEnv: ", &g); }
-    if let Some(m) = project_map(project_root) { push("project layout map", "\nFiles:\n", &m); }
+    if let Some(g) = project_grounding_in(project_root, Some(&scan)) { push("project grounding", "\n\nEnv: ", &g); }
+    if let Some(m) = project_map_in(project_root, Some(&scan)) { push("project layout map", "\nFiles:\n", &m); }
     if !registry.skills.is_empty() {
         let (mut out, mut omitted) = (String::new(), registry.skills_omitted);
         for (line, ok) in skill_index_lines(project_root, &registry.skills) {
@@ -102,9 +136,13 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     }
     if registry.tools_omitted > 0 { push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted)); }
     breakdown.add_registry(registry, project_root);
-    let index = PromptIndex {
-        prompt: line_id(&prompt), agents_md: instructions.as_deref().map(line_id),
-        skills: indexed(skill_lines(project_root, &registry.skills)), memory: indexed(memory_lines), tools_omitted: registry.tools_omitted,
+    let index = if need_index {
+        PromptIndex {
+            prompt: line_id(&prompt), agents_md: instructions.as_deref().map(line_id),
+            skills: indexed(skill_lines(project_root, &registry.skills)), memory: indexed(memory_lines), tools_omitted: registry.tools_omitted,
+        }
+    } else {
+        PromptIndex::default()
     };
     (prompt, breakdown, index)
 }
@@ -273,8 +311,39 @@ fn capped_agents_md(text: &str, cap: usize) -> String {
     let secs = if !secs.is_empty() { format!(" Sections not shown: {secs}.") } else { Default::default() };
     format!("{shown}{close}\n[AGENTS.md cut: {} of {} bytes shown.{secs} read_file AGENTS.md for the rest.]", shown.len(), text.len())
 }
+struct RootScan { ok: bool, entries: Vec<(std::ffi::OsString, Option<std::fs::FileType>)> }
+impl RootScan {
+    fn read(root: &Path) -> Self {
+        let Ok(rd) = std::fs::read_dir(root) else { return Self { ok: false, entries: Vec::new() } };
+        Self { ok: true, entries: rd.flatten().map(|e| (e.file_name(), e.file_type().ok())).collect() }
+    }
+    fn find(&self, name: &str) -> Option<Option<std::fs::FileType>> {
+        let w = std::ffi::OsStr::new(name);
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.entries.iter().find(|(n, _)| {
+                n.as_os_str() == w || n.to_str().is_some_and(|s| s.eq_ignore_ascii_case(name))
+            }).map(|(_, ft)| *ft)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            self.entries.iter().find(|(n, _)| n.as_os_str() == w).map(|(_, ft)| *ft)
+        }
+    }
+    fn has_file(&self, root: &Path, name: &str) -> bool {
+        if !self.ok { return root.join(name).is_file(); }
+        match self.find(name) {
+            Some(Some(ft)) => ft.is_file() || (ft.is_symlink() && root.join(name).is_file()),
+            Some(None) => root.join(name).is_file(),
+            None => false,
+        }
+    }
+    fn has_entry(&self, name: &str) -> bool { !self.ok || self.find(name).is_some() }
+}
 const MAX_BIN_HINT_BYTES: usize = 64;
-fn project_grounding(project_root: &Path) -> Option<String> {
+#[cfg(test)]
+fn project_grounding(project_root: &Path) -> Option<String> { project_grounding_in(project_root, None) }
+fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String> {
     type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
     let key = std::env::var_os("PATH");
@@ -283,21 +352,25 @@ fn project_grounding(project_root: &Path) -> Option<String> {
         Some((k, v)) if *k == key => v.clone(),
         _ => g.insert((key.clone(), path_bin_hint(key.as_deref()))).1.clone(),
     };
-    project_grounding_with_bin(project_root, bin)
+    project_grounding_with_bin(project_root, bin, scan)
 }
 #[cfg(test)]
 fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
-    project_grounding_with_bin(project_root, path_bin_hint(path_env))
+    project_grounding_with_bin(project_root, path_bin_hint(path_env), None)
 }
-fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<String> {
+fn project_grounding_with_bin(project_root: &Path, bin_hint: String, scan: Option<&RootScan>) -> Option<String> {
     const MANIFESTS: &str = "Cargo.toml:cargo go.mod:go pyproject.toml:python setup.py:python pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun package.json:npm CMakeLists.txt:cmake Makefile:make pom.xml:maven build.gradle:gradle build.gradle.kts:gradle";
-    let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| project_root.join(f).is_file().then_some(t));
-    let test = test_runner_hint(project_root);
+    let has_f = |f: &str| scan.map_or_else(|| project_root.join(f).is_file(), |s| s.has_file(project_root, f));
+    let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| has_f(f).then_some(t));
+    let test = test_runner_hint_in(project_root, scan);
     let test_head = test.and_then(|c| c.split_whitespace().next());
-    let mut parts = Vec::with_capacity(4);
-    parts.extend(git_head_hint(project_root));
+    let mut parts = Vec::with_capacity(5);
+    parts.extend(git_head_hint_in(project_root, scan));
     if let Some(m) = manifest.filter(|&m| test_head != Some(m)) { parts.push(m.into()); }
     if let Some(c) = test { parts.push(format!("test:{c}")); }
+    if scan.is_none_or(|s| s.has_entry(".venv")) && project_root.join(".venv/bin/python").is_file() {
+        parts.push("venv:.venv/bin/python".into());
+    }
     let bin = if let Some(rest) = bin_hint.strip_prefix("bin:") {
         let mut items = rest.split(',');
         let mut out = String::from("bin:");
@@ -310,9 +383,11 @@ fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<S
     parts.push(bin);
     Some(parts.join(", "))
 }
-fn test_runner_hint(root: &Path) -> Option<&'static str> {
+#[cfg(test)]
+fn test_runner_hint(root: &Path) -> Option<&'static str> { test_runner_hint_in(root, None) }
+fn test_runner_hint_in(root: &Path, scan: Option<&RootScan>) -> Option<&'static str> {
     use std::io::Read;
-    let f = |n: &str| root.join(n).is_file();
+    let f = |n: &str| scan.map_or_else(|| root.join(n).is_file(), |s| s.has_file(root, n));
     let head = |n: &str| { let mut s = f(n).then(String::new)?; std::fs::File::open(root.join(n)).ok()?.take(64 * 1024).read_to_string(&mut s).ok()?; Some(s) };
     if f("Cargo.toml") { return Some("cargo test"); }
     if f("go.mod") { return Some("go test"); }
@@ -340,7 +415,7 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
     head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))).then_some("make test")
 }
 fn path_bin_hint(path_env: Option<&std::ffi::OsStr>) -> String {
-    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff";
+    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff|git|clang|cmake|curl|sqlite3";
     let dirs: Vec<_> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     let has = |bin: &str| dirs.iter().any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.is_file() && m.permissions().mode() & 0o111 != 0 }
@@ -361,8 +436,14 @@ fn parse_git_head(head_path: &Path) -> Option<String> {
         Some(format!("git:@{}", &line[..7]))
     } else { None }
 }
-fn git_head_hint(project_root: &Path) -> Option<String> {
+fn git_head_hint_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String> {
     let dot_git = project_root.join(".git");
+    if let Some(s) = scan.filter(|s| s.ok) {
+        match s.find(".git")? {
+            Some(ft) if ft.is_dir() => return parse_git_head(&dot_git.join("HEAD")),
+            _ => {}
+        }
+    }
     if dot_git.is_dir() { return parse_git_head(&dot_git.join("HEAD")); }
     let raw = std::fs::read_to_string(&dot_git).ok()?;
     let rel = Path::new(raw.trim().strip_prefix("gitdir:")?.trim());
@@ -377,66 +458,327 @@ fn git_head_hint(project_root: &Path) -> Option<String> {
     }
     Some(hint)
 }
-fn project_map(project_root: &Path) -> Option<String> {
-    use std::collections::{BTreeMap, VecDeque};
+fn map_ignored(
+    path: &Path, is_dir: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> bool {
+    for gi in chain.iter().rev() { let m = gi.matched(path, is_dir); if !m.is_none() { return m.is_ignore(); } }
+    if let Some((gr, gi)) = global {
+        let m = gi.matched(path.strip_prefix(gr).unwrap_or(path), is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    false
+}
+fn load_local_gitignore(dir: &Path, in_git: bool) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
+    if !in_git { return None; }
+    let gi_path = dir.join(".gitignore");
+    if !gi_path.is_file() { return None; }
+    let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
+    (!gi.is_empty()).then(|| std::sync::Arc::new(gi))
+}
+fn entry_ignored(
+    path: &Path, is_dir: bool, local_gi: Option<&ignore::gitignore::Gitignore>,
+    chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> bool {
+    if let Some(gi) = local_gi {
+        let m = gi.matched(path, is_dir);
+        if m.is_ignore() { return true; }
+        if m.is_whitelist() { return false; }
+    }
+    map_ignored(path, is_dir, chain, global)
+}
+type ListedMapDir = (Vec<(bool, std::ffi::OsString)>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>);
+fn filter_map_entries(
+    dir: &Path, raw: Vec<(bool, std::ffi::OsString)>, saw_gi: bool, in_git: bool,
+    chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> ListedMapDir {
+    let local_gi = if saw_gi && in_git {
+        let (gi, _) = ignore::gitignore::Gitignore::new(dir.join(".gitignore"));
+        (!gi.is_empty()).then(|| std::sync::Arc::new(gi))
+    } else { None };
+    if !(in_git && (local_gi.is_some() || !chain.is_empty() || global.is_some())) { return (raw, local_gi); }
+    let (mut scratch, mut out) = (dir.to_path_buf(), Vec::with_capacity(raw.len()));
+    for (is_file, name) in raw {
+        scratch.push(&name);
+        let drop_it = entry_ignored(&scratch, !is_file, local_gi.as_deref(), chain, global);
+        scratch.pop();
+        if !drop_it { out.push((is_file, name)); }
+    }
+    (out, local_gi)
+}
+#[cfg(unix)]
+fn raw_is_dir(dfd: libc::c_int, np: *const libc::c_char, dt: u8) -> bool {
+    dt == libc::DT_DIR || (dt == libc::DT_UNKNOWN && {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        unsafe { libc::fstatat(dfd, np, st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0 && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFDIR }
+    })
+}
+fn scan_dir_raw(dir: &Path) -> Option<(Vec<(bool, std::ffi::OsString)>, bool)> {
+    let (mut raw, mut saw_gi) = (Vec::new(), false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        crate::tools::visit_dir_raw(dir, |dfd, nb, np, dt| {
+            if nb.first() == Some(&b'.') { if nb == b".gitignore" { saw_gi = true; } return true; }
+            raw.push((!raw_is_dir(dfd, np, dt), std::ffi::OsString::from_vec(nb.to_vec())));
+            true
+        })?;
+    }
+    #[cfg(not(unix))]
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let b = name.as_encoded_bytes();
+        if b.starts_with(b".") { if b == b".gitignore" { saw_gi = true; } continue; }
+        let is_dir = match entry.file_type() { Ok(ft) => ft.is_dir(), Err(_) => dir.join(&name).is_dir() };
+        raw.push((!is_dir, name));
+    }
+    Some((raw, saw_gi))
+}
+fn list_map_dir(
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> ListedMapDir {
+    scan_dir_raw(dir).map_or_else(|| (Vec::new(), None), |(raw, saw_gi)| filter_map_entries(dir, raw, saw_gi, in_git, chain, global))
+}
+fn list_map_root(
+    dir: &Path, scan: &RootScan, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> ListedMapDir {
+    if !scan.ok { return list_map_dir(dir, in_git, chain, global); }
+    let (mut raw, mut saw_gi) = (Vec::with_capacity(scan.entries.len()), false);
+    for (name, ft) in &scan.entries {
+        let b = name.as_encoded_bytes();
+        if b.starts_with(b".") { if b == b".gitignore" { saw_gi = true; } continue; }
+        let is_dir = ft.map_or_else(|| dir.join(name).is_dir(), |t| t.is_dir());
+        raw.push((!is_dir, name.clone()));
+    }
+    filter_map_entries(dir, raw, saw_gi, in_git, chain, global)
+}
+#[cfg(unix)]
+fn peek_single_child_fast(
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> Option<(std::path::PathBuf, Option<std::sync::Arc<ignore::gitignore::Gitignore>>)> {
+    use std::os::unix::ffi::OsStringExt;
+    if in_git && (!chain.is_empty() || global.is_some()) {
+        let (ch, gi) = list_map_dir(dir, in_git, chain, global);
+        return (ch.len() == 1 && !ch[0].0).then(|| (dir.join(&ch[0].1), gi));
+    }
+    let (mut only, mut multi, mut saw_gi) = (None::<Vec<u8>>, false, false);
+    crate::tools::visit_dir_raw(dir, |dfd, nb, np, dt| {
+        if nb.first() == Some(&b'.') { if nb == b".gitignore" { saw_gi = true; } return true; }
+        if !multi {
+            if !raw_is_dir(dfd, np, dt) || only.is_some() { multi = true; only = None; if !in_git { return false; } }
+            else { only = Some(nb.to_vec()); }
+        }
+        true
+    })?;
+    if saw_gi && in_git {
+        let (ch, gi) = list_map_dir(dir, in_git, chain, global);
+        return (ch.len() == 1 && !ch[0].0).then(|| (dir.join(&ch[0].1), gi));
+    }
+    only.map(|n| (dir.join(std::ffi::OsString::from_vec(n)), None))
+}
+fn collapse_single_child_chain(
+    mut full_child: std::path::PathBuf, in_git: bool, child_chain: &mut Vec<std::sync::Arc<ignore::gitignore::Gitignore>>,
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>, keep_listed: bool,
+) -> (std::path::PathBuf, Option<ListedMapDir>) {
+    for _ in 0..MAX_MAP_CHAIN_HOPS {
+        if keep_listed {
+            let (mut ch, hop_gi) = list_map_dir(&full_child, in_git, child_chain, global);
+            if ch.len() == 1 && !ch[0].0 {
+                if let Some(gi) = hop_gi { child_chain.push(gi); }
+                full_child = full_child.join(ch.pop().unwrap().1);
+                continue;
+            }
+            return (full_child, Some((ch, hop_gi)));
+        }
+        #[cfg(unix)]
+        let hop = peek_single_child_fast(&full_child, in_git, child_chain, global);
+        #[cfg(not(unix))]
+        let hop = {
+            let (ch, gi) = list_map_dir(&full_child, in_git, child_chain, global);
+            (ch.len() == 1 && !ch[0].0).then(|| (full_child.join(&ch[0].1), gi))
+        };
+        let Some((next_dir, hop_gi)) = hop else { return (full_child, None); };
+        if let Some(gi) = hop_gi { child_chain.push(gi); }
+        full_child = next_dir;
+    }
+    (full_child, None)
+}
+#[cfg(test)]
+fn project_map(project_root: &Path) -> Option<String> { project_map_in(project_root, None) }
+fn project_map_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String> {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    let walk = |d: &Path, depth: usize| ignore::WalkBuilder::new(d).hidden(true).git_ignore(true).git_global(true).max_depth(Some(depth)).build();
-    let mut tree: BTreeMap<PathBuf, Vec<(bool, PathBuf)>> = BTreeMap::new();
-    for e in walk(project_root, MAX_MAP_DEPTH).flatten() {
-        let Ok(rel) = e.path().strip_prefix(project_root) else { continue };
-        if !rel.as_os_str().is_empty() {
-            tree.entry(rel.parent().map(Path::to_path_buf).unwrap_or_default()).or_default().push((!e.file_type().is_some_and(|t| t.is_dir()), rel.to_path_buf()));
+    use std::sync::Arc;
+    let root_git_ft = scan.filter(|s| s.ok).and_then(|s| s.find(".git"));
+    let git_root = if root_git_ft.is_some() { Some(project_root) }
+    else if scan.is_some_and(|s| s.ok) { project_root.ancestors().skip(1).find(|a| a.join(".git").exists()) }
+    else { project_root.ancestors().find(|a| a.join(".git").exists()) };
+    let in_git = git_root.is_some();
+    let global = git_root.zip(crate::tools::global_gitignore());
+    let mut base_chain: Vec<Arc<ignore::gitignore::Gitignore>> = Vec::new();
+    if let Some(gr) = git_root {
+        let commondir = if gr == project_root && root_git_ft.flatten().is_some_and(|t| t.is_dir()) {
+            gr.join(".git")
+        } else {
+            crate::notes::resolve_git_dirs(gr).map_or_else(|| gr.join(".git"), |(_, _, cd)| cd)
+        };
+        let excl = commondir.join("info/exclude");
+        if excl.is_file() {
+            let mut gb = ignore::gitignore::GitignoreBuilder::new(gr);
+            let _ = gb.add(&excl);
+            if let Ok(gi) = gb.build() { if !gi.is_empty() { base_chain.push(Arc::new(gi)); } }
+        }
+        let mut anc: Vec<&Path> = project_root.ancestors().take_while(|a| *a != gr).collect();
+        anc.push(gr);
+        for d in anc.into_iter().rev().filter(|&d| d != project_root) {
+            if let Some(gi) = load_local_gitignore(d, true) { base_chain.push(gi); }
         }
     }
-    let flat = |p: &Path, sl: &str| crate::text::one_line(&format!("{}{sl}", p.display()));
-    let (mut entries, mut q) = (Vec::new(), VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]));
-    while let Some((dir_rel, depth, parent_label)) = q.pop_front() {
-        let Some(children) = tree.remove(&dir_rel) else { continue };
-        let (nd, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
-        for (is_file, mut child) in children {
-            if !is_file && nd < MAX_MAP_DEPTH {
-                for _ in 0..MAX_MAP_CHAIN_HOPS {
-                    let single_dir = match tree.get(&child) {
-                        Some(v) => (v.len() == 1 && !v[0].0).then(|| v[0].1.clone()),
-                        None if child.components().count() >= MAX_MAP_DEPTH => {
-                            let full = project_root.join(&child);
-                            let p: Vec<_> = walk(&full, 1).flatten().filter(|e| e.path() != full)
-                                .filter_map(|e| e.path().strip_prefix(project_root).ok().map(|r| (!e.file_type().is_some_and(|t| t.is_dir()), r.to_path_buf())))
-                                .collect();
-                            let next = (p.len() == 1 && !p[0].0).then(|| p[0].1.clone());
-                            tree.insert(child.clone(), p);
-                            next
-                        }
-                        None => None,
+    let flat = |pre: &str, name: &std::ffi::OsStr, sl: &str| {
+        let s = name.to_string_lossy();
+        if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            let mut out = String::with_capacity(pre.len() + s.len() + sl.len());
+            out.push_str(pre); out.push_str(&s); out.push_str(sl); out
+        } else { crate::text::one_line(&format!("{pre}{s}{sl}")) }
+    };
+    let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0usize, 0usize, Vec::<String>::new(), BTreeMap::<String, Vec<String>>::new(), HashSet::<String>::new());
+    type GiChain = Vec<Arc<ignore::gitignore::Gitignore>>;
+    type MapNode = (PathBuf, usize, Option<usize>, GiChain, Option<ListedMapDir>);
+    type MapEntry = (bool, String, Option<usize>, Option<PathBuf>, usize, Option<GiChain>, bool);
+    let mut parents: Vec<String> = Vec::new();
+    let mut frontier: Vec<MapNode> = vec![(PathBuf::new(), 0, None, base_chain, None)];
+    for tier in 0u8..=(MAX_MAP_DEPTH.saturating_sub(2) as u8) {
+        if frontier.is_empty() { break; }
+        let (mut tier_entries, mut next_frontier) = (Vec::<MapEntry>::new(), Vec::<MapNode>::new());
+        let mut expand = std::mem::take(&mut frontier);
+        while let Some((dir_rel, depth, parent_idx, mut chain, pre_listed)) = expand.pop() {
+            let full_dir = if dir_rel.as_os_str().is_empty() { project_root.to_path_buf() } else { project_root.join(&dir_rel) };
+            let (children, local_gi) = match pre_listed {
+                Some(listed) => listed,
+                None if depth == 0 && scan.is_some() => list_map_root(&full_dir, scan.unwrap(), in_git, &chain, global),
+                None => list_map_dir(&full_dir, in_git, &chain, global),
+            };
+            if let Some(gi) = local_gi { chain.push(gi); }
+            let nd = depth + 1;
+            for (is_file, name) in children {
+                if is_file {
+                    tier_entries.push((true, flat(parent_idx.map_or("", |i| parents[i].as_str()), &name, ""), parent_idx, None, nd, None, true));
+                    continue;
+                }
+                let mut child_chain = chain.clone();
+                let eager = tier == 0 && depth == 0 && nd < MAX_MAP_DEPTH;
+                let (rel_buf, full_s, collapsed, listed) = if eager {
+                    let (full_child, listed) = collapse_single_child_chain(full_dir.join(&name), in_git, &mut child_chain, global, true);
+                    let Ok(rel) = full_child.strip_prefix(project_root) else { continue };
+                    (rel.to_path_buf(), flat("", rel.as_os_str(), "/"), true, listed)
+                } else {
+                    let rel_buf = if dir_rel.as_os_str().is_empty() { PathBuf::from(&name) } else { dir_rel.join(&name) };
+                    (rel_buf, flat(parent_idx.map_or("", |i| parents[i].as_str()), &name, "/"), nd >= MAX_MAP_DEPTH, None)
+                };
+                if eager {
+                    let child_pidx = parents.len();
+                    parents.push(full_s.clone());
+                    expand.push((rel_buf.clone(), nd, Some(child_pidx), child_chain.clone(), listed));
+                }
+                tier_entries.push((false, full_s, parent_idx, Some(rel_buf), nd, Some(child_chain), collapsed));
+            }
+        }
+        tier_entries.sort_by(|a, b| (a.0, &a.1, a.2.map(|i| parents[i].as_str())).cmp(&(b.0, &b.1, b.2.map(|i| parents[i].as_str()))));
+        let mut pre_col = HashMap::<usize, Option<(PathBuf, GiChain)>>::new();
+        let cands: Vec<usize> = tier_entries.iter().enumerate()
+            .filter(|(_, e)| !e.0 && !e.6 && e.4 < MAX_MAP_DEPTH && e.3.is_some() && e.5.is_some() && spent + map_name(&e.1).len() < MAX_MAP_BYTES)
+            .map(|(i, _)| i).collect();
+        let mut pre_done = vec![false; if cands.len() >= 8 { tier_entries.len() } else { 0 }];
+        if cands.len() >= 8 {
+            let jobs: Arc<Vec<(usize, PathBuf, GiChain)>> = Arc::new(
+                cands.into_iter().map(|i| { pre_done[i] = true; (i, project_root.join(tier_entries[i].3.as_ref().unwrap()), tier_entries[i].5.as_ref().unwrap().clone()) }).collect()
+            );
+            let (ni, res) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
+            let (root_c, gr_opt, jc, nic, rc) = (project_root.to_path_buf(), git_root.map(Path::to_path_buf), jobs.clone(), ni.clone(), res.clone());
+            crate::tools::par_pool_run(jobs.len(), Arc::new(move || {
+                let glob = gr_opt.as_deref().zip(crate::tools::global_gitignore());
+                let mut loc = Vec::new();
+                loop {
+                    let j = nic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if j >= jc.len() { break; }
+                    let (idx, ref full, ref ch0) = jc[j];
+                    let mut ch = ch0.clone();
+                    let (fc, _) = collapse_single_child_chain(full.clone(), in_git, &mut ch, glob, false);
+                    if fc != *full { loc.push((idx, fc.strip_prefix(&root_c).ok().map(|r| (r.to_path_buf(), ch)))); }
+                }
+                if !loc.is_empty() { rc.lock().unwrap_or_else(|e| e.into_inner()).extend(loc); }
+            }));
+            for (idx, hit) in std::mem::take(&mut *res.lock().unwrap_or_else(|e| e.into_inner())) { pre_col.insert(idx, hit); }
+        }
+        for (idx, (is_file, mut path, parent_idx, rel_opt, nd, chain_opt, collapsed)) in tier_entries.into_iter().enumerate() {
+            if parent_idx.is_some_and(|i| !shown.contains(parents[i].as_str())) { omitted += 1; continue; }
+            let mut cost = map_name(&path).len() + 1;
+            if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+            let (mut rel_buf, mut child_chain) = (rel_opt, chain_opt);
+            if !is_file && !collapsed && nd < MAX_MAP_DEPTH {
+                if let (Some(rb), Some(mut ch)) = (rel_buf.take(), child_chain.take()) {
+                    let (new_rb, new_ch) = if pre_done.get(idx).copied().unwrap_or(false) {
+                        match pre_col.remove(&idx) { Some(Some(hit)) => hit, Some(None) => continue, None => (rb.clone(), ch) }
+                    } else {
+                        let (fc, _) = collapse_single_child_chain(project_root.join(&rb), in_git, &mut ch, global, false);
+                        let Ok(rel) = fc.strip_prefix(project_root) else { continue };
+                        (rel.to_path_buf(), ch)
                     };
-                    if let Some(next) = single_dir { child = next; } else { break; }
+                    if new_rb != rb {
+                        path = flat("", new_rb.as_os_str(), "/");
+                        cost = map_name(&path).len() + 1;
+                        if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+                    }
+                    (rel_buf, child_chain) = (Some(new_rb), Some(new_ch));
                 }
             }
-            let sl = if is_file { "" } else { "/" };
-            let (full, name) = (flat(&child, sl), flat(child.strip_prefix(&dir_rel).unwrap_or(&child), sl));
-            entries.push((tier, is_file, full.clone(), parent_label.clone(), name));
-            if !is_file && nd < MAX_MAP_DEPTH { q.push_back((child, nd, Some(full))); }
+            spent += cost;
+            if !is_file {
+                shown.insert(path.clone());
+                if nd < MAX_MAP_DEPTH && !(tier == 0 && nd == 1) {
+                    if let (Some(rb), Some(ch)) = (rel_buf, child_chain) {
+                        let next_pidx = parents.len();
+                        parents.push(path.clone());
+                        next_frontier.push((rb, nd, Some(next_pidx), ch, None));
+                    }
+                }
+            }
+            match parent_idx {
+                Some(i) => {
+                    let p = &parents[i];
+                    let name = path.strip_prefix(p.as_str()).unwrap_or(&path);
+                    by_dir.entry(p.clone()).or_default().push(map_name(name).into_owned());
+                }
+                None => top.push(path),
+            }
         }
-    }
-    entries.sort();
-    let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0, 0, Vec::new(), BTreeMap::<&str, Vec<String>>::new(), HashSet::<&str>::new());
-    for (_, is_file, path, parent, name) in &entries {
-        if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
-        let cost = map_name(path).len() + 1;
-        if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
-        spent += cost;
-        if !*is_file { shown.insert(path.as_str()); }
-        match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(name)), None => top.push(path.as_str()) }
+        let min_next_cost = next_frontier.iter().map(|(_, _, p, _, _)| p.map_or(0, |i| parents[i].len()) + 2).min().unwrap_or(usize::MAX);
+        if spent.saturating_add(min_next_cost) > MAX_MAP_BYTES {
+            if !next_frontier.is_empty() && omitted == 0 {
+                for (dir_rel, _, _, chain, pre) in &next_frontier {
+                    omitted += match pre {
+                        Some((ch, _)) => ch.len(),
+                        None => list_map_dir(&project_root.join(dir_rel), in_git, chain, global).0.len(),
+                    };
+                }
+            }
+            break;
+        }
+        frontier = next_frontier;
     }
     let mut lines = Vec::new();
-    let root: Vec<_> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(map_name).collect();
+    let root: Vec<_> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(|p| map_name(&p).into_owned()).collect();
     if !root.is_empty() { lines.push(root.join(" ")); }
-    lines.extend(by_dir.into_iter().map(|(d, ns)| format!("{}: {}", map_name(d), ns.join(" "))));
+    lines.extend(by_dir.into_iter().map(|(d, ns)| format!("{}: {}", map_name(&d), ns.join(" "))));
     if omitted > 0 { lines.push(format!("… {omitted} more entries")); }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
-fn map_name(name: &str) -> String {
-    if name.chars().any(|c| c.is_whitespace() || c == '"') { serde_json::Value::from(name).to_string() } else { name.to_string() }
+fn map_name(name: &str) -> Cow<'_, str> {
+    if name.chars().any(|c| c.is_whitespace() || c == '"') { Cow::Owned(serde_json::Value::from(name).to_string()) } else { Cow::Borrowed(name) }
 }
 
 #[cfg(test)]
@@ -483,7 +825,7 @@ mod tests {
         let builtins: Vec<_> = reg.tool_schemas_json().as_array().unwrap().iter().zip(&reg.tools)
             .filter(|(_, s)| matches!(s.kind, crate::registry::ToolKind::Builtin)).map(|(e, _)| e).collect();
         let total = path_free + serde_json::to_string(&builtins).unwrap().len();
-        const CAP: usize = 2_710;
+        const CAP: usize = 2_850;
         assert!(total <= CAP, "frozen prompt budget exceeded: {total} > {CAP}");
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -615,5 +957,36 @@ mod tests {
         let non_py = TempProj::bare("nopy");
         std::fs::write(non_py.join("setup.cfg"), "[metadata]\nname = foo\n").unwrap();
         assert_eq!(test_runner_hint(non_py.path()), None);
+    }
+
+    #[test]
+    fn apex_v12_builder3_venv_grounding_and_lazy_project_map() {
+        let p = TempProj::bare("venv");
+        let without = project_grounding_with_path(p.path(), None).unwrap();
+        assert!(!without.contains("venv:"));
+        std::fs::create_dir_all(p.join(".venv/bin")).unwrap();
+        std::fs::write(p.join(".venv/bin/python"), "#!/bin/sh\n").unwrap();
+        let with = project_grounding_with_path(p.path(), None).unwrap();
+        assert!(with.contains("venv:.venv/bin/python"), "{with}");
+        assert!(with.len() - without.len() <= 25, "venv hint delta must stay <= 25 B: {}", with.len() - without.len());
+
+        // Lazy single-child collapse + accurate omitted deeper count (0 for empty deeper dirs).
+        let m = TempProj::bare("map");
+        std::fs::create_dir_all(m.join("a/b/c")).unwrap();
+        std::fs::write(m.join("a/b/c/leaf.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(m.join("empty_top/empty_sub")).unwrap();
+        let rendered = project_map(m.path()).unwrap();
+        assert!(rendered.contains("a/b/c/") && rendered.contains("leaf.rs"), "{rendered}");
+        assert!(!rendered.contains("more entries"), "small tree must not omit entries: {rendered}");
+
+        // Tight budget triggers omitted count only when deeper entries actually exist.
+        let big = TempProj::bare("bigmap");
+        for i in 0..80 {
+            let d = big.join(format!("pkg_{i:02}_module_dir/nested_sub"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("item.rs"), "").unwrap();
+        }
+        let big_map = project_map(big.path()).unwrap();
+        assert!(big_map.contains("more entries"), "{big_map}");
     }
 }

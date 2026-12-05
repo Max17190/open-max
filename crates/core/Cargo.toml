@@ -39,6 +39,7 @@ jpeg-decoder.workspace = true
 jpeg-encoder.workspace = true
 png.workspace = true
 toml.workspace = true
+memchr.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

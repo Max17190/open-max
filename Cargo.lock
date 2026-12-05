@@ -950,6 +950,7 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "libc",
+ "memchr",
  "png",
  "regex",
  "regex-syntax",

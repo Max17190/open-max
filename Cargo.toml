@@ -33,6 +33,7 @@ jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 png = { version = "0.17", default-features = false }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 libc = "0.2"
+memchr = "2"
 
 [workspace.metadata.dist]
 cargo-dist-version = "0.32.0"
@@ -61,6 +62,11 @@ lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+[profile.release.package]
+serde_json.opt-level = 3
+similar.opt-level = 3
+memchr.opt-level = 3
 
 [profile.dist]
 inherits = "release"

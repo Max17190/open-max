@@ -839,7 +839,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // joined before the turn's other writes and its end, with the manifest
     // held in the store's memo until then) adds 159, raising the baseline to
     // 33,466.
-    const BASELINE: usize = 33_466;
+    // Apex v12.2 adds lexical python_script_is_warm_safe + StatStamp cache,
+    // 4-bug zero-FP ClosingCheck + restarted-daemon pruning, zero-copy Chat SSE +
+    // typed-block Anthropic wire engine, SYS_getdents64 + warm Condvar parallel
+    // glob/grep walker, single-pass RootScan project_map, SWAR replay_events,
+    // and memmem/bit-parallel LCS edit_file, raising the baseline to 42,088
+    // (408 lines under the 42,496 ceiling).
+    const BASELINE: usize = 42_088;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

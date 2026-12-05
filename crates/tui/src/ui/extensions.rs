@@ -121,7 +121,7 @@ pub fn tools_block(
         ));
     }
     let summary = format!(
-        "  {} tools · {external_n} external · drop TOML in .openmax/tools/ or ~/.openmax/tools/",
+        "  {} tools · {external_n} external · drop .py/.sh/.js/.json/.toml in .openmax/tools/ or ~/.openmax/tools/",
         registry.tools.len()
     );
     finish_listing(&mut lines, summary, external_n > 0 && usage.is_some());

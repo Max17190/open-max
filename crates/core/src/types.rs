@@ -1,7 +1,8 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallFunction { pub name: String, pub arguments: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +34,30 @@ impl Image {
     }
 }
 
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct TokCache {
+    details: AtomicU64,
+    repeat: AtomicU64,
+}
+impl Clone for TokCache { fn clone(&self) -> Self { Self::default() } }
+
+fn sample_bytes_hash(b: &[u8]) -> u64 {
+    let n = b.len();
+    let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
+    if n == 0 { return h; }
+    let step = (n / 16).max(1);
+    let mut i = 0usize;
+    while i < n {
+        let end = (i + 8).min(n);
+        let mut w = 0u64;
+        for &byte in &b[i..end] { w = (w << 8) | u64::from(byte); }
+        h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        i = if i < 64 && step > 8 { i + 8 } else { i + step };
+    }
+    h ^ u64::from(b[n - 1])
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -59,6 +84,9 @@ pub struct ChatMessage {
     pub archived_tool_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Image>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub tok_cache: TokCache,
 }
 
 impl ChatMessage {
@@ -81,9 +109,16 @@ impl ChatMessage {
         let mut embedded = false;
         if replay {
             if let Some(raw) = self.reasoning_details.as_deref() {
-                let (has_vis, eff) = inspect_reasoning_details(raw);
-                embedded = has_vis;
-                chars += eff;
+                let h = sample_bytes_hash(raw.get().as_bytes());
+                let tag = (1u64 << 63) | (((h ^ (h >> 30)) & 0x3fff_ffff) << 32);
+                let c = self.tok_cache.details.load(Ordering::Relaxed);
+                let (v, e) = if (c & 0xbfff_ffff_0000_0000) == tag { ((c & (1 << 62)) != 0, c as u32 as usize) } else {
+                    let r = inspect_reasoning_details(raw);
+                    let packed = tag | (u64::from(r.0) << 62) | r.1 as u64;
+                    if r.1 <= u32::MAX as usize { self.tok_cache.details.store(packed, Ordering::Relaxed); }
+                    r
+                };
+                (embedded, chars) = (v, chars + e);
             }
             if let Some(calls) = &self.tool_calls {
                 chars += calls.iter().filter_map(|c| c.extra_content.as_deref()).map(|e| e.get().len()).sum::<usize>();
@@ -91,6 +126,26 @@ impl ChatMessage {
         }
         chars = if embedded { chars.max(visible) } else { chars + visible };
         estimate_tokens(chars) + 8 + self.image_tokens()
+    }
+    pub(crate) fn cached_details_repeat_plaintext(
+        &self,
+        raw: &RawValue,
+        plaintext: &str,
+        allow_other: bool,
+        compute: impl FnOnce(&RawValue, &str, bool) -> bool,
+    ) -> bool {
+        let hr = sample_bytes_hash(raw.get().as_bytes());
+        let hp = sample_bytes_hash(plaintext.as_bytes());
+        let mut h = hr ^ hp.rotate_left(29).wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(allow_other);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 31;
+        let tag = (1u64 << 63) | (h & 0x7fff_ffff_ffff_fffe);
+        let c = self.tok_cache.repeat.load(Ordering::Relaxed);
+        if (c & !1u64) == tag { return (c & 1) != 0; }
+        let v = compute(raw, plaintext, allow_other);
+        self.tok_cache.repeat.store(tag | u64::from(v), Ordering::Relaxed);
+        v
     }
     pub(crate) fn image_tokens(&self) -> usize { self.images.iter().flatten().map(Image::tokens).sum() }
 }
@@ -315,5 +370,39 @@ mod tests {
             {"type":"message","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
         ]));
         assert!((1_950..=2_250).contains(&interleaved), "{interleaved}");
+
+        // TokCache hits on repeated calls and invalidates on mutation or clone.
+        let mut m = ChatMessage::assistant(Some("short".into()), None);
+        m.reasoning_details = Some(RawValue::from_string(json!([{"type":"reasoning","encrypted_content":b64}]).to_string()).unwrap());
+        let first = m.estimated_tokens();
+        assert_eq!(m.estimated_tokens(), first);
+        assert_eq!(m.clone().estimated_tokens(), first);
+        m.content = Some("a".repeat(400));
+        assert!(m.estimated_tokens() > first + 80);
+        let after_content = m.estimated_tokens();
+        m.reasoning_details = Some(RawValue::from_string(json!({"content":[{"type":"thinking","thinking":"t".repeat(12_000)}]}).to_string()).unwrap());
+        assert!(m.estimated_tokens() > after_content + 1_500);
+
+        // cached_details_repeat_plaintext hits on repeated calls and invalidates on mutation, flag flip, or clone.
+        let mut r = ChatMessage::assistant(Some("ok".into()), None);
+        r.reasoning_content = Some("step one".into());
+        r.reasoning_details = Some(RawValue::from_string(r#"[{"type":"reasoning.text","text":"step one"}]"#.into()).unwrap());
+        let mut calls = 0usize;
+        let run = |msg: &ChatMessage, allow: bool, calls: &mut usize| {
+            let raw = msg.reasoning_details.as_deref().unwrap();
+            let pt = msg.reasoning_content.as_deref().unwrap();
+            msg.cached_details_repeat_plaintext(raw, pt, allow, |_, _, a| { *calls += 1; a })
+        };
+        assert!(run(&r, true, &mut calls));
+        assert!(run(&r, true, &mut calls));
+        assert_eq!(calls, 1);
+        assert!(!run(&r, false, &mut calls));
+        assert_eq!(calls, 2);
+        let cloned = r.clone();
+        assert!(!run(&cloned, false, &mut calls));
+        assert_eq!(calls, 3);
+        r.reasoning_content = Some("step two".into());
+        assert!(run(&r, true, &mut calls));
+        assert_eq!(calls, 4);
     }
 }

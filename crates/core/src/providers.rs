@@ -1,6 +1,6 @@
 use crate::config::Settings;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
@@ -154,10 +154,9 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     let limit = max_tokens.max(1).min(context.saturating_sub(2048).max(1));
     (limit, limit.min((context / 8).max(4096)))
 }
-const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 16_384;
 pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 49_152;
-pub(crate) const THOUGHT_MAX_ASK: usize = 65_536;
-fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
+pub(crate) const THOUGHT_MAX_ASK: usize = 131_072;
+pub(crate) fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
@@ -172,21 +171,52 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     } else {
         reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let (ask, mult) = if !pinned && soft { (ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP), 2) } else { (base_ask, 4) };
+    let ask = if !pinned && soft {
+        if entry.is_some() { ceiling } else { ceiling.min(65_536) }
+    } else {
+        base_ask
+    };
+    let mult = if !pinned && soft { 2 } else { 4 };
     (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
 }
+pub(crate) fn is_limit_400(err: &str) -> bool {
+    let lo = err.to_ascii_lowercase();
+    ["max_tokens", "max_completion_tokens", "max_output_tokens", "output token", "token limit", "maximum", "too large", "exceed", "at most", "range", "context", "length"]
+        .iter()
+        .any(|k| lo.contains(k))
+}
+static STEPPED_DOWN_CEILINGS: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
+pub(crate) fn remembered_ceiling(base_url: &str, model: &str) -> Option<usize> {
+    STEPPED_DOWN_CEILINGS.get()?.lock().ok()?.get(&(base_url.to_string(), model.to_string())).copied()
+}
+fn remember_ceiling(base_url: &str, model: &str, cap: usize) {
+    let m = STEPPED_DOWN_CEILINGS.get_or_init(Default::default);
+    if let Ok(mut g) = m.lock() {
+        if g.len() >= 128 { g.clear(); }
+        let e = g.entry((base_url.to_string(), model.to_string())).or_insert(cap);
+        *e = (*e).min(cap);
+    }
+}
 impl ActiveEndpoint {
+    fn headroom(&self) -> usize { (self.context_tokens / 32).clamp(1024, 8192) }
     pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
         let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX)).min(self.reply_ceiling).max(self.max_tokens);
-        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_reserve, ask)
+        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_reserve, ask)
     }
     pub(crate) fn reply_room(&self, prompt: usize) -> usize {
-        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
+        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
     }
     pub(crate) fn keeps_base_ask(&self) -> bool { is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens }
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
+    }
+    pub(crate) fn step_down_half(&mut self, limit: usize, bound: &mut usize) -> bool {
+        if limit < 16_384 || limit <= self.reply_reserve { return false; }
+        let half = (limit / 2).max(self.reply_reserve);
+        (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
+        remember_ceiling(&self.base_url, &self.model, half);
+        true
     }
 }
 #[derive(Default)]
@@ -222,7 +252,7 @@ impl CutState {
         } else {
             u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2)
         };
-        let base_raise = if no_room { 0 } else { self.base_raise.max(next) };
+        let base_raise = if no_room { 0 } else { self.base_raise.max(self.raise).max(next) };
         *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
     pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept_thought: bool) -> Option<u32> {
@@ -253,18 +283,20 @@ impl CutState {
             self.raise -= 1;
             self.base_raise = self.base_raise.min(self.raise);
             endpoint.reply_ceiling = endpoint.reply_ceiling.min(lower);
+            endpoint.reply_room = endpoint.reply_room.min(lower);
             lower
         })
     }
 }
 
 pub fn providers_path(data_dir: &Path) -> PathBuf { data_dir.join("providers.json") }
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Default)]
 struct ProvidersCache {
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    stat: Option<crate::tools::StatStamp>,
     content_hash: Option<u64>,
-    map: BTreeMap<String, ProviderConfig>,
+    map: Arc<BTreeMap<String, ProviderConfig>>,
     parse_error: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,10 +310,10 @@ static PROVIDERS_CACHE: OnceLock<Mutex<ProvidersCache>> = OnceLock::new();
 pub fn invalidate_providers_cache() {
     if let Some(Ok(mut cache)) = PROVIDERS_CACHE.get().map(|l| l.lock()) { *cache = ProvidersCache::default(); }
 }
-fn content_hash(text: &str) -> u64 {
+fn content_hash(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
+    bytes.hash(&mut h);
     h.finish()
 }
 fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, String> {
@@ -353,21 +385,57 @@ fn unknown_key_warnings(val: &serde_json::Value) -> Vec<String> {
     }
     out
 }
-pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { load_snapshot(data_dir).0 }
-fn load_snapshot(data_dir: &Path) -> (BTreeMap<String, ProviderConfig>, Option<String>) {
+pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { (*load_snapshot(data_dir).0).clone() }
+fn load_snapshot(data_dir: &Path) -> (Arc<BTreeMap<String, ProviderConfig>>, Option<String>) {
     let cache = refreshed_cache(data_dir);
-    (cache.map.clone(), cache.parse_error.clone())
+    (Arc::clone(&cache.map), cache.parse_error.clone())
 }
 fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersCache> {
     let mut cache = PROVIDERS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let text = std::fs::read_to_string(providers_path(data_dir)).ok();
-    let hash = text.as_deref().map(content_hash);
-    if cache.data_dir == data_dir && cache.content_hash == hash { return cache; }
-    let (map, parse_error) = match text {
-        None => (BTreeMap::new(), None),
-        Some(t) => match parse_providers_file(&t) { Ok(m) => (m, None), Err(e) => (BTreeMap::new(), Some(e)) },
+    let path = providers_path(data_dir);
+    let meta = std::fs::metadata(&path);
+    let cur_stat = meta.as_ref().ok().and_then(crate::tools::stat_stamp);
+    if cache.data_dir.as_deref() == Some(data_dir) {
+        if let Some(st) = cur_stat {
+            if cache.stat == Some(st) { return cache; }
+        } else if matches!(&meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && cache.stat.is_none()
+            && cache.content_hash.is_none()
+            && cache.parse_error.is_none()
+        {
+            return cache;
+        }
+    }
+    let (bytes, post_stat) = match meta {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        _ => match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                let pre = f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
+                let mut b = Vec::new();
+                if std::io::Read::read_to_end(&mut f, &mut b).is_ok() {
+                    let st = pre.filter(|s| f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
+                    (Some(b), st)
+                } else {
+                    (None, None)
+                }
+            }
+            Err(_) => (None, None),
+        },
     };
-    (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, map, parse_error);
+    let hash = bytes.as_deref().map(content_hash);
+    if cache.data_dir.as_deref() == Some(data_dir) && cache.content_hash == hash {
+        cache.stat = post_stat;
+        return cache;
+    }
+    let (map, parse_error) = match bytes {
+        None => (BTreeMap::new(), None),
+        Some(b) => match std::str::from_utf8(&b).map_err(|e| e.to_string()).and_then(parse_providers_file) {
+            Ok(m) => (m, None),
+            Err(e) => (BTreeMap::new(), Some(e)),
+        },
+    };
+    (cache.data_dir, cache.stat, cache.content_hash, cache.map, cache.parse_error) =
+        (Some(data_dir.to_path_buf()), post_stat, hash, Arc::new(map), parse_error);
     cache
 }
 pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
@@ -475,7 +543,11 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
     let me = me.as_ref();
     let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
     let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
-    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    let (mut max_tokens, reply_reserve, mut reply_room, mut reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    if let Some(cap) = remembered_ceiling(&base_url, model) {
+        let cap = cap.max(reply_reserve);
+        (max_tokens, reply_room, reply_ceiling) = (max_tokens.min(cap), reply_room.min(cap), reply_ceiling.min(cap));
+    }
     Ok(ActiveEndpoint {
         wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
         context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
@@ -490,6 +562,23 @@ pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
     ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key"),
 ];
+pub(crate) fn is_modal_or_deepseek_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(h.as_str(), "modal.run" | "modal.direct" | "modal.com" | "deepseek.com")
+        || h.ends_with(".modal.run")
+        || h.ends_with(".modal.direct")
+        || h.ends_with(".modal.com")
+        || h.ends_with(".deepseek.com")
+}
+pub(crate) fn cache_route_header(base: &str, model: &str) -> Option<&'static str> {
+    if let Some((.., name)) = CACHE_ROUTES.iter().find(|(h, p, _)| serves(base, model, h, p)) {
+        return Some(*name);
+    }
+    let m = model.to_ascii_lowercase();
+    let is_ds = m.starts_with("deepseek/deepseek-") || m.starts_with("deepseek-");
+    (is_ds && url_host(base).is_some_and(|h| is_modal_or_deepseek_host(&h)))
+        .then_some("modal-routing-affinity-key")
+}
 pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
 pub(crate) fn url_host(url: &str) -> Option<String> { reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned) }
@@ -551,7 +640,7 @@ pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Ve
         .collect();
     found.extend(settings_key(settings_api_key).map(|k| ("settings api_key".into(), k)));
     found.extend(crate::chatgpt::stored_tokens(data_dir));
-    for (name, p) in load_snapshot(data_dir).0 {
+    for (name, p) in load_snapshot(data_dir).0.iter() {
         found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
         found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
         for (h, v) in expand_headers(&p.headers) {
@@ -567,17 +656,17 @@ fn secret_name(name: &str) -> bool {
     "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD".split('|').any(|e| up.ends_with(e))
 }
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    let mut vals: Vec<_> = found
-        .iter()
-        .flat_map(|(l, v)| v.split(['\n', '\r']).chain([v.as_str()]).map(move |x| (l, x.trim())))
-        .filter(|(_, v)| v.len() >= 12)
-        .collect();
-    vals.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let mut out = std::borrow::Cow::Borrowed(text);
-    for (label, value) in vals {
-        if out.contains(value) { out = out.replace(value, &format!("[redacted {}]", crate::text::one_line(label))).into(); }
-    }
-    out
+    if found.is_empty() || text.len() < 12 { return text.into(); }
+    let mut hits: Vec<_> = found.iter().flat_map(|(l, v)| {
+        let w = v.trim();
+        std::iter::once(w).chain(v.split(['\n', '\r']).map(str::trim).filter(move |&p| p != w))
+            .filter(|p| p.len() >= 12 && text.contains(p)).map(move |p| (l.as_str(), p))
+    }).collect();
+    if hits.is_empty() { return text.into(); }
+    hits.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut out = text.to_owned();
+    for (l, v) in hits { if out.contains(v) { out = out.replace(v, &format!("[redacted {}]", crate::text::one_line(l))); } }
+    out.into()
 }
 pub(crate) fn same_server(a: &str, b: &str) -> bool {
     let srv = |u: &str| { let u = reqwest::Url::parse(u.trim()).ok()?; Some((u.scheme().to_string(), u.host_str()?.to_string(), u.port_or_known_default()?)) };
@@ -741,9 +830,35 @@ mod tests {
 
         for effort in [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max] {
             let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, dir.path()).unwrap();
-            assert_eq!((ep.max_tokens, ep.keeps_base_ask()), (16_384, true));
+            assert_eq!((ep.max_tokens, ep.reply_ceiling, ep.keeps_base_ask()), (393_216, 393_216, false));
         }
-        let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        // L0.1 + H5: undeclared soft-effort endpoints start at 65_536 (safe under 64K-output servers)
+        // with full ceiling (131_072 / validated context/4) available on cut step-up; declared entries start at ceiling.
+        let undecl = resolve(&Settings { base_url: "http://t/v1".into(), model: "unknown".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (65_536, 4096, 131_072, true));
+        dir.write_providers(r#"{"providers":{"ant":{"base_url":"https://api.anthropic.com/v1","wire_api":"anthropic"}}}"#);
+        let ant_u = resolve(&Settings { provider: Some("ant".into()), model: "claude-x".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (65_536, 262_144, true));
+        assert_eq!((tiny.headroom(), ant_u.headroom()), (1024, 8192));
+        // step_down_half remembers lowered ceiling across subsequent resolve() calls for the same (base_url, model).
+        let mut stepped = resolve(&Settings { base_url: "http://step-test.invalid/v1".into(), model: "cap32k".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        let mut bnd = stepped.reply_ceiling;
+        assert!(stepped.step_down_half(65_536, &mut bnd));
+        assert_eq!((stepped.max_tokens, stepped.reply_ceiling, bnd), (32_768, 32_768, 32_768));
+        let re_resolved = resolve(&Settings { base_url: "http://step-test.invalid/v1".into(), model: "cap32k".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        assert_eq!((re_resolved.max_tokens, re_resolved.reply_ceiling), (32_768, 32_768));
+        dir.write_providers(r#"{"providers":{"p":{"base_url":"http://t/v1","models":[{"id":"m","context_tokens":1048576,"max_tokens":393216},{"id":"tiny","context_tokens":4096,"max_tokens":100000}]}}}"#);
+        // Synthetic keeps_base_ask endpoint still exercises CutState step-up up to THOUGHT_MAX_ASK (131_072) and sticky base_raise latch.
+        let mut ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        ep.max_tokens = 16_384;
+        ep.reply_room = 32_768;
+        let mut single = CutState::default();
+        single.on_cut();
+        single.cuts = 1;
+        assert_eq!(single.advance(&ep, 1_000, true, true, false, true), Some(1));
+        single.on_uncut(false, ep.keeps_base_ask());
+        assert_eq!((single.base_raise, single.raise), (1, 1));
+
         let mut cs = CutState::default();
         assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.on_cut();
@@ -756,11 +871,10 @@ mod tests {
         assert!(cs.note_thought_cut(true, 65_536, ep.reply_ceiling));
         cs.on_cut();
         cs.cuts = 3;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 1));
-        // After >=2 cuts with room, soft-effort promotes sticky base_raise=1 (32_768); no_room resets to 0.
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (131_072, 1));
         cs.on_uncut(false, ep.keeps_base_ask());
-        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (1, 1, 0));
+        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (3, 3, 0));
         cs.on_uncut(true, ep.keeps_base_ask());
         assert_eq!((cs.base_raise, cs.raise, cs.stalled), (0, 0, 0));
 

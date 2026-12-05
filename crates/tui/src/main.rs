@@ -699,7 +699,7 @@ fn hidden_part(word: &[u8], words: &[&[u8]]) -> Option<std::ops::Range<usize>> {
 #[cfg(not(target_os = "linux"))]
 fn hide_from_command_line<'a>(_: impl Iterator<Item = &'a String>) {}
 
-const HEADLESS_WORKERS: usize = 1;
+const HEADLESS_WORKERS: usize = 2;
 
 fn runtime_workers(cli: &CliArgs) -> Option<usize> {
     (cli.print || cli.stdio).then_some(HEADLESS_WORKERS)
@@ -1027,7 +1027,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
     if cli.print {
         prepare_print_prompts(&mut cli.prompts);
     }
-    let quit = watch_quit_signals(!unattended);
+    let quit = if unattended { watch_quit_signals_on_runtime(false) } else { watch_quit_signals(true) };
 
     if unattended {
         let code = if let Some(task) = cli.subagent {
@@ -1092,6 +1092,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
     )
     .await;
     restore_terminal();
+    execution::kill_process_groups();
     open_max_core::chatgpt::finish_refreshes().await;
     let code = end_session(result, warnings, None);
     print_lines(&summary.head);
@@ -1337,9 +1338,60 @@ fn install_panic_restore(ui: std::thread::ThreadId, restore: impl Fn() + Send + 
 }
 
 #[cfg(unix)]
-fn watch_quit_signals(tui: bool) -> Arc<Notify> {
-    use futures_util::future::select_all;
+fn register_quit_signals() -> Vec<(libc::c_int, tokio::signal::unix::Signal)> {
     use tokio::signal::unix::{signal, SignalKind};
+    QUIT_SIGNALS
+        .into_iter()
+        .filter(|&number| !ignored(number))
+        .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
+        .collect()
+}
+
+#[cfg(unix)]
+async fn drive_quit_signals(
+    tui: bool,
+    event_loop: std::sync::Weak<Notify>,
+    mut signals: Vec<(libc::c_int, tokio::signal::unix::Signal)>,
+) {
+    use futures_util::future::select_all;
+    if signals.is_empty() {
+        return;
+    }
+    let (_, first, _) = select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
+    let last = match event_loop
+        .upgrade()
+        .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
+    {
+        Some(quit) => {
+            QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
+            quit.notify_one();
+            drop(quit);
+            select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv())))
+                .await
+                .1
+        }
+        None => first,
+    };
+    execution::kill_process_groups();
+    let _setup_input = setup::restore_input();
+    let _stdout = tui.then(|| {
+        let stdout = io::stdout().lock();
+        restore_terminal();
+        stdout
+    });
+    std::process::exit(128 + signals[last].0);
+}
+
+#[cfg(unix)]
+fn watch_quit_signals_on_runtime(tui: bool) -> Arc<Notify> {
+    let quit = Arc::new(Notify::new());
+    let signals = register_quit_signals();
+    tokio::spawn(drive_quit_signals(tui, Arc::downgrade(&quit), signals));
+    quit
+}
+
+#[cfg(unix)]
+fn watch_quit_signals(tui: bool) -> Arc<Notify> {
     let quit = Arc::new(Notify::new());
     let event_loop = Arc::downgrade(&quit);
     let (registered, ready) = std::sync::mpsc::channel();
@@ -1353,39 +1405,9 @@ fn watch_quit_signals(tui: bool) -> Arc<Notify> {
                 return;
             };
             runtime.block_on(async move {
-                let mut signals: Vec<_> = QUIT_SIGNALS
-                    .into_iter()
-                    .filter(|&number| !ignored(number))
-                    .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
-                    .collect();
+                let signals = register_quit_signals();
                 let _ = registered.send(());
-                if signals.is_empty() {
-                    return;
-                }
-                let (_, first, _) =
-                    select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
-                let last = match event_loop
-                    .upgrade()
-                    .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
-                {
-                    Some(quit) => {
-                        QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
-                        quit.notify_one();
-                        drop(quit);
-                        select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv())))
-                            .await
-                            .1
-                    }
-                    None => first,
-                };
-                execution::kill_process_groups();
-                let _setup_input = setup::restore_input();
-                let _stdout = tui.then(|| {
-                    let stdout = io::stdout().lock();
-                    restore_terminal();
-                    stdout
-                });
-                std::process::exit(128 + signals[last].0);
+                drive_quit_signals(tui, event_loop, signals).await;
             });
         });
     let _ = ready.recv();
@@ -1429,6 +1451,11 @@ fn ignored(signal: libc::c_int) -> bool {
         libc::sigaction(signal, std::ptr::null(), &mut current) == 0
             && current.sa_sigaction == libc::SIG_IGN
     }
+}
+
+#[cfg(not(unix))]
+fn watch_quit_signals_on_runtime(_: bool) -> Arc<Notify> {
+    Arc::new(Notify::new())
 }
 
 #[cfg(not(unix))]
@@ -1693,6 +1720,7 @@ async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
                     array.push(check_json_row("example", project, "err", &reason));
                 }
             }
+            execution::kill_process_groups();
         }
         println!("{}", serde_json::Value::Array(array));
         return i32::from(failed);
@@ -1721,6 +1749,7 @@ async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
             let _ = io::stdout().flush();
         })
         .await;
+        execution::kill_process_groups();
         match res {
             Err(reason) => {
                 println!(
@@ -2350,7 +2379,7 @@ mod tests {
         for (args, name) in &all_ops {
             let cli = cli_of(args);
             assert_eq!(operation(&cli), Ok((!name.is_empty()).then_some(*name)));
-            assert_eq!(runtime_workers(&cli), (*name == "--print" || name.contains("--stdio")).then_some(1));
+            assert_eq!(runtime_workers(&cli), (*name == "--print" || name.contains("--stdio")).then_some(HEADLESS_WORKERS));
         }
         let ops: Vec<_> = all_ops.iter().filter(|(_, n)| !n.is_empty() && *n != "--check --stdio").collect();
         for (i, (a, an)) in ops.iter().enumerate() {

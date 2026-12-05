@@ -1,53 +1,42 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-
 use crate::config::ApprovalMode;
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
+use crate::registry::{self, ToolProtocol, WatchGuard};
 use crate::state::CancelToken;
-
+use crate::worker::{self, WorkerKind};
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 60;
 pub const MAX_HOOKS_PER_EVENT: usize = 32;
 pub const MAX_TURN_END_CONTINUATIONS: usize = 8;
 const MAX_REASON_CHARS: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
-
 pub(crate) fn max_timeout_secs(event: HookEvent, blocking: bool) -> u64 {
     if event == HookEvent::TurnEnd && blocking { crate::tools::BASH_MAX_TIMEOUT_SECS } else { MAX_TIMEOUT_SECS }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookEvent { PreToolUse, PostToolUse, UserPromptSubmit, SessionStart, Compaction, TurnEnd }
-
+const HOOK_EVENTS: [(HookEvent, &str); 6] = [
+    (HookEvent::PreToolUse, "pre_tool_use"), (HookEvent::PostToolUse, "post_tool_use"), (HookEvent::UserPromptSubmit, "user_prompt_submit"),
+    (HookEvent::SessionStart, "session_start"), (HookEvent::Compaction, "compaction"), (HookEvent::TurnEnd, "turn_end"),
+];
 impl HookEvent {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::PreToolUse, Self::PostToolUse, Self::UserPromptSubmit,
-        Self::SessionStart, Self::Compaction, Self::TurnEnd,
-    ];
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::PreToolUse => "pre_tool_use",
-            Self::PostToolUse => "post_tool_use",
-            Self::UserPromptSubmit => "user_prompt_submit",
-            Self::SessionStart => "session_start",
-            Self::Compaction => "compaction",
-            Self::TurnEnd => "turn_end",
-        }
-    }
-    pub(crate) fn is_gate(self) -> bool {
-        matches!(self, Self::PreToolUse | Self::UserPromptSubmit)
-    }
-    fn parse(s: &str) -> Option<Self> {
-        let s = s.trim();
-        Self::ALL.into_iter().find(|e| e.as_str() == s)
-    }
+    pub(crate) const ALL: [Self; 6] = [Self::PreToolUse, Self::PostToolUse, Self::UserPromptSubmit, Self::SessionStart, Self::Compaction, Self::TurnEnd];
+    pub(crate) fn as_str(self) -> &'static str { HOOK_EVENTS.iter().find(|(e, _)| *e == self).unwrap().1 }
+    pub(crate) fn is_gate(self) -> bool { matches!(self, Self::PreToolUse | Self::UserPromptSubmit) }
+    fn parse(s: &str) -> Option<Self> { HOOK_EVENTS.iter().find(|(_, n)| *n == s.trim()).map(|(e, _)| *e) }
 }
-
+#[derive(Clone, Debug)]
+pub(crate) struct HookMatcher {
+    pub(crate) field: Option<Vec<String>>,
+    pub(crate) regex: Regex,
+    pub(crate) deny: String,
+}
 #[derive(Clone, Debug)]
 pub struct HookSpec {
     pub event: HookEvent,
@@ -58,15 +47,17 @@ pub struct HookSpec {
     pub source_path: PathBuf,
     pub(crate) blocking: bool,
     pub(crate) max_refusals: usize,
+    pub(crate) tools_filter: Vec<String>,
+    pub(crate) matcher: Option<HookMatcher>,
+    pub(crate) protocol: ToolProtocol,
+    pub(crate) source_sha256: String,
 }
-
 #[derive(Clone, Debug)]
 pub struct HookFailure {
     pub hook: String,
     pub event: &'static str,
     pub detail: String,
 }
-
 fn stem_str(path: &Path) -> &str {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("?")
 }
@@ -76,7 +67,6 @@ fn notice(path: &Path, event: &'static str, detail: String) -> HookFailure {
 fn failure(hook: &HookSpec, detail: String) -> HookFailure {
     notice(&hook.source_path, hook.event.as_str(), detail)
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct Hooks {
     pre: Vec<HookSpec>,
@@ -90,44 +80,87 @@ pub struct Hooks {
     notices: Vec<HookFailure>,
     auto: bool,
 }
-
-fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks {
-    let (mut by_stem, mut invalid_by_stem) = (BTreeMap::new(), BTreeMap::new());
+type HooksCacheMap = HashMap<(PathBuf, PathBuf), (WatchGuard, Hooks, u64)>;
+static HOOKS_CACHE: LazyLock<Mutex<HooksCacheMap>> = LazyLock::new(Default::default);
+pub(crate) fn hook_ext_rank(p: &Path) -> u8 {
+    match p.extension().and_then(|e| e.to_str()) { Some("toml") => 0, Some("json") => 1, _ => 2 }
+}
+#[cfg(test)]
+fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks { discover_and_fingerprint(dirs, None).0 }
+fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u64, WatchGuard) {
+    use std::hash::{Hash, Hasher};
+    let (mut by_stem, mut bad_stem) = (BTreeMap::new(), BTreeMap::new());
+    let (mut h, mut guard) = (std::collections::hash_map::DefaultHasher::new(), WatchGuard::new());
     for dir in dirs {
+        dir.hash(&mut h);
+        guard.watch_dir(dir);
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for path in rd.flatten().map(|e| e.path()) {
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") { continue; }
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| registry::is_tool_candidate(p)).collect();
+        files.sort_by(|a, b| hook_ext_rank(a).cmp(&hook_ext_rank(b)).then_with(|| a.cmp(b)));
+        for path in files {
+            guard.watch_file(&path);
+            let bytes = std::fs::read(&path);
+            if registry::is_script_ext(&path) && bytes.as_deref().is_ok_and(registry::is_unmarked_script) { continue; }
+            (&path, bytes.as_ref().ok()).hash(&mut h);
+            let parsed = bytes.map_err(|e| format!("unreadable: {e}"))
+                .and_then(|b| String::from_utf8(b).map_err(|_| "not valid UTF-8".into()))
+                .and_then(|t| parse_hook_source(&path, &t));
+            if let (Some(r), Some(hk)) = (root, parsed.as_ref().ok().filter(|x| !x.is_declarative())) {
+                let mut tgts = Vec::new();
+                let mut add = |raw: &str, ex: bool| {
+                    let p = r.join(raw);
+                    if !raw.is_empty() && !raw.starts_with('-') && (!ex || p.is_file()) && !tgts.contains(&p) { tgts.push(p); }
+                };
+                if let Some(s) = hk.script() { add(s, false); }
+                if hk.command.contains('/') || Path::new(&hk.command).is_absolute() { add(&hk.command, true); }
+                for a in &hk.args { add(a, true); }
+                for t in tgts {
+                    guard.watch_file(&t);
+                    (&t, std::fs::read(&t).ok()).hash(&mut h);
+                    #[cfg(unix)]
+                    std::fs::metadata(&t).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).hash(&mut h);
+                }
+            }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            if stem.is_empty() || by_stem.contains_key(&stem) || invalid_by_stem.contains_key(&stem) {
-                continue;
-            }
-            let parsed = std::fs::read_to_string(&path)
-                .map_err(|e| format!("unreadable: {e}"))
-                .and_then(|text| parse_hook_source(&path, &text));
-            match parsed {
-                Ok(spec) => { by_stem.insert(stem, spec); }
-                Err(reason) => { invalid_by_stem.insert(stem, (path, reason)); }
-            }
+            if stem.is_empty() || by_stem.contains_key(&stem) || bad_stem.contains_key(&stem) { continue; }
+            match parsed { Ok(s) => { by_stem.insert(stem, s); } Err(r) => { bad_stem.insert(stem, (path, r)); } }
         }
     }
-    let mut hooks = Hooks { invalid: invalid_by_stem.into_values().collect(), ..Hooks::default() };
-    for spec in by_stem.into_values() {
-        match spec.event {
-            HookEvent::PreToolUse => hooks.pre.push(spec),
-            HookEvent::PostToolUse => hooks.post.push(spec),
-            HookEvent::UserPromptSubmit => hooks.user_prompt.push(spec),
-            HookEvent::SessionStart => hooks.session_start.push(spec),
-            HookEvent::Compaction => hooks.compaction.push(spec),
-            HookEvent::TurnEnd => hooks.turn_end.push(spec),
+    let mut hooks = Hooks { invalid: bad_stem.into_values().collect(), ..Hooks::default() };
+    for s in by_stem.into_values() {
+        match s.event {
+            HookEvent::PreToolUse => hooks.pre.push(s),
+            HookEvent::PostToolUse => hooks.post.push(s),
+            HookEvent::UserPromptSubmit => hooks.user_prompt.push(s),
+            HookEvent::SessionStart => hooks.session_start.push(s),
+            HookEvent::Compaction => hooks.compaction.push(s),
+            HookEvent::TurnEnd => hooks.turn_end.push(s),
         }
     }
     hooks.apply_cap();
-    hooks
+    (hooks, h.finish(), guard)
 }
-
+fn cached_discover(project_root: &Path, data_dir: &Path) -> (Hooks, u64) {
+    let key = (project_root.to_path_buf(), data_dir.to_path_buf());
+    if let Ok(mut m) = HOOKS_CACHE.lock() {
+        if m.get(&key).is_some_and(|(g, ..)| g.is_clean()) {
+            let (_, h, fp) = m.get(&key).unwrap();
+            return (h.clone(), *fp);
+        }
+        m.remove(&key);
+    }
+    let (hooks, fp, guard) = discover_and_fingerprint(&hook_dirs(data_dir, project_root), Some(project_root));
+    if guard.is_cacheable() {
+        if let Ok(mut m) = HOOKS_CACHE.lock() {
+            if m.len() >= 8 && !m.contains_key(&key) { m.clear(); }
+            m.insert(key, (guard, hooks.clone(), fp));
+        }
+    }
+    (hooks, fp)
+}
 impl Hooks {
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
-        discover_in_dirs(&hook_dirs(data_dir, project_root))
+        cached_discover(project_root, data_dir).0
     }
     pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: ApprovalMode) -> Self {
         Self { auto: mode == ApprovalMode::Auto, ..Self::discover(project_root, data_dir) }
@@ -139,172 +172,127 @@ impl Hooks {
         [&mut self.pre, &mut self.post, &mut self.user_prompt, &mut self.session_start, &mut self.compaction, &mut self.turn_end]
     }
     fn apply_cap(&mut self) {
-        let (mut not_running, mut notices) = (Vec::new(), Vec::new());
+        let (mut nr, mut ns) = (Vec::new(), Vec::new());
         for list in self.events_mut() {
             if list.len() <= MAX_HOOKS_PER_EVENT { continue; }
-            for spec in list.split_off(MAX_HOOKS_PER_EVENT) {
-                let reason = format!(
-                    "{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {}, so it does not run; consolidate or remove hooks for that event",
-                    spec.source_path.display(), spec.event.as_str(),
-                );
-                if spec.gates() {
-                    not_running.push((spec.source_path, reason));
-                } else {
-                    notices.push(notice(&spec.source_path, spec.event.as_str(), reason));
-                }
+            for s in list.split_off(MAX_HOOKS_PER_EVENT) {
+                let r = format!("{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {}, so it does not run; consolidate or remove hooks for that event", s.source_path.display(), s.event.as_str());
+                if s.gates() { nr.push((s.source_path, r)); } else { ns.push(notice(&s.source_path, s.event.as_str(), r)); }
             }
         }
-        self.not_running.extend(not_running);
-        self.notices.extend(notices);
+        self.not_running.extend(nr);
+        self.notices.extend(ns);
     }
     pub fn notices(&self) -> Vec<HookFailure> { self.notices.clone() }
-    pub fn is_empty(&self) -> bool {
-        self.events().iter().all(|l| l.is_empty()) && self.invalid.is_empty() && self.not_running.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.events().iter().all(|l| l.is_empty()) && self.invalid.is_empty() && self.not_running.is_empty() }
     pub(crate) fn fail_closed_reason(&self) -> Option<String> {
-        let parts: Vec<String> = [
+        let ps: Vec<String> = [
             (&self.invalid, "invalid hook file(s), failing closed until fixed or removed (see openmax --check)"),
             (&self.not_running, "gate hook(s) cannot run, failing closed until they can (see openmax --check)"),
-        ]
-        .into_iter()
-        .filter(|(entries, _)| !entries.is_empty())
-        .map(|(entries, prefix)| format!("{prefix}: {}", describe(entries)))
-        .collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
+        ].into_iter().filter(|(e, _)| !e.is_empty()).map(|(e, p)| format!("{p}: {}", describe(e))).collect();
+        (!ps.is_empty()).then(|| ps.join("; "))
     }
     fn repairs_failed_hook(&self, tool: &str, args: &Value, root: &Path) -> bool {
         if !matches!(tool, "write_file" | "edit_file") { return false; }
-        let Some(raw) = args["path"].as_str() else { return false };
-        let (Some(cand), Ok(root)) = (resolve_for_repair(&root.join(raw)), root.canonicalize()) else { return false };
-        cand.starts_with(&root)
-            && self.invalid.iter().chain(&self.not_running).any(|(p, _)| resolve_for_repair(p).as_ref() == Some(&cand))
+        let (Some(raw), Ok(r)) = (args["path"].as_str(), root.canonicalize()) else { return false };
+        let Some(cand) = resolve_for_repair(&root.join(raw)).filter(|c| c.starts_with(&r)) else { return false };
+        self.invalid.iter().chain(&self.not_running).any(|(p, _)| resolve_for_repair(p).as_ref() == Some(&cand))
     }
-
-    pub async fn pre_tool_use(
-        &self, session_id: &str, tool: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>,
-    ) -> PreToolResult {
+    pub async fn pre_tool_use(&self, sid: &str, tool: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>) -> PreToolResult {
         if let Some(reason) = self.fail_closed_reason().filter(|_| !self.repairs_failed_hook(tool, args, cwd)) {
             return PreToolResult::Block { reason };
         }
-        for hook in &self.pre {
-            if !hook.matches(tool) || (self.auto && hook.is_own_repair(tool, args, cwd)) { continue; }
-            let payload = tool_payload(hook, session_id, tool, args, cwd, None);
-            match run_hook(hook, payload, cwd, cancel).await {
+        for hk in &self.pre {
+            if !hk.matches(tool) || (self.auto && hk.is_own_repair(tool, args, cwd)) { continue; }
+            if let Some(m) = &hk.matcher {
+                if eval_matcher(m, "pre_tool_use", sid, cwd, Some((tool, args)), None) { return PreToolResult::Block { reason: m.deny.clone() }; }
+                continue;
+            }
+            match run_hook(hk, tool_payload(hk, sid, tool, args, cwd, None), cwd, cancel).await {
                 HookRun::Allow => {}
                 HookRun::Block(reason) => return PreToolResult::Block { reason },
                 HookRun::Unstarted(_) if self.auto && self.repairs_broken_hook(tool, args, cwd) => {}
-                HookRun::Unstarted(reason) => return PreToolResult::Block { reason: self.with_repair(hook, reason, cwd) },
+                HookRun::Unstarted(r) => return PreToolResult::Block { reason: self.with_repair(hk, r, cwd) },
                 HookRun::Cancelled => return PreToolResult::Cancelled,
             }
         }
         PreToolResult::Allow
     }
     fn repairs_broken_hook(&self, tool: &str, args: &Value, root: &Path) -> bool {
-        self.events().into_iter().flatten().any(|h| h.is_own_repair(tool, args, root) && h.cannot_start_reason(root).is_some())
-            || self.repairs_failed_hook(tool, args, root)
+        self.events().into_iter().flatten().any(|h| h.is_own_repair(tool, args, root) && h.cannot_start_reason(root).is_some()) || self.repairs_failed_hook(tool, args, root)
     }
     fn with_repair(&self, hook: &HookSpec, reason: String, root: &Path) -> String {
         if self.auto { format!("{reason}; {}", repair_hint(hook, root)) } else { reason }
     }
     pub(crate) fn cannot_start(&self, root: &Path) -> Vec<String> {
-        self.events().into_iter().flatten().filter_map(|h| {
-            let why = h.cannot_start_reason(root)?;
-            Some(format!("'{}' on {}: {why}; {}", stem_str(&h.source_path), h.event.as_str(), repair_hint(h, root)))
-        }).collect()
+        self.events().into_iter().flatten().filter_map(|h| Some(format!("'{}' on {}: {}; {}", stem_str(&h.source_path), h.event.as_str(), h.cannot_start_reason(root)?, repair_hint(h, root)))).collect()
     }
     pub(crate) fn completion_gates_that_cannot_start(&self, root: &Path) -> Vec<HookFailure> {
         if !self.auto { return Vec::new(); }
-        self.turn_end.iter().filter(|h| h.gates()).filter_map(|h| {
-            Some(failure(h, format!("{}; {}", h.cannot_start_reason(root)?, repair_hint(h, root))))
-        }).collect()
+        self.turn_end.iter().filter(|h| h.gates()).filter_map(|h| Some(failure(h, format!("{}; {}", h.cannot_start_reason(root)?, repair_hint(h, root))))).collect()
     }
-    pub async fn post_tool_use(
-        &self, session_id: &str, tool: &str, args: &Value, cwd: &Path,
-        outcome: &crate::tools::ToolOutcome, cancel: &Arc<CancelToken>,
-    ) -> Vec<HookFailure> {
-        observe(&self.post, cwd, cancel, |h| h.matches(tool).then(|| tool_payload(h, session_id, tool, args, cwd, Some(outcome)))).await
+    pub async fn post_tool_use(&self, sid: &str, tool: &str, args: &Value, cwd: &Path, out: &crate::tools::ToolOutcome, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
+        observe(&self.post, cwd, cancel, |h| h.matches(tool).then(|| tool_payload(h, sid, tool, args, cwd, Some(out)))).await
     }
-    pub async fn user_prompt_submit(
-        &self, session_id: &str, text: &str, cwd: &Path, cancel: &Arc<CancelToken>,
-    ) -> (PreToolResult, Vec<HookFailure>) {
+    pub async fn user_prompt_submit(&self, sid: &str, text: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> (PreToolResult, Vec<HookFailure>) {
         let mut unchecked = Vec::new();
-        for hook in &self.user_prompt {
-            let payload = json!({
-                "event": hook.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(), "text": text,
-            });
-            match run_hook(hook, payload, cwd, cancel).await {
+        for hk in &self.user_prompt {
+            if let Some(m) = &hk.matcher {
+                if eval_matcher(m, "user_prompt_submit", sid, cwd, None, Some(text)) { return (PreToolResult::Block { reason: m.deny.clone() }, unchecked); }
+                continue;
+            }
+            let p = json!({"event": hk.event.as_str(), "session_id": sid, "cwd": cwd.display().to_string(), "text": text});
+            match run_hook(hk, p, cwd, cancel).await {
                 HookRun::Allow => {}
-                HookRun::Unstarted(reason) if self.auto && hook.manifest_in_project(cwd) => {
-                    unchecked.push(failure(hook, format!("did not check this prompt: {}", self.with_repair(hook, reason, cwd))));
-                }
+                HookRun::Unstarted(r) if self.auto && hk.manifest_in_project(cwd) => unchecked.push(failure(hk, format!("did not check this prompt: {}", self.with_repair(hk, r, cwd)))),
                 HookRun::Block(reason) | HookRun::Unstarted(reason) => return (PreToolResult::Block { reason }, unchecked),
                 HookRun::Cancelled => return (PreToolResult::Cancelled, unchecked),
             }
         }
         (PreToolResult::Allow, unchecked)
     }
-    pub async fn session_start(&self, session_id: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
-        observe(&self.session_start, cwd, cancel, |h| {
-            Some(json!({ "event": h.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string() }))
-        }).await
+    pub async fn session_start(&self, sid: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
+        observe(&self.session_start, cwd, cancel, |h| Some(json!({"event": h.event.as_str(), "session_id": sid, "cwd": cwd.display().to_string()}))).await
     }
-    pub async fn compaction(&self, session_id: &str, cwd: &Path, record: &Value, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
-        observe(&self.compaction, cwd, cancel, |h| {
-            Some(json!({ "event": h.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(), "record": record }))
-        }).await
+    pub async fn compaction(&self, sid: &str, cwd: &Path, rec: &Value, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
+        observe(&self.compaction, cwd, cancel, |h| Some(json!({"event": h.event.as_str(), "session_id": sid, "cwd": cwd.display().to_string(), "record": rec}))).await
     }
-    pub async fn turn_end(
-        &self, session_id: &str, cwd: &Path, stop_reason: &str,
-        attempt: TurnEndAttempt<'_>, cancel: Option<&Arc<CancelToken>>,
-    ) -> TurnEndOutcome {
-        let (mut outcome, fresh, continuation) = (TurnEndOutcome::default(), Arc::default(), attempt.refused.len());
-        for hook in &self.turn_end {
-            let bounded = HookSpec { timeout_secs: hook.timeout_secs.min(MAX_TIMEOUT_SECS), ..hook.clone() };
-            let hook = if cancel.is_some() { hook } else { &bounded };
-            let stem = stem_str(&hook.source_path);
-            let own = attempt.refused.iter().filter(|s| s.as_str() == stem).count();
-            let left = hook.max_refusals.saturating_sub(own).min(MAX_TURN_END_CONTINUATIONS.saturating_sub(continuation));
-            let blockable = attempt.blockable && hook.gates() && left > 0 && outcome.refusal.is_none();
-            let payload = json!({
-                "event": hook.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(),
-                "stop_reason": stop_reason, "blockable": blockable, "continuation": continuation, "continuations_left": left,
-            });
-            match run_hook(hook, payload, cwd, cancel.unwrap_or(&fresh)).await {
-                HookRun::Allow if hook.gates() => outcome.passed.push(stem.into()),
+    pub async fn turn_end(&self, sid: &str, cwd: &Path, stop: &str, att: TurnEndAttempt<'_>, cancel: Option<&Arc<CancelToken>>) -> TurnEndOutcome {
+        let (mut out, fresh, cont) = (TurnEndOutcome::default(), Arc::default(), att.refused.len());
+        for hk in &self.turn_end {
+            let bnd = HookSpec { timeout_secs: hk.timeout_secs.min(MAX_TIMEOUT_SECS), ..hk.clone() };
+            let hk = if cancel.is_some() { hk } else { &bnd };
+            let stem = stem_str(&hk.source_path);
+            let own = att.refused.iter().filter(|s| s.as_str() == stem).count();
+            let left = hk.max_refusals.saturating_sub(own).min(MAX_TURN_END_CONTINUATIONS.saturating_sub(cont));
+            let blk = att.blockable && hk.gates() && left > 0 && out.refusal.is_none();
+            let p = json!({"event": hk.event.as_str(), "session_id": sid, "cwd": cwd.display().to_string(), "stop_reason": stop, "blockable": blk, "continuation": cont, "continuations_left": left});
+            match run_hook(hk, p, cwd, cancel.unwrap_or(&fresh)).await {
+                HookRun::Allow if hk.gates() => out.passed.push(stem.into()),
                 HookRun::Allow => {}
-                HookRun::Unstarted(reason) if self.auto && hook.gates() => {
-                    outcome.failures.push(failure(hook, self.with_repair(hook, reason, cwd)));
-                    outcome.unverified = true;
-                }
-                HookRun::Block(reason) | HookRun::Unstarted(reason) if !hook.gates() => {
-                    outcome.failures.push(failure(hook, reason));
-                }
-                HookRun::Block(reason) | HookRun::Unstarted(reason) if blockable => {
-                    outcome.refusal = Some(Refusal { hook: stem.into(), reason, continuations_left: left });
-                    return outcome;
-                }
+                HookRun::Unstarted(r) if self.auto && hk.gates() => { out.failures.push(failure(hk, self.with_repair(hk, r, cwd))); out.unverified = true; }
+                HookRun::Block(r) | HookRun::Unstarted(r) if !hk.gates() => out.failures.push(failure(hk, r)),
+                HookRun::Block(reason) | HookRun::Unstarted(reason) if blk => { out.refusal = Some(Refusal { hook: stem.into(), reason, continuations_left: left }); return out; }
                 HookRun::Block(reason) | HookRun::Unstarted(reason) => {
-                    outcome.failures.push(failure(hook, reason.clone()));
-                    outcome.refusal.get_or_insert(Refusal { hook: stem.into(), reason, continuations_left: 0 });
+                    out.failures.push(failure(hk, reason.clone()));
+                    out.refusal.get_or_insert(Refusal { hook: stem.into(), reason, continuations_left: 0 });
                 }
                 HookRun::Cancelled => break,
             }
         }
-        if let Some(reason) = self.fail_closed_reason() {
-            outcome.failures.push(notice(Path::new("hooks"), "turn_end", format!("this end is not verified: {reason}")));
-            outcome.unverified = true;
+        if let Some(r) = self.fail_closed_reason() {
+            out.failures.push(notice(Path::new("hooks"), "turn_end", format!("this end is not verified: {r}")));
+            out.unverified = true;
         }
-        outcome
+        out
     }
 }
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TurnEndAttempt<'a> { pub refused: &'a [String], pub blockable: bool }
 #[derive(Debug, Default)]
 pub struct TurnEndOutcome { pub failures: Vec<HookFailure>, pub refusal: Option<Refusal>, pub unverified: bool, pub passed: Vec<String> }
 #[derive(Clone, Debug)]
 pub struct Refusal { pub hook: String, pub reason: String, pub continuations_left: usize }
-
 // Canonicalize parent (target may not exist yet for repair/recreate).
 fn resolve_for_repair(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
@@ -330,37 +318,31 @@ async fn observe(
     }
     failures
 }
-fn tool_payload(
-    hook: &HookSpec, session_id: &str, tool: &str, args: &Value, cwd: &Path, result: Option<&crate::tools::ToolOutcome>,
-) -> Value {
-    let mut payload = json!({
-        "event": hook.event.as_str(), "session_id": session_id, "tool": tool,
-        "args": args, "cwd": cwd.display().to_string(), "tool_ok": result.map(|o| o.ok),
-    });
-    if let (Some(o), Some(map)) = (result, payload.as_object_mut()) {
-        let head = head_bytes(&o.output, MAX_OUTPUT_BYTES);
-        map.extend([
-            ("output".into(), Value::String(head.into())),
-            ("output_bytes".into(), Value::from(o.output.len())),
-            ("output_truncated".into(), Value::Bool(head.len() < o.output.len())),
-            ("process_bytes".into(), o.process_bytes.map_or(Value::Null, Value::from)),
-            ("process_truncated".into(), Value::Bool(o.process_truncated)),
-        ]);
+fn tool_payload(hk: &HookSpec, sid: &str, tool: &str, args: &Value, cwd: &Path, res: Option<&crate::tools::ToolOutcome>) -> Value {
+    let mut p = json!({"event": hk.event.as_str(), "session_id": sid, "tool": tool, "args": args, "cwd": cwd.display().to_string(), "tool_ok": res.map(|o| o.ok)});
+    if let (Some(o), Some(m)) = (res, p.as_object_mut()) {
+        let head = &o.output[..crate::text::floor_char_boundary(&o.output, MAX_OUTPUT_BYTES)];
+        for (k, v) in [("output", Value::String(head.into())), ("output_bytes", o.output.len().into()), ("output_truncated", (head.len() < o.output.len()).into()), ("process_bytes", o.process_bytes.map_or(Value::Null, Value::from)), ("process_truncated", o.process_truncated.into())] {
+            m.insert(k.into(), v);
+        }
     }
-    payload
+    p
 }
-fn head_bytes(s: &str, max: usize) -> &str { &s[..crate::text::floor_char_boundary(s, max)] }
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreToolResult { Allow, Block { reason: String }, Cancelled }
-
 impl HookSpec {
-    fn matches(&self, tool: &str) -> bool { self.tool_filter.as_deref().is_none_or(|n| n == tool) }
+    fn matches(&self, tool: &str) -> bool {
+        self.tools_filter.is_empty() || self.tools_filter.iter().any(|n| n == tool)
+    }
+    pub(crate) fn is_declarative(&self) -> bool { self.matcher.is_some() }
+    pub(crate) fn tool_filters(&self) -> &[String] { &self.tools_filter }
     pub(crate) fn gates(&self) -> bool { self.event.is_gate() || (self.event == HookEvent::TurnEnd && self.blocking) }
     fn script(&self) -> Option<&str> {
+        if self.is_declarative() { return None; }
         interpreter_script(&self.command, &self.args).or_else(|| self.command.contains('/').then_some(self.command.as_str()))
     }
     fn cannot_start_reason(&self, root: &Path) -> Option<String> {
+        if self.is_declarative() { return None; }
         crate::doctor::missing_command_reason(&self.command, root).map(|(_, why)| why).or_else(|| {
             missing_interpreter_script(&self.command, &self.args, root)
                 .map(|s| format!("script '{s}' does not exist from the project root"))
@@ -377,206 +359,247 @@ impl HookSpec {
         std::iter::once(manifest.as_ref()).chain(self.script()).any(|own| resolve(own).as_ref() == Some(&target))
     }
 }
-
 fn repair_hint(hook: &HookSpec, root: &Path) -> String {
-    let manifest = hook.source_path.strip_prefix(root).unwrap_or(&hook.source_path);
-    let manifest_open = hook.manifest_in_project(root);
+    let (man, open) = (hook.source_path.strip_prefix(root).unwrap_or(&hook.source_path), hook.manifest_in_project(root));
     let script = hook.script().filter(|s| crate::tools::resolve(root, s).is_ok());
-    let runs_directly = script.is_some_and(|s| s == hook.command);
-    let files = match (manifest_open, script) {
-        (true, Some(s)) => format!("{} or {s}", manifest.display()),
-        (true, None) => manifest.display().to_string(),
-        (false, Some(s)) if !runs_directly => s.to_string(),
+    let direct = script.is_some_and(|s| s == hook.command);
+    let files = match (open, script) {
+        (true, Some(s)) => format!("{} or {s}", man.display()),
+        (true, None) => man.display().to_string(),
+        (false, Some(s)) if !direct => s.into(),
         (false, _) => return format!("{} is outside the project, where write_file and edit_file do not reach", hook.source_path.display()),
     };
     let mut hint = format!("repair it with write_file or edit_file on {files}");
-    if !manifest_open { hint.push_str(&format!(" ({} is outside the project)", hook.source_path.display())); }
+    if !open { hint.push_str(&format!(" ({} is outside the project)", hook.source_path.display())); }
     if hook.event == HookEvent::PreToolUse { hint.push_str(", which skip this hook"); }
-    if let Some(script) = script.filter(|_| runs_directly) {
-        let interp = match Path::new(script).extension().and_then(|e| e.to_str()) {
-            Some("py") => "python3",
-            Some("js" | "mjs") => "node",
-            Some("rb") => "ruby",
-            Some("pl") => "perl",
-            Some("bash") => "bash",
-            _ => "sh",
+    if let Some(s) = script.filter(|_| direct) {
+        let interp = match Path::new(s).extension().and_then(|e| e.to_str()) {
+            Some("py") => "python3", Some("js" | "mjs") => "node", Some("rb") => "ruby", Some("pl") => "perl", Some("bash") => "bash", _ => "sh",
         };
-        hint.push_str(&format!(
-            "; write_file creates files without the executable bit, so run the script through its interpreter: command = \"{interp}\", args = [\"{script}\"]"
-        ));
+        hint.push_str(&format!("; write_file creates files without the executable bit, so run the script through its interpreter: command = \"{interp}\", args = [\"{s}\"]"));
     }
     hint
 }
-
 pub(crate) fn missing_interpreter_script<'a>(command: &str, args: &'a [String], cwd: &Path) -> Option<&'a str> {
-    missing_interpreter_script_on(command, args, cwd, || {
-        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
-    })
+    missing_interpreter_script_on(command, args, cwd, || std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default())
 }
 pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
     let stem = Path::new(command.trim()).file_name()?.to_string_lossy();
-    const INTERPS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "ruby", "perl", "deno", "bun"];
-    const EXTS: &[&str] = &["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"];
-    if !INTERPS.iter().any(|&i| stem == i) { return None; }
-    let arg = args.iter().map(|a| a.trim()).find(|a| !a.is_empty())?;
-    (!arg.starts_with('-') && Path::new(arg).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.contains(&e))).then_some(arg)
+    let (stops, val_flags): (&[&str], &[&str]) = match stem.as_ref() {
+        "python" | "python3" => (&["-c", "-m"], &["-W", "-X", "--check-hash-based-pycs"]),
+        "node" => (&["-e", "-p", "--eval", "--print"], &["-r", "--require", "--import", "--loader", "--conditions", "-C"]),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => (&["-c"], &["-o", "+o"]),
+        "ruby" | "perl" => (&["-e", "-E"], &["-I", "-r"]),
+        "deno" | "bun" => (&["eval", "-e"], &["--config", "-c"]),
+        _ => return None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        if a.is_empty() { i += 1; continue; }
+        if a == "--" { i += 1; break; }
+        if stops.contains(&a) { return None; }
+        if val_flags.contains(&a) { i += 2; continue; }
+        if a.starts_with('-') { i += 1; continue; }
+        break;
+    }
+    let arg = args.get(i).map(|a| a.trim()).filter(|a| !a.is_empty())?;
+    (!arg.starts_with('-') && Path::new(arg).extension().and_then(|e| e.to_str()).is_some_and(|e| ["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"].contains(&e))).then_some(arg)
 }
-fn missing_interpreter_script_on<'a>(
-    command: &str, args: &'a [String], cwd: &Path, path_dirs: impl FnOnce() -> Vec<PathBuf>,
-) -> Option<&'a str> {
-    let script = interpreter_script(command, args)?;
-    if cwd.join(script).exists() { return None; }
-    let shell = Path::new(command.trim()).file_name().is_some_and(|n| ["sh", "bash", "ksh", "dash"].iter().any(|&s| n == s));
-    let on_path = shell && !script.contains('/') && path_dirs().iter().any(|d| d.join(script).is_file());
-    (!on_path).then_some(script)
+fn missing_interpreter_script_on<'a>(cmd: &str, args: &'a [String], cwd: &Path, path_dirs: impl FnOnce() -> Vec<PathBuf>) -> Option<&'a str> {
+    let s = interpreter_script(cmd, args)?;
+    if cwd.join(s).exists() { return None; }
+    let sh = Path::new(cmd.trim()).file_name().is_some_and(|n| ["sh", "bash", "ksh", "dash"].iter().any(|&x| n == x));
+    (!(sh && !s.contains('/') && path_dirs().iter().any(|d| d.join(s).is_file()))).then_some(s)
 }
 pub(crate) fn shape_name(event: &str, blocking: bool) -> String {
     if blocking { format!("blocking {event}") } else { event.into() }
 }
-
 enum HookRun { Allow, Block(String), Unstarted(String), Cancelled }
-
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookMatch { #[serde(default)] field: Option<String>, regex: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HookFile {
     event: String,
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default = "default_timeout")]
-    timeout_secs: u64,
-    #[serde(default)]
-    tool: Option<String>,
-    #[serde(default)]
-    blocking: bool,
+    #[serde(default)] command: Option<String>,
+    #[serde(default)] args: Vec<String>,
+    #[serde(default = "default_timeout")] timeout_secs: u64,
+    #[serde(default)] tool: Option<String>,
+    #[serde(default)] tools: Option<Vec<String>>,
+    #[serde(default)] blocking: bool,
     max_refusals: Option<usize>,
+    #[serde(default, rename = "match")] matcher: Option<HookMatch>,
+    #[serde(default)] deny: Option<String>,
+    #[serde(default)] protocol: Option<ToolProtocol>,
+    #[serde(default)] isolate: bool,
 }
 fn default_timeout() -> u64 { 10 }
-
 pub(crate) fn hook_dirs(data_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
     vec![project_root.join(".openmax/hooks"), data_dir.join("hooks")]
 }
-
-// Hashes hook manifests plus referenced script/command/arg files and execute bits (ADR 0021).
 pub(crate) fn hooks_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for dir in hook_dirs(data_dir, project_root) {
-        dir.hash(&mut h);
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect();
-        files.sort();
-        for path in files {
-            path.hash(&mut h);
-            let bytes = std::fs::read(&path).ok();
-            bytes.hash(&mut h);
-            let Some(Ok(hook)) = bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()).map(|t| parse_hook_source(&path, t)) else { continue };
-            let mut targets = Vec::new();
-            let mut push = |raw: &str, must_exist: bool| {
-                if raw.is_empty() || raw.starts_with('-') { return; }
-                let p = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { project_root.join(raw) };
-                if (!must_exist || p.is_file()) && !targets.contains(&p) { targets.push(p); }
-            };
-            if let Some(script) = hook.script() { push(script, false); }
-            if hook.command.contains('/') || Path::new(&hook.command).is_absolute() { push(&hook.command, true); }
-            for arg in &hook.args { push(arg, true); }
-            for target in targets {
-                target.hash(&mut h);
-                std::fs::read(&target).ok().hash(&mut h);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o111 != 0).hash(&mut h);
-                }
-            }
-        }
-    }
-    h.finish()
+    cached_discover(project_root, data_dir).1
 }
-
+fn match_val(re: &Regex, v: &Value) -> bool {
+    match v { Value::String(s) => re.is_match(s), Value::Null => false, o => re.is_match(&o.to_string()) }
+}
+fn eval_matcher(m: &HookMatcher, ev: &str, sid: &str, cwd: &Path, pre: Option<(&str, &Value)>, text: Option<&str>) -> bool {
+    let Some(parts) = m.field.as_deref() else {
+        return text.map_or_else(|| pre.is_some_and(|(_, a)| match_val(&m.regex, a)), |t| m.regex.is_match(t));
+    };
+    let dot = |a: &Value, ps: &[String]| ps.iter().try_fold(a, |c, p| c.get(p.as_str()).or_else(|| p.parse::<usize>().ok().and_then(|i| c.get(i)))).is_some_and(|v| match_val(&m.regex, v));
+    match parts {
+        [k] if k == "session_id" => m.regex.is_match(sid),
+        [k] if k == "cwd" => m.regex.is_match(&cwd.to_string_lossy()),
+        [k] if k == "event" => m.regex.is_match(ev),
+        [k] if k == "text" => text.is_some_and(|t| m.regex.is_match(t)),
+        [k] if k == "tool" => pre.is_some_and(|(t, _)| m.regex.is_match(t)),
+        [k, rest @ ..] if k == "args" => pre.is_some_and(|(_, a)| dot(a, rest)),
+        other => pre.is_some_and(|(_, a)| dot(a, other)),
+    }
+}
 pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, String> {
-    let file: HookFile = toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "hooks"))?;
-    let event = HookEvent::parse(&file.event).ok_or_else(|| {
-        format!(
-            "unknown event '{}': expected pre_tool_use, post_tool_use, user_prompt_submit, session_start, compaction, or turn_end",
-            crate::text::one_line(&file.event)
-        )
-    })?;
-    let command = file.command.trim().to_string();
-    if command.is_empty() { return Err("command is empty".into()); }
+    let sha = crate::text::sha256_hex(text.as_bytes());
+    let (ext, script) = (path.extension().and_then(|e| e.to_str()).unwrap_or(""), registry::is_script_ext(path));
+    let file: HookFile = match ext {
+        "json" => serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "hooks"))?,
+        _ if script => serde_json::from_str(&registry::extract_openmax_header(text)?.ok_or("missing @openmax header")?).map_err(|e| crate::spec::manifest_json_error(&e, "hooks"))?,
+        _ => toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "hooks"))?,
+    };
+    let event = HookEvent::parse(&file.event).ok_or_else(|| format!("unknown event '{}': expected pre_tool_use, post_tool_use, user_prompt_submit, session_start, compaction, or turn_end", crate::text::one_line(&file.event)))?;
     if file.blocking && event != HookEvent::TurnEnd {
-        return Err(format!(
-            "blocking is only meaningful on turn_end: '{}' either always gates (pre_tool_use, user_prompt_submit) or never does",
-            crate::text::one_line(file.event.trim())
-        ));
+        return Err(format!("blocking is only meaningful on turn_end: '{}' either always gates (pre_tool_use, user_prompt_submit) or never does", crate::text::one_line(file.event.trim())));
     }
     if file.max_refusals.is_some() && !file.blocking {
         return Err("max_refusals bounds a completion gate's refusals: it needs event = \"turn_end\" and blocking = true".into());
     }
+    let tools_filter = match (file.tool, file.tools) {
+        (Some(_), Some(_)) => return Err("specify either tool or tools, not both".into()),
+        (Some(t), None) => t.trim().is_empty().then(Vec::new).unwrap_or_else(|| vec![t.trim().into()]),
+        (None, Some(ts)) => {
+            let l: Vec<String> = ts.into_iter().map(|t| t.trim().into()).filter(|t: &String| !t.is_empty()).collect();
+            if l.is_empty() { return Err("tools list must not be empty".into()); }
+            l
+        }
+        (None, None) => Vec::new(),
+    };
+    let tool_filter = (tools_filter.len() == 1).then(|| tools_filter[0].clone());
+    let (matcher, command, args, protocol) = if let Some(m) = file.matcher {
+        if !event.is_gate() { return Err("match is only supported on pre_tool_use and user_prompt_submit".into()); }
+        if file.command.as_deref().is_some_and(|c| !c.trim().is_empty()) { return Err("specify either command or match, not both".into()); }
+        let regex = Regex::new(&m.regex).map_err(|e| crate::text::one_line(&format!("match.regex is invalid: {e}")))?;
+        let field = m.field.map(|f| f.trim().split('.').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()).filter(|v| !v.is_empty());
+        let deny = file.deny.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {}", stem_str(path)), crate::text::one_line);
+        (Some(HookMatcher { field, regex, deny }), String::new(), Vec::new(), ToolProtocol::Oneshot)
+    } else {
+        if file.deny.is_some() { return Err("deny requires match".into()); }
+        let (cmd, args): (String, Vec<String>) = match file.command {
+            Some(c) if !c.trim().is_empty() => (c.trim().into(), file.args),
+            _ if script => (match ext { "py" => "python3", "js" | "mjs" => "node", "bash" => "/bin/bash", _ => "/bin/sh" }.into(), vec![path.display().to_string()]),
+            Some(_) => return Err("command is empty".into()),
+            None => return Err("missing required field 'command': required fields are event, command (openmax --spec hooks)".into()),
+        };
+        let dp = match ext {
+            "py" => ToolProtocol::Python,
+            "js" | "mjs" => ToolProtocol::Node,
+            _ if !script && registry::python_script_target(&cmd, &args, false).is_some() => ToolProtocol::PythonScript,
+            _ => ToolProtocol::Oneshot,
+        };
+        let proto = if file.isolate {
+            ToolProtocol::Oneshot
+        } else {
+            match file.protocol {
+                None | Some(ToolProtocol::Oneshot) if dp == ToolProtocol::PythonScript => ToolProtocol::PythonScript,
+                Some(p) => p,
+                None => dp,
+            }
+        };
+        (None, cmd, args, proto)
+    };
     Ok(HookSpec {
-        event,
-        command,
-        args: file.args,
+        event, command, args, tool_filter, source_path: path.to_path_buf(), blocking: file.blocking,
         timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, max_timeout_secs(event, file.blocking)),
-        tool_filter: file.tool.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
-        source_path: path.to_path_buf(),
-        blocking: file.blocking,
         max_refusals: file.max_refusals.unwrap_or(MAX_TURN_END_CONTINUATIONS).clamp(1, MAX_TURN_END_CONTINUATIONS),
+        tools_filter, matcher, protocol, source_sha256: sha,
     })
 }
-
 fn unstartable_as_written(e: &std::io::Error) -> bool {
     #[cfg(unix)] { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENOEXEC)) }
     #[cfg(not(unix))] { e.kind() == std::io::ErrorKind::NotFound }
 }
-
+fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
+    let s = [a, b].into_iter().map(str::trim).find(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {} (exit {code})", hook.source_path.display()), str::to_string);
+    let cs: Vec<char> = s.chars().collect();
+    if cs.len() <= MAX_REASON_CHARS { return HookRun::Block(s); }
+    HookRun::Block(format!("{}\n...\n{}", cs[..245].iter().collect::<String>(), cs[cs.len() - 245..].iter().collect::<String>()))
+}
 async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
     if cancel.is_cancelled() { return HookRun::Cancelled; }
-    if let Some(script) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
-        return HookRun::Unstarted(format!(
-            "failed to start hook '{}' ({}): script '{script}' does not exist",
-            hook.command, hook.source_path.display()
-        ));
-    }
-    let request = ProcessRequest {
-        program: hook.command.clone().into(),
-        args: hook.args.iter().cloned().map(Into::into).collect(),
-        cwd: cwd.to_path_buf(),
-        stdin: StdinMode::json_line(&payload),
-        timeout: Duration::from_secs(hook.timeout_secs),
-        idle_watch: IdleWatch::Off,
-        capture: CaptureSpec { head_bytes: MAX_REASON_CHARS * 4, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-        env_allowlist: None,
-        self_link: false,
-        env: Vec::new(),
+    let wkind = match hook.protocol {
+        ToolProtocol::Python => Some((WorkerKind::Python, None)),
+        ToolProtocol::PythonScript => {
+            if let Some((p, argv)) = registry::python_script_target(&hook.command, &hook.args, true) {
+                let explicit = hook.command != "python3";
+                if explicit || registry::python_script_is_warm_safe(cwd, p) {
+                    let k = if explicit { WorkerKind::PythonBin(hook.command.clone()) } else { WorkerKind::Python };
+                    Some((k, Some(argv)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        ToolProtocol::Node => Some((WorkerKind::Node, None)),
+        ToolProtocol::Ndjson => Some((WorkerKind::Ndjson(hook.command.clone(), hook.args.clone()), None)),
+        _ => None,
     };
-    match execution::run_process(request, cancel.clone()).await {
+    if let Some((kind, script_argv)) = wkind {
+        let target = if registry::is_script_ext(&hook.source_path) {
+            &hook.source_path
+        } else if hook.protocol == ToolProtocol::PythonScript {
+            registry::python_script_target(&hook.command, &hook.args, true).map(|(p, _)| Path::new(p))
+                .or_else(|| interpreter_script(&hook.command, &hook.args).map(Path::new))
+                .unwrap_or_else(|| Path::new(&hook.command))
+        } else {
+            interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command))
+        };
+        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && !cwd.join(target).exists() {
+            return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display()));
+        }
+        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv).await {
+            Ok((0, _, _)) => HookRun::Allow,
+            Ok((c, so, se)) => block_reason(hook, c, &so, &se),
+            Err(_) if cancel.is_cancelled() => HookRun::Cancelled,
+            Err(e) if e.starts_with("failed to start ") => HookRun::Unstarted(e),
+            Err(e) => HookRun::Block(format!("hook '{}' {e}", hook.source_path.display())),
+        };
+    }
+    if let Some(s) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
+        return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{s}' does not exist", hook.command, hook.source_path.display()));
+    }
+    let req = ProcessRequest {
+        program: hook.command.clone().into(), args: hook.args.iter().cloned().map(Into::into).collect(),
+        cwd: cwd.to_path_buf(), stdin: StdinMode::json_line(&payload), timeout: Duration::from_secs(hook.timeout_secs),
+        idle_watch: IdleWatch::Off, capture: CaptureSpec { head_bytes: MAX_REASON_CHARS * 4, tail_bytes: MAX_REASON_CHARS * 4, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
+        env_allowlist: None, self_link: false, env: Vec::new(),
+    };
+    match execution::run_process(req, cancel.clone()).await {
         Err(ProcessError::Spawn(e)) => {
-            let reason = format!("failed to start hook '{}' ({}): {e}", hook.command, hook.source_path.display());
-            if unstartable_as_written(&e) { HookRun::Unstarted(reason) } else { HookRun::Block(reason) }
+            let r = format!("failed to start hook '{}' ({}): {e}", hook.command, hook.source_path.display());
+            if unstartable_as_written(&e) { HookRun::Unstarted(r) } else { HookRun::Block(r) }
         }
         Err(ProcessError::Wait(e)) => HookRun::Block(format!("hook '{}' failed: {e}", hook.source_path.display())),
-        Ok(output) => match output.termination {
+        Ok(o) => match o.termination {
             Termination::Cancelled => HookRun::Cancelled,
-            Termination::TimedOut | Termination::Stuck { .. } => {
-                HookRun::Block(format!("hook '{}' timed out after {}s", hook.source_path.display(), hook.timeout_secs))
-            }
-            Termination::Exited(status) if status.success() => HookRun::Allow,
-            Termination::Exited(status) => {
-                let mut reason = [&output.stdout.head, &output.stderr.head]
-                    .into_iter()
-                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("blocked by hook {} (exit {})", hook.source_path.display(), status.code().unwrap_or(-1)));
-                if reason.chars().count() > MAX_REASON_CHARS {
-                    reason = reason.chars().take(MAX_REASON_CHARS).collect::<String>() + "…";
-                }
-                HookRun::Block(reason)
-            }
+            Termination::TimedOut | Termination::Stuck { .. } => HookRun::Block(format!("hook '{}' timed out after {}s", hook.source_path.display(), hook.timeout_secs)),
+            Termination::Exited(st) if st.success() => HookRun::Allow,
+            Termination::Exited(st) => block_reason(hook, st.code().unwrap_or(-1), &String::from_utf8_lossy(&o.stdout.rendered_bytes()), &String::from_utf8_lossy(&o.stderr.rendered_bytes())),
         },
     }
 }
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -665,6 +688,7 @@ pub(crate) mod tests {
         let hook = HookSpec {
             event: HookEvent::PostToolUse, command: "/bin/echo".into(), args: vec![], timeout_secs: 1,
             tool_filter: None, source_path: PathBuf::from("/hooks/a.toml"), blocking: false, max_refusals: MAX_TURN_END_CONTINUATIONS,
+            tools_filter: vec![], matcher: None, protocol: ToolProtocol::Oneshot, source_sha256: String::new(),
         };
         let long = "é".repeat(MAX_OUTPUT_BYTES);
         let p1 = tool_payload(&hook, "s", "bash", &serde_json::json!({}), Path::new("/p"), Some(&crate::tools::ToolOutcome::ok(long.clone())));

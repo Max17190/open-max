@@ -10,7 +10,7 @@ use open_max_core::sessions;
 use open_max_core::types::{AgentEvent, ChatMessage};
 use serde_json::{json, Value};
 
-const WINDOW: usize = 1_000_000;
+const WINDOW: usize = 300_000;
 const TASK: &str = "Investigate and fix the issue.";
 const MILESTONE: &str = "[epoch milestone ";
 
@@ -147,6 +147,11 @@ async fn mega_window_below_112k_takes_zero_proactive_folds_even_after_edits() {
         assert_eq!((reqs.len(), compacted_count(&events)), (2, 0), "{label}");
         assert!(milestones(&transcript).is_empty(), "{label}");
     }
+    // 1M flat window must NOT prematurely fold at 220k (preserves warm KV cache on marathon runs!).
+    let replies = vec![edit_reply("e1", "work.txt", "ok\n", 220_000), text_reply("done", 220_500)];
+    let (reqs, events, transcript, _) = run_turn(RunOpts { window: 1_000_000, ..Default::default() }, &[], seed_exchanges(24, 36_000), replies).await;
+    assert_eq!((reqs.len(), compacted_count(&events)), (2, 0), "1m-flat-220k");
+    assert!(milestones(&transcript).is_empty(), "1m-flat-220k");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,7 +233,7 @@ async fn multi_epoch_folds_replace_single_slot_milestone_and_archive_prior_lossl
         text_reply("all done", 70_500),
         text_reply("spec audit ok", 71_000),
     ]);
-    let (reqs, events, transcript, archive) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
+    let (reqs, events, transcript, archive) = run_turn(RunOpts { window: 350_000, ..Default::default() }, &[], seed_exchanges(24, 32_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&events)), (22, 2));
     let ms = milestones(&transcript);
     assert_eq!(ms.len(), 1);
@@ -244,9 +249,9 @@ async fn epoch_cooldown_blocks_consecutive_folds_within_sixteen_turns() {
         let cmd = format!("python3 -c \"print('{i}:' + 'a' * 60000)\"");
         replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": cmd}), 55_000 + i * 15_000));
     }
-    replies.extend([text_reply("done", 235_000), text_reply("spec audit ok", 236_000)]);
+    replies.push(text_reply("done", 235_000));
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
-    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (16, 1, 1));
+    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (15, 1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -271,7 +276,7 @@ async fn compaction_max_resets_caps_epoch_folds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_above_price_tier_caps_eoq_threshold_before_tier_cliff() {
     let replies = vec![edit_reply("e1", "work.txt", "ok\n", 252_000), text_reply("Changed: work.txt. Open: finish.", 252_500), text_reply("done", 65_000)];
-    let opts = RunOpts { prices: Some(json!({"input": 5.0, "cached_input": 0.25, "output": 15.0, "long_above": 272_000})), ..Default::default() };
+    let opts = RunOpts { window: 1_000_000, prices: Some(json!({"input": 5.0, "cached_input": 0.25, "output": 15.0, "long_above": 272_000})), ..Default::default() };
     let (reqs, events, transcript, _) = run_turn(opts, &[], seed_read_exchanges(25, 40_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
 }

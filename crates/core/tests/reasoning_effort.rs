@@ -193,20 +193,11 @@ async fn custom_endpoint_rejections_keep_the_backend_error_without_changing_effo
 #[tokio::test]
 async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal() {
     let sse_ok = chat_sse_answer("done");
-    let cut_call_4k = (
-        200,
-        "application/json",
-        json!({
-            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"cut"}}]}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 4_096}
-        })
-        .to_string(),
-    );
     let refused = (400, "application/json", json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string());
 
     for (effort, expected) in [
-        (Some("low"), 16_384), (Some("medium"), 16_384), (Some("high"), 16_384),
-        (Some("xhigh"), 16_384), (Some("max"), 16_384), (Some("minimal"), 4_096), (None, 4_096),
+        (Some("low"), 131_072), (Some("medium"), 131_072), (Some("high"), 131_072),
+        (Some("xhigh"), 131_072), (Some("max"), 131_072), (Some("minimal"), 4_096), (None, 4_096),
     ] {
         let (limits, events) = run_checkpoint(effort, 4_096, None, vec![sse_ok.clone()]).await;
         assert_eq!(limits, vec![expected], "{effort:?}");
@@ -214,14 +205,14 @@ async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal()
     }
     assert_eq!(run_checkpoint(Some("high"), 12_288, None, vec![sse_ok.clone()]).await.0, vec![12_288]);
     for effort in [Some("low"), Some("max")] {
-        let (limits, events) = run_checkpoint(effort, 4_096, None, vec![cut_call_4k.clone(), refused.clone(), sse_ok.clone()]).await;
-        assert_eq!(limits, vec![16_384, 32_768, 16_384], "{effort:?}");
+        let (limits, events) = run_checkpoint(effort, 4_096, None, vec![refused.clone(), sse_ok.clone()]).await;
+        assert_eq!(limits, vec![131_072, 65_536], "{effort:?}");
         assert_eq!(stop_reason(&events), "stop");
     }
 }
 
 #[tokio::test]
-async fn soft_checkpoint_16k_steps_to_32k_on_cut_one_then_64k_and_promotes_sticky_32k() {
+async fn soft_effort_sends_full_ceiling_and_evicts_circular_thought_on_repeated_cuts() {
     let json_reply = |body: Value| (200u16, "application/json", body.to_string());
     let cut_thought = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "thinking..."}}],
@@ -238,19 +229,16 @@ async fn soft_checkpoint_16k_steps_to_32k_on_cut_one_then_64k_and_promotes_stick
     let done = json_reply(json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}));
 
     for effort in ["low", "medium", "high"] {
-        let (limits, events) = run_checkpoint(Some(effort), 4096, None, vec![cut_thought(16_384), cut_thought(32_768), cut_thought(65_536), ok_call.clone(), done.clone()]).await;
-        assert_eq!(limits, vec![16_384, 32_768, 65_536, 65_536, 32_768], "{effort}");
+        let (limits, events) = run_checkpoint(Some(effort), 4096, None, vec![cut_thought(131_072), cut_thought(131_072), ok_call.clone(), done.clone()]).await;
+        assert_eq!(limits, vec![131_072, 131_072, 131_072, 131_072], "{effort}");
         let notes: Vec<&str> = harness_notes(&events).into_iter().filter(|t| t.starts_with("[reply cut:")).collect();
-        assert_eq!(notes.len(), 3, "{effort}: {notes:?}");
-        assert!(notes[0].contains("max_tokens (16384) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."));
-        assert!(!notes[0].contains("32768") && !notes[0].contains("16384 tokens"));
+        assert_eq!(notes.len(), 2, "{effort}: {notes:?}");
+        assert!(notes[0].contains("max_tokens (131072) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."));
         assert!(notes[1].contains("circular thought was not retained") && notes[1].contains("short script or tool call"));
-        assert!(notes[2].contains("circular thought was not retained") && notes[2].contains("short script or tool call"));
         assert_eq!(stop_reason(&events), "stop");
 
-        // Isolated single cut snaps back to 16_384 cleanly.
-        let (call_limits, call_events) = run_checkpoint(Some(effort), 4096, None, vec![cut_call(16_384), ok_call.clone(), done.clone()]).await;
-        assert_eq!(call_limits, vec![16_384, 32_768, 16_384], "{effort}");
+        let (call_limits, call_events) = run_checkpoint(Some(effort), 4096, None, vec![cut_call(131_072), ok_call.clone(), done.clone()]).await;
+        assert_eq!(call_limits, vec![131_072, 131_072, 131_072], "{effort}");
         assert_eq!(stop_reason(&call_events), "stop");
     }
 
@@ -258,21 +246,21 @@ async fn soft_checkpoint_16k_steps_to_32k_on_cut_one_then_64k_and_promotes_stick
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "x".repeat(used as usize * 4)}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": 0}}
     }));
-    let (mixed_limits, mixed_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_text(16_384), cut_text(32_768), cut_text(65_536), cut_thought(131_072), ok_call.clone(), done.clone()]).await;
-    assert_eq!(mixed_limits, vec![16_384, 32_768, 65_536, 131_072, 65_536, 32_768]);
+    let (mixed_limits, mixed_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_text(131_072), cut_thought(131_072), ok_call.clone(), done.clone()]).await;
+    assert_eq!(mixed_limits, vec![131_072, 131_072, 131_072, 131_072]);
     assert_eq!(stop_reason(&mixed_events), "stop");
 
     let cut_hidden = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Checking..."}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used.saturating_sub(10)}}
     }));
-    let (hidden_limits, hidden_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_hidden(16_384), cut_hidden(32_768), cut_hidden(65_536), ok_call, done]).await;
-    assert_eq!(hidden_limits, vec![16_384, 32_768, 65_536, 65_536, 32_768]);
+    let (hidden_limits, hidden_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_hidden(131_072), cut_hidden(131_072), ok_call, done]).await;
+    assert_eq!(hidden_limits, vec![131_072, 131_072, 131_072, 131_072]);
     assert_eq!(stop_reason(&hidden_events), "stop");
 }
 
 #[tokio::test]
-async fn high_effort_unkept_thought_escalates_on_cut_one_with_honest_note_and_promotes_sticky_32k() {
+async fn high_effort_unkept_thought_keeps_full_ceiling_with_honest_note() {
     let sse = |ev: Value| (200u16, "text/event-stream", format!("data: {ev}\n\n"));
     let cut_unkept = |used: u64| sse(json!({
         "type": "response.incomplete",
@@ -281,13 +269,34 @@ async fn high_effort_unkept_thought_escalates_on_cut_one_with_honest_note_and_pr
     let ok_call = sse(json!({"type": "response.completed", "response": {"status": "completed", "output": [{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\".\"}"}], "usage": {"input_tokens": 100, "output_tokens": 50}}}));
     let done = sse(json!({"type": "response.completed", "response": {"status": "completed", "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "done"}]}], "usage": {"input_tokens": 100, "output_tokens": 10}}}));
 
-    let (limits, events) = run_checkpoint(Some("high"), 4096, Some("responses"), vec![cut_unkept(16_384), cut_unkept(32_768), cut_unkept(65_536), ok_call, done]).await;
-    assert_eq!(limits, vec![16_384, 32_768, 65_536, 65_536, 32_768]);
+    let (limits, events) = run_checkpoint(Some("high"), 4096, Some("responses"), vec![cut_unkept(131_072), cut_unkept(131_072), ok_call, done]).await;
+    assert_eq!(limits, vec![131_072, 131_072, 131_072, 131_072]);
     let notes: Vec<&str> = harness_notes(&events).into_iter().filter(|t| t.starts_with("[reply cut:")).collect();
     assert_eq!(notes, vec![
-        "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
-        "[reply cut: it reached max_tokens (32768) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
-        "[reply cut: it reached max_tokens (65536) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
+        "[reply cut: it reached max_tokens (131072) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
+        "[reply cut: it reached max_tokens (131072) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
     ]);
     assert_eq!(stop_reason(&events), "stop");
+}
+
+#[tokio::test]
+async fn undeclared_soft_effort_starts_at_65k_and_steps_down_on_400() {
+    let refused = (400, "application/json", json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string());
+    let (url, requests) = recording_http_script(vec![refused, chat_sse_answer("done"), chat_sse_answer("done2")]).await;
+    let ws = TempWorkspace::new("effort-undeclared-65k");
+    ws.write_settings(json!({
+        "base_url": url,
+        "model": "undeclared-thinker",
+        "context_tokens": 1_048_576,
+        "reasoning_effort": "high"
+    }));
+    ws.trust(ApprovalMode::Auto);
+    let (core, mut rx, id) = ws.core_session();
+    let events = drive_turn(&core, &mut rx, &id, &ws.project, "solve").await;
+    assert_eq!(stop_reason(&events), "stop");
+    let events2 = drive_turn(&core, &mut rx, &id, &ws.project, "follow up").await;
+    close(&core, &id).await;
+    let limits: Vec<u64> = parse_bodies(&requests).iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(limits, vec![65_536, 32_768, 32_768]);
+    assert_eq!(stop_reason(&events2), "stop");
 }

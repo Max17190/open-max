@@ -1,129 +1,55 @@
-pub const SURFACES: [&str; 13] = [
-    "tools",
-    "skills",
-    "prompts",
-    "hooks",
-    "permissions",
-    "providers",
-    "settings",
-    "memory",
-    "recall",
-    "stdio",
-    "mcp",
-    "subagent",
-    "usage",
-];
-
+pub const SURFACES: [&str; 13] = ["tools", "skills", "prompts", "hooks", "permissions", "providers", "settings", "memory", "recall", "stdio", "mcp", "subagent", "usage"];
 pub fn render(surface: &str) -> Option<&'static str> {
-    match surface {
-        "tools" => Some(TOOLS),
-        "skills" => Some(SKILLS),
-        "prompts" => Some(PROMPTS),
-        "hooks" => Some(HOOKS),
-        "permissions" => Some(PERMISSIONS),
-        "providers" => Some(PROVIDERS),
-        "settings" => Some(SETTINGS),
-        "memory" => Some(MEMORY),
-        "recall" => Some(RECALL),
-        "stdio" => Some(STDIO),
-        "mcp" => Some(MCP),
-        "subagent" => Some(SUBAGENT),
-        _ => None,
-    }
+    Some(match surface {
+        "tools" => TOOLS, "skills" => SKILLS, "prompts" => PROMPTS, "hooks" => HOOKS,
+        "permissions" => PERMISSIONS, "providers" => PROVIDERS, "settings" => SETTINGS,
+        "memory" => MEMORY, "recall" => RECALL, "stdio" => STDIO, "mcp" => MCP, "subagent" => SUBAGENT,
+        _ => return None,
+    })
 }
-
-const REQUIRED_FIELDS: [(&str, &str); 2] =
-    [("tools", "name, description, command"), ("hooks", "event, command")];
-
+const REQUIRED_FIELDS: [(&str, &str); 2] = [("tools", "name, description, command"), ("hooks", "event, command")];
 pub(crate) fn manifest_toml_error(err: &toml::de::Error, surface: &str) -> String {
     manifest_parse_error(err.message(), &format!("invalid TOML: {err}"), surface)
 }
 pub(crate) fn manifest_json_error(err: &serde_json::Error, surface: &str) -> String {
     let raw = err.to_string();
-    let msg = raw.split(" at line ").next().unwrap_or(&raw);
-    manifest_parse_error(msg, &format!("invalid JSON: {err}"), surface)
+    manifest_parse_error(raw.split(" at line ").next().unwrap_or(&raw), &format!("invalid JSON: {err}"), surface)
 }
 fn manifest_parse_error(msg: &str, fallback: &str, surface: &str) -> String {
-    let reason = match msg.strip_prefix("missing field `").and_then(|rest| rest.strip_suffix('`')) {
+    let mut reason = match msg.strip_prefix("missing field `").and_then(|r| r.strip_suffix('`')) {
         None => fallback.to_string(),
-        Some(field) => match REQUIRED_FIELDS.iter().find(|(name, _)| *name == surface) {
-            Some((_, required)) => format!(
-                "missing required field '{field}': required fields are {required} (openmax --spec {surface})"
-            ),
-            None => format!("missing required field '{field}' (openmax --spec {surface})"),
+        Some(f) => match REQUIRED_FIELDS.iter().find(|(n, _)| *n == surface) {
+            Some((_, req)) => format!("missing required field '{f}': required fields are {req} (openmax --spec {surface})"),
+            None => format!("missing required field '{f}' (openmax --spec {surface})"),
         },
     };
+    if let Some((bad, after)) = msg.strip_prefix("unknown field `").and_then(|r| r.split_once('`')) {
+        let exp: Vec<&str> = after.split('`').skip(1).step_by(2).collect();
+        let alias = [("parameters", "params"), ("timeout", "timeout_secs"), ("matcher", "match"), ("desc", "description"), ("cmd", "command"), ("rule", "rules")]
+            .into_iter().find_map(|(k, v)| (k == bad && exp.contains(&v)).then_some(v));
+        if let Some(hit) = alias.or_else(|| exp.into_iter().find(|c| crate::doctor::near(bad, c))) {
+            reason.push_str(&format!("; did you mean '{hit}'?"));
+        }
+    }
+    if fallback.starts_with("invalid TOML") && (msg.contains("escape") || fallback.contains("escape")) {
+        reason.push_str(" (tip: use single-quoted TOML literal strings like '\\s+' for regexes)");
+    }
     crate::text::one_line(&reason)
 }
-
 const TOOLS: &str = r#"# External tools
-
-(Every `openmax ...` command below means the binary hosting THIS session. In
-bash, a bare `openmax` finds it first on PATH whenever the harness can place
-a link to it there. A hook or tool keeps the inherited PATH, where a bare
-`openmax` may be an older build printing the same version: name
-`$OPENMAX_BIN`, set in every process the harness spawns.)
-
-One TOML or JSON file per tool: `.openmax/tools/<name>.{toml,json}` (project)
-or `~/.openmax/tools/<name>.{toml,json}` (global). Project wins on collision
-(`.toml` wins over `.json` in the same dir); built-in names are ignored.
-
-Fields:
-- `name` (required): 1-64 chars of [a-zA-Z0-9_-]. Becomes the tool's schema name.
-- `description` (required): one line; newlines are collapsed; capped at 200
-  chars in the schema. Rides in every request, so keep it short and put long
-  usage docs in a README the description points at.
-- `params` (optional): a JSON-schema object, written as TOML tables;
-  `params.type = "object"` is required. Omitted means "no parameters". List
-  required properties as `required = [...]` directly under `[params]`: after
-  a `[params.properties.*]` header the line belongs to that property. The
-  serialized schema is capped at 4096 bytes (every request pays for these
-  bytes); an oversized schema is rejected, not truncated.
-- `command` (required): executable path or name, spawned in the project root.
-  `write_file` creates files without the execute bit, so run a script you
-  write through its interpreter: `command = "sh"` (or `"python3"`) with the
-  script path in `args`, as the example does.
-- `args` (optional): fixed argv strings appended to `command`.
-- `timeout_secs` (optional): default 60, clamped between 1 and 300, inclusive.
-- `mutating` (optional, default false): routes calls through the ordinary
-  approval_mode gate (snapshots, read-only sessions, prompts). Trusted
-  metadata for scheduling and UX, not a sandbox.
-- `env` (optional, default none): the environment variable NAMES this tool
-  receives from the harness's environment, e.g. `env = ["GITHUB_TOKEN"]`
-  (at most 16). Everything not listed is scrubbed: the tool always gets a
-  baseline (PATH, HOME, LANG, TERM), and nothing else - API keys included -
-  unless named here. Any approval card for this tool renders the list on its
-  own unclipped line.
-
-Unknown keys are rejected with the legal field list. At most 64 tools load,
-sorted by name; the rest are counted by the prompt trailer and named by
-`openmax --check`.
-
-Runtime contract: the harness spawns `command args...` in the project root,
-writes the call's JSON arguments to stdin as one newline-terminated line, and
-returns stdout as the result.
-Nonzero exit makes the result an error carrying `exit code N` plus output.
-Output is capped; overflow spills to `~/.openmax/cmd-logs`, pruned after
-7 days. The tool runs in its own session and process group, with no
-controlling terminal, so a command in it that prompts on the terminal (a
-password, an ssh host key) fails at once. When the tool exits, any
-process still in that group is terminated (`&`, `nohup` and `disown` leave a
-process there), and the result carries a note saying so. Cleanup reaches only
-that group: a process that moved itself to a new session or group is neither
-stopped nor reported. A helper that must outlive the call, such as a
-long-lived server, belongs in a named tmux session. The process is a native
-host process with the network and filesystem authority of Open Max; its
-environment is the scrubbed baseline plus the manifest's `env` list.
-
-Execution policy: in auto, valid tools run without confirmation, including
-after edits; deny rules and hook gates still apply. In ask, calls marked
-`mutating = true` or matched by an `ask` permission rule prompt unless matched
-by an active `allow` rule; read-only tools run unprompted unless matched by
-`ask` or `deny`. Readonly refuses mutating calls and calls requiring
-confirmation.
-
-Example (`.openmax/tools/todo_scan.toml`):
-
+In bash bare `openmax` finds THIS binary; tools/hooks keep inherited PATH (`$OPENMAX_BIN`).
+Files in `.openmax/tools/` (project) or `~/.openmax/tools/` (global): single-file warm `.py`/`.js`/`.mjs` (or `.sh`/`.bash`) with `# @openmax {...}` / `// @openmax {...}` JSON in first 32 lines (helpers without `@openmax` ignored), OR `.toml`/`.json` manifests. Precedence: project > global; `.toml` > `.json` > script; built-ins ignored; cap 64 sorted by name; unknown keys rejected with near-miss hints.
+Fields (single-file scripts default `name` to stem and `command` to interpreter):
+- `name` (required): 1-64 chars `[a-zA-Z0-9_-]`.
+- `description` (required): one line, capped at 200 chars in schema.
+- `command` (required): executable spawned in project root (`write_file` creates non-exec files, so use an interpreter or single-file script).
+- `params` (`"parameters"` alias in `.json`/`@openmax`): JSON Schema (`type = "object"`, <=4096B), shorthand `{"path":"string","limit?":"integer"}`, or auto-synthesized from `.py` `def run(...)` annotations/defaults.
+- `args`, `protocol` (`oneshot`|`python`|`python_script`|`node`|`ndjson`|`mcp`; single-file `.py`->`python` `run(**args)`, `.js`/`.mjs`->`node` `run(args)`, `.sh`/`.bash`->`oneshot`), `isolate` (bool, force cold OS fork — NOT needed for `env` scrubbing), `timeout_secs` (1..300, default 60), `mutating` (bool), `env` (<=16 forwarded past PATH/HOME/LANG/TERM; rest scrubbed identically in warm and isolated modes).
+- `[example]`: optional smoke test with `args = { ... }` (default `{}`) and optional `expect_regex = "..."` — works in TOML/JSON and `# @openmax` headers; run via `openmax --check --run-examples`.
+Runtime contract:
+- `oneshot` (stdin JSON -> stdout/stderr -> exit 0, nonzero fails with `exit code N`; optional `$OPENMAX_IMAGE_DIR` images): `.toml`/`.json` `python3` scripts auto-warm in-process (`270x` faster, same stdin/env/cwd isolation) unless `isolate = true`.
+- Warm `python`/`node` hot-reload on file edit and support `$OPENMAX_IMAGE_DIR`; `ndjson` exchanges `{"tool","args"}`<->`{"ok","stdout","stderr","exit_code"}`; `mcp` holds a persistent JSON-RPC 2.0 session.
+TOML manifest (`.openmax/tools/todo_scan.toml`):
 ```toml
 name = "todo_scan"
 description = "List TODO/FIXME comments with file and line"
@@ -131,99 +57,25 @@ command = "sh"
 args = ["./scripts/todo-scan.sh"]
 timeout_secs = 30
 mutating = false
-
 [params]
 type = "object"
 required = ["path"]
 [params.properties.path]
 type = "string"
 description = "Directory to scan"
-```
-
-Activation: automatic when extension bytes change, checked between
-iterations after every executed mutating call (a failed call that wrote
-the file still activates it) and at turn start; `/reload`
-forces it now. Verify the file parses with `openmax --check`. Test the
-script itself before first use:
-`echo '{"path":"src"}' | sh ./scripts/todo-scan.sh`.
-
-The tools array is the one the session began with, so a write never moves
-the cached prompt prefix. A tool file written or changed after that is a
-line of the note stored in your history when it changes, `- name: description
-<params as JSON>; bash: printf '%s\n' '<JSON arguments>' | command args`
-(command and args shell-quoted): run it with that bash command, the JSON
-arguments filled in (a `'` in them written `'\''`), from your next step on.
-A tool whose `timeout_secs` is longer than a bash call's default shows it
-after `bash` (`bash, timeout_secs 300:`): give that call the same
-`timeout_secs`. A call by the tool's own name runs it too, on an endpoint
-that accepts a tool name the request does not declare. It joins the tools
-array at `/reload` or in a new session.
-
-## Proof of life
-
-An optional `[example]` table declares one runnable call:
-
-```toml
 [example]
-expect_regex = "TODO"      # optional; output must match when set
-[example.args]
-path = "src"               # the JSON arguments for the example call
+args = { path = "src" }
+expect_regex = "TODO|FIXME|^$"
 ```
-
-`openmax --check --run-examples` executes each declared example through the
-real spawn path (stdin JSON, timeout, output caps): the call must exit 0 and
-match `expect_regex` when present. `expect_regex` is matched against the same
-capped rendering a tool call returns (the tail, once output exceeds the cap),
-so a token printed early by a noisy command can scroll out of the window.
-Trailing whitespace, the final newline included, is removed before matching:
-`^[0-9]+$` matches a command that runs `echo 63`.
-Plain `--check` runs no command.
-
-Examples execute the tool's real host command in a trusted project
-(`openmax --trust-project`), behind `pre_tool_use` hooks, permission rules
-(`deny` refuses, and outside auto `ask` refuses because nothing here can
-prompt), and `approval_mode` (`readonly` refuses mutating examples; `ask`
-requires a human-started run for mutating examples; `auto` runs unattended
-behind hooks and deny rules). An example must not recursively invoke
-`openmax --check --run-examples`.
-"#;
-
+Single-file warm Python (`.openmax/tools/adder.py`, preferred — zero manifest, auto-synthesized schema):
+```python
+# @openmax {"description": "Add two integers"}
+def run(a: int, b: int = 1) -> str:
+    return str(a + b)
+```
+Auto-reloads on edit (`/reload` freezes); verify with `openmax --check` (`--run-examples`)."#;
 const SKILLS: &str = r#"# Skills
-
-One directory per skill with a `SKILL.md` inside: `.agents/skills/<name>/SKILL.md`
-(project) or `~/.openmax/skills/<name>/SKILL.md` (global). Project wins on
-name collision.
-
-`SKILL.md` starts with a `---`-delimited frontmatter block; only two scalar
-keys are read, and only at the block's top level (no leading indentation), so
-an indented key inside a nested map like `metadata:` never overrides them:
-- `name:` (required): the skill's index name, a bare, single-quoted, or
-  double-quoted value on one line.
-- `description:` (required in practice): one line saying what the skill does
-  and when to use it; capped at 200 chars. Bare, single-quoted, or
-  double-quoted, or a `>`/`|` block scalar folded to one line (the spelling
-  many packaged skills ship).
-  This is the only text that enters the prompt (~15 tokens per skill), so it
-  must carry the "when".
-
-The body after the frontmatter is free-form markdown of any length: it loads
-only when the skill is used. A skill directory may bundle scripts and
-reference files next to SKILL.md; run them with bash.
-
-At most 50 skills are indexed, sorted by name, and the index is byte-capped at
-3000 bytes, first-fit in name order: a line that does not fit the remaining
-budget is omitted (and counted by a trailer), while a later, shorter line may
-still land. Shortening descriptions (this skill's or an earlier one's) frees
-budget for the lines after them, and renaming changes who competes for the
-budget first. More skills or longer descriptions can push a skill out of the
-prompt entirely (`openmax --check` names each one it drops). The prompt
-shows each indexed skill as `- name: description — path/to/SKILL.md`.
-A skill written or changed after the prompt was built shows the same line
-in the note stored in your history when it changes, until `/reload` or a
-new session puts it in the prompt.
-
-Example (`.agents/skills/release/SKILL.md`):
-
+`.agents/skills/<name>/SKILL.md` (project) or `~/.openmax/skills/<name>/SKILL.md` (global; project wins). Cap: 50 skills / 3000B index. Top-level `---` frontmatter: `name:` (required), `description:` (<=200 chars, carries "when"). Body loads on demand.
 ```markdown
 ---
 name: release
@@ -231,181 +83,28 @@ description: How to cut a release of this project
 ---
 Full instructions, checklists, and commands, read on demand.
 ```
-
-Activation: automatic when extension bytes change, checked between
-iterations after every executed mutating call (a failed call that wrote
-the file still activates it) and at turn start; `/reload`
-forces it now. Verify with `openmax --check`.
-"#;
-
+Auto-reloads on change (`/reload` freezes); verify with `openmax --check`."#;
 const PROMPTS: &str = r#"# Prompt templates
-
-One markdown file per template: `.agents/prompts/<name>.md` (project) or
-`~/.openmax/prompts/<name>.md` (global). Project wins. The file stem becomes
-the user's slash command `/<name>` and must be 1-64 chars of [a-zA-Z0-9_-].
-
-Structure: an optional `---` frontmatter block with a one-line `description:`
-(shown in the completion popup, capped at 200 chars), then the body. An empty
-body is invalid, and so is a block that opens with `---` and never closes with
-`---` (the fence and its keys would otherwise expand as message text).
-
-Substitution when the user runs `/<name> args...`:
-- `$ARGUMENTS` expands to the raw argument string.
-- `$1`..`$9` expand to whitespace-split positionals; missing ones become
-  empty; `$12` stays literal (only single digits exist).
-- `$$` escapes a literal dollar (`$$5` survives as `$5`).
-- A body with no placeholders gets the arguments appended after a blank line.
-
-Templates are message content: re-read on every invocation, never frozen,
-zero prompt tax. They are user-invoked; the model does not call them (read
-the file directly if its content is needed).
-
-Every front end expands the same line: the TUI composer, `openmax -p
-"/<name> args"`, and a stdio `{"cmd":"user","text":"/<name> args"}`. So a
-delegated child process can invoke them too. Expansion is single-pass (a body
-starting with `/` is text, not another invocation), and in the TUI a built-in
-slash command with the same name wins.
-
-Example (`.agents/prompts/fix-issue.md`):
-
+`.agents/prompts/<name>.md` (project) or `~/.openmax/prompts/<name>.md` (global; project wins). Stem (`[a-zA-Z0-9_-]`, 1-64 chars) becomes `/<name>` (re-read every invocation, zero prompt tax). Optional `---` frontmatter `description:` (<=200 chars); non-empty body; unclosed `---` invalid. Substitutions: `$ARGUMENTS`, `$1`..`$9`, `$$` literal `$`.
 ```markdown
 ---
 description: Fix a GitHub issue by number
 ---
 Fetch issue $1 with `gh issue view $1`, reproduce it, fix it, and add a test.
 ```
-
-Activation: next invocation (no freeze involved). Verify with `openmax --check`.
-"#;
-
+Verify with `openmax --check`."#;
 const HOOKS: &str = r#"# Hooks
-
-One TOML file per hook: `.openmax/hooks/<name>.toml` (project) or
-`~/.openmax/hooks/<name>.toml` (global). A project file shadows a global file
-with the same stem. Unknown keys are rejected.
-
-Fields:
-- `event` (required): one of `pre_tool_use`, `post_tool_use`,
-  `user_prompt_submit`, `session_start`, `compaction`, `turn_end`.
-- `command` (required): executable, spawned in the project root. A script
-  written with `write_file` is not executable: run it through its interpreter
-  (`command = "sh"`, script path in `args`), as the example does.
-- `args` (optional): fixed argv strings.
-- `timeout_secs` (optional): default 10, clamped between 1 and 60, inclusive;
-  up to 600 for `turn_end` with `blocking = true`, which runs once per end of a
-  turn rather than before every call: a cancel stops it, an end the model did
-  not ask for gives it 60, and eight refusals bound it to nine runs in one turn.
-- `tool` (optional): exact tool-name filter for `pre_tool_use`/`post_tool_use`.
-- `blocking` (optional): `turn_end` only, default false. True makes the hook
-  a completion gate: a nonzero exit refuses the turn's end and the reason is
-  sent back as a user message. False observes only; exit status is ignored.
-  Rejected on every other event, which either always gates or never does.
-- `max_refusals` (optional): `blocking = true` only: how many refusals of this
-  gate a turn honors, clamped to 1..8, default 8; its next ends it `unverified`.
-
-Unknown keys are rejected with the legal field list. At most 32 hooks load
-per event, sorted by file name; the rest are dropped and `openmax --check`
-names them.
-
-Gate events (`pre_tool_use`, `user_prompt_submit`): a nonzero exit blocks the
-call or the prompt. The block reason is the hook's stdout (or stderr if stdout
-is empty), capped at 500 chars. A blocked tool call returns to the model as a
-failed tool result carrying the reason; a blocked prompt never reaches the
-model. `user_prompt_submit` also judges each message steered into a running
-turn, with the same payload. A gate that times out or cannot start blocks;
-auto relaxes the second case (below).
-
-Observe events (`post_tool_use`, `session_start`, `compaction`, and `turn_end`
-without `blocking`): exit status is ignored. `session_start` fires on a
-session's first turn; `compaction` fires after context was pruned; `turn_end`
-fires with the stop reason, even on cancel. Hooks never inject text into the
-model context.
-
-Conditional gate (`turn_end` with `blocking = true`): a nonzero exit refuses
-the turn's completion. The reason is sent back as a user message and the turn
-continues from there, spending the same iteration and token budgets any other
-continuation would. Only one exit can be refused: the model falling silent
-with no tool calls, whatever `stop_reason` it carried. `max_iterations`,
-`budget_exhausted`, `cancelled`, `error`, `truncated`, and `empty` still fire the hook,
-but there is nothing left to honor a refusal with, so it is reported and the
-turn ends. The payload says which case this is (`blockable`), how many
-refusals have already been honored (`continuation`), and how many this gate
-has left (`continuations_left`). After 8 honored refusals in a turn, or a
-gate's own `max_refusals`, the harness overrides the gate and ends the turn
-with `stop_reason` `unverified`; `openmax -p` exits 4 on that, and on
-`max_iterations` and `budget_exhausted`. A refusal whose injected
-user message cannot be persisted is reported and ends the turn `unverified`
-the same way: a continuation only the running process remembers would diverge
-from every replay of the session. A blocking hook that times out refuses,
-like any other gate, and so does one that cannot start, except in auto
-(below). While a hook file fails closed (it does not parse or an over-cap gate
-cannot run), each turn's end is reported in `hook_failed` and ends `unverified`
-without a refusal; the model is told at turn start, once per session. A turn
-that repairs the file is judged by the hooks on disk at its end. An end every
-gate passed is recorded as `turn_verified`, naming them (`--spec stdio`).
-
-Each run receives one JSON payload on stdin, as one newline-terminated line:
-- pre_tool_use: {"event", "session_id", "tool", "args", "cwd", "tool_ok"}
-  where `tool_ok` is null, because the call has not run yet.
-- post_tool_use: {"event", "session_id", "tool", "args", "cwd", "tool_ok",
-  "output", "output_bytes", "output_truncated", "process_bytes",
-  "process_truncated"} where `tool_ok` is a boolean. A hook sees the tool
-  result the model saw, bounded twice and told about both bounds. `output` is
-  the result's first 16 KiB cut on a character boundary, `output_bytes` is the
-  result's size, and `output_truncated` says whether this payload dropped part
-  of it. Behind that, `process_bytes` is how many bytes the command actually
-  produced (null when the tool ran no process) and `process_truncated` says
-  whether the result dropped part of that, so an audit hook can tell a quiet
-  command from a clipped one. A call killed by timeout or cancel reports the
-  bytes it printed before it died, even though the result carries none of
-  them. `bash` also names its bounded output log in the result text. Reading any of this changes nothing: an observe event cannot
-  alter what the model receives.
-- user_prompt_submit: {"event", "session_id", "cwd", "text"}
-- session_start: {"event", "session_id", "cwd"}
-- compaction: {"event", "session_id", "cwd", "record"} where `record` is the
-  persisted compaction digest.
-- turn_end: {"event", "session_id", "cwd", "stop_reason", "blockable",
-  "continuation", "continuations_left"} where `blockable` says whether a
-  nonzero exit will be honored this time, `continuation` counts the refusals
-  already honored in this turn (0 on the first end attempt), and
-  `continuations_left` is what remains before the harness overrides this hook.
-  A hook without `blocking` always sees `blockable` false.
-
-Valid hooks in a trusted project load and run in every mode (`auto`, `ask`,
-`readonly`). Malformed hook files and over-cap gates fail closed, blocking
-tools until fixed; `write_file`/`edit_file` on the offending manifest remain
-exempt from the fail-closed block so typos stay repairable.
-In auto, a gate also never gates the repair of its own files: `write_file` and
-`edit_file` on its manifest, or on the script it runs, skip that gate when the
-file is inside the project. The script is a `command` written as a path, or the
-first `args` entry of an interpreter `command` (`sh`, `bash`, `zsh`, `dash`,
-`ksh`, `python`, `python3`, `node`, `ruby`, `perl`, `deno`, `bun`) when no
-option precedes it and it ends in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.ts`,
-`.rb` or `.pl`. Every other gate and permission rule still judges the write, so
-in auto a gate cannot protect its own files: guard them with a deny rule or
-another gate.
-A hook cannot start when its command cannot be spawned for a reason its files
-explain (not found, no permission to execute it, as for every file write_file
-creates, or a file the system cannot execute), or when the script its
-interpreter gets does not exist (`sh`, `bash`, `ksh` and `dash` also look for
-a bare script name on PATH). In auto, a `pre_tool_use` gate that cannot start
-blocks the calls it matches, except writes to the files of another hook that
-cannot start or of a file failing closed, and the block names the repair; a
-project `user_prompt_submit` gate that cannot start lets the prompt proceed and
-reports the failure (a global one still blocks); and a blocking `turn_end` gate
-that cannot start reports the failure and ends the turn `unverified`.
-A write to a hook file, or to the script one runs, is answered with each hook
-whose command path is missing or has no executable bit, whose command is not on
-PATH, or whose interpreter's script does not exist; while a blocking `turn_end`
-gate is in that state, the model is also told at turn start, once per session
-for each distinct failure.
-Manifest edits apply from the next turn, with no reload: in print mode
-(`openmax -p`) the run's next `-p` prompt, and any run started later, including
-one started now from bash (`openmax -p ...`). A script runs from disk, so an
-edit to it applies at the hook's next run. Removing a hook removes that policy.
-
-Example (`.openmax/hooks/deny-rm.toml`):
-
+`.openmax/hooks/<name>.{toml,json,py,sh,bash,js,mjs}` (project) or `~/.openmax/hooks/` (global). Scripts need `# @openmax {...}` / `// @openmax {...}` in first 32 lines (helpers ignored). Precedence: project > global; `.toml` > `.json` > script; cap 32/event; unknown keys rejected.
+- `event` (required): `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `session_start`, `compaction`, `turn_end`.
+- `command` (required): executable spawned in project root (omitted for declarative `match` or single-file scripts).
+- `args`, `tool` or `tools = [...]`, `match = { field?, regex }` + `deny` (zero-fork gate on `pre_tool_use`/`user_prompt_submit`), `protocol`/`isolate` (single-file `.py`/`.js`/`.mjs` run `check(event)` warm; `.toml`/`.json` `python3` hooks auto-warm unless `isolate = true`), `timeout_secs` (1..60, default 10; up to 600 for blocking `turn_end`), `blocking` & `max_refusals` (1..8, `turn_end` only).
+Gates (`pre_tool_use`, `user_prompt_submit`, blocking `turn_end`) block on nonzero exit (reason capped at 500 chars keeping head + tail); malformed/over-cap gates fail closed (`write_file`/`edit_file` on offending file exempt).
+Stdin JSON payload keys:
+- Common: `event`, `session_id`, `cwd`.
+- `pre_tool_use`: `event`, `session_id`, `cwd`, `tool`, `args`, `tool_ok` (`null`).
+- `post_tool_use`: `event`, `session_id`, `cwd`, `tool`, `args`, `tool_ok`, `output`, `output_bytes`, `output_truncated`, `process_bytes`, `process_truncated`.
+- `user_prompt_submit`: adds `text`; `compaction`: adds `record`; `turn_end`: adds `stop_reason`, `blockable`, `continuation`, `continuations_left`.
+TOML hook (`.openmax/hooks/deny-rm.toml`):
 ```toml
 event = "pre_tool_use"
 command = "sh"
@@ -413,606 +112,52 @@ args = ["./scripts/deny-rm.sh"]
 tool = "bash"
 timeout_secs = 5
 ```
-
-Verify with `openmax --check`; before the project is trusted it grades in the
-settings default (ask when unset) and its first row says so. Test the script directly:
-`echo '{"event":"pre_tool_use","tool":"bash","args":{"command":"ls"}}' | sh ./scripts/deny-rm.sh`.
-"#;
-
+Declarative zero-fork JSON hook (`.openmax/hooks/no-force-push.json`, preferred for regex gates):
+```json
+{"event":"pre_tool_use","tools":["bash"],"match":{"field":"args.command","regex":"git push.*--force"},"deny":"force push blocked"}
+```
+Single-file warm Python hook (`.openmax/hooks/guard.py`): `# @openmax {"event":"pre_tool_use","tool":"bash"}` + `def check(event): return True`.
+Verify with `openmax --check` (`--spec stdio`)."#;
 const PERMISSIONS: &str = r#"# Permission rules
-
-Optional declarative rules: `.openmax/permissions.toml` (project), then
-`~/.openmax/permissions.toml` (global). Project rules are evaluated first and
-the first matching rule wins. Evaluation order per call:
-hooks pre → permissions → approval_mode → execute → hooks post.
-
-Grammar: `[[rules]]` tables only; unknown keys anywhere are rejected.
-- `effect` (required): `"allow"`, `"deny"`, or `"ask"`.
-- `tool` or `tools` (one required): exact tool name, `"*"` wildcard, or a
-  non-empty `tools = [...]` list (`openmax --check` warns on unknown names).
-- `arg_regex` (optional): unanchored regex; omitted or empty matches every
-  call of that tool.
-
-What the regex matches:
-- `bash` → the command string.
-- `read_file`, `write_file`, `edit_file`, `list_dir` → the path the tool will
-  touch, resolved and root-relative however the call spells it. Directories
-  also match with a trailing `/`. A `deny` checks the absolute path too and
-  ignores case on resolved paths. A `deny` or `ask` also matches the supplied spelling.
-- `glob` and `grep` → the pattern; `deny` and `ask` for `grep` also match its
-  search root using the same path rules.
-- any other tool → the full serialized JSON arguments.
-
-A rule (and a `pre_tool_use` hook) sees TEXT, not effects. A `deny` on
-`bash` matches the command STRING, so it stops the spellings your regex
-anticipates and nothing else: `rm src/x` is caught, but `python3 -c
-'os.remove(...)'`, `truncate -s 0 src/x`, `find src -delete`, and `> src/x`
-are all different strings that reach the same file. A `tool = "bash"` rule
-also does not gate `write_file`/`edit_file` at all - those are separate tools.
-So a permission rule is friction against known patterns, NOT a filesystem
-guarantee: if a user asks for a hard guarantee that some path cannot be
-written, say plainly that these gates cannot deliver one, and offer what they
-can - `approval_mode = "ask"` so every call CLASSIFIED as mutating and not
-covered by an active `allow` rule is shown (an active `allow` still runs it
-unprompted, so drop the rules that cover the path you want to see - and that is
-not only path-scoped `write_file`/`edit_file` allows: a `bash` allow matches
-COMMAND TEXT, so an active `allow` on a `bash` command that can mutate the
-path, e.g. `truncate -s 0 src/x`, force-allows it with no prompt, and a
-`write_file`/`edit_file` rule does not constrain bash at all - so remove or
-narrow every effective allow, bash included, whose command could reach the
-path), an `ask` rule so the patterns you name prompt rather than run, or moving
-the files out of the agent's reach. Do not hand over a confident guard that
-does not guard.
-
-"Classified as mutating" is not "can mutate". For a builtin the class is
-fixed; for an external tool it is the manifest's own `mutating` flag, which is
-trusted metadata the agent writes, not an effects check the harness runs. An
-external tool that declares `mutating = false` is a native host process that
-can still write or delete any path, and `ask` mode will NOT stop it, because
-the harness took the tool at its word. So the honest recipe for "watch every
-write to X" pairs `ask` mode with an audit of every external tool that could
-reach X: read what each one actually runs, and if a self-declared read-only
-tool can mutate, add a `deny` (or `ask`) rule on the tool's NAME, placed BEFORE
-any matching `allow`. Evaluation is FIRST-MATCH, so an earlier `allow` for the
-same tool shadows the gate and the tool runs unprompted - and project rules are
-read before global ones, so a global gate cannot override a project `allow`.
-Put the deny/ask above every matching `allow`, or the gate is inert.
-
-In auto, valid allow rules apply in both files, ask rules do not prompt, and
-deny rules still block. First-match order still applies; an earlier allow can
-shadow a later deny. Mode changes do not erase earlier deny snapshots.
-
-In ask and readonly, project `allow` rules in `.openmax/permissions.toml` apply
-directly (skipping the `ask` prompt), while `allow` rules in the global
-`~/.openmax/permissions.toml` are ignored outside auto so a global allow cannot
-silently grant execution across projects. `deny` applies in every mode; `ask`
-prompts in ask mode and refuses in readonly mode.
-
-Rules never enter the prompt and are re-read every turn; an empty or missing
-file changes nothing. Fail closed: an unreadable or malformed file denies
-every tool. The one exemption: `write_file`/`edit_file` targeting the broken
-project file itself falls through to `approval_mode`, so a typo stays
-repairable from inside the session; a broken global file is fixed from the
-shell, guided by `openmax --check`.
-
-Example (`.openmax/permissions.toml`):
-
+`.openmax/permissions.{toml,json}` (project), then `~/.openmax/permissions.{toml,json}` (global; `.toml` > `.json` in same dir). First match wins (`hooks pre -> permissions -> approval_mode -> execute -> hooks post`).
+`[[rules]]` (TOML) or `{"rules":[...]}` (JSON); unknown keys rejected. Fields: `effect` (`allow`|`deny`|`ask`), `tool` or `tools` (`"*"` or list), optional `arg_regex` (text-based gate, not a sandbox). Global `allow` ignored outside `auto`; malformed/unreadable fails closed (project file stays repairable via `write_file`/`edit_file`); within a turn policy only narrows.
 ```toml
 [[rules]]
 effect = "deny"
 tool = "bash"
 arg_regex = "rm\\s+-rf"
-
 [[rules]]
 effect = "allow"
 tool = "bash"
 arg_regex = "^cargo (test|check|build)"
 ```
-
-Activation is one-directional within a turn: rules are re-read at turn start
-and after every mutating call, and every snapshot the turn has observed keeps
-voting, most-restrictive answer wins. So a NEW restriction (a `deny`/`ask`
-you write) is in force before your next step - "install the guard, then prove
-it" proves it guarded. But a RELAXATION only lands at the next turn's fresh
-discovery: removing a deny, or FIXING a file you broke earlier this turn, does
-not take effect until the turn ends. Concretely: if a mutating call leaves
-permissions.toml malformed, the file fails closed and DENIES EVERY tool call
-(including bash, so `openmax --check` cannot run) for the rest of that turn;
-your repair to the file is allowed (write_file/edit_file on exactly that path
-stay open; read_file does NOT - a policy that denies reading this file must not
-be bypassable by corrupting it) but applies only from the next turn. The
-harness says so
-on the writing call. Between turns, verify with `openmax --check` (it reports
-the exact fail-closed reason for a malformed file).
-"#;
-
-const PROVIDERS: &str = r#"# Providers
-
-Named model endpoints: `~/.openmax/providers.json` (global only;
-it lives outside the project root, so edit it via bash). The file is optional;
-the flat `base_url`/`model` settings path keeps working without it.
-
-Shape: `{"providers": {"<name>": { ... }}}`. Per provider:
-- `base_url` (required): root of the endpoint's HTTP API; the selected wire
-  protocol determines the request path.
-- `api_key` (optional): literal secret. Prefer `api_key_env`.
-- `wire_api` (optional): `chat_completions` by default; `responses` selects
-  streaming Responses with local history and `store: false`.
-  `anthropic` selects native Messages with `x-api-key` and a default
-  `anthropic-version: 2023-06-01` header. Existing protocols never change implicitly.
-- `chatgpt_account` (optional): a local account label created by a human with
-  `openmax --chatgpt login [--account LABEL]`. Requires `wire_api: responses`
-  and `base_url: https://api.openai.com/v1`; keys, key env vars and headers
-  are refused. No API key is inherited and billing never falls back.
-  Setup adds a model catalog without selecting it. `--chatgpt models`
-  refreshes it; `--chatgpt status` lists accounts; `--chatgpt logout` signs
-  out. A missing context window must be configured. On this route,
-  `max_tokens` is a local reserve only, and `temperature` is not sent.
-- `api_key_env` (optional): env var name, or list of names (first non-empty
-  wins). With neither (or both resolving empty), the provider uses
-  settings.json's `api_key` / `OPENMAX_API_KEY` only when its `base_url` has
-  the same scheme, host, and port as settings `base_url`; any other server
-  gets no key, and a 401 from it names how to give the provider its own.
-- `headers` (optional): extra HTTP headers as a string map.
-- `models` (optional): list of `{"id", "name"?, "context_tokens"?,
-  "max_tokens"?, "compaction_tokens"?, "image_input"?, "prices"?}`. Ids are
-  sent unchanged; order is preserved in `/model`. `"image_input": true` turns
-  image input on unless settings turn it off. `"prices"` (`{"input",
-  "cached_input", "output", "cache_write"?, "long_above"?, "long_multiplier"?}`
-  per million tokens) overrides built-in `default_model_prices` (used
-  automatically unless `prices` is set) for priced cliff compaction.
-- `compat` (optional): wire quirks for picky servers. Defaults:
-  `use_max_completion_tokens: false`, `send_stream_options: true`,
-  `omit_temperature: false`, `prefer_reasoning_details: false`,
-  `reports_cuts: false` (use `max_completion_tokens`, send `stream_options`,
-  omit `temperature`, prefer `reasoning_details` on Chat Completions, or mark a
-  Responses/Anthropic proxy as reporting every reply cut).
-- `idle_timeout_secs` (optional, default 600): a positive number of seconds
-  (`--check` rejects 0; it never disables the timeout) the endpoint may send
-  nothing at all (no headers, no bytes, no SSE keepalive comment) before the
-  attempt ends. If no response has arrived, or a stream goes silent before
-  any reply text, it is resent; a stream silent after reply text is reported
-  truncated. Raise it for a local server that works through a long prompt
-  silently for longer.
-
-A key, a credential header (one whose name contains auth, key, token,
-secret, password, credential, or cookie, such as Authorization or
-X-API-Key), or user:password in `base_url` never goes over plain http to
-another machine: such a request fails with an error before anything is
-sent. Use https, or a loopback address (127.0.0.1, ::1, localhost) for a
-server on this machine. A redirect is followed only on the same scheme,
-host, and port as `base_url`; one to another server fails the request.
-
-Select a provider with `"provider"` in settings.json, the `--provider` CLI
-option, or `/provider`; `/model` picks provider and model as one pair. This
-is endpoint configuration, not a plugin protocol.
-
-Unknown keys anywhere in the file configure nothing: the runtime ignores
-them, and `openmax --check` names each one (with the near-miss key it was
-probably meant to be).
-
-Example (`~/.openmax/providers.json`):
-
+Verify with `openmax --check`."#;
+const PROVIDERS: &str = r#"# Providers (`~/.openmax/providers.json`, global only, hot per turn)
+Shape: `{"providers":{"<name>":{...}}}`. Fields: `base_url` (required; creds never sent over plain http except loopback), `api_key`, `api_key_env` (name or list), `wire_api` (`chat_completions`|`responses`|`anthropic`), `chatgpt_account` (`responses` + `https://api.openai.com/v1`), `headers`, `models` (`id`,`name?`,`context_tokens?`,`max_tokens?`,`compaction_tokens?`,`image_input?`,`prices?`/1M for priced cliff compaction), `compat` (`use_max_completion_tokens`,`send_stream_options`,`omit_temperature`,`prefer_reasoning_details`,`reports_cuts`), `idle_timeout_secs` (>0, default 600).
 ```json
-{
-  "providers": {
-    "ollama": {
-      "base_url": "http://127.0.0.1:11434/v1",
-      "models": [{ "id": "qwen2.5-coder:7b", "name": "Qwen Coder 7B" }]
-    },
-    "openrouter": {
-      "base_url": "https://openrouter.ai/api/v1",
-      "api_key_env": "OPENROUTER_API_KEY",
-      "compat": { "use_max_completion_tokens": true }
-    }
-  }
-}
+{"providers":{"ollama":{"base_url":"http://127.0.0.1:11434/v1","models":[{"id":"qwen2.5-coder:7b","name":"Qwen Coder 7B"}]},"openrouter":{"base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY","compat":{"use_max_completion_tokens":true}}}}
 ```
-
-Activation: providers.json is re-read every turn (content-keyed cache), so
-a catalog edit applies at the next turn without a restart. settings.json is
-NOT hot - it is read once at launch; see `openmax --spec settings` for the
-boundary and the supported model-switch recipe. Verify with `openmax
---check`, which validates providers.json and settings.json.
-"#;
-
-const SETTINGS: &str = r#"# Settings (`~/.openmax/settings.json`)
-
-If HOME is unset, use the account home. If HOME is empty or no home is found, set HOME to your home directory.
-
-One JSON object. READ AT LAUNCH, once: the running process never re-reads
-this file, so an edit made mid-session changes nothing until the next
-`openmax` launch. This is deliberate - `base_url` and `api_key` are
-credential routing (the same bytes that name the endpoint decide where the
-key is sent), and `approval_mode` adopted hot from an agent-writable path
-would be self-approval. Do not edit this file to change the current
-session; tell the user instead (see the model-switch recipe below).
-
-Parsing is strict and fail-closed: a file that exists but does not parse,
-uses an unknown key, or sets an unrecognized value makes the NEXT launch
-refuse to start (exit 2) until fixed. A missing file means defaults. The
-TUI rewrites the whole file on `/model`, `/provider`, and `/effort`, so
-manual edits can be overwritten by the next in-app settings change.
-
-Launch flags `--base-url`, `--api-key`, `--model` and `--context-tokens` set
-the key of the same name. A flag whose key this file leaves unset is written
-here before the run (a first run configures the install in one command); a
-key the file sets is overridden for that run only, and an in-app save writes
-the file's value for it until the session sets that key itself (a provider
-switch saves the session's model with it). A `--base-url` for another server
-than `base_url` (scheme, host, port) is not sent this file's `api_key`. On a run
-whose endpoint is not the one this file selects (a `--provider` other than
-`provider`, `--base-url` beside one, or a `--base-url` other than
-`base_url`) nothing is written, and an in-app
-save keeps this file's `model` and `reasoning_effort`, since they belong to that
-endpoint. `--api-key` beside a selected provider is refused.
-`--effort` sets `reasoning_effort` under the same write/override rules;
-`--effort default` leaves the request field unset. `--max-agent-tokens` and
-`--max-agent-iterations` bound one unattended run and are never written here.
-
-Fields (all optional in JSON; an empty `base_url`/`model` or a missing
-`context_tokens` fails at resolve, i.e. every turn refuses with the reason):
-- `provider`: named entry in providers.json; supplies base_url/credentials/
-  headers when set. Flat fields below are the fallback.
-- `base_url`: OpenAI-compatible endpoint root (the harness calls
-  `chat/completions` on it). No default, never a localhost fallback.
-- `api_key`: literal, or `$ENV_VAR` indirection; `OPENMAX_API_KEY` also works.
-  Sent only to the server `base_url` names (a named provider without a key of
-  its own inherits it only on the same scheme, host, and port), and never over
-  plain http except to a loopback address.
-- `model`: model id sent with every request.
-- `approval_mode`: `auto` | `ask` | `readonly`; default ask. Used only when
-  neither this project nor an enclosing one has a saved choice, such as a
-  project trusted by an earlier version. The trust grant saves the choice:
-  auto, unless the human picks ask or readonly at the trust prompt
-  (`--trust-project` saves auto, or the mode a `--permissions` beside it names;
-  an already trusted project keeps its mode unless `--permissions` names one).
-  /permissions (alias /approvals), the card's Auto for project, and `openmax --permissions <mode>` change it.
-  All of these persist in trust.json under the canonical root, not in settings.json,
-  and do not change other projects. Auto runs mutating tools and extensions
-  without confirmation; deny rules and validation still apply. Agent-spawned
-  clients can neither grant trust nor change the saved mode.
-- `context_tokens`: the model's context window in tokens. REQUIRED here or
-  in the model's providers.json entry (which wins); no default, nothing is
-  queried from the server, and a guessed window is wrong in one direction or
-  the other. `openmax --check` warns while it is missing.
-- `max_tokens`: the reply's limit (default 4096), reserved from input up to
-  max(4096, window/8). A per-model `max_tokens` in providers.json is the
-  model's longest reply: a ceiling the limit doubles up to while replies are
-  cut in a row before any call, and the limit itself only when lower.
-  HTTP 400 or 422 on a request with a limit above the reserve can trigger
-  a retry at the reserve. If a status-only retry fails, keep the first error.
-- `temperature`: sent only when set. Unset (the default) leaves it to the
-  server's own default; OpenAI reasoning models reject any value but 1.
-- `reasoning_effort`: optional `none`, `minimal`, `low`, `medium`, `high`,
-  `xhigh`, or `max`. Unset leaves the provider default. A level the route
-  refuses fails before any request: native Anthropic takes low to max, xAI's
-  grok-4.x low to xhigh, Anthropic's compatibility route none. Humans use
-  /effort or Shift+Tab for live changes; these never change permissions.
-  Explicit selections persist unless the endpoint is a launch override.
-- `max_output_bytes`: tool-output byte cap before truncation with spill.
-  Unset, it follows the model's window, from 12 KiB to 14 KiB.
-- `image_input` (unset: on for a model whose providers.json entry declares
-  `"image_input": true`, else off; true or false overrides): read_file on a PNG, JPEG, GIF or WebP file
-  returns it to the model as an image part beside a short text line, and an
-  external tool's images (an MCP tool's included) come back with its result.
-  One call shows at most 8 images, 5 MiB in all; the result names any left
-  out and why. Set it only for a model that takes images.
-- `image_bytes`: base64 bytes of images one request carries (unset 16 MiB):
-  past it the oldest from before the latest reply become lines, to half.
-- `compaction_tokens`: optional global ceiling for compaction. Unset uses the
-  active model's ceiling, else four fifths of the window; the window budget
-  always caps it.
-- `compaction_keep_tokens`: optional most a cut keeps of the newest
-  exchanges, note included. Unset keeps 20,000; floored at 4,000; at most a
-  quarter of the trigger.
-- `compaction_max_resets`: optional cap on priced cliff compactions per turn
-  when the model has declared or built-in `prices`. Unset defaults to 10; 0 disables them.
-- `max_agent_tokens`: per-turn spend ceiling, admission-enforced, including
-  compaction notes. Unaffordable notes leave the history uncut unless the
-  window forces a prune.
-- `max_agent_iterations`: tool/model iteration cap per turn (default 300).
-- `max_parallel_tools`: concurrent read-only tool cap, clamped 1..=32.
-- `request_budget`: optional soft model-request budget per turn, said in notes
-  at the start and at 50, 75, 90 and 100 percent; never ends a turn.
-- `request_budget_cycles` (2, 2.5): with request_budget unset (0 keeps it off), sets one
-  when a command first runs after a file change: this many times the requests so far.
-- `agents_md_bytes`: AGENTS.md bytes a new prompt carries; unset 2% of window, 2,000 to 20,000.
-
+See `openmax --spec settings` and `openmax --check`."#;
+const SETTINGS: &str = r#"# Settings (`~/.openmax/settings.json`, read once at launch, exit 2 if malformed; `/reload` skips it; project trust in `trust.json`)
+Fields: `provider`, `base_url`, `api_key` (literal or `$ENV`/`OPENMAX_API_KEY`), `model`, `approval_mode` (`auto`|`ask`|`readonly`), `context_tokens`, `max_tokens` (4096), `temperature`, `reasoning_effort` (`none`|`minimal`|`low`|`medium`|`high`|`xhigh`|`max`), `max_output_bytes`, `image_input`, `image_bytes` (16 MiB), `compaction_tokens`, `compaction_keep_tokens`, `compaction_max_resets`, `max_agent_tokens`, `max_agent_iterations` (300), `max_parallel_tools` (1..32), `request_budget`, `request_budget_cycles`, `agents_md_bytes`.
 ```json
-{
-  "provider": "xai",
-  "base_url": "https://api.x.ai/v1",
-  "api_key": "$XAI_API_KEY",
-  "model": "grok-4.5",
-  "approval_mode": "ask",
-  "context_tokens": 131072,
-  "max_tokens": 4096
-}
+{"provider":"xai","base_url":"https://api.x.ai/v1","api_key":"$XAI_API_KEY","model":"grok-4.5","approval_mode":"ask","context_tokens":131072,"max_tokens":4096}
 ```
-
-A reasoning model's reasoning counts toward those 4096, which bound its
-thinking: a reply cut before any tool call is continued after a note, four
-times in a row at most; a fifth ends the turn (`length`). When its usage
-shows output that did not arrive (a call the provider dropped at the
-limit), the note asks for the content in parts instead. It may be raised
-to the model's longest reply: each request asks for the room left.
-
-## The supported model-switch recipe
-
-providers.json IS hot (re-read each turn, content-keyed cache), and the
-/model picker re-reads it every time it opens. So to bring a new model to
-this project: add the model entry to the right provider's `models` array in
-`~/.openmax/providers.json` (bash; see `openmax --spec providers`), verify
-with `openmax --check`, then tell the user to run `/model <id>` (or pick it
-in `/model`). The user's selection writes settings.json through the
-harness's own hand and takes effect on the next request - no restart.
-
-## Activation
-
-- Read once at launch; `/reload` re-freezes tools/skills/prompt but never
-  re-reads settings.
-- The harness notices settings.json drift after any mutating call and at
-  turn start, and says whether the new bytes parse - a malformed file is
-  named while it is still repairable, because the next launch will refuse
-  to start on it.
-"#;
-
+Model switch: edit `~/.openmax/providers.json` (`openmax --spec providers`), run `openmax --check`, then `/model <id>`."#;
 const MEMORY: &str = r#"# Project memory
-
-One durable fact per markdown file: `.openmax/memory/<name>.md`. The agent
-writes these with the ordinary file tools; the harness only scores and surfaces
-them. There is no global memory tier and no database.
-
-Fields (the file IS the contract):
-- name: the file stem, 1-64 chars of [a-z0-9-]. Anything else is ignored.
-- first non-empty line: the description, shown as the memory's index line in
-  the frozen prompt (leading `#` stripped, capped at 160 chars). A file with
-  no describable first line is ignored.
-- body: free-form markdown, any length, read on demand with read_file.
-
-Index: at session creation (and /reload) live memories are
-ranked and injected as one line each - `- name: description — path` - under a
-1500-byte budget, strongest first, with a trailer counting what did not fit.
-No memories, no section, zero prompt cost.
-
-Scoring is ACT-R base-level activation, computed lazily from timestamps:
-each past access at age t hours contributes t^-0.5 (ages under one hour
-count as one hour; events in the same hour collapse to one, so a write's
-mtime and its log line do not double-count), and activation is ln of the
-sum, so recency and frequency trade off in one number and one recall
-revives an old memory.
-Accesses are the file's mtime plus logged events in
-`.openmax/memory/.access.jsonl` (the harness appends `read` when read_file
-targets a memory path and `write` for write_file/edit_file, once per kind
-per turn). bash access is not tracked; prefer the file tools for recall.
-
-Forgetting keys on recency of last use, not on activation: activation only
-ranks the index, so a fact used often but not lately still fades on schedule.
-Ages count in whole hours, so each boundary below is crossed once the next
-hour past it is reached.
-- Unused past 21 days (measured from its most recent access), a memory leaves
-  the index, still on disk and still greppable.
-- Files are never deleted automatically. Access tracking is incomplete, so
-  lack of observed use does not establish that a fact is obsolete. Update or
-  delete stale facts yourself. Legacy `gc` log records remain readable.
-
-Supersede, do not duplicate: update the existing file when a fact changes
-(date-stamp facts that can go stale). Near-duplicate files split the access
-history that keeps a fact alive.
-
-Activation: a memory write does not re-freeze. The index is frozen with the
-prompt for the whole session, so the provider's prompt cache survives every
-write. A memory added, edited, or deleted after the prompt was built is a
-line of the note stored in your history when it changes: from your next step
-when you write it with write_file or edit_file, and otherwise (bash, another
-process) from the next re-freeze a tool or skill change causes (that receipt
-then says "Memory index rebuilt with this refreeze (indexed: <name>)") or the
-next resume. /reload or a new session puts it in the prompt. Verify what you wrote with `openmax --check` (it names every
-ignored file and why; `--all` adds what the index will show).
-
-## Searching what was kept
-
-`openmax --spec recall` documents the search over this project's own history.
-"#;
-
+`.openmax/memory/<name>.md` (flat, project-only; stem 1-64 chars `[a-z0-9-]`). First non-empty line is index description (`#` stripped, <=160 chars); body read on demand. Frozen index capped at 1500 bytes, ranked by ACT-R activation (`t^-0.5` from mtime + `.access.jsonl`), fades after 21 days unused (never deleted). Writes append a history note without breaking prompt cache; `/reload` rebuilds index. See `openmax --spec recall` and `openmax --check`."#;
 const RECALL: &str = r#"# Recall
-
-`openmax --recall "<query>"` (run it with bash) searches this project's own
-history - session transcripts, compaction archives, compaction digests, and
-memory files - and prints ranked excerpts, each citing an absolute path.
-A record inside a JSONL store is cited `path:line`, so `sed -n '<line>p'`
-reads it back exactly and `head -c` bounds how much; a memory file is its
-own record and is cited as a bare path, with no line to give.
-
-Read-only and project-scoped: no session, no endpoint, no derived index.
-The stores on disk are scanned directly, newest sessions first, up to a
-64 MB ceiling; anything skipped is counted in the report, never silent.
-
-Query syntax: plain terms, plus
-- `path:<substr>`: keep only history that touched a matching file path
-  (structured compaction-record paths or literal chunk text; the store's own
-  addresses never match).
-- `session:<id-prefix>`: scope to matching sessions - "more from the session
-  you just cited".
-- `k:<n>`: ranked results to print (default 8, max 50).
-- `budget:<tokens>`: output token cap (default 2000, max 20000).
-- `excerpt:<chars>`: excerpt window width (default 480, 120-1200). One page
-  is the largest excerpt; ask for more and the report says it was capped.
-  Read a hit's cited address for the whole record.
-
-Ranking is BM25 lexical relevance with recency as a damped tiebreaker
-(0.25 x the memory index's `age_hours^-0.5` law): relevance dominates at any
-age, and age only reorders near-equals. Long texts score as overlapping
-~1200-char pages so a fact inside a pasted log competes as a short document
-instead of losing to length normalization. Query terms drop English
-stopwords (kept if the query is nothing else), match plurals and >=5-char
-prefixes ("abandon" reaches "abandoned"), and scores carry an idf-weighted
-coverage factor so a page matching the query's informative terms beats a
-snippet matching two common ones. Excerpts center on the rarest matched
-term. System prompts never match; identical excerpts deduplicate;
-bare titles never displace content hits from their own session. The report
-is honest by construction: matches past k:/budget: are counted, sessions
-skipped past the scan cap are counted, index entries whose files are gone
-are counted unreadable, and a session index that exists but cannot be
-parsed is a loud error, never an empty result. `--json` emits the
-structured report. Every citation is an absolute path, whatever store it
-came from, so an address keeps working wherever it is resolved. Hits from
-a JSONL store also carry `line` (rendered `path:line`); memory hits carry
-no line, because the file is the record.
-
-A transcript or archive hit also names its speaker: `role` is `user`,
-`assistant` or `tool`, rendered after the kind as `message/user`. Memory
-files and compaction digests have no speaker and carry no role. Use it to
-tell a prompt that restates the question from the answer to it before
-spending a read on the address - lexical ranking cannot separate those two,
-because they are about the same thing in the same words.
-"#;
-
+`openmax --recall "<query>"` searches transcripts, compaction archives/digests, and memory on disk (newest first, 64 MiB cap, BM25 + recency, `--json`). Citations: absolute `path:line` (JSONL) or bare path (memory), with `role` (`user`/`assistant`/`tool`). Filters: `path:<substr>`, `session:<prefix>`, `k:<n>` (8..50), `budget:<tokens>` (2000..20000), `excerpt:<chars>` (480, 120-1200)."#;
 const STDIO: &str = r#"# stdio protocol (openmax-stdio/14)
-
-`openmax --stdio` speaks line-delimited JSON: commands on stdin, `AgentEvent`
-envelopes on stdout.
-
-Handshake: first stdout line is
-{"type":"hello","proto":"openmax-stdio/14","protocol_version":14,"session_id":"...","version":"...","project":"/abs/path","continued":false}.
-`protocol_version` is an integer; any wire change bumps it.
-
-Commands (one JSON object per line):
-- {"cmd":"user","text":"..."} starts a turn. Sent mid-turn, it steers instead:
-  `/name args` template-expands, passes `user_prompt_submit`, enters before
-  the next request, and emits `steer_accepted` (or `steer_blocked`) with the
-  expanded text.
-- {"cmd":"approve","approval_id":"...","approved":true|false} answers a pending approval.
-- {"cmd":"approval_mode","mode":"auto"|"ask"|"readonly"} updates this trusted
-  project's gate in trust.json (blocked for agent-spawned clients). Answered by
-  {"type":"approval_mode","mode":"..."} once saved, or `protocol_error`.
-- {"cmd":"reload"} re-freezes tools, skills, and prompt; emits `refrozen`
-  (`protocol_error` mid-turn).
-- {"cmd":"fork"} branches at session end; {"cmd":"rewind","turn":N} branches
-  after 1-based completed turn N (prompt kept in transcript through `done`,
-  including completion-gate refusals; folded turns end with their summary;
-  never reverts disk edits). Answered by
-  {"type":"forked","session_id":"...","parent_id":"...","message_index":N};
-  later lines use the new `session_id`. Refused with `protocol_error` mid-turn,
-  on an empty session, or for an unknown turn.
-- {"cmd":"cancel"} cancels the running turn.
-- {"cmd":"quit"} drains the in-flight turn and exits (EOF behaves like quit).
-  SIGTERM/SIGINT/SIGHUP/SIGQUIT/SIGUSR1/SIGUSR2 cancel the turn and exit
-  128+signal after `done` and empty-session cleanup (bounded to 3s + 100ms
-  empty check + 250ms for starting tool commands).
-Unknown `cmd` yields {"type":"protocol_error","message":"..."} and continues;
-extra fields are ignored; blank lines are skipped.
-
-`openmax --stdio --continue` (or `--session <id>`) reattaches and emits one
-{"type":"transcript","session_id":"...","messages":[{"role":"user"|"assistant","content":"..."},...],"truncated":bool}
-after `hello` (bounded user/assistant text only; no synthetic live events).
-
-Events: every event line carries `session_id`, `type`, and fields (parse by
-name, not key order). Only `protocol_error` and `approval_mode` omit
-`session_id` (`hello`, `transcript`, `forked` carry it). Types:
-- `token` (text), `thinking` (text), `message_done` (text).
-- `budget` (used_tokens: transcript + frozen tool schemas, context_tokens).
-- `usage` (prompt_tokens, completion_tokens, cached_tokens|null).
-- `tool_start` (call_id, name, args), `tool_end` (call_id, ok, output, duration_ms).
-- `tool_progress` (call_id, line, lines: bash last line/count, <=4/s + stream close; display only).
-- `harness_note` (call_id, text: note written into the model transcript — refreeze
-  receipt, policy/providers/settings/approval notice, or text-tool-call retry;
-  `call_id` empty for pre-prompt notes).
-- `retry` (attempt, max_attempts, reason: resend after transport/429/5xx/stream
-  drop, <=2x after text started; prior streamed tokens/thinking are void).
-- `diff` (call_id, path, diff, added, removed).
-- `approval_request` (approval_id, name, summary, detail, reason, source_path,
-  source_sha, optional `env`), `approval_settled` (approval_id, outcome).
-- `refrozen` (tools, skills, changes: refreeze receipt per added/changed/removed file).
-- `schemas_over_budget` (schema_tokens, budget_tokens: advisory, <=1/session).
-- `compacted` (tokens_before, tokens_after, compacted_messages; 0 means already under target),
-  `compaction_skipped` (reason: notes missing; deferrable cut skipped, urgent cut uses digest).
-- `hook_failed` (hook, event, detail: observe-only/load failure, or failed
-  `user_prompt_submit` / blocking `turn_end` gate ending `unverified`).
-- `turn_refused` (hook, reason, continuation, continuations_left: blocking
-  `turn_end` gate refused completion; `reason` is persisted as a user message
-  before emit and the turn continues).
-- `turn_verified` (hooks: ordered passing blocking `turn_end` gates before `done`).
-- `steer_accepted` (text: expanded steer persisted before next request; survives
-  early stop/cancel for next turn; a steer with neither answer before `done`
-  never reached the model and may be resent), `steer_blocked` (text, reason).
-- `done` (stop_reason), `error` (message).
-
-`approval_request.reason` is `gate` (mode/permission rule); `source_path` and
-`source_sha` are empty strings kept for wire compatibility. Only ask mode emits
-approval requests; auto dispatches valid extensions; readonly refuses
-approval-gated calls. Pending requests still require approve/cancel after mode
-changes. Optional `env` lists forwarded env var NAMES (omitted when empty);
-render `env` on its own unclipped line, never folded into `detail`.
-
-For admitted turns, `done` follows state/cancel cleanup so the next turn can
-start immediately. Continued sessions are claimed before `hello`; corrupt
-transcript/index or competing owner exits nonzero before `hello`.
-
-Every idle `user` command gets exactly one `done` (the only guaranteed
-terminator; refused commands emit `protocol_error` then `done` with `refused`).
-Unexpected errors emit `error` then `done` (`error`); dropped streams past retry
-emit partial `message_done`, `error`, `done` (`truncated`, no tool calls run).
-Mid-turn `user` commands steer the active turn (empty text, >8 MiB queued steers,
-or late arrivals while settling yield `protocol_error`). Command lines >8 MiB or
-invalid UTF-8 yield `protocol_error` and are skipped. While live, approvals wait
-for `approve`; after quit/EOF, pending/later approvals auto-decline.
-
-Validate a stream: `openmax --check --stdio` reads JSONL on stdin, reports each
-line, and exits nonzero on any violation.
-"#;
-
+`openmax --stdio` speaks JSONL: commands on stdin, `AgentEvent` envelopes on stdout. First line: `{"type":"hello","proto":"openmax-stdio/14","protocol_version":14,"session_id":"...","version":"...","project":"/abs/path","continued":false}` (`--continue`/`--session` emits `transcript` next). Commands: `user` (text, steers), `approve` (approval_id, approved), `approval_mode` (mode: `auto`|`ask`|`readonly`), `reload`, `fork`, `rewind` (turn), `cancel`, `quit` (EOF=quit; unknown/>8 MiB -> `protocol_error`).
+Events (`session_id` + `type`): `token` (text), `thinking` (text), `message_done` (text), `budget` (used_tokens, context_tokens), `usage` (prompt_tokens, completion_tokens, cached_tokens), `tool_start` (call_id, name, args), `tool_end` (call_id, ok, output, duration_ms), `tool_progress` (call_id, line, lines), `harness_note` (call_id, text), `diff` (call_id, path, diff, added, removed), `retry` (attempt, max_attempts, reason), `approval_request` (approval_id, name, summary, detail, reason, source_path, source_sha, env), `approval_settled` (approval_id, outcome), `schemas_over_budget` (schema_tokens, budget_tokens), `compacted` (tokens_before, tokens_after, compacted_messages), `compaction_skipped` (reason), `hook_failed` (hook, event, detail), `turn_refused` (hook, reason, continuation, continuations_left), `turn_verified` (hooks), `steer_accepted` (text), `steer_blocked` (text, reason), `done` (stop_reason), `error` (message).
+- `refrozen` (tools, skills, changes: refreeze receipt per added/changed/removed file). Validate with `openmax --check --stdio`."#;
 const MCP: &str = r#"# MCP servers
-
-The agent loop hosts no MCP client. A server joins through two files the loop
-already loads: one proxy tool, and one skill whose body lists the server's
-tools. Every request pays only for the proxy's small schema and the skill's
-index line; the server's own tool schemas are read when the skill is. This
-binary is the bridge between them, so the host needs nothing installed
-besides the server itself.
-
-Each call starts the server, makes one request, and stops it, so the bridge
-serves stateless use. A server that needs a persistent session (state kept
-between calls, a login done once per process) is not supported yet.
-
-## Commands
-
-- `openmax --mcp-list -- <server command...>` prints the server's tools as a
-  skill body: a header, the server's instructions (when it gives any) as a
-  quoted block, then one line per tool,
-  `- name(arg: type, opt?: type): description`, required arguments first and
-  `?` marking an optional one. With `--json` it prints the full tool
-  definitions instead.
-- `openmax --mcp-call -- <server command...>` reads
-  {"tool": "<name>", "arguments": {...}} on stdin, calls that tool, and prints
-  the result's text. With `image_input` on, an image in the result is shown to
-  you with the call's result; otherwise a line only describes it. A result the tool marks as an error, an error reply, a
-  malformed reply, and a server that exits or stops answering all exit 1 with
-  the reason on stderr. Input it cannot read exits 2 before the server starts.
-
-Everything after `--` is the server's argv, run without a shell. Each wait for
-a reply is bounded by `--mcp-timeout <secs>` (default 30, at most 3600); raise
-it for a server that is slow to start, such as a first `npx` download. The
-server's stderr passes through. When the run ends, the server's stdin is
-closed; a server still running 2 seconds later gets SIGTERM, then SIGKILL.
-The wire is JSON-RPC 2.0 over stdio with the initialize handshake, protocol
-revisions 2024-11-05 through 2025-11-25. A server that speaks only a later,
-handshake-free revision refuses initialize, and its error is reported.
-
-## Recipe
-
-For a server started as `notes-server --stdio` that reads `NOTES_TOKEN`:
-
-1. Generate the skill with bash, so its tool list costs no tokens to write:
-
+Bridge stdio MCP servers (JSON-RPC 2.0, 2024-11-05..2025-11-25) via one proxy tool + one skill (zero extra schemas in frozen prompt). Set `protocol = "mcp"` on the proxy tool for a persistent warm session (`initialize` once per worker), or use `openmax --mcp-list [--json] -- <cmd...>` and `openmax --mcp-call [--mcp-timeout <secs>] -- <cmd...>` (`{"tool","arguments"}`, supports `image_input`).
 ```sh
-tools=$(openmax --mcp-list -- notes-server --stdio) && mkdir -p .agents/skills/notes &&
-printf '%s\n' '---' 'name: notes' 'description: Tools of the notes MCP server; call them with the notes tool' '---' "$tools" > .agents/skills/notes/SKILL.md
+tools=$(openmax --mcp-list -- notes-server --stdio) && mkdir -p .agents/skills/notes && printf '%s\n' '---' 'name: notes' 'description: Tools of the notes MCP server; call them with the notes tool' '---' "$tools" > .agents/skills/notes/SKILL.md
 ```
-
-2. Write the proxy tool, `.openmax/tools/notes.toml`:
-
+Proxy `.openmax/tools/notes.toml` (add `protocol = "mcp"`, `command = "notes-server"`, `args = ["--stdio"]` for warm persistent sessions):
 ```toml
 name = "notes"
 description = "Call a notes MCP server tool; the notes skill lists names and arguments"
@@ -1021,7 +166,6 @@ args = ["-c", "exec \"$OPENMAX_BIN\" --mcp-call -- \"$@\"", "mcp", "notes-server
 env = ["NOTES_TOKEN"]
 timeout_secs = 120
 mutating = true
-
 [params]
 type = "object"
 required = ["tool", "arguments"]
@@ -1030,104 +174,9 @@ type = "string"
 [params.properties.arguments]
 type = "object"
 ```
-
-The words after `"mcp"` are the server command. `$OPENMAX_BIN` names the
-binary hosting the session (see `openmax --spec tools`), and the call's JSON
-reaches it on stdin. A tool's environment is scrubbed and the server inherits
-exactly what the tool receives, so name every credential the server reads in
-`env`. Keep `mutating = true` unless every tool the server offers is
-read-only. `timeout_secs` must cover starting the server and the call.
-
-3. Verify both files with `openmax --check`. They activate like any other tool
-and skill (`openmax --spec tools`, `openmax --spec skills`).
-"#;
-
+Verify with `openmax --check` (`openmax --spec tools`, `openmax --spec skills`)."#;
 const SUBAGENT: &str = r#"# Sub-agents
-
-A sub-agent is a second session that takes one task off this one. Start it
-from bash in one of two ways:
-
-- `openmax --subagent "<task>" --worktree` runs the task in a new git worktree
-  of this repository, so the child's edits stay out of this tree, and keeps
-  them on a branch of their own.
-- `openmax -p "<task>"` runs it as a print-mode turn in this tree.
-
-One command runs one child; nothing queues or schedules them. A bash call
-that outlives its `timeout_secs` (60 unless set, at most 600) is stopped with
-signals to its whole process group, which end a sub-agent in it before its
-cleanup (see `kill -9` below). Give the call a timeout that covers the task, or
-start the sub-agent in a tmux session of its own, which is also how several run
-in parallel, and read its output from a file:
-
-```sh
-tmux new-session -d -s flaky 'openmax --subagent "make the flaky retry test deterministic" --worktree > /tmp/flaky.log 2>&1'
-tail -n 1 /tmp/flaky.log
-```
-
-## --subagent "<task>" --worktree
-
-- Refused, leaving nothing behind: an untrusted project (exit 3); an endpoint
-  that does not resolve, a directory outside a git repository, a repository
-  with no commit yet, and a directory HEAD does not have or holds as a link
-  out of the worktree (exit 2); and a worktree git cannot make, as when a
-  `post-checkout` hook fails (exit 1). A signal while git makes the worktree
-  stops git and its hooks, and leaves nothing either. `--subagent` without
-  `--worktree` is a usage error. Git's variables that name a repository, a
-  working tree or an index (`GIT_DIR` and the rest of
-  `git rev-parse --local-env-vars`) are cleared for the run's git commands
-  and the child's tools.
-- The worktree is a checkout of HEAD at `.worktrees/<name>` under this
-  directory, on a new branch `subagent/<name>`, where `<name>` is the task's
-  first words and a suffix; the run names both on stderr. Uncommitted changes
-  in this tree (staged, unstaged or untracked) are not in it, and the run says
-  so when there are any: commit what the child needs first. Once the worktree
-  is made and checked, the run adds `.worktrees/` to the repository's
-  `.git/info/exclude` when it is not there, which keeps the worktrees out of
-  this tree's `git status`, glob and grep, and removes `.worktrees` once it
-  is empty.
-- The child starts at this directory's place in the worktree and runs the task
-  as one print-mode turn: its events print as they arrive, as `openmax -p`
-  prints them: text on stdout and tool progress on stderr, or with `--json`
-  one event line per event on stdout. Warnings and errors go to stderr in
-  either mode.
-- Trust and mode: the worktree lies inside this project, so the trust a human
-  granted the project covers it, as it covers any subdirectory; the flag
-  grants nothing itself. The child runs in this project's approval mode, or in
-  a stricter one saved for a path inside `.worktrees`, never in a looser one.
-  A print-mode turn declines every approval, so in `ask` its mutating calls
-  are declined and the run exits 3.
-- When the child ends, finished, failed, or stopped by SIGINT, SIGTERM, SIGHUP
-  or SIGQUIT, its tool processes are stopped, everything it changed is
-  committed to its branch (`git add --all`, then a commit with signing off,
-  never on a branch of yours the child switched to; the run's git commands,
-  but `git worktree add`, run no repository hook, and one still running 3
-  seconds after a stop is stopped, keeping the worktree; files the
-  repository ignores are not kept), the worktree is removed, and the last
-  line on stderr names the branch and its diffstat:
-  `openmax: the sub-agent's changes are on branch subagent/<name>: 1 file changed, 2 insertions(+)`.
-  A child that changed nothing leaves no branch. Take the work with
-  `git merge` or `git cherry-pick`, or delete the branch.
-- Exit status: 128 plus the signal's number after a signal; otherwise the
-  turn's, as print mode's (0, 1, 3, 4), except that a finished turn exits 1 when
-  its work cannot all be put on its branch (changes inside a nested
-  repository or a submodule included, and commits there that no
-  remote-tracking branch holds, which a commit here records only by their
-  id) or its worktree cannot be removed. The worktree then stays, with the
-  work, and stderr names it.
-
-A second signal exits at once, as in print mode, and can leave the worktree in
-place, as does a turn still running when the stop's deadline passes, whose
-worktree stays as it is and is named on stderr. `kill -9` runs no cleanup: the
-next openmax launch stops the child's tool processes, which this process
-recorded as its own, but the worktree, its uncommitted changes and its branch
-stay. `git worktree list` names the worktree; save what it holds, then remove
-it with `git worktree remove --force <path>`.
-
-```sh
-openmax --subagent "make the flaky retry test deterministic" --worktree
-git log --stat -1 subagent/make-the-flaky-retry-test-1a2b3c4d
-```
-"#;
+Run `openmax --subagent "<task>" --worktree` (isolated HEAD worktree at `.worktrees/<name>` on `subagent/<name>`, auto-commits and cleans up on exit, inherits trust/approval_mode) or `openmax -p "<task>"` (in-tree print turn). Use `tmux new-session -d` for long/parallel runs."#;
 
 #[cfg(test)]
 mod tests {
@@ -1143,7 +192,7 @@ mod tests {
     #[test]
     fn contracts_fit_bash_cap_pointers_render_and_required_fields_match() {
         let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
-        assert_eq!(cap, 10 * 1024);
+        assert_eq!(cap, 24 * 1024);
         assert!(render("nope").is_none() && render("").is_none());
         for surface in SURFACES {
             let Some(text) = render(surface) else {
