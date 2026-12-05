@@ -93,8 +93,8 @@ pub(crate) type Cancel = tokio::sync::watch::Receiver<bool>;
 
 /// Ends once the panel asks the wizard to stop; never for the shell, where
 /// the terminal's own keys do that. The wizard races only its waits against
-/// this (an answer, a check, the browser), never a save: a cancel lands
-/// before anything is written or not at all.
+/// this (an answer, a check, the browser, a model list's request), never a
+/// save: a cancel lands before a write or after it, not inside one.
 async fn cancelled(cancel: &mut Option<Cancel>) {
     match cancel {
         Some(cancel) => drop(cancel.wait_for(|asked| *asked).await),

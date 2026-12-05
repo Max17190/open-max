@@ -11,7 +11,7 @@ pub fn print(line: String, _kept: bool) {
     println!("{line}");
 }
 
-/// Ends when the user asks to stop waiting; raced against the browser sign-in only.
+/// Ends when the user asks to stop waiting; raced against the browser sign-in and the model list's request, never a save.
 pub type Stop<'a> = &'a mut (dyn std::future::Future<Output = ()> + Send + Unpin);
 
 pub async fn run(dir: &Path, action: &str, account: &str, out: Out<'_>, stop: Stop<'_>) -> Result<(), String> {
@@ -49,21 +49,26 @@ pub async fn run(dir: &Path, action: &str, account: &str, out: Out<'_>, stop: St
             let result = tokio::select! {
                 biased;
                 result = login => result?,
-                () = stop => return Err("Cancelled".into()),
+                () = &mut *stop => return Err("Cancelled".into()),
             };
             out(result.message, true);
             if result.plan_enabled {
-                refresh_models(dir, account, out).await?;
+                refresh_models(dir, account, out, stop).await?;
             }
         }
-        "models" => refresh_models(dir, account, out).await?,
+        "models" => refresh_models(dir, account, out, stop).await?,
         _ => return Err("unknown ChatGPT operation".into()),
     }
     Ok(())
 }
 
-async fn refresh_models(dir: &Path, account: &str, out: Out<'_>) -> Result<(), String> {
-    let catalog = chatgpt::models(dir, account).await?;
+async fn refresh_models(dir: &Path, account: &str, out: Out<'_>, stop: Stop<'_>) -> Result<(), String> {
+    // Loading the list can be given up; saving it cannot. The sign-in before it is already saved, so a stop here says what is left to do.
+    let catalog = tokio::select! {
+        biased;
+        catalog = chatgpt::models(dir, account) => catalog?,
+        () = stop => return Err(format!("signed in, but the model list was not loaded; run openmax --chatgpt models --account {account} to load it")),
+    };
     let models = chatgpt::save_catalog(dir, account, &catalog).await?;
     out(format!("Available models for chatgpt-{account}:"), false);
     for m in &models {

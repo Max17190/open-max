@@ -540,8 +540,9 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
             cmd.stderr(term.try_clone().unwrap());
             ctrl.write_all(typed).unwrap();
         });
-        let f = s.wait_s(FRAME_END, 0, 10);
-        s.wait_s("Trust this project?".as_bytes(), f, 10);
+        // The first frame is on the terminal before the question replaces it.
+        s.wait_s(FRAME_END, 0, 10);
+        s.see("Trust this project?");
         s.pump_ms(50);
         s
     };
@@ -754,7 +755,7 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
     let mut s = Session::spawn_home("first-login", 85, 26, |_, cmd, term, _| {
         cmd.stderr(term.try_clone().unwrap());
     });
-    s.wait_s("Trust this project?".as_bytes(), 0, 5);
+    s.see("Trust this project?");
     s.write(b"r\r");
     s.ready();
     // A launch with no provider opens the wizard itself.
