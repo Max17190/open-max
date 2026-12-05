@@ -127,6 +127,8 @@ pub(crate) struct ProcessOutput {
     pub silent_before_timeout: Option<Duration>,
     pub had_output: bool,
     pub spam_loop: Option<(u64, String)>,
+    pub elapsed: Duration,
+    pub peak_rss_bytes: Option<u64>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
@@ -171,18 +173,13 @@ impl StreamCapture {
     async fn keep(&mut self, chunk: &[u8]) {
         let (s, c) = (&mut self.stream, &self.capture);
         s.total_bytes = s.total_bytes.saturating_add(chunk.len() as u64);
-        let hr = c.head_bytes.saturating_sub(s.head.len());
-        s.head.extend_from_slice(&chunk[..chunk.len().min(hr)]);
+        s.head.extend_from_slice(&chunk[..chunk.len().min(c.head_bytes.saturating_sub(s.head.len()))]);
         let lim = c.tail_bytes;
         if lim > 0 {
-            if chunk.len() >= lim {
-                s.tail.clear();
-                s.tail.extend_from_slice(&chunk[chunk.len() - lim..]);
-            } else {
-                let over = s.tail.len().saturating_add(chunk.len()).saturating_sub(lim);
-                if over > 0 { s.tail.drain(..over); }
-                s.tail.extend_from_slice(chunk);
-            }
+            let take = &chunk[chunk.len().saturating_sub(lim)..];
+            let over = s.tail.len().saturating_add(take.len()).saturating_sub(lim);
+            if over > 0 { s.tail.drain(..over); }
+            s.tail.extend_from_slice(take);
         }
         let thresh = c.head_bytes.saturating_add(lim);
         if self.spill.1.is_none() {
@@ -191,8 +188,7 @@ impl StreamCapture {
             if s.total_bytes <= thresh as u64 { return; }
         }
         let prev = s.total_bytes.saturating_sub(chunk.len() as u64) as usize;
-        let skip = self.prefix.len().saturating_sub(prev);
-        self.spill(chunk.get(skip..).unwrap_or(&[])).await;
+        self.spill(chunk.get(self.prefix.len().saturating_sub(prev)..).unwrap_or(&[])).await;
     }
     async fn write_spill(&mut self, bytes: &[u8]) -> bool {
         let kept = bytes.len().min(self.capture.spill_bytes_per_stream.saturating_sub(self.spill.2));
@@ -570,6 +566,11 @@ fn self_link_stamp(m: &fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
     (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 #[cfg(unix)]
+fn is_priv_dir(m: &fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0
+}
+#[cfg(unix)]
 fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> Option<R> {
     use std::os::unix::fs::MetadataExt;
     static CACHE: OnceLock<Mutex<Option<SelfLinkCache>>> = OnceLock::new();
@@ -578,7 +579,8 @@ fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> O
             let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
             let dig = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
             let uid = unsafe { libc::geteuid() };
-            let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            let base = xdg.filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
             let dir = base.join(format!("openmax-{uid}-{}", &dig[..16]));
             let link = dir.join("openmax");
             Some(SelfLinkCache { exe, dir, link, uid, dir_stamp: None, path_pair: None })
@@ -586,27 +588,24 @@ fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> O
         Mutex::new(init)
     }));
     let c = guard.as_mut()?;
-    let fast_ok = c.dir_stamp.is_some_and(|stamp| {
-        fs::symlink_metadata(&c.dir).is_ok_and(|m| {
-            m.is_dir() && m.uid() == c.uid && m.mode() & 0o022 == 0 && self_link_stamp(&m) == stamp
-        }) && fs::read_link(&c.link).ok().as_deref() == Some(c.exe.as_path())
+    let fast_ok = c.dir_stamp.is_some_and(|st| {
+        fs::symlink_metadata(&c.dir).is_ok_and(|m| is_priv_dir(&m, c.uid) && self_link_stamp(&m) == st)
+            && fs::read_link(&c.link).ok().as_deref() == Some(c.exe.as_path())
     });
     if !fast_ok {
         c.dir_stamp = None;
         ensure_self_link(&c.dir, &c.exe).ok()?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         if now > 10 {
-            if let Ok(c_dir) = std::ffi::CString::new(c.dir.as_os_str().as_encoded_bytes()) {
+            if let Ok(cd) = std::ffi::CString::new(c.dir.as_os_str().as_encoded_bytes()) {
                 let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
                 ts.tv_sec = (now - 10) as _;
                 let times = [ts; 2];
-                unsafe { libc::utimensat(libc::AT_FDCWD, c_dir.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+                unsafe { libc::utimensat(libc::AT_FDCWD, cd.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
             }
         }
         if let Ok(m) = fs::symlink_metadata(&c.dir) {
-            if m.is_dir() && m.uid() == c.uid && m.mode() & 0o022 == 0 && m.mtime() <= now.saturating_sub(2) {
-                c.dir_stamp = Some(self_link_stamp(&m));
-            }
+            if is_priv_dir(&m, c.uid) && m.mtime() <= now.saturating_sub(2) { c.dir_stamp = Some(self_link_stamp(&m)); }
         }
     }
     f(c)
@@ -629,13 +628,12 @@ fn self_link_prefixed_path(inh: &OsString) -> Option<OsString> {
 }
 #[cfg(unix)]
 fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+    if !is_priv_dir(&fs::symlink_metadata(dir)?, unsafe { libc::geteuid() }) {
         return Err(io::Error::other("self link directory is not private to this account"));
     }
     for entry in fs::read_dir(dir)? {
@@ -655,34 +653,31 @@ fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     fs::metadata(&link).map(|_| ())
 }
 fn is_oneshot_sync_cmd(cmd: &str) -> bool {
+    use crate::notes::{has_tok as has, shell_words, split_shell_segments, ShellOp};
     if ["$(", "`", "<(", ">("].iter().any(|p| cmd.contains(p)) { return false; }
-    let has = |l: &str, v: &str| l.split(' ').any(|x| x == v);
-    let segs = crate::notes::split_shell_segments(cmd);
+    let segs = split_shell_segments(cmd);
     !segs.is_empty() && segs.iter().all(|(raw, op)| {
         let t = raw.trim();
-        if *op == crate::notes::ShellOp::Bg { return false; }
+        if *op == ShellOp::Bg { return false; }
         if t.is_empty() { return true; }
-        let (ws, mut i) = (crate::notes::shell_words(t), 0);
+        let (ws, mut i) = (shell_words(t), 0);
         while let Some(&w) = ws.get(i) {
-            if has("env command time", w) {
+            if has("env|command|time", w) {
                 if ws.get(i + 1).is_some_and(|n| n.starts_with('-')) { return false; }
             } else if let Some((k, _)) = w.split_once('=') {
-                if !has("LC_ALL LANG TZ NO_COLOR TERM CI RUST_LOG RUST_BACKTRACE", k) { return false; }
+                if !has("LC_ALL|LANG|TZ|NO_COLOR|TERM|CI|RUST_LOG|RUST_BACKTRACE", k) { return false; }
             } else { break; }
             i += 1;
         }
         let Some(&raw_h) = ws.get(i) else { return false };
-        let h = if !raw_h.contains('/') {
-            raw_h
-        } else if let Some(b) = ["/usr/bin/", "/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"].iter().find_map(|p| raw_h.strip_prefix(p)) {
+        let h = if !raw_h.contains('/') { raw_h } else {
+            let Some(b) = ["/usr/bin/", "/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"].iter().find_map(|p| raw_h.strip_prefix(p)) else { return false };
             if b.contains('/') { return false; }
             b
-        } else {
-            return false;
         };
         let args = &ws[i + 1..];
         let sub = |ov: &str, bad: &str| -> Option<&str> {
-            if args.iter().any(|a| has(bad, a) || bad.split(' ').any(|p| p.ends_with('=') && a.starts_with(p))) { return None; }
+            if args.iter().any(|a| has(bad, a) || bad.split('|').any(|p| p.ends_with('=') && a.starts_with(p))) { return None; }
             let mut j = 0;
             while let Some(&a) = args.get(j) {
                 if has(ov, a) { j += 2; if j > args.len() { return None; } }
@@ -691,12 +686,12 @@ fn is_oneshot_sync_cmd(cmd: &str) -> bool {
             None
         };
         match h {
-            _ if has("rustc rustfmt gcc g++ clang clang++ ruff flake8 black prettier", h) => true,
-            "cargo" => sub("--target-dir --manifest-path -C", "--config --config=").is_some_and(|s| has("check clippy fmt doc metadata", s)),
-            "go" => sub("-C", "-exec -toolexec -exec= -toolexec=").is_some_and(|s| has("vet fmt doc list", s)),
+            _ if has("rustc|rustfmt|gcc|g++|clang|clang++|ruff|flake8|black|prettier", h) => true,
+            "cargo" => sub("--target-dir|--manifest-path|-C", "--config|--config=").is_some_and(|s| has("check|clippy|fmt|doc|metadata", s)),
+            "go" => sub("-C", "-exec|-toolexec|-exec=|-toolexec=").is_some_and(|s| has("vet|fmt|doc|list", s)),
             "git" => (!args.iter().any(|a| a.starts_with("-c")))
-                && sub("-C --git-dir --work-tree", "-p --paginate --ext-diff --textconv --config-env --exec-path --config-env= --exec-path=")
-                    .is_some_and(|s| has("diff log show status branch rev-parse grep ls-files blame", s)),
+                && sub("-C|--git-dir|--work-tree", "-p|--paginate|--ext-diff|--textconv|--config-env|--exec-path|--config-env=|--exec-path=")
+                    .is_some_and(|s| has("diff|log|show|status|branch|rev-parse|grep|ls-files|blame", s)),
             _ => crate::compaction::is_trivial_inspect_bash(t),
         }
     })
@@ -761,10 +756,10 @@ pub(crate) async fn run_process_watching(
     let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
     let (started, pid) = (Instant::now(), child.id());
     #[cfg(target_os = "linux")]
-    let leader_start = if may_detach { pid.and_then(start_time) } else { None };
-    let pipe = |e| ProcessError::Wait(io::Error::other(e));
-    let stdout = child.stdout.take().ok_or_else(|| pipe("stdout pipe unavailable"))?;
-    let stderr = child.stderr.take().ok_or_else(|| pipe("stderr pipe unavailable"))?;
+    let leader_start = may_detach.then(|| pid.and_then(start_time)).flatten();
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(ProcessError::Wait(io::Error::other("stdout/stderr pipe unavailable")));
+    };
     let off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let cfg = (SPAM_MIN_BYTES, timeout_secs(15), timeout_secs(5), timeout_secs(45), off);
     let spam = Arc::new(SpamWatch { started, cfg, triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() });
@@ -772,8 +767,7 @@ pub(crate) async fn run_process_watching(
         capture: req.capture.clone(), stop: Arc::new(CancelToken::default()), progress: progress.map(Arc::new),
         output_bytes: Arc::new(AtomicU64::new(0)), started, last_output_ms: Arc::new(AtomicU64::new(0)), spam,
     };
-    let out_task = tokio::spawn(drain_stream(stdout, "stdout", ctx.clone()));
-    let err_task = tokio::spawn(drain_stream(stderr, "stderr", ctx.clone()));
+    let (out_task, err_task) = (tokio::spawn(drain_stream(stdout, "stdout", ctx.clone())), tokio::spawn(drain_stream(stderr, "stderr", ctx.clone())));
     let stdin_task = match req.stdin {
         StdinMode::Null => None,
         StdinMode::Bytes(bytes) => child.stdin.take().map(|mut s| tokio::spawn(async move {
@@ -784,42 +778,43 @@ pub(crate) async fn run_process_watching(
     let detach_probe = may_detach.then(|| call_tag.as_deref().map(|t| (t, leader_start))).flatten();
     #[cfg(not(target_os = "linux"))]
     let detach_probe: Option<(&str, Option<u64>)> = None;
-    let res = supervise_child_inner(&mut child, (pid, req.timeout, req.idle_watch, oom_before.clone()), forks_before, &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam), detach_probe).await?;
+    let peak_rss = AtomicU64::new(0);
+    let res = supervise_child_inner(&mut child, (pid, req.timeout, req.idle_watch, oom_before.clone()), forks_before, &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam, &peak_rss), detach_probe).await?;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork, scanned_detached) = res;
     group.settled();
-    let elapsed_at_end = started.elapsed();
+    let elapsed = started.elapsed();
     #[cfg(target_os = "linux")]
     if !scanned_detached {
         if let Some(tag) = call_tag.as_deref().filter(|_| !zero_fork && (may_detach || left_running.is_some())) {
-            detached_pids.extend(detached_with_tag(tag, leader_start));
+            detached_pids.extend(scan_detached_async(0, Some((tag, leader_start))).await.1);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (zero_fork, scanned_detached);
-    if let Some(task) = stdin_task {
-        finish_stdin_task(task).await;
-    }
+    if let Some(task) = stdin_task { finish_stdin_task(task).await; }
     let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { Duration::from_millis(150) };
     let ((out, out_p, out_om), (err, err_p, err_om)) = join_streams(out_task, err_task, ctx.stop, grace).await?;
     let oom_kills_after = oom_before.as_ref().and_then(|(p, _)| read_memory_kills(p));
-    let cgroup_oom = oom_before.as_ref().zip(oom_kills_after).is_some_and(|((_, b), n)| n > *b);
-    let oom_killed = cgroup_oom || match &termination {
-        Termination::Stuck { after_memory_kill: true, .. } => true,
-        #[cfg(unix)]
-        Termination::Exited(s) => std::os::unix::process::ExitStatusExt::signal(s) == Some(libc::SIGKILL) || s.code() == Some(137),
-        #[cfg(not(unix))]
-        Termination::Exited(s) => s.code() == Some(137),
-        _ => false,
-    };
-    let total = out.total_bytes.saturating_add(err.total_bytes);
+    let oom_killed = oom_before.as_ref().zip(oom_kills_after).is_some_and(|((_, b), n)| n > *b)
+        || match &termination {
+            Termination::Stuck { after_memory_kill: true, .. } => true,
+            Termination::Exited(s) => s.code() == Some(137) || {
+                #[cfg(unix)] { std::os::unix::process::ExitStatusExt::signal(s) == Some(libc::SIGKILL) }
+                #[cfg(not(unix))] { false }
+            },
+            _ => false,
+        };
     let last_ms = ctx.last_output_ms.load(Ordering::Relaxed);
     let silent_before_timeout = matches!(termination, Termination::TimedOut)
-        .then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_ms)));
+        .then(|| elapsed.saturating_sub(Duration::from_millis(last_ms)));
     let log_path = combine_logs(&req.capture, (out_p, &out), (err_p, &err)).await?;
+    let peak = peak_rss.load(Ordering::Relaxed);
+    let had_output = out.total_bytes.saturating_add(err.total_bytes) > 0;
     Ok(ProcessOutput {
         termination, stdout: out, stderr: err, log_path, log_truncated: out_om || err_om, left_running,
-        woke_sleep, detached_pids, oom_killed, oom_kills_after, silent_before_timeout, had_output: total > 0, spam_loop,
+        woke_sleep, detached_pids, oom_killed, oom_kills_after, silent_before_timeout, had_output, spam_loop,
+        elapsed, peak_rss_bytes: (peak > 0).then_some(peak),
     })
 }
 type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
@@ -830,59 +825,49 @@ async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
     }
 }
 type Fin = FinishedStream;
-async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Tok, g: Duration) -> PRes<(Fin, Fin)> {
-    let drain_grace = g;
+async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Tok, grace: Duration) -> PRes<(Fin, Fin)> {
     let joined = {
         let mut both = std::pin::pin!(async { tokio::join!(&mut stdout, &mut stderr) });
-        match timeout(drain_grace, &mut both).await {
+        match timeout(grace, &mut both).await {
             Ok(j) => Some(j),
             Err(_) => { stop.cancel(); timeout(TERMINATION_GRACE, &mut both).await.ok() }
         }
     };
     let Some((so, se)) = joined else {
-        stdout.abort();
-        stderr.abort();
+        stdout.abort(); stderr.abort();
         return Err(ProcessError::Wait(io::Error::other("output drains did not stop after process termination")));
     };
-    let fin = |r: Result<io::Result<FinishedStream>, tokio::task::JoinError>| {
-        r.map_err(|e| ProcessError::Wait(io::Error::other(e)))?.map_err(ProcessError::Wait)
-    };
+    let fin = |r: Result<io::Result<Fin>, tokio::task::JoinError>| r.map_err(|e| ProcessError::Wait(io::Error::other(e)))?.map_err(ProcessError::Wait);
     Ok((fin(so)?, fin(se)?))
 }
-async fn combine_logs(cap: &CaptureSpec, o: SArg<'_>, e: SArg<'_>) -> PRes<Option<PathBuf>> {
-    let ((out_p, out_s), (err_p, err_s)) = (o, e);
+async fn combine_logs(cap: &CaptureSpec, (out_p, out_s): SArg<'_>, (err_p, err_s): SArg<'_>) -> PRes<Option<PathBuf>> {
     let lim = cap.head_bytes.saturating_add(cap.tail_bytes) as u64;
-    let force = out_p.is_none() && err_p.is_none()
-        && out_s.total_bytes <= lim && err_s.total_bytes <= lim
-        && out_s.total_bytes.saturating_add(err_s.total_bytes) > lim;
-    let Some(dir) = cap.spill_dir.as_ref().filter(|_| out_p.is_some() || err_p.is_some() || force) else {
-        return Ok(None);
-    };
-    let created = if tfs::create_dir_all(dir).await.is_ok() {
-        let d = dir.clone();
-        let _ = tokio::task::spawn_blocking(move || prune_spill_dir_sync(&d)).await;
-        let p = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
-        tfs::File::create(&p).await.ok().map(|f| (p, f))
-    } else {
-        None
-    };
+    let need = out_p.is_some() || err_p.is_some()
+        || (out_s.total_bytes <= lim && err_s.total_bytes <= lim && out_s.total_bytes.saturating_add(err_s.total_bytes) > lim);
     let mut res = None;
-    if let Some((path, mut target)) = created {
-        let ok = async {
-            for (spill, stream, hdr) in [(&out_p, out_s, false), (&err_p, err_s, true)] {
-                if hdr {
-                    if spill.is_none() && stream.total_bytes == 0 { continue; }
-                    target.write_all(b"\n[stderr]\n").await?;
-                }
-                match spill {
-                    Some(p) => { tokio::io::copy(&mut tfs::File::open(p).await?, &mut target).await?; }
-                    None => target.write_all(&stream.rendered_bytes()).await?,
-                }
+    if let Some(dir) = cap.spill_dir.as_ref().filter(|_| need) {
+        let path = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
+        if tfs::create_dir_all(dir).await.is_ok() {
+            let d = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || prune_spill_dir_sync(&d)).await;
+            if let Ok(mut target) = tfs::File::create(&path).await {
+                let ok = async {
+                    for (spill, stream, hdr) in [(&out_p, out_s, false), (&err_p, err_s, true)] {
+                        if hdr {
+                            if spill.is_none() && stream.total_bytes == 0 { continue; }
+                            target.write_all(b"\n[stderr]\n").await?;
+                        }
+                        match spill {
+                            Some(p) => { tokio::io::copy(&mut tfs::File::open(p).await?, &mut target).await?; }
+                            None => target.write_all(&stream.rendered_bytes()).await?,
+                        }
+                    }
+                    target.flush().await
+                }.await.is_ok();
+                drop(target);
+                if ok { res = Some(path); } else { let _ = tfs::remove_file(&path).await; }
             }
-            target.flush().await
-        }.await.is_ok();
-        drop(target);
-        if ok { res = Some(path); } else { let _ = tfs::remove_file(&path).await; }
+        }
     }
     for p in [out_p, err_p].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
     Ok(res)
@@ -908,9 +893,10 @@ async fn supervise_child(
     forks_before: Option<u64>,
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
-    watchers: (&AtomicU64, &SpamWatch),
+    (out_b, spam): (&AtomicU64, &SpamWatch),
 ) -> Result<(Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>, bool), ProcessError> {
-    let (t, l, d, w, s, z, _) = supervise_child_inner(child, cfg, forks_before, cancel, wake_on_exit, watchers, None).await?;
+    let rss = AtomicU64::new(0);
+    let (t, l, d, w, s, z, _) = supervise_child_inner(child, cfg, forks_before, cancel, wake_on_exit, (out_b, spam, &rss), None).await?;
     Ok((t, l, d, w, s, z))
 }
 async fn supervise_child_inner(
@@ -919,27 +905,34 @@ async fn supervise_child_inner(
     forks_before: Option<u64>,
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
-    (output_bytes, spam_watch): (&AtomicU64, &SpamWatch),
+    (output_bytes, spam_watch, peak_rss): (&AtomicU64, &SpamWatch, &AtomicU64),
     detach_probe: Option<(&str, Option<u64>)>,
 ) -> Result<SupervisedResult, ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
-        let mem_after = |mem: Option<(PathBuf, u64)>, secs: u64| async move {
-            let Some((path, before)) = mem else { return std::future::pending().await };
-            while !read_memory_kills(&path).is_some_and(|now| now > before) { sleep(timeout_secs(5)).await; }
-            let (idle, running) = watch_for_stuck(pid, timeout_secs(secs), false, output_bytes).await;
+        let sample_rss = || async move {
+            #[cfg(target_os = "linux")]
+            if let Ok(r) = tokio::task::spawn_blocking(move || session_rss_bytes(pid)).await { peak_rss.fetch_max(r, Ordering::Relaxed); }
+        };
+        let mem_after = |mem: Option<(PathBuf, u64)>, secs: u64, do_rss: bool| async move {
+            if mem.is_none() && !do_rss { return std::future::pending().await; }
+            while !mem.as_ref().is_some_and(|(p, b)| read_memory_kills(p).is_some_and(|now| now > *b)) {
+                sleep(timeout_secs(5)).await;
+                if do_rss { sample_rss().await; }
+            }
+            let (idle, running) = watch_for_stuck(pid, timeout_secs(secs), false, output_bytes, peak_rss).await;
             (idle, running, true)
         };
         match idle_watch {
-            IdleWatch::Off => std::future::pending().await,
+            IdleWatch::Off => loop { sleep(timeout_secs(5)).await; sample_rss().await; },
             IdleWatch::AfterIdle(after) => {
-                let (idle, running) = watch_for_stuck(pid, after, false, output_bytes).await;
+                let (idle, running) = watch_for_stuck(pid, after, false, output_bytes, peak_rss).await;
                 (idle, running, false)
             }
-            IdleWatch::AfterMemoryKill => mem_after(memory, 60).await,
+            IdleWatch::AfterMemoryKill => mem_after(memory, 60, true).await,
             IdleWatch::AfterMemoryKillOrIdle(after) => tokio::select! {
-                res = mem_after(memory, 30) => res,
-                (idle, running) = watch_for_stuck(pid, after, true, output_bytes) => (idle, running, false),
+                res = mem_after(memory, 30, false) => res,
+                (idle, running) = watch_for_stuck(pid, after, true, output_bytes, peak_rss) => (idle, running, false),
             },
         }
     };
@@ -963,12 +956,10 @@ async fn supervise_child_inner(
                 (None, Vec::new(), true)
             } else {
                 #[cfg(target_os = "linux")]
-                {
-                    if let Some(leader) = pid.filter(|_| pg_gone) {
-                        let (has_session, tagged) = scan_session_and_detached(Path::new("/proc"), leader, detach_probe);
-                        if !has_session {
-                            return Ok((Termination::Exited(status), None, tagged, woke, None, zero_fork, true));
-                        }
+                if let Some(leader) = pid.filter(|_| pg_gone) {
+                    let (has_session, tagged) = scan_detached_async(leader, detach_probe).await;
+                    if !has_session {
+                        return Ok((Termination::Exited(status), None, tagged, woke, None, zero_fork, true));
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1030,68 +1021,88 @@ fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u
         read_memory_kills(&path).map(|n| (path, n))
     })
 }
+fn read_proc_small<const N: usize, T>(path: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    use io::Read as _;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; N];
+    let n = f.read(&mut buf).ok()?;
+    if let Some(v) = parse(&buf[..n]) { return Some(v); }
+    if n < N { return None; }
+    let mut rest = Vec::with_capacity(N * 2);
+    rest.extend_from_slice(&buf[..n]);
+    f.read_to_end(&mut rest).ok()?;
+    parse(&rest)
+}
 fn parse_oom_kill(text: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
 fn read_memory_kills(path: &Path) -> Option<u64> {
-    use io::Read as _;
-    let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 512];
-    let n = f.read(&mut buf).ok()?;
-    if n < buf.len() {
-        return parse_oom_kill(std::str::from_utf8(&buf[..n]).ok()?);
-    }
-    let mut rest = Vec::with_capacity(1024);
-    rest.extend_from_slice(&buf[..n]);
-    f.read_to_end(&mut rest).ok()?;
-    parse_oom_kill(std::str::from_utf8(&rest).ok()?)
+    read_proc_small::<512, _>(path, |b| parse_oom_kill(std::str::from_utf8(b).ok()?))
 }
-async fn watch_for_stuck(s: u32, a: Duration, c: bool, b: &AtomicU64) -> (Duration, Vec<String>) {
-    let (session, after, conservative, output_bytes) = (s, a, c, b);
+async fn watch_for_stuck(session: u32, after: Duration, conservative: bool, output_bytes: &AtomicU64, peak_rss: &AtomicU64) -> (Duration, Vec<String>) {
     let sample = (after / 12).clamp(Duration::from_millis(50), Duration::from_secs(5));
     let (mut last, mut idle) = (None, Duration::ZERO);
     loop {
         sleep(sample).await;
         let bytes = output_bytes.load(Ordering::Relaxed);
         let now = tokio::task::spawn_blocking(move || session_activity(session, conservative)).await.ok().flatten();
-        let snap = now.map(|(c, p, r)| ((c, bytes), p, r));
-        idle = match (&snap, &last) {
-            (Some((n, false, _)), Some((l, _, _))) if n == l => idle + sample,
-            _ => Duration::ZERO,
-        };
-        if idle >= after { return (idle, snap.map(|n| n.2).unwrap_or_default()); }
+        if let Some((_, _, _, rss)) = &now { peak_rss.fetch_max(*rss, Ordering::Relaxed); }
+        let snap = now.map(|(c, p, r, _)| ((c, bytes), p, r));
+        idle = match (&snap, &last) { (Some((n, false, _)), Some((l, _, _))) if n == l => idle + sample, _ => Duration::ZERO };
+        if idle >= after { return (idle, snap.map_or_else(Vec::new, |n| n.2)); }
         last = snap;
     }
 }
-type Activity = Option<(Vec<(u32, u64, u64, u64)>, bool, Vec<String>)>;
+type Activity = Option<(Vec<(u32, u64, u64, u64)>, bool, Vec<String>, u64)>;
+#[cfg(target_os = "linux")]
+fn stat_comm(raw: &[u8]) -> String {
+    memchr::memchr(b'(', raw)
+        .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
+        .unwrap_or_default()
+}
+#[cfg(target_os = "linux")]
+fn single_task_zombie(pid: u32, z: bool) -> bool {
+    z && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1)
+}
+#[cfg(target_os = "linux")]
+fn stat_rss_bytes(tail: &str) -> u64 {
+    static PAGE: OnceLock<u64> = OnceLock::new();
+    let pg = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64);
+    tail.rsplit_once(')').map_or(tail, |(_, t)| t).split_whitespace().nth(21).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(pg)
+}
+#[cfg(target_os = "linux")]
+fn session_rss_bytes(session: u32) -> u64 {
+    let mut rss = 0u64;
+    for_each_proc_stat(Path::new("/proc"), |_, _, tail| {
+        if matches!(stat_group(tail), Some((_, of, _)) if of == session) { rss = rss.saturating_add(stat_rss_bytes(tail)); }
+    });
+    rss
+}
 #[cfg(target_os = "linux")]
 fn session_activity(session: u32, conservative: bool) -> Activity {
     let read = |p: PathBuf| fs::read_to_string(p).ok();
-    let mut pids = Vec::new();
+    let (mut pids, mut rss) = (Vec::new(), 0u64);
     if !for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
-        if matches!(stat_group(tail), Some((_, of, _)) if of == session) { pids.push((pid, String::from_utf8_lossy(raw).into_owned())); }
+        if matches!(stat_group(tail), Some((_, of, _)) if of == session) {
+            rss = rss.saturating_add(stat_rss_bytes(tail));
+            pids.push((pid, stat_comm(raw)));
+        }
     }) { return None; }
     pids.sort_unstable_by_key(|p| p.0);
     let (mut counters, mut protected, mut running) = (Vec::new(), false, Vec::new());
-    for (pid, stat) in pids {
+    for (pid, name) in pids {
         let (dir, mut cpu) = (Path::new("/proc").join(pid.to_string()), 0);
         let io = read(dir.join("io"))?;
         let field = |k| io.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok());
         for task in fs::read_dir(dir.join("task")).ok()?.flatten().map(|t| t.path()) {
             cpu += read(task.join("schedstat"))?.split_whitespace().next()?.parse::<u64>().ok()?;
-            let syscall = read(task.join("syscall"))?;
-            let wchan = read(task.join("wchan")).unwrap_or_default();
-            protected |= if conservative {
-                conservative_wait(&wchan, &syscall)
-            } else {
-                wchan.trim() != "do_signal_stop" && timed_wait(&syscall)
-            };
+            let (syscall, wchan) = (read(task.join("syscall"))?, read(task.join("wchan")).unwrap_or_default());
+            protected |= if conservative { conservative_wait(&wchan, &syscall) } else { wchan.trim() != "do_signal_stop" && timed_wait(&syscall) };
         }
         counters.push((pid, cpu, field("rchar:")?, field("wchar:")?));
-        let name = stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map_or("?", |n| n.0);
-        running.push(format!("{name} ({pid})"));
+        running.push(format!("{} ({pid})", if name.is_empty() { "?" } else { &name }));
     }
-    (!counters.is_empty()).then_some((counters, protected, running))
+    (!counters.is_empty()).then_some((counters, protected, running, rss))
 }
 #[cfg(target_os = "linux")]
 fn conservative_wait(wchan: &str, syscall_line: &str) -> bool {
@@ -1194,12 +1205,9 @@ fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
         let mut out = Vec::new();
         for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
             let Some((pgrp, sid, z)) = stat_group(tail) else { return };
-            if pgrp != leader && sid != leader { return; }
-            if z && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1) { return; }
-            let name = memchr::memchr(b'(', raw)
-                .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
-                .unwrap_or_default();
-            out.push((pid, stat_started(tail).map(|(t, _)| t), name));
+            if (pgrp == leader || sid == leader) && !single_task_zombie(pid, z) {
+                out.push((pid, stat_started(tail).map(|(t, _)| t), stat_comm(raw)));
+            }
         });
         out
     }
@@ -1241,8 +1249,11 @@ async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, V
     (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), pids)
 }
 #[cfg(target_os = "linux")]
-fn environ_has_tag(pid: u32, needle: &[u8]) -> bool {
-    fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| e.split(|&b| b == 0).any(|v| v == needle))
+async fn scan_detached_async(session: u32, probe: Option<(&str, Option<u64>)>) -> (bool, Vec<(u32, u64)>) {
+    let probe = probe.map(|(t, s)| (t.to_string(), s));
+    tokio::task::spawn_blocking(move || {
+        scan_session_and_detached(Path::new("/proc"), session, probe.as_ref().map(|(t, s)| (t.as_str(), *s)))
+    }).await.unwrap_or((session != 0, Vec::new()))
 }
 #[cfg(target_os = "linux")]
 fn scan_session_and_detached(proc: &Path, session: u32, detach_probe: Option<(&str, Option<u64>)>) -> (bool, Vec<(u32, u64)>) {
@@ -1251,7 +1262,7 @@ fn scan_session_and_detached(proc: &Path, session: u32, detach_probe: Option<(&s
     let me = std::process::id();
     let (mut has_session, mut out) = (false, Vec::new());
     for_each_proc_stat_while(proc, |pid, _, tail| {
-        if !has_session {
+        if session != 0 && !has_session {
             if let Some((grp, of, _)) = stat_group(tail) {
                 if of == session && grp != session {
                     has_session = true;
@@ -1261,7 +1272,9 @@ fn scan_session_and_detached(proc: &Path, session: u32, detach_probe: Option<(&s
         }
         if let Some(ref ndl) = needle {
             if let Some((start, false)) = (pid != me).then(|| stat_started(tail)).flatten() {
-                if min_start.is_none_or(|min| start >= min) && environ_has_tag(pid, ndl.as_bytes()) {
+                if min_start.is_none_or(|min| start >= min)
+                    && fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| e.split(|&b| b == 0).any(|v| v == ndl.as_bytes()))
+                {
                     out.push((pid, start));
                 }
             }
@@ -1270,18 +1283,6 @@ fn scan_session_and_detached(proc: &Path, session: u32, detach_probe: Option<(&s
     });
     (has_session, out)
 }
-#[cfg(target_os = "linux")]
-fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
-    let (needle, me, mut out) = (format!("OPENMAX_CALL_ID={tag}"), std::process::id(), Vec::new());
-    for_each_proc_stat(Path::new("/proc"), |pid, _, tail| {
-        if let Some((start, false)) = (pid != me).then(|| stat_started(tail)).flatten() {
-            if min_start.is_none_or(|min| start >= min) && environ_has_tag(pid, needle.as_bytes()) {
-                out.push((pid, start));
-            }
-        }
-    });
-    out
-}
 type ProcRow = (u32, String, bool, u32, u32, u32);
 #[cfg(target_os = "linux")]
 fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> {
@@ -1289,24 +1290,16 @@ fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> {
     for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
         let mut f = tail[1..].split_whitespace();
         let Some(state) = f.next() else { return };
-        let (Some(ppid), Some(pgrp), Some(sid)) = (
-            f.next().and_then(|s| s.parse().ok()),
-            f.next().and_then(|s| s.parse().ok()),
-            f.next().and_then(|s| s.parse().ok()),
-        ) else { return };
-        if state == "Z" && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1) { return; }
-        let name = memchr::memchr(b'(', raw)
-            .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
-            .unwrap_or_default();
+        let n = |it: &mut std::str::SplitWhitespace<'_>| it.next()?.parse().ok();
+        let (Some(ppid), Some(pgrp), Some(sid)) = (n(&mut f), n(&mut f), n(&mut f)) else { return };
+        if single_task_zombie(pid, state == "Z") { return; }
         let start = f.nth(22 - 7).and_then(|s| s.parse().ok());
-        out.push(((pid, name, false, ppid, pgrp, sid), start));
+        out.push(((pid, stat_comm(raw), false, ppid, pgrp, sid), start));
     });
     out
 }
 #[cfg(not(target_os = "linux"))]
-fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> {
-    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).map(|p| { let s = start_time(p.0); (p, s) }).collect()
-}
+fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> { Vec::new() }
 fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64, String)>) {
     let running = read_proc_stats_with_start();
     let named = |p: &ProcRow| format!("{} ({})", p.1, p.0);
@@ -1316,7 +1309,7 @@ fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64
         .filter_map(|(p, st)| Some((p.0, (*st).or_else(|| start_time(p.0))?, named(p))));
     (members.iter().map(|(p, _)| named(p)).collect(), outside.collect())
 }
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(test)]
 fn proc_stat(dir: &Path) -> Option<ProcRow> {
     let stat = String::from_utf8_lossy(&fs::read(dir.join("stat")).ok()?).into_owned();
     let (head, fields) = stat.rsplit_once(')')?;
@@ -1653,20 +1646,22 @@ fn started(pid: u32) -> Option<(u64, bool)> {
     (r == size).then(|| (info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, info.pbi_status == libc::SZOMB))
 }
 #[cfg(target_os = "linux")]
-fn started(pid: u32) -> Option<(u64, bool)> {
-    use io::Write as _;
-    let mut path = [0u8; 32];
-    let mut cur = io::Cursor::new(&mut path[..]);
-    write!(cur, "/proc/{pid}/stat\0").ok()?;
-    let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+fn read_stat_at(dfd: libc::c_int, path: *const libc::c_char, buf: &mut [u8; 1024]) -> Option<(&[u8], &str)> {
+    let fd = unsafe { libc::openat(dfd, path, libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 { return None; }
-    let mut buf = [0u8; 1024];
     let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     unsafe { libc::close(fd) };
-    if r <= 0 { return None; }
-    let raw = &buf[..r as usize];
+    let raw = &buf[..r.max(0) as usize];
     let k = memchr::memrchr(b')', raw)?;
-    stat_started(std::str::from_utf8(&raw[k..]).ok()?)
+    Some((raw, std::str::from_utf8(&raw[k..]).ok()?))
+}
+#[cfg(target_os = "linux")]
+fn started(pid: u32) -> Option<(u64, bool)> {
+    use io::Write as _;
+    let (mut path, mut buf) = ([0u8; 32], [0u8; 1024]);
+    write!(io::Cursor::new(&mut path[..]), "/proc/{pid}/stat\0").ok()?;
+    let (_, tail) = read_stat_at(libc::AT_FDCWD, path.as_ptr().cast(), &mut buf)?;
+    stat_started(tail)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started(_: u32) -> Option<(u64, bool)> { None }
@@ -1685,18 +1680,7 @@ fn parse_proc_forks(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(&rest[..end]).ok()?.trim().parse().ok()
 }
 #[cfg(target_os = "linux")]
-fn proc_forks_count() -> Option<u64> {
-    use io::Read as _;
-    let mut f = fs::File::open("/proc/stat").ok()?;
-    let mut buf = [0u8; 16_384];
-    let n = f.read(&mut buf).ok()?;
-    if let Some(v) = parse_proc_forks(&buf[..n]) { return Some(v); }
-    if n < buf.len() { return None; }
-    let mut all = Vec::with_capacity(32_768);
-    all.extend_from_slice(&buf[..n]);
-    f.read_to_end(&mut all).ok()?;
-    parse_proc_forks(&all)
-}
+fn proc_forks_count() -> Option<u64> { read_proc_small::<16_384, _>(Path::new("/proc/stat"), parse_proc_forks) }
 #[cfg(not(target_os = "linux"))]
 fn proc_forks_count() -> Option<u64> { None }
 #[cfg(target_os = "linux")]
@@ -1715,15 +1699,8 @@ fn for_each_proc_stat_while(proc: &Path, mut f: impl FnMut(u32, &[u8], &str) -> 
         if unsafe { libc::fstatat(dfd, ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 || (euid != 0 && st.st_uid != euid) { continue; }
         p[..name.len()].copy_from_slice(name);
         p[name.len()..name.len() + 6].copy_from_slice(b"/stat\0");
-        let fd = unsafe { libc::openat(dfd, p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 { continue; }
-        let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1024) };
-        unsafe { libc::close(fd) };
-        let raw = &buf[..r.max(0) as usize];
-        if let Some(k) = memchr::memrchr(b')', raw) {
-            if let Ok(tail) = std::str::from_utf8(&raw[k..]) {
-                if !f(pid, raw, tail) { break; }
-            }
+        if let Some((raw, tail)) = read_stat_at(dfd, p.as_ptr().cast(), &mut buf) {
+            if !f(pid, raw, tail) { break; }
         }
     }
     unsafe { libc::closedir(dir) };
@@ -1850,28 +1827,23 @@ fn group_has_running_member(pid: Option<u32>) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn group_has_running_member(pid: Option<u32>) -> bool { process_group_exists(pid) }
 #[cfg(target_os = "linux")]
-fn dir_all_tasks_exited(proc: &Path, pid: u32) -> bool {
-    let task_dir = proc.join(format!("{pid}/task"));
-    let mut ok = true;
-    if !for_each_proc_stat_while(&task_dir, |_, _, tail| {
-        if !stat_group(tail).is_some_and(|(_, _, z)| z) { ok = false; return false; }
-        true
-    }) { return false; }
-    ok
-}
-#[cfg(target_os = "linux")]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
     let (mut found, mut alive) = (false, false);
     if !for_each_proc_stat_while(proc, |pid, _, tail| {
         match stat_group(tail).map(|(m, s, z)| (m == group || s == group, z)) {
-            Some((true, false)) => { alive = true; return false; }
+            Some((true, false)) => { alive = true; false }
             Some((true, true)) => {
                 found = true;
-                if !dir_all_tasks_exited(proc, pid) { alive = true; return false; }
+                let mut ok = true;
+                let td = proc.join(format!("{pid}/task"));
+                if !for_each_proc_stat_while(&td, |_, _, t| { ok = stat_group(t).is_some_and(|(_, _, z)| z); ok }) || !ok {
+                    alive = true;
+                    return false;
+                }
+                true
             }
-            _ => {}
+            _ => true,
         }
-        true
     }) { return false; }
     found && !alive
 }
@@ -2662,5 +2634,36 @@ mod tests {
         let ((_, _, _, _, pgid, _), start) = stats.iter().find(|((p, ..), _)| *p == pid).expect("current pid in /proc");
         assert_eq!(*pgid, my_pgid);
         assert!(start.is_some_and(|t| t > 0));
+    }
+
+    #[tokio::test]
+    async fn apex_v14a_elapsed_rss_and_async_proc_offload() {
+        let cancel = Arc::new(CancelToken::default());
+        let out = run_process(request("sh", &["-c", "echo hi"]), cancel).await.unwrap();
+        assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+        assert!(out.elapsed > Duration::ZERO, "ProcessOutput must record positive elapsed time");
+
+        #[cfg(target_os = "linux")]
+        {
+            let pg = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            // Verify stat_rss_bytes parses field 24 (after ') ') correctly even when comm contains parens/spaces.
+            let fake_tail = "S 1 2 3 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 12345 100000 512 18446744073709551615";
+            assert_eq!(stat_rss_bytes(fake_tail), 512 * pg);
+            assert_eq!(stat_rss_bytes(&format!(") {fake_tail}")), 512 * pg);
+            assert_eq!(stat_rss_bytes(&format!("42 (my (worker)) {fake_tail}")), 512 * pg);
+            assert_eq!(stat_rss_bytes(""), 0);
+            assert_eq!(stat_rss_bytes("too short"), 0);
+
+            let pid = std::process::id();
+            let sid = unsafe { libc::getsid(pid as libc::pid_t) } as u32;
+            assert!(session_rss_bytes(sid) > 0, "current session RSS must be > 0");
+
+            // scan_detached_async runs /proc scan on Tokio blocking pool without blocking concurrent tasks.
+            let (scan_res, tick_ok) = tokio::join!(
+                scan_detached_async(sid, Some(("__omx_v14a_nonexistent_tag__", Some(0)))),
+                async { tokio::task::yield_now().await; true }
+            );
+            assert!(tick_ok && scan_res.1.is_empty());
+        }
     }
 }

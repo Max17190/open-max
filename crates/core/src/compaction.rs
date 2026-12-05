@@ -20,9 +20,17 @@ pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 120_000;
 pub(crate) const EOQ_MAX_TOKENS: usize = 768_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
-pub(crate) const OBS_PRUNE_MIN_MSG_TOKENS: usize = 2_000;
-pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 40_000;
-pub(crate) const OBS_PRUNE_HORIZON_TURNS: f64 = 12.0;
+pub(crate) const OBS_PRUNE_MIN_MSG_TOKENS: usize = 450;
+pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 28_000;
+#[cfg(test)]
+pub(crate) const OBS_PRUNE_HORIZON_TURNS: f64 = 25.0;
+pub(crate) const OBS_PRUNE_COOLDOWN_TURNS: u32 = 28;
+pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 14;
+pub(crate) const OBS_PRUNE_KEEP_MIN_TOKENS: usize = 28_000;
+const OBS_PRUNE_ACT_LOW_RATIO: usize = 110_000;
+const OBS_PRUNE_ACT_HIGH_RATIO: usize = 135_000;
+const OBS_PRUNE_ANTI_ROT_ACT: usize = 175_000;
+const OBS_PRUNE_ANTI_ROT_MIN_SAVED: usize = 35_000;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 8;
 pub(crate) const EPOCH_KEEP_MIN_TOKENS: usize = 20_000;
 pub(crate) const EPOCH_FIRST_COOLDOWN_TURNS: u32 = 24;
@@ -75,6 +83,12 @@ pub(crate) fn git_cmd(root: &Path, args: &[&str]) -> std::process::Command {
         .stderr(Stdio::null());
     c
 }
+fn prompts_bytes(ps: &[String]) -> usize {
+    ps.iter().map(|p| p.len() + 3).sum()
+}
+fn emit_compacted(ctx: &Ctx<'_>, tokens_before: usize, tokens_after: usize, compacted_messages: usize) {
+    ctx.core.send_agent(ctx.session_id, AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages });
+}
 fn omitted_clause(n: usize) -> String {
     if n == 0 { String::new() } else { format!("(earlier requests not shown: {n}; the archive has every one) ") }
 }
@@ -91,6 +105,17 @@ pub(crate) struct CompactionDigest {
     prompts_omitted: usize,
     dropped: Vec<ChatMessage>,
 }
+fn push_cap(xs: &mut Vec<String>, item: impl Into<String>, cap: usize, move_end: bool) {
+    let s = item.into();
+    if s.is_empty() { return; }
+    if move_end {
+        xs.retain(|x| x != &s);
+        xs.push(s);
+        if xs.len() > cap { xs.remove(0); }
+    } else if xs.len() < cap && !xs.iter().any(|x| x == &s) {
+        xs.push(s);
+    }
+}
 impl CompactionDigest {
     fn record_message(&mut self, msg: &ChatMessage) {
         self.message_count += 1;
@@ -100,32 +125,29 @@ impl CompactionDigest {
             let t = c.trim();
             if t.is_empty() || is_compaction_digest(msg) { return; }
             if msg.effort.is_some() { self.prompts.push(c.into()); }
-            let s = take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES);
-            if self.user_snippets.len() < 4 && !self.user_snippets.iter().any(|x| x == s) { self.user_snippets.push(s.into()); }
+            push_cap(&mut self.user_snippets, take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES), 4, false);
         } else if msg.role == "assistant" {
             for c in msg.tool_calls.iter().flatten() {
                 let n = &c.function.name;
                 if !n.is_empty() && n.len() <= MAX_DIGEST_TOOL_BYTES { self.tools.insert(n.clone()); }
-                let v = serde_json::from_str::<Value>(&c.function.arguments).ok();
-                if let Some(p) = v.as_ref().and_then(|v| v["path"].as_str()).filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
-                    if self.paths.len() < 8 && !self.paths.iter().any(|x| x == p) { self.paths.push(p.into()); }
-                }
+                let p = serde_json::from_str::<Value>(&c.function.arguments).ok()
+                    .and_then(|v| v["path"].as_str().map(str::to_owned))
+                    .filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES);
+                if let Some(p) = p { push_cap(&mut self.paths, p, 8, false); }
             }
         }
     }
     fn absorb_prior(&mut self, prior: &CompactionRecord) {
         self.prompts.splice(0..0, prior.prompts.iter().cloned());
         self.prompts_omitted = prior.prompts_omitted;
-        for t in prior.tools.iter().filter(|t| t.len() <= MAX_DIGEST_TOOL_BYTES) {
-            if self.tools.len() < MAX_DIGEST_TOOLS { self.tools.insert(t.clone()); }
-        }
+        let room = MAX_DIGEST_TOOLS.saturating_sub(self.tools.len());
+        self.tools.extend(prior.tools.iter().filter(|t| t.len() <= MAX_DIGEST_TOOL_BYTES).take(room).cloned());
         for p in prior.paths.iter().filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
-            if self.paths.len() < MAX_DIGEST_PATHS && !self.paths.iter().any(|x| x == p) { self.paths.push(p.clone()); }
+            push_cap(&mut self.paths, p.clone(), MAX_DIGEST_PATHS, false);
         }
     }
     fn shown_prompts(&self) -> (Vec<String>, usize) {
-        let tot: usize = self.prompts.iter().map(|p| p.len() + 3).sum();
-        let fit = self.prompts_omitted == 0 && tot <= MAX_DIGEST_PROMPT_BYTES;
+        let fit = self.prompts_omitted == 0 && prompts_bytes(&self.prompts) <= MAX_DIGEST_PROMPT_BYTES;
         let cap = MAX_DIGEST_PROMPT_BYTES - usize::from(!fit) * omitted_clause(usize::MAX).len();
         let (mut room, mut shown) = (cap, Vec::new());
         for p in self.prompts.iter().rev() {
@@ -142,9 +164,8 @@ impl CompactionDigest {
     }
     fn format(&self, summary: Opt<&str>, archive: Opt<&str>) -> String {
         let mut p = vec![format!("{DIGEST_PREFIX} {} earlier messages were compacted.", self.message_count)];
-        if let Some(s) = summary {
-            p.push(format!("Summary: {s}"));
-        } else if !self.tools.is_empty() {
+        if let Some(s) = summary { p.push(format!("Summary: {s}")); }
+        else if !self.tools.is_empty() {
             let ts: Vec<_> = self.tools.iter().map(String::as_str).collect();
             p.push(format!("Tools used: {}.", ts.join(", ")));
         }
@@ -214,25 +235,19 @@ pub(crate) async fn summarize_compaction_with(
     let (nc, core, sid) = (low.as_ref().unwrap_or(c.client), c.core, c.session_id);
     let est = to_real(sum_tok(&msgs, c.estimate) + request_overhead(c.schemas), c.factor);
     if !sp.admits(est) { return Err("the notes request would pass the turn's token ceiling".into()); }
-    let has_r = |m: &Msg| m.reasoning_content.is_some() || m.reasoning.is_some() || m.reasoning_details.is_some();
+    let has_r = |m: &Msg| m.role == "assistant" && (m.reasoning_content.is_some() || m.reasoning.is_some() || m.reasoning_details.is_some());
     let eff = matches!(nc.reasoning_effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max));
-    let hi_eff = low.is_none() && (eff || s.iter().any(|m| m.role == "assistant" && has_r(m)));
-    let floor = if hi_eff { 16_384 } else { 8_192 * usize::from(low.is_some()) };
+    let floor = if low.is_none() && (eff || s.iter().any(has_r)) { 16_384 } else { 8_192 * usize::from(low.is_some()) };
     let (b0, b1, rr) = (nc.reply_bounds.0, nc.reply_bounds.1, nc.reply_reserve);
-    let wr = b1.saturating_sub(1024 + est).max(rr);
-    let start = [rr, rr.max(floor).min(b0).min(wr)][usize::from(floor > 0)];
+    let start = if floor > 0 { rr.max(floor).min(b0).min(b1.saturating_sub(1024 + est).max(rr)) } else { rr };
     let (mut lim, mut r_call, mut r_len, mut prev) = (sp.cap_reply(start), false, false, None::<Notes>);
     let (res, body) = loop {
         let mut us = Vec::new();
-        let on = |d| if let StreamDelta::Usage(u) = d { us.push(u); };
-        let out = nc.stream_chat(&msgs, lim, c.schemas, c.cancelled.clone(), on).await;
+        let out = nc.stream_chat(&msgs, lim, c.schemas, c.cancelled.clone(), |d| if let StreamDelta::Usage(u) = d { us.push(u); }).await;
         us.into_iter().for_each(|u| sp.charge(core, sid, u));
         let r = match out {
             Ok(r) => r,
-            Err(e) => {
-                sp.tokens = sp.tokens.saturating_add(est + lim);
-                return prev.ok_or_else(|| format!("the notes request failed: {}", crate::text::one_line(&e)));
-            }
+            Err(e) => { sp.tokens = sp.tokens.saturating_add(est + lim); return prev.ok_or_else(|| format!("the notes request failed: {}", crate::text::one_line(&e))); }
         };
         sp.record(core, sid, est, &r);
         let can = !c.cancelled.is_cancelled() && sp.admits(est);
@@ -251,15 +266,13 @@ pub(crate) async fn summarize_compaction_with(
         }
         break (r, body);
     };
-    let fr = &res.finish_reason;
-    if matches!(fr.as_str(), TRUNCATED | "cancelled") { return prev.ok_or_else(|| format!("the notes reply ended {fr}")); }
+    let fr = res.finish_reason.as_str();
+    if matches!(fr, TRUNCATED | "cancelled") { return prev.ok_or_else(|| format!("the notes reply ended {fr}")); }
     let (cut, no_calls) = (fr == "length", res.tool_calls.is_empty());
-    let mut sum = body;
-    if sum.trim().is_empty() && !cut && no_calls { sum = res.reasoning_content.or(res.reasoning).unwrap_or_default(); }
-    let sum = sum.trim().replace('\r', "");
+    let raw = if body.trim().is_empty() && !cut && no_calls { res.reasoning_content.or(res.reasoning).unwrap_or_default() } else { body };
+    let sum = raw.trim().replace('\r', "");
     if sum.is_empty() || !no_calls {
-        let why = ["made a call", "had no text"][usize::from(no_calls)];
-        return prev.ok_or_else(|| format!("the notes reply {why} (finish_reason {fr})"));
+        return prev.ok_or_else(|| format!("the notes reply {} (finish_reason {fr})", ["made a call", "had no text"][usize::from(no_calls)]));
     }
     Ok((sum, cut))
 }
@@ -368,10 +381,7 @@ async fn commit_compacted(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, c: Commit<'_>) -> 
     if let Some(d) = core.sessions.lock().await.get_mut(sid) { d.persisted_count = cand.len(); }
     *msgs = cand;
     if let Some((before, st)) = emit {
-        let tokens_before = to_real(before, ctx.factor);
-        let tokens_after = to_real(st + sum_tok(msgs, ctx.estimate), ctx.factor);
-        let ev = AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages: rec.message_count };
-        core.send_agent(sid, ev);
+        emit_compacted(ctx, to_real(before, ctx.factor), to_real(st + sum_tok(msgs, ctx.estimate), ctx.factor), rec.message_count);
     }
     if let Ok(v) = serde_json::to_value(rec) {
         let fs = ctx.hooks.compaction(sid, ctx.project_root, &v, ctx.cancelled).await;
@@ -402,8 +412,7 @@ pub(crate) async fn compact_messages(
     let prior = sessions::last_compaction(core, sid);
     let cap = |xs: &[String], n, c| xs.iter().filter(|f| f.len() <= c).map(|f| f.len() + 2).sum::<usize>().min(n * (c + 2));
     let prior_b = prior.as_ref().map_or(MAX_SUMMARY_BYTES, |p| {
-        let pr_sum: usize = p.prompts.iter().map(|s| s.len() + 3).sum();
-        let pr = usize::from(!p.prompts.is_empty()) * (pr_sum.min(MAX_DIGEST_PROMPT_BYTES) + PROMPTS_LABEL.len());
+        let pr = usize::from(!p.prompts.is_empty()) * (prompts_bytes(&p.prompts).min(MAX_DIGEST_PROMPT_BYTES) + PROMPTS_LABEL.len());
         cap(&p.paths, MAX_DIGEST_PATHS, MAX_DIGEST_PATH_BYTES)
             + cap(&p.tools, MAX_DIGEST_TOOLS, MAX_DIGEST_TOOL_BYTES).max(MAX_SUMMARY_BYTES) + pr
     });
@@ -413,14 +422,13 @@ pub(crate) async fn compact_messages(
     let Some(mut d) = prune_transcript(&mut cand, trig, ctx.keep, st + room, total + room, g, est) else { return Ok(0) };
     flush_resume(ctx, msgs).await?;
     let mut first = !ctx.waited && total <= budget;
-    let end = [slot + d.message_count, msgs.len()][usize::from(total <= budget)];
+    let end = if total <= budget { msgs.len() } else { slot + d.message_count };
     let sum = ask_notes(ctx, &msgs[..end], &mut first, spend, None).await;
     if sum.is_none() && !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
     prior.as_ref().into_iter().for_each(|p| d.absorb_prior(p));
     let (ps, om) = d.shown_prompts();
-    let pr = if ps.is_empty() { 0 } else { PROMPTS_LABEL.len() + omitted_clause(om).len() + ps.iter().map(|p| p.len() + 3).sum::<usize>() };
-    let cap = MAX_SUMMARY_BYTES.saturating_sub(pr);
-    let sum = sum.map(|(n, cut)| cap_notes(&n, cut, cap));
+    let pr = usize::from(!ps.is_empty()) * (PROMPTS_LABEL.len() + omitted_clause(om).len() + prompts_bytes(&ps));
+    let sum = sum.map(|(n, cut)| cap_notes(&n, cut, MAX_SUMMARY_BYTES.saturating_sub(pr)));
     let text = d.format(sum.as_deref(), Some(&arch_disp));
     if let Some(m) = cand.get_mut(slot).filter(|m| is_digest_message(m)) { *m = Msg::note(text.clone()); }
     crate::notes::store_note(&mut cand, note.as_deref());
@@ -461,16 +469,19 @@ pub(crate) fn tier2_tail_start(ms: &[Msg], t1: usize, k: usize, m: usize, f: f64
     }
     at
 }
+fn is_read_call(c: &crate::types::ToolCall) -> bool {
+    matches!(c.function.name.as_str(), "read_file" | "grep")
+        || (c.function.name == "bash" && serde_json::from_str::<Value>(&c.function.arguments).ok().and_then(|v| v["command"].as_str().map(is_trivial_inspect_bash)) == Some(true))
+}
 #[cfg(test)]
 pub(crate) fn tier2_read_tokens(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
     let t2 = &ms[t1.min(ms.len())..];
-    let is_rd = |c: &crate::types::ToolCall| matches!(c.function.name.as_str(), "read_file" | "grep")
-        || (c.function.name == "bash" && serde_json::from_str::<Value>(&c.function.arguments).ok().and_then(|v| v["command"].as_str().map(is_trivial_inspect_bash)) == Some(true));
-    let calls = t2.iter().filter(|m| m.role == "assistant").flat_map(|m| m.tool_calls.iter().flatten());
-    let ids: BTreeSet<&str> = calls.filter(|c| is_rd(c)).map(|c| c.id.as_str()).collect();
+    let ids: BTreeSet<&str> = t2.iter().filter(|m| m.role == "assistant").flat_map(|m| m.tool_calls.iter().flatten()).filter(|c| is_read_call(c)).map(|c| c.id.as_str()).collect();
     if ids.is_empty() { return 0; }
-    let hit = |m: &&Msg| m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i));
-    to_real(t2.iter().filter(hit).map(est).sum(), f)
+    to_real(t2.iter().filter(|m| m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i))).map(est).sum(), f)
+}
+fn cache_ratio(ep: &ActiveEndpoint) -> f64 {
+    ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio())
 }
 fn eoq_cap(win: usize, la: Opt<usize>, def: usize) -> usize {
     la.filter(|&t| t > 24_000).map_or(def, |t| t - 24_000).min(win.saturating_mul(85) / 100)
@@ -498,6 +509,8 @@ pub(crate) struct EpochController {
     pub(crate) pre_edit_room: Opt<bool>,
     pub(crate) folds: u32,
     pub(crate) turns_since_fold: u32,
+    pub(crate) prunes: u32,
+    pub(crate) turns_since_prune: u32,
     pub(crate) ema_delta: f64,
     pub(crate) semantic_handoff: bool,
     pub(crate) verified_clean: bool,
@@ -511,7 +524,7 @@ pub(crate) struct EpochPlan {
     pub(crate) keep: usize,
     keep_min: usize,
     pub(crate) fold: bool,
-    prune: Opt<(usize, usize, usize, usize)>,
+    prune: Opt<(usize, usize, usize, usize, u32)>,
 }
 impl EpochController {
     fn tier2_read_cached(&mut self, ms: &[Msg], t1: usize, f: f64, e: Est<'_>) -> usize {
@@ -521,13 +534,7 @@ impl EpochController {
         let (_, ref mut upto, ref mut raw, ref mut ids) = self.rd_cache;
         for m in &ms[*upto..] {
             if m.role == "assistant" {
-                for c in m.tool_calls.iter().flatten() {
-                    if matches!(c.function.name.as_str(), "read_file" | "grep")
-                        || (c.function.name == "bash" && serde_json::from_str::<Value>(&c.function.arguments).ok().and_then(|v| v["command"].as_str().map(is_trivial_inspect_bash)) == Some(true))
-                    {
-                        ids.insert(c.id.clone());
-                    }
-                }
+                ids.extend(m.tool_calls.iter().flatten().filter(|c| is_read_call(c)).map(|c| c.id.clone()));
             } else if m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i)) {
                 *raw = raw.saturating_add(e(m));
             }
@@ -546,29 +553,27 @@ impl EpochController {
         let (tail, act, t_tok, c, _) = self.metrics_with_rd(ep, (w, ed, keep_min), ms, f, e, (t1, tier2_read_tokens(ms, t1, f, e)));
         (t1, tail, act, t_tok, c)
     }
-    fn metrics_with_rd(&self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>, (t1, rd): (usize, usize)) -> Metrics {
+    fn metrics_with_rd(
+        &self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>, (t1, rd): (usize, usize),
+    ) -> Metrics {
         let tail = epoch_tail_min(ms, t1, keep_min, f, e);
         let (act, t_tok) = (real_tok(&ms[t1..], f, e), real_tok(&ms[tail..], f, e));
-        let r = ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio());
-        let ocr = ep.prices.map_or(DEFAULT_OUTPUT_CACHE_RATIO, |p| p.output_cache_ratio());
+        let (r, ocr) = (cache_ratio(ep), ep.prices.map_or(DEFAULT_OUTPUT_CACHE_RATIO, |p| p.output_cache_ratio()));
         let ema = if self.ema_delta > 0.0 { self.ema_delta } else { 2_000.0 };
-        let (la, age) = (ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1));
-        let decay = 1.0 - (age.saturating_sub(24) as f64 / 60.0).clamp(0.0, 1.0);
-        let ws_w = if rd >= EOQ_WORKSET_READ_TOKENS { 1.0 - (age.saturating_sub(24) as f64 / 66.0).clamp(0.0, 1.0) } else { 0.0 };
-        let (base_lo, peak_lo, w_hi) = if ep.context_tokens <= 200_000 {
-            (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS, ws_w)
-        } else if la.is_none() && ep.context_tokens >= 400_000 {
-            let b = (w.saturating_mul(70) / 100).clamp(EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS);
-            let p = (w.saturating_mul(75) / 100).clamp(130_000, EOQ_MAX_TOKENS);
-            (b, p.max(b), if !ed { 1.0 } else { ws_w })
-        } else {
-            let b = (w.saturating_mul(if r <= 6.0 { 40 } else { 50 }) / 100).clamp(EOQ_LARGE_MIN_TOKENS, 512_000);
-            let p = (w.saturating_mul(65) / 100).clamp(130_000, 640_000);
-            (b, p.max(b), if !ed { 1.0 } else { ws_w })
+        let (la, past) = (ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1).saturating_sub(24) as f64);
+        let decay = 1.0 - (past / 60.0).clamp(0.0, 1.0);
+        let ws_w = if rd >= EOQ_WORKSET_READ_TOKENS { 1.0 - (past / 66.0).clamp(0.0, 1.0) } else { 0.0 };
+        let band = |p, lo, hi| (w.saturating_mul(p) / 100).clamp(lo, hi);
+        let big = ep.context_tokens > 200_000;
+        let (bl, pl) = match (big, la.is_none() && ep.context_tokens >= 400_000) {
+            (false, _) => (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS),
+            (true, true) => (band(70, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), band(75, 130_000, EOQ_MAX_TOKENS)),
+            (true, false) => (band(if r <= 6.0 { 40 } else { 50 }, EOQ_LARGE_MIN_TOKENS, 512_000), band(65, 130_000, 640_000)),
         };
-        let hi_cap = ep.compaction_tokens.saturating_sub(32_000).max(EOQ_MIN_TOKENS).min(ep.compaction_tokens);
+        let ct = ep.compaction_tokens;
+        let hi_cap = ct.saturating_sub(32_000).clamp(EOQ_MIN_TOKENS.min(ct), ct);
         let cap = eoq_cap(w, la, hi_cap);
-        let lo = base_lo + ((peak_lo - base_lo) as f64 * w_hi).round() as usize;
+        let lo = bl + ((pl.max(bl) - bl) as f64 * if big && !ed { 1.0 } else { ws_w }).round() as usize;
         let base = eoq_calc([r, ocr, 1_000.0 + t_tok as f64, ema, rd as f64 * decay], (w, la, lo, EOQ_MAX_TOKENS.min(hi_cap)), decay);
         let scale = 1.10_f64.powi(self.folds.min(32) as i32).min(1.15);
         (tail, act, t_tok, ((base as f64 * scale).round() as usize).min(cap), cap)
@@ -579,8 +584,7 @@ impl EpochController {
             let s = m.content.as_deref()?.strip_prefix(MILESTONE_PREFIX)?;
             s.split([' ', '|', ']']).next()?.rsplit("..").next()?.parse::<u32>().ok()
         };
-        let seen = msgs[h..tier1_end(msgs, h)].iter().filter_map(parse).max().unwrap_or(0);
-        seen.max(self.folds).saturating_add(1)
+        msgs[h..tier1_end(msgs, h)].iter().filter_map(parse).max().unwrap_or(0).max(self.folds).saturating_add(1)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
@@ -594,25 +598,28 @@ impl EpochController {
         let base = compaction_trigger(b, st, ep.turn_ceiling(self.resets, pre), keep, r, ms, est);
         let trig = self.soft_spent.map_or(base, |at| at.saturating_add((base / 4).min(keep)).max(base).min(b));
         if forced { return EpochPlan { trig, keep: size_keep(keep, ms, est), keep_min, ..Default::default() }; }
-        let is_cut = |c: &str| c.starts_with("[reply cut:") || c.starts_with("[empty reply:");
-        let cut = ms.last().is_some_and(|m| m.harness_note && m.content.as_deref().is_some_and(is_cut));
+        let cut = ms.last().is_some_and(|m| m.harness_note && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:") || c.starts_with("[empty reply:")));
         let elig = !cut && s.compaction_tokens.is_none() && self.turns_since_fold > 0 && !self.spec_audited;
         let cd = if ep.context_tokens <= 64_000 { u32::from(self.folds > 0) * (EPOCH_COOLDOWN_TURNS / 4) }
             else if self.folds == 0 { EPOCH_FIRST_COOLDOWN_TURNS } else { EPOCH_COOLDOWN_TURNS };
         let t1 = t1_end(ms);
         let lim = s.compaction_max_resets.unwrap_or(MAX_AUTO_FOLDS);
-        let can_fold = elig && total <= trig && ep.context_tokens > EPOCH_FRONTIER_WINDOW
-            && self.soft_spent.is_none() && self.folds < lim && self.epoch_turns(ms, t1) >= cd;
-        let can_prune = elig && ep.context_tokens >= 400_000;
+        let ep_turns = self.epoch_turns(ms, t1);
+        let p_turns = [ep_turns, self.turns_since_prune][usize::from(self.prunes > 0)];
+        let can_fold = elig && total <= trig && ep.context_tokens > EPOCH_FRONTIER_WINDOW && self.soft_spent.is_none() && self.folds < lim && ep_turns >= cd;
+        let can_prune = elig && ep.context_tokens >= 128_000 && p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
         let (mut fold, mut prune) = (false, None);
         if can_fold || can_prune {
-            let (win, rd) = (to_real(b, f), self.tier2_read_cached(ms, t1, f, est));
-            let (tail, act, t_tok, c, cap) = self.metrics_with_rd(ep, (win, ed, keep_min), ms, f, est, (t1, rd));
+            let rd = self.tier2_read_cached(ms, t1, f, est);
+            let (tail, act, t_tok, c, cap) = self.metrics_with_rd(ep, (to_real(b, f), ed, keep_min), ms, f, est, (t1, rd));
             let c_eff = if self.verified_clean { c.saturating_add(c / 2).min(cap) } else { c };
-            fold = can_fold && act >= c_eff && tail > t1 && act > 0
-                && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
-            if can_prune && (fold || (act >= cap.saturating_mul(85) / 100 && tail > t1)) {
-                prune = Some((t1, tail, act, c_eff));
+            fold = can_fold && act >= c_eff && tail > t1 && act > 0 && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
+            let floor = [OBS_PRUNE_ACT_LOW_RATIO, OBS_PRUNE_ACT_HIGH_RATIO][usize::from(cache_ratio(ep) > 12.0)];
+            if can_prune && (fold || act >= floor) {
+                let pt = tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est);
+                if let Some(ptail) = (pt > t1).then_some(pt).or(fold.then_some(tail)) {
+                    prune = Some((t1, ptail, act, c_eff, ep_turns));
+                }
             }
         }
         EpochPlan { trig, keep, keep_min, fold, prune }
@@ -623,24 +630,21 @@ impl EpochController {
         r: Opt<f64>, ed: bool, forced: Opt<String>, ms: &mut Vec<Msg>, sp: &mut RequestSpend,
         read_cache: &mut crate::tools::ReadCache,
     ) -> Res<(usize, usize)> {
-        let is_f = forced.is_some();
+        let (is_f, tok) = (forced.is_some(), |m: &[Msg]| st + sum_tok(m, ctx.estimate));
         let p = self.plan(ep, s, b, st, ctx.factor, r, ed, is_f, ms, ctx.estimate);
-        let (mut fold, before, mut pruned) = (p.fold, is_f.then(|| st + sum_tok(ms, ctx.estimate)), 0);
-        let emit = |tb, ta, n| ctx.core.send_agent(ctx.session_id, AgentEvent::Compacted { tokens_before: tb, tokens_after: ta, compacted_messages: n });
-        if let Some((t1, tail, act, c_eff)) = p.prune {
-            let pp = plan_stale_observations(ctx.project_root, ep, ms, (t1, tail), ctx.factor, ctx.estimate);
-            if let Some((picks, saved_tok)) = pp.filter(|(_, sv)| !fold || act.saturating_sub(*sv) < c_eff) {
-                let avoids = act.saturating_sub(saved_tok) < c_eff;
-                let tb = to_real(st + sum_tok(ms, ctx.estimate), ctx.factor);
+        let (mut fold, before, mut pruned) = (p.fold, is_f.then(|| tok(ms)), 0);
+        if let Some((t1, tail, act, c_eff, ep_turns)) = p.prune {
+            let pp = plan_stale_observations(ctx.project_root, ep, ms, (t1, tail), (ep_turns, true), ctx.factor, ctx.estimate);
+            if let Some((picks, sv)) = pp.filter(|(_, sv)| !fold || act.saturating_sub(*sv) < c_eff) {
+                let tb = to_real(tok(ms), ctx.factor);
                 let (cnt, _) = apply_stale_observations(ctx.project_root, ms, t1, picks, read_cache);
                 if cnt > 0 {
-                    pruned = cnt;
-                    self.rd_cache = Default::default();
+                    (pruned, self.prunes, self.turns_since_prune, self.rd_cache) = (cnt, self.prunes.saturating_add(1), 0, Default::default());
                     self.prev_tier2_tok = Some(real_tok(&ms[t1..], ctx.factor, ctx.estimate));
                     if let Some(d) = ctx.core.sessions.lock().await.get_mut(ctx.session_id) { d.persisted_count = sessions::PERSISTED_STALE; }
-                    let used_a = st + sum_tok(ms, ctx.estimate);
-                    emit(tb, to_real(used_a, ctx.factor), pruned);
-                    fold &= !avoids;
+                    let used_a = tok(ms);
+                    emit_compacted(ctx, tb, to_real(used_a, ctx.factor), pruned);
+                    fold &= act.saturating_sub(sv) >= c_eff;
                     if !fold && used_a <= p.trig { return Ok((pruned, used_a)); }
                 }
             }
@@ -649,8 +653,7 @@ impl EpochController {
         let (res, tail_keep) = if fold {
             let snap = read_cache.outline_snapshot();
             let ro = tokio::task::spawn_blocking(move || snap.summarize(3_200)).await.unwrap_or_default();
-            let args = (st, self.next_epoch_num(ms), ro.as_str(), None);
-            match fold_core_keep(&rc, ms, args, self.semantic_handoff.then_some(sp)).await {
+            match fold_core_keep(&rc, ms, (st, self.next_epoch_num(ms), &ro, None), self.semantic_handoff.then_some(sp)).await {
                 Ok((d, kp)) => (Ok(d), kp),
                 Err(e) => (Err(e), HashSet::new()),
             }
@@ -665,20 +668,18 @@ impl EpochController {
             read_cache.mark_epoch_archived_keeping(&tail_keep);
             self.on_cut(is_f, fold, ms, ctx.factor, ctx.estimate);
         }
-        let used = st + sum_tok(ms, ctx.estimate);
-        if let Some(b0) = before.filter(|_| dropped > 0) {
-            emit(to_real(b0, ctx.factor), to_real(used, ctx.factor), dropped);
-        }
+        let used = tok(ms);
+        if let Some(b0) = before.filter(|_| dropped > 0) { emit_compacted(ctx, to_real(b0, ctx.factor), to_real(used, ctx.factor), dropped); }
         if !fold && used > p.trig { self.soft_spent = Some(used); }
         Ok((pruned.saturating_add(dropped), used))
     }
     pub(crate) fn observe_round(&mut self, ms: &[Msg], f: f64, est: Est<'_>) {
         self.turns_since_fold = self.turns_since_fold.saturating_add(1);
+        self.turns_since_prune = self.turns_since_prune.saturating_add(1);
         let act = real_tok(&ms[t1_end(ms)..], f, est);
         if let Some(prev) = self.prev_tier2_tok.filter(|&p| act > p) {
             let d = (act - prev).clamp(500, 32_000) as f64;
-            let e = self.ema_delta;
-            self.ema_delta = if e > 0.0 { 0.3 * d + 0.7 * e } else { d };
+            self.ema_delta = if self.ema_delta > 0.0 { 0.3 * d + 0.7 * self.ema_delta } else { d };
         }
         self.prev_tier2_tok = Some(act);
     }
@@ -686,7 +687,8 @@ impl EpochController {
         self.soft_spent = None;
         self.rd_cache = Default::default();
         if fold {
-            (self.folds, self.turns_since_fold) = (self.folds.saturating_add(1), 0);
+            self.folds = self.folds.saturating_add(1);
+            (self.turns_since_fold, self.prunes, self.turns_since_prune) = (0, 0, 0);
             self.prev_tier2_tok = Some(real_tok(&ms[t1_end(ms)..], f, est));
         } else {
             self.prev_tier2_tok = None;
@@ -709,63 +711,119 @@ fn norm_tool_path(root: &Path, raw: &str) -> PathBuf {
         if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
     })
 }
-pub(crate) fn rent_or_buy_savings(ep: &ActiveEndpoint, deleted_tok: usize, rewrite_tok: usize) -> f64 {
-    let r = (1.0 / ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio())).clamp(1e-4, 1.0);
-    OBS_PRUNE_HORIZON_TURNS * r * (deleted_tok as f64) - (1.0 - r) * (rewrite_tok as f64)
+fn read_or_promoted_paths(name: &str, v: &Value) -> Opt<Vec<String>> {
+    if name == "read_file" { return Some(crate::tools::read_target_paths(v)); }
+    if name == "bash" {
+        let ra = v["command"].as_str().and_then(crate::tools::try_promote_pure_read_bash)?;
+        return Some(crate::tools::read_target_paths(&ra));
+    }
+    None
 }
-fn plan_stale_observations(root: &Path, ep: &ActiveEndpoint, ms: &[Msg], (t1, tail): (usize, usize), f: f64, est: Est<'_>) -> Opt<(Vec<PrunePick>, usize)> {
+pub(crate) fn obs_prune_horizon(epoch_turns: u32) -> f64 { (f64::from(epoch_turns) * 0.85).clamp(25.0, 65.0) }
+pub(crate) fn rent_or_buy_savings_with_horizon(ep: &ActiveEndpoint, deleted_tok: usize, rewrite_tok: usize, horizon: f64) -> f64 {
+    let r = (1.0 / cache_ratio(ep)).clamp(1e-4, 1.0);
+    horizon * r * (deleted_tok as f64) - (1.0 - r) * (rewrite_tok as f64)
+}
+#[cfg(test)]
+pub(crate) fn rent_or_buy_savings(ep: &ActiveEndpoint, deleted_tok: usize, rewrite_tok: usize) -> f64 {
+    rent_or_buy_savings_with_horizon(ep, deleted_tok, rewrite_tok, OBS_PRUNE_HORIZON_TURNS)
+}
+fn bash_err_hdr(s: &str) -> bool {
+    "exit code |killed by signal |command timed out|command stopped|command cancelled".split('|').any(|p| s.starts_with(p))
+}
+fn is_bash_err_output(c: &str) -> bool {
+    let s = c.strip_prefix("Error: ").unwrap_or(c);
+    c.starts_with("Error: ") || (bash_err_hdr(s) && !s.starts_with("exit code 0"))
+}
+fn obs_prune_stub(tn: &str, lbl: &str, c: &str, err: bool) -> String {
+    let b = c.len();
+    match tn {
+        "read_file" => {
+            let sp = crate::tools::parse_read_span(c).filter(|&(s, e, _, _)| e >= s).map_or_else(String::new, |(s, e, _, _)| format!(" L{s}-{e}"));
+            format!("[pruned: read_file {lbl}{sp} ({b}B)]")
+        }
+        "bash" => {
+            let st = if err { "resolved err" } else { "exit 0" };
+            let mut s = format!("[pruned: bash `{lbl}` {st}");
+            if let Some(p) = crate::tools::extract_spill_log_path(c) { let _ = write!(s, " | log={p}"); }
+            if let Some(l) = c.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[') && *l != "(no output)") {
+                let _ = write!(s, " | {}", clip_one_line(l, 70));
+            }
+            format!("{s} ({b}B)]")
+        }
+        _ => format!("[pruned: {tn} `{lbl}` {}L ({b}B)]", c.lines().count()),
+    }
+}
+fn plan_stale_observations(
+    root: &Path, ep: &ActiveEndpoint, ms: &[Msg], (t1, tail): (usize, usize),
+    (ep_turns, anti_rot): (u32, bool), f: f64, est: Est<'_>,
+) -> Opt<(Vec<PrunePick>, usize)> {
     let (t1, tail) = (t1.min(ms.len()), tail.min(ms.len()));
     if tail <= t1 { return None; }
-    let mut tool_state: HashMap<&str, (bool, bool)> = HashMap::new();
-    for m in ms[t1..].iter().filter(|m| m.role == "tool") {
-        let Some(id) = m.tool_call_id.as_deref() else { continue };
-        let c = m.content.as_deref().unwrap_or("");
-        let err = c.starts_with("Error: ");
-        let ok_c = !err && !is_obs_prune_stub(m) && c != ARCHIVED_READ_STUB && !c.contains(crate::tools::UNCHANGED_READ_PREFIX) && !c.contains("\n[outline:");
-        tool_state.insert(id, (err, ok_c && matches!(crate::tools::parse_read_span(c), Some((1, _, true, false)))));
-    }
-    let (mut last_touch, mut call_meta) = (HashMap::<PathBuf, usize>::new(), HashMap::new());
-    for (idx, m) in ms.iter().enumerate().skip(t1).filter(|(_, m)| m.role == "assistant") {
+    let mut tool_idx = HashMap::<&str, usize>::new();
+    let mut last_touch = HashMap::<PathBuf, usize>::new();
+    let mut last_ok = HashMap::<String, usize>::new();
+    let (mut suf, mut cands) = (vec![0usize; ms.len() + 1], Vec::<PrunePick>::new());
+    for idx in (t1..ms.len()).rev() {
+        let m = &ms[idx];
+        suf[idx] = suf[idx + 1].saturating_add(est(m));
+        if m.role == "tool" {
+            if let Some(id) = m.tool_call_id.as_deref() { tool_idx.insert(id, idx); }
+            continue;
+        }
+        if m.role != "assistant" { continue; }
         for c in m.tool_calls.iter().flatten() {
+            let Some(&ti) = tool_idx.get(c.id.as_str()) else { continue };
+            let tm = &ms[ti];
             let name = c.function.name.as_str();
-            let (err, full) = tool_state.get(c.id.as_str()).copied().unwrap_or((false, false));
+            let body = tm.content.as_deref().unwrap_or("");
+            let err = is_bash_err_output(body);
             let parsed = serde_json::from_str::<Value>(&c.function.arguments).ok();
-            let promo = (name == "bash").then(|| parsed.as_ref()?.get("command")?.as_str()).flatten().and_then(crate::tools::try_promote_pure_read_bash);
-            if matches!(name, "edit_file" | "write_file") && !err {
-                for p in parsed.as_ref().into_iter().flat_map(crate::tools::edit_target_paths) { last_touch.insert(norm_tool_path(root, &p), idx); }
-            } else if name == "read_file" || promo.is_some() {
-                let ps: Vec<PathBuf> = promo.as_ref().or(parsed.as_ref()).into_iter().flat_map(crate::tools::read_target_paths).map(|p| norm_tool_path(root, &p)).collect();
-                if full { for p in &ps { last_touch.insert(p.clone(), idx); } }
-                if idx < tail { call_meta.insert(c.id.as_str(), (idx, name, ps, true)); }
-            } else if idx < tail && matches!(name, "bash" | "grep") {
-                call_meta.insert(c.id.as_str(), (idx, name, Vec::new(), false));
-            }
+            let clean = !is_obs_prune_stub(tm) && !body.contains(crate::tools::UNCHANGED_READ_PREFIX);
+            let mtok = if ti < tail && tm.images.is_none() && clean && body != ARCHIVED_READ_STUB { to_real(est(tm), f) } else { 0 };
+            let (tn, lbl, e, is_rd) = if matches!(name, "edit_file" | "write_file") && !err {
+                for p in parsed.as_ref().into_iter().flat_map(crate::tools::edit_target_paths) { last_touch.entry(norm_tool_path(root, &p)).or_insert(idx); }
+                continue;
+            } else if let Some(rps) = parsed.as_ref().and_then(|v| read_or_promoted_paths(name, v)) {
+                let ps: Vec<PathBuf> = rps.iter().map(|p| norm_tool_path(root, p)).collect();
+                let stale = !ps.is_empty() && ps.iter().all(|p| last_touch.get(p).is_some_and(|&l| l > idx));
+                let full = clean && !body.starts_with("Error: ") && !body.contains("\n--- outline (lines ") && matches!(crate::tools::parse_read_span(body), Some((1, _, true, false)));
+                if full { for p in ps { last_touch.entry(p).or_insert(idx); } }
+                if !stale { continue; }
+                ("read_file", rps.first().map_or_else(|| "?".into(), |p| clip_one_line(p, 64)), false, true)
+            } else if name == "bash" {
+                let cmd = parsed.as_ref().and_then(|v| v["command"].as_str()).unwrap_or("?");
+                let fam = crate::notes::split_shell_segments(cmd).into_iter().find_map(|(s, _)| {
+                    let ws = crate::notes::shell_words(s);
+                    let h = crate::notes::seg_cmd_slice(&ws).0.rsplit('/').next().unwrap_or("");
+                    (!h.is_empty() && h != "cd").then(|| h.into())
+                }).unwrap_or_else(|| clip_one_line(cmd, 24));
+                let stale = !err || last_ok.get(&fam).is_some_and(|&ok| ok > idx);
+                if !err && !fam.is_empty() { last_ok.entry(fam).or_insert(idx); }
+                if !stale { continue; }
+                ("bash", clip_one_line(cmd, 56), err, false)
+            } else if matches!(name, "grep" | "glob") && !body.starts_with("Error: ") {
+                let pat = parsed.as_ref().and_then(|v| v["pattern"].as_str()).unwrap_or("?");
+                (name, clip_one_line(pat, 48), false, false)
+            } else { continue; };
+            if mtok < OBS_PRUNE_MIN_MSG_TOKENS { continue; }
+            let stub = obs_prune_stub(tn, &lbl, body, e);
+            let sv = mtok.saturating_sub(to_real(estimate_tokens(stub.len()) + 8, f));
+            if sv > 0 { cands.push((ti, sv, stub, is_rd)); }
         }
     }
-    let mut cands: Vec<PrunePick> = Vec::new();
-    for (i, m) in ms.iter().enumerate().take(tail).skip(t1) {
-        let (Some(c), Some(id)) = (m.content.as_deref(), m.tool_call_id.as_deref()) else { continue };
-        let skip = m.role != "tool" || m.images.is_some() || is_obs_prune_stub(m) || c == ARCHIVED_READ_STUB || c.contains(crate::tools::UNCHANGED_READ_PREFIX);
-        let msg_tok = if skip { 0 } else { to_real(est(m), f) };
-        if msg_tok <= OBS_PRUNE_MIN_MSG_TOKENS { continue; }
-        let Some(&(ci, tn, ref ps, is_rd)) = call_meta.get(id) else { continue };
-        let stale = if is_rd { !ps.is_empty() && ps.iter().all(|p| last_touch.get(p).is_some_and(|&l| l > ci)) } else { matches!(tn, "bash" | "grep") };
-        if !stale { continue; }
-        let stub = format!("[pruned: {tn} ({}B)]", c.len());
-        let saved = msg_tok.saturating_sub(to_real(estimate_tokens(stub.len()) + 8, f));
-        if saved > 0 { cands.push((i, saved, stub, is_rd)); }
-    }
     if cands.is_empty() { return None; }
-    let mut suf_raw = vec![0usize; ms.len() + 1];
-    for i in (t1..ms.len()).rev() { suf_raw[i] = suf_raw[i + 1].saturating_add(est(&ms[i])); }
-    let (mut acc_d, mut best) = (0usize, None::<(usize, f64, usize)>);
+    cands.sort_unstable_by_key(|c| c.0);
+    let (act, h_rem) = (to_real(suf[t1], f), obs_prune_horizon(ep_turns));
+    let (mut acc, mut best, mut anti) = (0usize, None::<(usize, f64, usize)>, None);
+    let upd = |slot: &mut Opt<(usize, f64, usize)>, k, sv, a| if slot.is_none_or(|(_, b, _)| sv > b) { *slot = Some((k, sv, a)); };
     for k in (0..cands.len()).rev() {
-        acc_d = acc_d.saturating_add(cands[k].1);
-        if acc_d < OBS_PRUNE_MIN_TOTAL_TOKENS { continue; }
-        let sv = rent_or_buy_savings(ep, acc_d, to_real(suf_raw[cands[k].0], f).saturating_sub(acc_d));
-        if sv > 0.0 && best.is_none_or(|(_, bs, _)| sv > bs) { best = Some((k, sv, acc_d)); }
+        acc = acc.saturating_add(cands[k].1);
+        let sv = rent_or_buy_savings_with_horizon(ep, acc, to_real(suf[cands[k].0], f).saturating_sub(acc), h_rem);
+        if sv > 0.0 && (acc >= OBS_PRUNE_MIN_TOTAL_TOKENS || acc * 100 >= act.max(1) * 30) { upd(&mut best, k, sv, acc); }
+        if anti_rot && act >= OBS_PRUNE_ANTI_ROT_ACT && acc >= OBS_PRUNE_ANTI_ROT_MIN_SAVED { upd(&mut anti, k, sv, acc); }
     }
-    let (best_k, _, saved_tok) = best?;
+    let (best_k, _, saved_tok) = best.or(anti)?;
     cands.drain(..best_k);
     Some((cands, saved_tok))
 }
@@ -784,7 +842,8 @@ fn apply_stale_observations(root: &Path, ms: &mut [Msg], t1: usize, picks: Vec<P
 pub(crate) fn prune_stale_observations(
     root: &Path, ep: &ActiveEndpoint, ms: &mut [Msg], t1: usize, tail: usize, f: f64, est: Est<'_>, read_cache: &mut crate::tools::ReadCache,
 ) -> PruneOutcome {
-    let Some((picks, pruned_tokens)) = plan_stale_observations(root, ep, ms, (t1, tail), f, est) else {
+    let turns = ms[t1.min(ms.len())..].iter().filter(|m| m.role == "assistant" && m.tool_calls.is_some()).count() as u32;
+    let Some((picks, pruned_tokens)) = plan_stale_observations(root, ep, ms, (t1, tail), (turns, turns >= OBS_PRUNE_COOLDOWN_TURNS), f, est) else {
         return PruneOutcome::default();
     };
     let (pruned_messages, invalidated_reads) = apply_stale_observations(root, ms, t1, picks, read_cache);
@@ -813,20 +872,14 @@ fn cap_lines_and_bytes(text: &str, max_l: usize, max_b: usize) -> String {
     let ls: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let (mut out, mut n) = (String::new(), 0);
     for l in ls.iter().take(max_l) {
-        if out.len() + l.len() + usize::from(!out.is_empty()) > max_b {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
+        if out.len() + l.len() + usize::from(!out.is_empty()) > max_b { break; }
+        if !out.is_empty() { out.push('\n'); }
         out.push_str(l);
         n += 1;
     }
     if n < ls.len() {
         let suf = format!(" (+{} more)", ls.len() - n);
-        if out.is_empty() {
-            out.push_str(take_note_bytes(ls[0], max_b.saturating_sub(suf.len())));
-        }
+        if out.is_empty() { out.push_str(take_note_bytes(ls[0], max_b.saturating_sub(suf.len()))); }
         out.push_str(&suf);
     }
     out
@@ -902,28 +955,20 @@ fn scratch_ok(m: &std::fs::Metadata, dir: bool) -> bool {
 }
 fn collect_recent_files(root: &Path, dl: Instant, only_euid: bool) -> Vec<FileEnt> {
     const SKIP: &str = ".git|node_modules|target|__pycache__|.venv|venv|build|dist";
-    let mut q = VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
-    let (mut out, mut n) = (Vec::new(), 0usize);
+    let (mut q, mut out, mut n) = (VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]), Vec::new(), 0usize);
     while let Some((dir, pre, d)) = q.pop_front() {
         let rd = (n < 256 && Instant::now() < dl).then(|| std::fs::read_dir(&dir).ok()).flatten();
         for e in rd.into_iter().flatten().flatten() {
             if n >= 256 || (n & 15 == 0 && Instant::now() >= dl) { break; }
             n += 1;
-            let ft = e.file_type().ok();
-            let is_dir = ft.is_some_and(|t| t.is_dir());
-            if ft.is_some_and(|t| t.is_symlink() || (!t.is_dir() && !t.is_file())) { continue; }
             let nm = e.file_name().to_string_lossy().into_owned();
-            let dir_ok = d < 3 && !SKIP.split('|').any(|s| s == nm);
-            if is_dir && !dir_ok { continue; }
-            let rel = if pre.is_empty() { nm } else { format!("{pre}/{nm}") };
             let p = e.path();
-            if !only_euid && is_dir { q.push_back((p, rel, d + 1)); continue; }
-            let meta = std::fs::symlink_metadata(&p).ok().filter(|m| !only_euid || scratch_ok(m, false));
-            if let Some(m) = meta {
-                let t = m.file_type();
-                if !t.is_symlink() && t.is_dir() && dir_ok { q.push_back((p, rel, d + 1)); }
-                else if !t.is_symlink() && t.is_file() { out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len())); }
-            }
+            let Some(m) = std::fs::symlink_metadata(&p).ok().filter(|m| !only_euid || scratch_ok(m, false)) else { continue };
+            let t = m.file_type();
+            if t.is_symlink() { continue; }
+            let rel = if pre.is_empty() { nm.clone() } else { format!("{pre}/{nm}") };
+            if t.is_dir() && d < 3 && !SKIP.split('|').any(|s| s == nm) { q.push_back((p, rel, d + 1)); }
+            else if t.is_file() { out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len())); }
         }
     }
     out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -955,28 +1000,22 @@ fn scan_non_git_workspace(root: &Path) -> Opt<String> {
     fmt_inventory("", &files, 15, 600)
 }
 fn scan_scratch_dirs(dirs: &[PathBuf]) -> Opt<String> {
-    let dl = Instant::now() + Duration::from_millis(250);
-    let (mut seen, mut gs) = (Vec::new(), Vec::new());
-    let is_dir = |d: &&PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| scratch_ok(&m, true));
-    for d in dirs.iter().filter(is_dir) {
+    let (dl, mut seen, mut gs) = (Instant::now() + Duration::from_millis(250), Vec::new(), Vec::new());
+    for d in dirs.iter().filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| scratch_ok(&m, true))) {
         let c = d.canonicalize().unwrap_or_else(|_| d.clone());
-        if !seen.contains(&c) {
-            seen.push(c);
-            let fs = collect_recent_files(d, dl, true);
-            if !fs.is_empty() {
-                gs.push((clip_one_line(&d.display().to_string(), 120), fs));
-            }
-        }
+        if seen.contains(&c) { continue; }
+        seen.push(c);
+        let fs = collect_recent_files(d, dl, true);
+        if !fs.is_empty() { gs.push((clip_one_line(&d.display().to_string(), 120), fs)); }
     }
-    let mut all = Vec::new();
-    for (d, fs) in &gs {
-        all.extend(fs.iter().map(|(t, r, s)| (*t, format!("{d}/{r}"), *s)));
-    }
-    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     match gs.as_slice() {
         [] => None,
         [(d, fs)] => fmt_inventory(&format!("Scratch ({d}): "), fs, 12, 400),
-        _ => fmt_inventory("Scratch: ", &all, 12, 400),
+        _ => {
+            let mut all: Vec<_> = gs.iter().flat_map(|(d, fs)| fs.iter().map(move |(t, r, s)| (*t, format!("{d}/{r}"), *s))).collect();
+            all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            fmt_inventory("Scratch: ", &all, 12, 400)
+        }
     }
 }
 async fn run_scan<F: FnOnce() -> Opt<String> + Send + 'static>(f: F) -> Opt<String> {
@@ -1006,12 +1045,7 @@ fn read_file_path_label(v: &Value) -> Opt<String> {
 }
 fn read_file_path_labels(v: &Value) -> Vec<String> {
     let mut ls: Vec<String> = read_file_path_label(v).into_iter().collect();
-    let items: Opt<Vec<Value>> = match &v["files"] {
-        Value::Array(a) => Some(a.clone()),
-        Value::String(t) => serde_json::from_str(t).ok(),
-        _ => None,
-    };
-    for item in items.into_iter().flatten() {
+    for item in crate::tools::parse_json_array(&v["files"]).into_iter().flatten() {
         ls.extend(match &item {
             Value::String(s) => Some(clip_one_line(s, 100)).filter(|c| !c.is_empty()),
             Value::Object(_) => read_file_path_label(&item),
@@ -1019,16 +1053,6 @@ fn read_file_path_labels(v: &Value) -> Vec<String> {
         });
     }
     ls
-}
-fn push_unique(xs: &mut Vec<String>, item: String, cap: usize) {
-    if item.is_empty() {
-        return;
-    }
-    xs.retain(|x| x != &item);
-    xs.push(item);
-    if xs.len() > cap {
-        xs.remove(0);
-    }
 }
 pub(crate) fn git_subcommand<'a>(r: &[&'a str]) -> Opt<&'a str> {
     const VAL: &str = "-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix";
@@ -1107,12 +1131,9 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
 }
 fn format_bash_outcome(cmd: &str, content: &str) -> String {
     const WRAP: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:|[note:|[harness:|[checkpoint ";
-    let is_hdr = |l: &str| ["exit code ", "killed by signal ", "command timed out"].iter().any(|p| l.starts_with(p));
-    let s = content.strip_prefix("Error: ").unwrap_or(content);
-    let fail = content.starts_with("Error: ") || (is_hdr(s) && !s.starts_with("exit code 0"));
-    let c = clip_one_line(cmd, 120);
-    if !fail { return format!("`{c}` -> exit 0"); }
-    let st = s.lines().next().map(str::trim).filter(|l| is_hdr(l)).unwrap_or("failed");
+    let (s, c) = (content.strip_prefix("Error: ").unwrap_or(content), clip_one_line(cmd, 120));
+    if !is_bash_err_output(content) { return format!("`{c}` -> exit 0"); }
+    let st = s.lines().next().map(str::trim).filter(|l| bash_err_hdr(l) && !l.starts_with("command stopped") && !l.starts_with("command cancelled")).unwrap_or("failed");
     let keep = |l: &&str| !l.is_empty() && !matches!(*l, "[stderr]" | "(no output)") && !WRAP.split('|').any(|p| l.starts_with(p));
     let mut tail: Vec<_> = s.lines().rev().map(str::trim).filter(keep).take(3).collect();
     if tail.is_empty() { return format!("`{c}` -> {st}"); }
@@ -1147,16 +1168,16 @@ impl WorkspaceProjection {
         for msg in dropped {
             if msg.role == "user" && !msg.harness_note {
                 let t = msg.content.as_deref().map_or("", str::trim);
-                if !t.is_empty() { push_unique(&mut p.user_inputs, clip_one_line(t, 180), 4); }
+                if !t.is_empty() { push_cap(&mut p.user_inputs, clip_one_line(t, 180), 4, true); }
             } else if msg.role == "assistant" {
                 for c in msg.tool_calls.iter().flatten() {
                     let Ok(v) = serde_json::from_str::<Value>(&c.function.arguments) else { continue };
                     match c.function.name.as_str() {
                         "edit_file" | "write_file" => {
-                            for ep in crate::tools::edit_target_paths(&v) { push_unique(&mut p.edited_paths, clip_one_line(&ep, 120), 16); }
+                            for ep in crate::tools::edit_target_paths(&v) { push_cap(&mut p.edited_paths, clip_one_line(&ep, 120), 16, true); }
                             if let Some(vc) = crate::tools::verify_command(&v) { pend.insert(&c.id, (vc.into(), true)); }
                         }
-                        "read_file" => for l in read_file_path_labels(&v) { push_unique(&mut p.read_paths, l, 16); },
+                        "read_file" => for l in read_file_path_labels(&v) { push_cap(&mut p.read_paths, l, 16, true); },
                         "bash" => {
                             let cs = crate::tools::bash_commands_for_notes(&v);
                             if !cs.is_empty() { pend.insert(&c.id, (cs.join(" && "), false)); }
@@ -1165,8 +1186,7 @@ impl WorkspaceProjection {
                     }
                 }
             } else if msg.role == "tool" {
-                let id = msg.tool_call_id.as_deref();
-                let Some((cmd, is_v)) = id.and_then(|id| pend.remove(id)) else { continue };
+                let Some((cmd, is_v)) = msg.tool_call_id.as_deref().and_then(|id| pend.remove(id)) else { continue };
                 let body = msg.content.as_deref().unwrap_or("");
                 if UNRUN.split('|').any(|k| body.trim_start().starts_with(k)) { continue; }
                 if is_v {
@@ -1191,37 +1211,32 @@ impl WorkspaceProjection {
     pub(crate) fn format_span(&self, span: &str, msgs: usize, tok: usize, arch: &str) -> String {
         let hdr = format!("{MILESTONE_PREFIX}{span} | folded {msgs} msgs (~{tok} tok)]");
         let (ed, rd, ui) = (&self.edited_paths, &self.read_paths, &self.user_inputs);
-        let mut ws = match &self.git_state {
-            Some(g) => vec![format!("Workspace ({g})")],
-            None => (!ed.is_empty()).then(|| format!("Workspace (modified): {}", ed.join(", "))).into_iter()
-                .chain(self.workspace_files.as_deref().map(|w| format!("Workspace files: {w}"))).collect(),
-        };
+        let mut ws = Vec::new();
+        if let Some(g) = &self.git_state { ws.push(format!("Workspace ({g})")); } else {
+            if !ed.is_empty() { ws.push(format!("Workspace (modified): {}", ed.join(", "))); }
+            if let Some(w) = &self.workspace_files { ws.push(format!("Workspace files: {w}")); }
+        }
         ws.extend(self.scratch_files.iter().cloned());
-        let mut meta: Vec<String> = self.last_check.as_deref().map(|c| format!("Last check: {c}")).into_iter()
-            .chain((!ui.is_empty()).then(|| format!("User inputs: {}", ui.join(" | ")))).collect();
+        let mut meta = Vec::new();
+        if let Some(c) = &self.last_check { meta.push(format!("Last check: {c}")); }
+        if !ui.is_empty() { meta.push(format!("User inputs: {}", ui.join(" | "))); }
         meta.push(format!("Archive: {arch} (files on disk are the truth; use openmax --recall to inspect)."));
         let slen = |xs: &[String]| xs.iter().map(|s| s.len() + 1).sum::<usize>();
         let mut b = MAX_MILESTONE_BYTES.saturating_sub(hdr.len() + 1 + slen(&ws) + slen(&meta));
         let mut ls = vec![hdr];
-        let add = |ls: &mut Vec<String>, b: &mut usize, s: String| { *b = b.saturating_sub(s.len() + 1); ls.push(s); };
+        let add = |s: String, ls: &mut Vec<String>, b: &mut usize| { *b = b.saturating_sub(s.len() + 1); ls.push(s); };
         let sh = self.semantic_handoff.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let sum = sh.filter(|_| b >= 144).map(|s| (s, MAX_EPOCH_SUMMARY_BYTES))
-            .or_else(|| self.gloss.as_deref().filter(|_| b >= 80).map(|g| (g, 500)));
-        if let Some((s, hi)) = sum {
-            let s = format!("Summary:\n{}", cap_notes(s, false, b.saturating_sub(16).min(hi)));
-            add(&mut ls, &mut b, s);
+        if let Some((s, hi)) = sh.filter(|_| b >= 144).map(|s| (s, MAX_EPOCH_SUMMARY_BYTES)).or_else(|| self.gloss.as_deref().filter(|_| b >= 80).map(|g| (g, 500))) {
+            add(format!("Summary:\n{}", cap_notes(s, false, b.saturating_sub(16).min(hi))), &mut ls, &mut b);
         }
         ls.extend(ws);
         if let Some(d) = self.git_diff.as_deref().filter(|_| b >= 80) {
-            let s = format!("Active diff:\n{}", cap_lines_and_bytes(d, 84, b.saturating_sub(16).min(3_200)));
-            add(&mut ls, &mut b, s);
+            add(format!("Active diff:\n{}", cap_lines_and_bytes(d, 84, b.saturating_sub(16).min(3_200))), &mut ls, &mut b);
         }
-        let ps: Vec<String> = [(!ed.is_empty(), "edited", ed), (!rd.is_empty(), "read", rd)]
-            .into_iter().filter(|x| x.0).map(|(_, k, v)| format!("{k}=[{}]", v.join(", "))).collect();
-        if !ps.is_empty() && b >= 48 {
-            let s = clip_one_line(&format!("Paths: {}", ps.join("; ")), b.saturating_sub(8).min(800));
-            add(&mut ls, &mut b, s);
-        }
+        let mut ps = Vec::new();
+        if !ed.is_empty() { ps.push(format!("edited=[{}]", ed.join(", "))); }
+        if !rd.is_empty() { ps.push(format!("read=[{}]", rd.join(", "))); }
+        if !ps.is_empty() && b >= 48 { add(clip_one_line(&format!("Paths: {}", ps.join("; ")), b.saturating_sub(8).min(800)), &mut ls, &mut b); }
         if let Some(o) = self.read_outlines.as_deref().filter(|_| b >= 80) {
             ls.push(format!("Outlines:\n{}", cap_notes(o, false, b.saturating_sub(16).min(3_200))));
         }
@@ -1286,19 +1301,18 @@ fn scrub_and_collect_tail_paths(root: &Path, tail: &mut [Msg]) -> Paths {
             for c in m.tool_calls.iter().flatten() {
                 let Ok(v) = serde_json::from_str::<Value>(&c.function.arguments) else { continue };
                 let n = c.function.name.as_str();
-                if matches!(n, "read_file" | "write_file") {
-                    let rd = n == "read_file";
-                    let ps = if rd { crate::tools::read_target_paths(&v) } else { crate::tools::edit_target_paths(&v) };
-                    pend.insert(c.id.clone(), (rd, ps.iter().filter_map(|p| canon(p)).collect::<Vec<_>>()));
-                } else if n == "bash" {
-                    if let Some(ra) = v["command"].as_str().and_then(crate::tools::try_promote_pure_read_bash) {
-                        let ps = crate::tools::read_target_paths(&ra);
-                        pend.insert(c.id.clone(), (true, ps.iter().filter_map(|p| canon(p)).collect::<Vec<_>>()));
-                    }
+                if let Some(ps) = read_or_promoted_paths(n, &v) {
+                    pend.insert(c.id.clone(), (true, ps.iter().filter_map(|p| canon(p)).collect::<Vec<_>>()));
+                } else if n == "write_file" {
+                    let ps = crate::tools::edit_target_paths(&v);
+                    pend.insert(c.id.clone(), (false, ps.iter().filter_map(|p| canon(p)).collect()));
                 }
             }
         } else if m.role == "tool" {
-            let Some((rd, ps)) = m.tool_call_id.as_deref().and_then(|id| pend.remove(id)) else { scrub_dangling_unchanged(m); continue };
+            let Some((rd, ps)) = m.tool_call_id.as_deref().and_then(|id| pend.remove(id)) else {
+                scrub_dangling_unchanged(m);
+                continue;
+            };
             let body = m.content.as_deref().unwrap_or("");
             if !rd { if body.starts_with("wrote ") { fresh.extend(ps); } continue; }
             let def = (!body.starts_with("=== ") && ps.len() == 1).then(|| &ps[0]);
@@ -1551,9 +1565,7 @@ pub(crate) async fn bound_session_images(core: &Core, sid: &str, ms: &mut [Msg],
             (true, false) => format!("{b} bytes"),
             _ => format!("{MAX_SESSION_IMAGES} images"),
         };
-        let text = format!("{n} older images are now lines: the images a request carries passed {u}");
-        let ev = AgentEvent::HarnessNote { call_id: String::new(), text };
-        core.send_agent(sid, ev);
+        core.send_agent(sid, AgentEvent::HarnessNote { call_id: String::new(), text: format!("{n} older images are now lines: the images a request carries passed {u}") });
     }
 }
 pub(crate) async fn learn_image_bytes(core: &Core, sid: &str, msgs: &[Msg]) {
@@ -1662,43 +1674,35 @@ fn enforce_budget(ms: &mut Vec<Msg>, b: usize, k: usize, st: usize, g: usize, e:
     prune_transcript(ms, b, k, st, total, g, e)
 }
 pub(crate) fn prune_transcript(
-    ms: &mut Vec<Msg>,
-    b: usize,
-    k: usize,
-    st: usize,
-    mut total: usize,
-    g: usize,
-    est: Est<'_>,
+    ms: &mut Vec<Msg>, b: usize, k: usize, st: usize, mut total: usize, g: usize, est: Est<'_>,
 ) -> Opt<CompactionDigest> {
     let (target, head) = (cut_target(b, k, st, ms, est), pinned_head(ms));
     let prot = ms.len().saturating_sub(protected_tail_start(ms, head));
     let notes = ms[head.min(ms.len())..].iter().take_while(|m| is_compaction_digest(m)).count();
     let mut d = CompactionDigest::default();
-    let step = |ms: &[Msg], d: &mut CompactionDigest, at: usize, le: Opt<usize>| {
-        let tools = || ms[at + 1..].iter().take_while(|m| m.role == "tool").count();
-        let end = at + 1 + (ms[at].role == "assistant" && ms[at].tool_calls.is_some()).then(tools).unwrap_or(0);
+    let take_one = |ms: &[Msg], d: &mut CompactionDigest, at: usize, le: Opt<usize>| {
+        let n = if ms[at].role == "assistant" && ms[at].tool_calls.is_some() {
+            ms[at + 1..].iter().take_while(|m| m.role == "tool").count()
+        } else { 0 };
+        let end = at + 1 + n;
         let has_eff = le.is_some_and(|i| i >= end);
-        let cost = |m: &Msg| { d.record_message(m); usize::from(!(m.effort.is_some() && !has_eff)) * est(m) };
-        (end, ms[at..end].iter().map(cost).sum::<usize>())
+        let cost = ms[at..end].iter().map(|m| { d.record_message(m); usize::from(!(m.effort.is_some() && !has_eff)) * est(m) }).sum::<usize>();
+        (end, cost)
     };
-    let can = ms.len() > head + prot + notes;
     let (mut cut, le) = (head, ms.iter().rposition(|x| x.effort.is_some()));
+    let can = ms.len() > head + prot + notes;
     while can && (total > target || cut <= head + notes) && ms.len() + head - cut > (head + 4).max(head + prot) {
-        let (next, cost) = step(ms, &mut d, cut, le);
+        let (next, cost) = take_one(ms, &mut d, cut, le);
         (total, cut) = (total.saturating_sub(cost), next);
     }
     if cut <= head + notes { return None; }
     ms.drain(head..cut);
     let note = Msg::note(d.format(None, None));
-    match ms.get_mut(head).filter(|m| is_digest_message(m)) {
-        Some(m) => *m = note,
-        None => ms.insert(head, note),
-    }
-    let rest = restored_prompt(&ms[head + 1..], &d.dropped);
-    total = st + ms.iter().chain(rest).map(est).sum::<usize>();
+    match ms.get_mut(head).filter(|m| is_digest_message(m)) { Some(m) => *m = note, None => ms.insert(head, note) }
+    total = st + ms.iter().chain(restored_prompt(&ms[head + 1..], &d.dropped)).map(est).sum::<usize>();
     let (mut cut, le) = (head + 1, ms.iter().rposition(|x| x.effort.is_some()));
     while total + g > target && ms.len() + head + 1 - cut > (head + 4).max(head + 1 + prot) {
-        let (next, cost) = step(ms, &mut d, cut, le);
+        let (next, cost) = take_one(ms, &mut d, cut, le);
         let old = est(&ms[head]);
         ms[head] = Msg::note(d.format(None, None));
         (total, cut) = (total.saturating_sub(cost) - old + est(&ms[head]), next);
@@ -2430,11 +2434,11 @@ pub(crate) mod tests {
         // Early stale bash before 160k fresh reads MUST be preserved to protect KV prefix!
         let early = mixed.iter().find(|m| m.tool_call_id.as_deref() == Some("early_b")).unwrap();
         assert!(!is_obs_prune_stub(early));
-        // Superseded read + late grep cluster MUST be pruned to `[pruned: <tool> (<size>B)]`.
+        // Superseded read + late grep cluster MUST be pruned to indexed 1-line restorable stubs.
         let sup_msg = mixed.iter().find(|m| m.tool_call_id.as_deref() == Some("sup_r")).unwrap();
-        assert!(is_obs_prune_stub(sup_msg) && sup_msg.content.as_deref().unwrap().starts_with("[pruned: read_file ("));
+        assert!(is_obs_prune_stub(sup_msg) && sup_msg.content.as_deref().unwrap().contains("superseded.rs"), "{:?}", sup_msg.content);
         let lg0 = mixed.iter().find(|m| m.tool_call_id.as_deref() == Some("late_g0")).unwrap();
-        assert!(is_obs_prune_stub(lg0) && lg0.content.as_deref().unwrap() == "[pruned: grep (48000B)]");
+        assert!(is_obs_prune_stub(lg0) && lg0.content.as_deref().unwrap().starts_with("[pruned: grep `foo`") && lg0.content.as_deref().unwrap().ends_with("(48000B)]"), "{:?}", lg0.content);
         // Pruned superseded.rs invalidated in ReadCache; unpruned keep_fresh.rs remains cached.
         assert!(rc.lookup("read_file", &sup_args).is_none());
         assert!(rc.lookup("read_file", &fresh_args).is_some());
@@ -2534,6 +2538,179 @@ pub(crate) mod tests {
         bound_session_images(&core, &sid, &mut big_latest, None).await;
         assert!(big_latest.iter().find(|m| m.tool_call_id.as_deref() == Some("old0")).unwrap().images.is_none());
         assert_eq!(big_latest.iter().find(|m| m.tool_call_id.as_deref() == Some("new0")).unwrap().images.as_ref().map(Vec::len), Some(10));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apex_v14a_marathon_150_turn_observation_folder_and_kv_hit_rate() {
+        let base = std::env::temp_dir().join(format!("omx-v14a-marathon-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+        let glm_200k = frontier_endpoint(
+            200_000,
+            Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+        let glm_128k = frontier_endpoint(
+            128_000,
+            Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+        let ds_1m = frontier_endpoint(
+            1_000_000,
+            Some(crate::providers::Prices { input: 0.27, cached_input: 0.008, output: 1.1, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+
+        // 1. Adaptive marathon horizon & thresholds (128k floor, 110k low-ratio vs 135k high-ratio).
+        assert!((obs_prune_horizon(0) - 25.0).abs() < 1e-9);
+        assert!((obs_prune_horizon(40) - 34.0).abs() < 1e-9);
+        assert!((obs_prune_horizon(100) - 65.0).abs() < 1e-9);
+        assert_eq!(OBS_PRUNE_MIN_MSG_TOKENS, 450);
+        assert_eq!(OBS_PRUNE_MIN_TOTAL_TOKENS, 28_000);
+        assert_eq!(OBS_PRUNE_COOLDOWN_TURNS, 28);
+
+        // Verify 128k window wakes up plan_stale_observations at >=110k active + >=28 turns,
+        // while DeepSeek (cache_ratio=33.75 > 12) stays silent at ~118k and wakes up at >=135k.
+        let mut ms_floor = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..32 {
+            ms_floor.extend(tool_exchange(&format!("b{i}"), "bash", r#"{"command":"cargo test"}"#, &"x".repeat(14_500)));
+        }
+        let act_floor = real_tok(&ms_floor[2..], 1.0, est);
+        assert!((112_000..130_000).contains(&act_floor), "act_floor={act_floor}");
+        let mut c128 = EpochController { turns_since_fold: 32, turns_since_prune: 32, ..Default::default() };
+        assert!(c128.plan(&glm_128k, &settings, 128_000, 1_000, 1.0, None, true, false, &ms_floor, est).prune.is_some(), "128k window must wake up at >=110k");
+        let mut cds = EpochController { turns_since_fold: 32, turns_since_prune: 32, ..Default::default() };
+        assert!(cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est).prune.is_none(), "DeepSeek 33:1 must stay below 135k floor");
+        for i in 32..38 {
+            ms_floor.extend(tool_exchange(&format!("b{i}"), "bash", r#"{"command":"cargo test"}"#, &"x".repeat(14_500)));
+        }
+        assert!(cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est).prune.is_some(), "DeepSeek 33:1 must wake up at >=135k");
+
+        // 2. Medium observations (>=450 tok / ~1.8KiB), resolved vs unresolved bash errors, spill handle retention,
+        //    and hard anti-rot backstop at act >= 175_000 with foldable >= 35_000.
+        let mut sel = vec![ChatMessage::system("sys"), ChatMessage::user("keep user prompt")];
+        // Resolved cargo error (later cargo test succeeds -> prunable!)
+        sel.extend(tool_exchange("err_res", "bash", r#"{"command":"cargo test --lib"}"#, &format!("exit code 101\n{}\nbounded output log saved to /tmp/cmd-err-1.log; inspect via read_file\n", "e".repeat(4_000))));
+        // Unresolved pytest error (no later pytest succeeds -> MUST be protected!)
+        sel.extend(tool_exchange("err_unres", "bash", r#"{"command":"pytest tests/a.py"}"#, &format!("exit code 1\n{}\n", "u".repeat(4_000))));
+        // Passing cargo test with spill log (resolves err_res AND is itself prunable with log= handle!)
+        sel.extend(tool_exchange("ok_cargo", "bash", r#"{"command":"cargo test --lib"}"#, &format!("test result: ok. 50 passed\n{}\nbounded output log saved to /tmp/cmd-ok-2.log; inspect via read_file\n", "p".repeat(4_000))));
+        for i in 0..24 {
+            sel.extend(tool_exchange(&format!("med_{i}"), "grep", r#"{"pattern":"needle"}"#, &"m".repeat(5_500)));
+        }
+        // Recent tail (protected!)
+        for i in 0..14 {
+            sel.extend(tool_exchange(&format!("tail_{i}"), "read_file", &format!(r#"{{"path":"tail_{i}.rs"}}"#), &"t".repeat(10_000)));
+        }
+        let mut rc = crate::tools::ReadCache::new(&project);
+        let tail_sel = tier2_tail_start(&sel, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        let (picks, saved) = plan_stale_observations(&project, &glm_200k, &sel, (2, tail_sel), (40, true), 1.0, est).expect("must plan picks");
+        assert!(saved >= OBS_PRUNE_MIN_TOTAL_TOKENS);
+        let (cnt, _) = apply_stale_observations(&project, &mut sel, 2, picks, &mut rc);
+        assert!(cnt >= 25);
+        assert_eq!(sel[1].content.as_deref(), Some("keep user prompt"));
+        let res_msg = sel.iter().find(|m| m.tool_call_id.as_deref() == Some("err_res")).unwrap();
+        assert!(is_obs_prune_stub(res_msg) && res_msg.content.as_deref().unwrap().contains("resolved err") && res_msg.content.as_deref().unwrap().contains("log=/tmp/cmd-err-1.log"), "{:?}", res_msg.content);
+        let ok_msg = sel.iter().find(|m| m.tool_call_id.as_deref() == Some("ok_cargo")).unwrap();
+        assert!(is_obs_prune_stub(ok_msg) && ok_msg.content.as_deref().unwrap().contains("exit 0") && ok_msg.content.as_deref().unwrap().contains("log=/tmp/cmd-ok-2.log"), "{:?}", ok_msg.content);
+        let unres_msg = sel.iter().find(|m| m.tool_call_id.as_deref() == Some("err_unres")).unwrap();
+        assert!(!is_obs_prune_stub(unres_msg), "unresolved bash error must be protected");
+        for i in 0..14 {
+            let tm = sel.iter().find(|m| m.tool_call_id.as_deref() == Some(&format!("tail_{i}"))).unwrap();
+            assert!(!is_obs_prune_stub(tm), "recent 14-turn tail must be protected");
+        }
+
+        // Hard anti-rot backstop: DeepSeek 33:1 with 150k unprunable fresh tail + 40k early prunable -> rent-or-buy < 0,
+        // yet act >= 175k && saved >= 35k forces milestone fold when anti_rot=true!
+        let mut rot = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..10 { rot.extend(tool_exchange(&format!("old_{i}"), "bash", r#"{"command":"echo ok"}"#, &"o".repeat(16_800))); }
+        for i in 0..20 { rot.extend(tool_exchange(&format!("keep_{i}"), "read_file", &format!(r#"{{"path":"k_{i}.rs"}}"#), &"k".repeat(30_000))); }
+        let tail_rot = tier2_tail_start(&rot, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        assert!(plan_stale_observations(&project, &ds_1m, &rot, (2, tail_rot), (30, false), 1.0, est).is_none(), "without anti_rot rent-or-buy must decline");
+        let (rot_picks, rot_saved) = plan_stale_observations(&project, &ds_1m, &rot, (2, tail_rot), (30, true), 1.0, est).expect("anti_rot backstop must trigger at >=175k / >=35k");
+        assert!(rot_saved >= OBS_PRUNE_ANTI_ROT_MIN_SAVED && rot_picks.len() == 10);
+
+        // 3. 150-turn simulated marathon proving trigger at 110k (GLM) / 135k (DeepSeek), >=28-turn cooldown,
+        //    and >=98.0% simulated KV cache hit rate!
+        let run_marathon = |ep: &ActiveEndpoint, budget: usize, expected_floor: usize, init_refs: usize, min_prunes: usize, label: &str| {
+            // Realistic pinned system prompt + tool schemas (~8k tok) + initial unedited reference file reads.
+            let sys_prompt = "s".repeat(32_000);
+            let mut ms = vec![ChatMessage::system(sys_prompt), ChatMessage::user("marathon task specification")];
+            for i in 0..init_refs {
+                ms.extend(tool_exchange(&format!("ref{i}"), "read_file", &format!(r#"{{"path":"ref_{i}.rs"}}"#), &format!("1 {}\n", "f".repeat(20_000))));
+            }
+            let mut ctrl = EpochController::default();
+            let mut mrc = crate::tools::ReadCache::new(&project);
+            let mut prev_tokens: Vec<usize> = ms.iter().map(est).collect();
+            let mut prev_body: Vec<Option<String>> = ms.iter().map(|m| m.content.clone()).collect();
+            let (mut total_prompt_tok, mut cached_prefix_tok) = (0usize, 0usize);
+            let mut prune_turns: Vec<usize> = Vec::new();
+            let mut first_prune_act = None;
+
+            for turn in 1..=150usize {
+                // Measure exact KV cache prefix hit against previous turn's messages.
+                let cur_total: usize = ms.iter().map(est).sum();
+                let mut hit = 0usize;
+                for (idx, m) in ms.iter().enumerate() {
+                    if idx < prev_body.len() && m.content == prev_body[idx] {
+                        hit += prev_tokens[idx];
+                    } else {
+                        break;
+                    }
+                }
+                total_prompt_tok += cur_total;
+                cached_prefix_tok += hit;
+                prev_tokens = ms.iter().map(est).collect();
+                prev_body = ms.iter().map(|m| m.content.clone()).collect();
+
+                // Append a realistic Apex v14a tool exchange (~980 tok/turn: compact reads, edits, exit-0 6KiB bash, grep).
+                let ex = match turn % 4 {
+                    0 => {
+                        let f = format!("mod_{}.rs", (turn / 4) % 8);
+                        tool_exchange(&format!("r{turn}"), "read_file", &format!(r#"{{"path":"{f}"}}"#), &format!("1 {}\n", "r".repeat(5_600)))
+                    }
+                    1 => {
+                        let f = format!("mod_{}.rs", (turn / 4) % 8);
+                        tool_exchange(&format!("e{turn}"), "edit_file", &format!(r#"{{"path":"{f}","old_string":"a","new_string":"b"}}"#), "edited")
+                    }
+                    2 => tool_exchange(&format!("b{turn}"), "bash", r#"{"command":"cargo test --lib"}"#, &format!("test result: ok\n{}\n", "b".repeat(5_200))),
+                    _ => tool_exchange(&format!("g{turn}"), "grep", r#"{"pattern":"foo"}"#, &"g".repeat(4_800)),
+                };
+                ms.extend(ex);
+                ctrl.observe_round(&ms, 1.0, est);
+
+                let plan = ctrl.plan(ep, &settings, budget, 1_000, 1.0, None, true, false, &ms, est);
+                if let Some((t1, ptail, act, _, ep_turns)) = plan.prune {
+                    assert!(act >= expected_floor || plan.fold, "{label} turn {turn}: fired below floor {expected_floor} at act={act} (fold={})", plan.fold);
+                    if let Some((picks, _)) = plan_stale_observations(&project, ep, &ms, (t1, ptail), (ep_turns, true), 1.0, est) {
+                        let (n, _) = apply_stale_observations(&project, &mut ms, t1, picks, &mut mrc);
+                        if n > 0 {
+                            if let Some(&last) = prune_turns.last() {
+                                assert!(turn - last >= OBS_PRUNE_COOLDOWN_TURNS as usize, "{label}: cooldown violated ({last} -> {turn})");
+                            }
+                            first_prune_act.get_or_insert(act);
+                            prune_turns.push(turn);
+                            ctrl.prunes += 1;
+                            ctrl.turns_since_prune = 0;
+                            ctrl.rd_cache = Default::default();
+                        }
+                    }
+                }
+            }
+            let kv_hit_rate = cached_prefix_tok as f64 / total_prompt_tok.max(1) as f64;
+            eprintln!("[v14a marathon] {label}: prunes={prune_turns:?} first_act={first_prune_act:?} kv_hit_rate={:.2}%", kv_hit_rate * 100.0);
+            assert!(prune_turns.len() >= min_prunes && prune_turns.len() <= 3, "{label}: expected {min_prunes}..=3 milestone folds, got {prune_turns:?}");
+            assert!(first_prune_act.unwrap() >= expected_floor && first_prune_act.unwrap() < expected_floor + 15_000, "{label}: first_prune_act={first_prune_act:?}");
+            assert!(kv_hit_rate >= 0.980, "{label}: KV cache hit rate {:.4} < 0.980 (prunes={prune_turns:?})", kv_hit_rate);
+        };
+
+        let glm_256k = frontier_endpoint(
+            256_000,
+            Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+        run_marathon(&glm_256k, 240_000, 110_000, 6, 2, "GLM-5:1-256k");
+        run_marathon(&ds_1m, 900_000, 135_000, 6, 1, "DeepSeek-33:1-1M");
 
         let _ = std::fs::remove_dir_all(&base);
     }
