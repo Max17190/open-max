@@ -297,7 +297,7 @@ async fn run_loop(
         if schemas_outgrow_budget(budget, st) { report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await; }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
-        epoch.spec_audited = closing.is_spec_audited();
+        epoch.spec_audited = closing.st.falsifier_ran;
         let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, rs.size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
         let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
         if dropped > 0 { cut_gc_start = None; }
@@ -446,10 +446,14 @@ async fn run_loop(
             if silent && !capped { send_err(result.empty_reply_error()); stop_reason = "empty".into(); break 'turns; }
             if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, m).await { continue 'turns; }
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
-            if !capped && !silent && spend.admits_output() && written_call.is_none()
-                && maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
-            {
-                continue 'turns;
+            if !capped && !silent && spend.admits_output() && written_call.is_none() {
+                let fc = (core, sid, root, &ep, &client, &perms, mode, caps, &cancelled, factor, &estimate as &(dyn Fn(&ChatMessage) -> usize + Sync));
+                if maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
+                    || (iter + 1 < max_iterations && crate::falsifier::maybe_falsify(fc, &mut closing, &mut spend, m).await)
+                {
+                    continue 'turns;
+                }
+                if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             }
             if hooks.fail_closed_reason().is_some() { hooks = Hooks::discover_for_mode(root, &core.data_dir, mode); }
             let outcome = hooks.turn_end(sid, root, &result.finish_reason, TurnEndAttempt { refused: &honored, blockable: true }, Some(&cancelled)).await;
@@ -491,7 +495,6 @@ async fn run_loop(
         };
         (edited, ran) = (ed, rn);
         if closing.end_round(false) {
-            closing.observe_round(&tool_calls);
             if let Some(hint) = closing.take_loop_hint() { append_and_emit_note(core, sid, guard.messages(), &hint); }
             epoch.observe_round(guard.messages(), factor, &estimate);
         }
@@ -1506,7 +1509,8 @@ mod tests {
             b["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
                 .matches(crate::notes::BUDGET_NOTE_MARK).count()
         };
-        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3, 0]);
+        assert_eq!(on[9]["messages"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
