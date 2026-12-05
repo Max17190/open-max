@@ -57,8 +57,9 @@ pub fn ask<W: Write>(
         let key = match next()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             // Pasted text answers nothing, whatever it holds.
+            // Nor does the wait for it count as a pause before a key that comes with it.
             Event::Paste(_) => {
-                (selected, typed) = (NO, 2);
+                (selected, typed, waiting) = (NO, 2, None);
                 continue;
             }
             _ => continue,
