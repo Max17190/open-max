@@ -123,6 +123,7 @@ pub(crate) struct ProcessOutput {
     pub woke_sleep: Option<i32>,
     pub detached_pids: Vec<(u32, u64)>,
     pub oom_killed: bool,
+    pub oom_kills_after: Option<u64>,
     pub silent_before_timeout: Option<Duration>,
     pub had_output: bool,
     pub spam_loop: Option<(u64, String)>,
@@ -238,8 +239,8 @@ type FinishedStream = (CapturedStream, Option<PathBuf>, bool);
 struct Redraws { line: Vec<u8>, returned: bool, passing: bool }
 impl Redraws {
     fn push(&mut self, mut rest: &[u8], out: &mut Vec<u8>) {
-        if !self.returned && !rest.contains(&b'\r') {
-            if let Some(end) = rest.iter().rposition(|&b| b == b'\n') {
+        if !self.returned && memchr::memchr(b'\r', rest).is_none() {
+            if let Some(end) = memchr::memrchr(b'\n', rest) {
                 out.append(&mut self.line);
                 out.extend_from_slice(&rest[..=end]);
                 self.passing = false;
@@ -289,10 +290,10 @@ impl Progress {
     fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<Instant> {
         let mut seen = lock(&self.seen);
         let (sent, lines, last, grew) = &mut *seen;
-        *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        *lines += memchr::memchr_iter(b'\n', chunk).count() as u64;
         let is_nl = |&b: &u8| matches!(b, b'\n' | b'\r');
-        if let Some(end) = chunk.iter().rposition(is_nl) {
-            let skip = if std::mem::replace(mid, end + 1 < chunk.len()) { chunk[..end].iter().position(is_nl).map_or(end, |p| p + 1) } else { 0 };
+        if let Some(end) = memchr::memrchr2(b'\n', b'\r', chunk) {
+            let skip = if std::mem::replace(mid, end + 1 < chunk.len()) { memchr::memchr2(b'\n', b'\r', &chunk[..end]).map_or(end, |p| p + 1) } else { 0 };
             *grew = true;
             if let Some(t) = chunk[skip..end].rsplit(is_nl).find_map(|s| {
                 let t = String::from_utf8_lossy(s.trim_ascii());
@@ -317,8 +318,8 @@ fn fnv1a_64(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 fn inner_lines(chunk: &[u8]) -> Option<&[u8]> {
-    let a = chunk.iter().position(|&b| b == b'\n')?;
-    let b = chunk.iter().rposition(|&b| b == b'\n')?;
+    let a = memchr::memchr(b'\n', chunk)?;
+    let b = memchr::memrchr(b'\n', chunk)?;
     (b > a).then(|| &chunk[a + 1..b])
 }
 fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
@@ -555,17 +556,75 @@ async fn drain_stream<R: AsyncRead + Unpin>(mut reader: R, name: &'static str, c
     }
 }
 #[cfg(unix)]
+struct SelfLinkCache {
+    exe: PathBuf,
+    dir: PathBuf,
+    link: PathBuf,
+    dir_stamp: Option<(u64, u64, i64, i64, i64, i64)>,
+    path_pair: Option<(OsString, OsString)>,
+}
+#[cfg(unix)]
+fn self_link_stamp(m: &fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+}
+#[cfg(unix)]
+fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> Option<R> {
+    use std::os::unix::fs::MetadataExt;
+    static CACHE: OnceLock<Mutex<Option<SelfLinkCache>>> = OnceLock::new();
+    let mut guard = lock(CACHE.get_or_init(|| {
+        let init = (|| {
+            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let dig = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
+            let uid = unsafe { libc::geteuid() };
+            let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+            let dir = base.join(format!("openmax-{uid}-{}", &dig[..16]));
+            let link = dir.join("openmax");
+            Some(SelfLinkCache { exe, dir, link, dir_stamp: None, path_pair: None })
+        })();
+        Mutex::new(init)
+    }));
+    let c = guard.as_mut()?;
+    let euid = unsafe { libc::geteuid() };
+    let fast_ok = c.dir_stamp.is_some_and(|stamp| {
+        fs::symlink_metadata(&c.dir).is_ok_and(|m| {
+            m.is_dir() && m.uid() == euid && m.mode() & 0o022 == 0 && self_link_stamp(&m) == stamp
+        }) && fs::read_link(&c.link).ok().as_deref() == Some(c.exe.as_path())
+    });
+    if !fast_ok {
+        c.dir_stamp = None;
+        ensure_self_link(&c.dir, &c.exe).ok()?;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if now > 10 {
+            if let Ok(c_dir) = std::ffi::CString::new(c.dir.as_os_str().as_encoded_bytes()) {
+                let past = (now - 10) as libc::time_t;
+                let times = [libc::timespec { tv_sec: past, tv_nsec: 0 }; 2];
+                unsafe { libc::utimensat(libc::AT_FDCWD, c_dir.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+            }
+        }
+        if let Ok(m) = fs::symlink_metadata(&c.dir) {
+            if m.is_dir() && m.uid() == euid && m.mode() & 0o022 == 0 && m.mtime() <= now.saturating_sub(2) {
+                c.dir_stamp = Some(self_link_stamp(&m));
+            }
+        }
+    }
+    f(c)
+}
+#[cfg(all(test, unix))]
 fn self_link_dir() -> Option<PathBuf> {
-    static TARGET: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
-    let (exe, dir) = TARGET.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let dig = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
-        let uid = unsafe { libc::geteuid() };
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
-        Some((exe, base.join(format!("openmax-{uid}-{}", &dig[..16]))))
-    }).as_ref()?;
-    ensure_self_link(dir, exe).ok()?;
-    Some(dir.clone())
+    with_self_link_cache(|c| Some(c.dir.clone()))
+}
+#[cfg(unix)]
+fn self_link_prefixed_path(inh: &OsString) -> Option<OsString> {
+    with_self_link_cache(|c| {
+        if let Some((k, v)) = &c.path_pair {
+            if k == inh { return Some(v.clone()); }
+        }
+        let it = std::iter::once(c.dir.clone()).chain(std::env::split_paths(inh).filter(|e| e != &c.dir));
+        let prefixed = std::env::join_paths(it).ok()?;
+        c.path_pair = Some((inh.clone(), prefixed.clone()));
+        Some(prefixed)
+    })
 }
 #[cfg(unix)]
 fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
@@ -675,10 +734,7 @@ pub(crate) async fn run_process_watching(
     #[cfg(unix)]
     if req.self_link {
         if let Some(inh) = std::env::var_os("PATH") {
-            let p = self_link_dir().and_then(|d| {
-                let it = std::iter::once(d.clone()).chain(std::env::split_paths(&inh).filter(|e| e != &d));
-                std::env::join_paths(it).ok()
-            });
+            let p = self_link_prefixed_path(&inh);
             cmd.env("PATH", p.unwrap_or(inh));
         }
     }
@@ -704,7 +760,7 @@ pub(crate) async fn run_process_watching(
     let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
     let (started, pid) = (Instant::now(), child.id());
     #[cfg(target_os = "linux")]
-    let leader_start = call_tag.as_ref().and_then(|_| pid.and_then(start_time));
+    let leader_start = if may_detach { pid.and_then(start_time) } else { None };
     let pipe = |e| ProcessError::Wait(io::Error::other(e));
     let stdout = child.stdout.take().ok_or_else(|| pipe("stdout pipe unavailable"))?;
     let stderr = child.stderr.take().ok_or_else(|| pipe("stderr pipe unavailable"))?;
@@ -723,22 +779,29 @@ pub(crate) async fn run_process_watching(
             match s.write_all(&bytes).await { Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e), _ => Ok(()) }
         })),
     };
-    let res = supervise_child(&mut child, (pid, req.timeout, req.idle_watch, oom_before.clone()), forks_before, &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam)).await?;
-    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork) = res;
+    #[cfg(target_os = "linux")]
+    let detach_probe = may_detach.then(|| call_tag.as_deref().map(|t| (t, leader_start))).flatten();
+    #[cfg(not(target_os = "linux"))]
+    let detach_probe: Option<(&str, Option<u64>)> = None;
+    let res = supervise_child_inner(&mut child, (pid, req.timeout, req.idle_watch, oom_before.clone()), forks_before, &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam), detach_probe).await?;
+    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork, scanned_detached) = res;
     group.settled();
     let elapsed_at_end = started.elapsed();
     #[cfg(target_os = "linux")]
-    if let Some(tag) = call_tag.as_deref().filter(|_| !zero_fork && (may_detach || left_running.is_some())) {
-        detached_pids.extend(detached_with_tag(tag, leader_start));
+    if !scanned_detached {
+        if let Some(tag) = call_tag.as_deref().filter(|_| !zero_fork && (may_detach || left_running.is_some())) {
+            detached_pids.extend(detached_with_tag(tag, leader_start));
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = zero_fork;
+    let _ = (zero_fork, scanned_detached);
     if let Some(task) = stdin_task {
         finish_stdin_task(task).await;
     }
     let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { Duration::from_millis(150) };
     let ((out, out_p, out_om), (err, err_p, err_om)) = join_streams(out_task, err_task, ctx.stop, grace).await?;
-    let cgroup_oom = oom_before.as_ref().is_some_and(|(p, b)| read_memory_kills(p).is_some_and(|n| n > *b));
+    let oom_kills_after = oom_before.as_ref().and_then(|(p, _)| read_memory_kills(p));
+    let cgroup_oom = oom_before.as_ref().zip(oom_kills_after).is_some_and(|((_, b), n)| n > *b);
     let oom_killed = cgroup_oom || match &termination {
         Termination::Stuck { after_memory_kill: true, .. } => true,
         #[cfg(unix)]
@@ -754,7 +817,7 @@ pub(crate) async fn run_process_watching(
     let log_path = combine_logs(&req.capture, (out_p, &out), (err_p, &err)).await?;
     Ok(ProcessOutput {
         termination, stdout: out, stderr: err, log_path, log_truncated: out_om || err_om, left_running,
-        woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output: total > 0, spam_loop,
+        woke_sleep, detached_pids, oom_killed, oom_kills_after, silent_before_timeout, had_output: total > 0, spam_loop,
     })
 }
 type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
@@ -835,14 +898,27 @@ pub(crate) fn prune_spill_dir_sync(dir: &Path) {
         if now.duration_since(m).is_ok_and(|a| a > Duration::from_secs(7 * 86_400)) { let _ = fs::remove_file(entry.path()); }
     }
 }
-type SupervisedResult = (Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>, bool);
+type SupervisedResult = (Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>, bool, bool);
+#[cfg(test)]
 async fn supervise_child(
+    child: &mut Child,
+    cfg: (Option<u32>, Duration, IdleWatch, Option<(PathBuf, u64)>),
+    forks_before: Option<u64>,
+    cancel: &CancelToken,
+    wake_on_exit: Vec<(u32, u64)>,
+    watchers: (&AtomicU64, &SpamWatch),
+) -> Result<(Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>, bool), ProcessError> {
+    let (t, l, d, w, s, z, _) = supervise_child_inner(child, cfg, forks_before, cancel, wake_on_exit, watchers, None).await?;
+    Ok((t, l, d, w, s, z))
+}
+async fn supervise_child_inner(
     child: &mut Child,
     (pid, limit, idle_watch, memory): (Option<u32>, Duration, IdleWatch, Option<(PathBuf, u64)>),
     forks_before: Option<u64>,
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
     (output_bytes, spam_watch): (&AtomicU64, &SpamWatch),
+    detach_probe: Option<(&str, Option<u64>)>,
 ) -> Result<SupervisedResult, ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
@@ -880,8 +956,24 @@ async fn supervise_child(
             let status = res.map_err(ProcessError::Wait)?;
             let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, s => Some(s) };
             let zero_fork = forks_before.zip(proc_forks_count()).is_some_and(|(a, b)| b >= a && b - a <= 1);
-            let (left, detached) = if zero_fork && !process_group_exists(pid) { (None, Vec::new()) } else { stop_what_was_left_running(pid).await };
-            return Ok((Termination::Exited(status), left, detached, woke, None, zero_fork));
+            let (left, detached, scanned) = if zero_fork && !process_group_exists(pid) {
+                (None, Vec::new(), true)
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(leader) = pid.filter(|_| !process_group_exists(pid)) {
+                        let (has_session, tagged) = scan_session_and_detached(Path::new("/proc"), leader, detach_probe);
+                        if !has_session {
+                            return Ok((Termination::Exited(status), None, tagged, woke, None, zero_fork, true));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = detach_probe;
+                let (l, d) = stop_what_was_left_running(pid).await;
+                (l, d, false)
+            };
+            return Ok((Termination::Exited(status), left, detached, woke, None, zero_fork, scanned));
         }
         _ = cancel.cancelled() => (Termination::Cancelled, None),
         _ = sleep(limit) => (Termination::TimedOut, None),
@@ -899,7 +991,7 @@ async fn supervise_child(
         }
     }
     terminate_process_group(child, pid).await?;
-    Ok((termination, None, Vec::new(), None, spam_loop, false))
+    Ok((termination, None, Vec::new(), None, spam_loop, false, false))
 }
 #[inline(never)]
 pub(crate) fn memory_kill_counter() -> Option<(PathBuf, u64)> {
@@ -935,8 +1027,21 @@ fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u
         read_memory_kills(&path).map(|n| (path, n))
     })
 }
+fn parse_oom_kill(text: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+}
 fn read_memory_kills(path: &Path) -> Option<u64> {
-    fs::read_to_string(path).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+    use io::Read as _;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).ok()?;
+    if n < buf.len() {
+        return parse_oom_kill(std::str::from_utf8(&buf[..n]).ok()?);
+    }
+    let mut rest = Vec::with_capacity(1024);
+    rest.extend_from_slice(&buf[..n]);
+    f.read_to_end(&mut rest).ok()?;
+    parse_oom_kill(std::str::from_utf8(&rest).ok()?)
 }
 async fn watch_for_stuck(s: u32, a: Duration, c: bool, b: &AtomicU64) -> (Duration, Vec<String>) {
     let (session, after, conservative, output_bytes) = (s, a, c, b);
@@ -1081,9 +1186,22 @@ async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
 }
 #[cfg(unix)]
 fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
-    if cfg!(target_os = "linux") {
-        read_proc_stats().into_iter().filter(|p| p.4 == leader || p.5 == leader).map(|p| (p.0, start_time(p.0), p.1)).collect()
-    } else {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
+            let Some((pgrp, sid, z)) = stat_group(tail) else { return };
+            if pgrp != leader && sid != leader { return; }
+            if z && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1) { return; }
+            let name = memchr::memchr(b'(', raw)
+                .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
+                .unwrap_or_default();
+            out.push((pid, stat_started(tail).map(|(t, _)| t), name));
+        });
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         let out = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,comm="]).output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         text.lines().filter_map(|l| {
@@ -1120,30 +1238,82 @@ async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, V
     (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), pids)
 }
 #[cfg(target_os = "linux")]
+fn environ_has_tag(pid: u32, needle: &[u8]) -> bool {
+    fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| e.split(|&b| b == 0).any(|v| v == needle))
+}
+#[cfg(target_os = "linux")]
+fn scan_session_and_detached(proc: &Path, session: u32, detach_probe: Option<(&str, Option<u64>)>) -> (bool, Vec<(u32, u64)>) {
+    let needle = detach_probe.map(|(t, _)| format!("OPENMAX_CALL_ID={t}"));
+    let min_start = detach_probe.and_then(|(_, s)| s);
+    let me = std::process::id();
+    let (mut has_session, mut out) = (false, Vec::new());
+    for_each_proc_stat_while(proc, |pid, _, tail| {
+        if !has_session {
+            if let Some((grp, of, _)) = stat_group(tail) {
+                if of == session && grp != session {
+                    has_session = true;
+                    if needle.is_none() { return false; }
+                }
+            }
+        }
+        if let Some(ref ndl) = needle {
+            if let Some((start, false)) = (pid != me).then(|| stat_started(tail)).flatten() {
+                if min_start.is_none_or(|min| start >= min) && environ_has_tag(pid, ndl.as_bytes()) {
+                    out.push((pid, start));
+                }
+            }
+        }
+        true
+    });
+    (has_session, out)
+}
+#[cfg(target_os = "linux")]
 fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
     let (needle, me, mut out) = (format!("OPENMAX_CALL_ID={tag}"), std::process::id(), Vec::new());
     for_each_proc_stat(Path::new("/proc"), |pid, _, tail| {
         if let Some((start, false)) = (pid != me).then(|| stat_started(tail)).flatten() {
-            if min_start.is_none_or(|min| start >= min)
-                && fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| e.split(|&b| b == 0).any(|v| v == needle.as_bytes()))
-            { out.push((pid, start)); }
+            if min_start.is_none_or(|min| start >= min) && environ_has_tag(pid, needle.as_bytes()) {
+                out.push((pid, start));
+            }
         }
     });
     out
 }
 type ProcRow = (u32, String, bool, u32, u32, u32);
-fn read_proc_stats() -> Vec<ProcRow> {
-    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).collect()
+#[cfg(target_os = "linux")]
+fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> {
+    let mut out = Vec::new();
+    for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
+        let mut f = tail[1..].split_whitespace();
+        let Some(state) = f.next() else { return };
+        let (Some(ppid), Some(pgrp), Some(sid)) = (
+            f.next().and_then(|s| s.parse().ok()),
+            f.next().and_then(|s| s.parse().ok()),
+            f.next().and_then(|s| s.parse().ok()),
+        ) else { return };
+        if state == "Z" && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1) { return; }
+        let name = memchr::memchr(b'(', raw)
+            .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
+            .unwrap_or_default();
+        let start = f.nth(22 - 7).and_then(|s| s.parse().ok());
+        out.push(((pid, name, false, ppid, pgrp, sid), start));
+    });
+    out
+}
+#[cfg(not(target_os = "linux"))]
+fn read_proc_stats_with_start() -> Vec<(ProcRow, Option<u64>)> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).map(|p| { let s = start_time(p.0); (p, s) }).collect()
 }
 fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64, String)>) {
-    let running = read_proc_stats();
+    let running = read_proc_stats_with_start();
     let named = |p: &ProcRow| format!("{} ({})", p.1, p.0);
-    let member = |p: &&ProcRow| p.4 == group || p.5 == group;
+    let member = |p: &&(ProcRow, Option<u64>)| p.0.4 == group || p.0.5 == group;
     let members: Vec<_> = running.iter().filter(member).collect();
-    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3))
-        .filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
-    (members.iter().copied().map(named).collect(), outside.collect())
+    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0.0 == p.0.3))
+        .filter_map(|(p, st)| Some((p.0, (*st).or_else(|| start_time(p.0))?, named(p))));
+    (members.iter().map(|(p, _)| named(p)).collect(), outside.collect())
 }
+#[cfg(any(test, not(target_os = "linux")))]
 fn proc_stat(dir: &Path) -> Option<ProcRow> {
     let stat = String::from_utf8_lossy(&fs::read(dir.join("stat")).ok()?).into_owned();
     let (head, fields) = stat.rsplit_once(')')?;
@@ -1481,7 +1651,19 @@ fn started(pid: u32) -> Option<(u64, bool)> {
 }
 #[cfg(target_os = "linux")]
 fn started(pid: u32) -> Option<(u64, bool)> {
-    stat_started(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    use io::Write as _;
+    let mut path = [0u8; 32];
+    let mut cur = io::Cursor::new(&mut path[..]);
+    write!(cur, "/proc/{pid}/stat\0").ok()?;
+    let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 { return None; }
+    let mut buf = [0u8; 1024];
+    let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd) };
+    if r <= 0 { return None; }
+    let raw = &buf[..r as usize];
+    let k = memchr::memrchr(b')', raw)?;
+    stat_started(std::str::from_utf8(&raw[k..]).ok()?)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started(_: u32) -> Option<(u64, bool)> { None }
@@ -1489,13 +1671,33 @@ pub(crate) fn start_time(pid: u32) -> Option<u64> { started(pid).map(|(s, _)| s)
 #[cfg(target_os = "linux")]
 pub(crate) fn alive_start_time(pid: u32) -> Option<u64> { started(pid).and_then(|(s, z)| (!z).then_some(s)) }
 #[cfg(target_os = "linux")]
+fn parse_proc_forks(bytes: &[u8]) -> Option<u64> {
+    let start = if bytes.starts_with(b"processes ") {
+        10
+    } else {
+        memchr::memmem::find(bytes, b"\nprocesses ")? + 11
+    };
+    let rest = &bytes[start..];
+    let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).ok()?.trim().parse().ok()
+}
+#[cfg(target_os = "linux")]
 fn proc_forks_count() -> Option<u64> {
-    fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("processes ")?.parse().ok())
+    use io::Read as _;
+    let mut f = fs::File::open("/proc/stat").ok()?;
+    let mut buf = [0u8; 16_384];
+    let n = f.read(&mut buf).ok()?;
+    if let Some(v) = parse_proc_forks(&buf[..n]) { return Some(v); }
+    if n < buf.len() { return None; }
+    let mut all = Vec::with_capacity(32_768);
+    all.extend_from_slice(&buf[..n]);
+    f.read_to_end(&mut all).ok()?;
+    parse_proc_forks(&all)
 }
 #[cfg(not(target_os = "linux"))]
 fn proc_forks_count() -> Option<u64> { None }
 #[cfg(target_os = "linux")]
-fn for_each_proc_stat(proc: &Path, mut f: impl FnMut(u32, &[u8], &str)) -> bool {
+fn for_each_proc_stat_while(proc: &Path, mut f: impl FnMut(u32, &[u8], &str) -> bool) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(cp) = std::ffi::CString::new(proc.as_os_str().as_bytes()) else { return false };
     let dir = unsafe { libc::opendir(cp.as_ptr()) };
@@ -1515,12 +1717,18 @@ fn for_each_proc_stat(proc: &Path, mut f: impl FnMut(u32, &[u8], &str)) -> bool 
         let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1024) };
         unsafe { libc::close(fd) };
         let raw = &buf[..r.max(0) as usize];
-        if let Some(k) = raw.iter().rposition(|&b| b == b')') {
-            if let Ok(tail) = std::str::from_utf8(&raw[k..]) { f(pid, raw, tail); }
+        if let Some(k) = memchr::memrchr(b')', raw) {
+            if let Ok(tail) = std::str::from_utf8(&raw[k..]) {
+                if !f(pid, raw, tail) { break; }
+            }
         }
     }
     unsafe { libc::closedir(dir) };
     true
+}
+#[cfg(target_os = "linux")]
+fn for_each_proc_stat(proc: &Path, mut f: impl FnMut(u32, &[u8], &str)) -> bool {
+    for_each_proc_stat_while(proc, |pid, raw, tail| { f(pid, raw, tail); true })
 }
 #[cfg(any(target_os = "linux", test))]
 fn stat_started(stat: &str) -> Option<(u64, bool)> {
@@ -1638,22 +1846,31 @@ fn group_has_running_member(pid: Option<u32>) -> bool {
 }
 #[cfg(not(target_os = "linux"))]
 fn group_has_running_member(pid: Option<u32>) -> bool { process_group_exists(pid) }
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(target_os = "linux")]
+fn dir_all_tasks_exited(proc: &Path, pid: u32) -> bool {
+    let task_dir = proc.join(format!("{pid}/task"));
+    let mut ok = true;
+    if !for_each_proc_stat_while(&task_dir, |_, _, tail| {
+        if !stat_group(tail).is_some_and(|(_, _, z)| z) { ok = false; return false; }
+        true
+    }) { return false; }
+    ok
+}
+#[cfg(target_os = "linux")]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
-    let Ok(entries) = fs::read_dir(proc) else { return false };
-    let exited = |s: &Path| stat_group(&fs::read_to_string(s).unwrap_or_default()).map(|(m, s, z)| (m == group || s == group, z));
-    let mut found = false;
-    for entry in entries.flatten() {
-        if entry.file_name().to_str().and_then(positive_pid).is_none() { continue; }
-        match exited(&entry.path().join("stat")) {
-            Some((true, false)) => return false,
-            Some((true, true)) => found = true,
-            _ => continue,
+    let (mut found, mut alive) = (false, false);
+    if !for_each_proc_stat_while(proc, |pid, _, tail| {
+        match stat_group(tail).map(|(m, s, z)| (m == group || s == group, z)) {
+            Some((true, false)) => { alive = true; return false; }
+            Some((true, true)) => {
+                found = true;
+                if !dir_all_tasks_exited(proc, pid) { alive = true; return false; }
+            }
+            _ => {}
         }
-        let Ok(tasks) = fs::read_dir(entry.path().join("task")) else { return false };
-        if !tasks.flatten().all(|t| exited(&t.path().join("stat")).is_some_and(|(_, z)| z)) { return false; }
-    }
-    found
+        true
+    }) { return false; }
+    found && !alive
 }
 
 #[cfg(test)]
@@ -2417,5 +2634,30 @@ mod tests {
         ] {
             assert!(cmd_may_detach(&mk_env(detach)), "must walk /proc: {detach}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apex_v12_builder3_self_link_cache_and_single_pass_proc() {
+        let inh = OsString::from("/usr/bin:/bin");
+        let p1 = self_link_prefixed_path(&inh).unwrap();
+        let p2 = self_link_prefixed_path(&inh).unwrap();
+        assert_eq!(p1, p2);
+        let dir = self_link_dir().unwrap();
+        assert!(p1.to_string_lossy().starts_with(&dir.to_string_lossy().to_string()));
+        assert!(p1.to_string_lossy().ends_with(":/usr/bin:/bin"));
+
+        // Single-pass scan_session_and_detached probes session and detached tag in one /proc pass.
+        let pid = std::process::id();
+        let sid = unsafe { libc::getsid(pid as libc::pid_t) } as u32;
+        let (_has_other_grp, detached) = scan_session_and_detached(Path::new("/proc"), sid, Some(("__omx_nonexistent_tag_xyz__", Some(0))));
+        assert!(detached.is_empty());
+
+        // Zero-alloc read_proc_stats_with_start finds current process with non-zero starttime.
+        let my_pgid = unsafe { libc::getpgid(pid as libc::pid_t) } as u32;
+        let stats = read_proc_stats_with_start();
+        let ((_, _, _, _, pgid, _), start) = stats.iter().find(|((p, ..), _)| *p == pid).expect("current pid in /proc");
+        assert_eq!(*pgid, my_pgid);
+        assert!(start.is_some_and(|t| t > 0));
     }
 }

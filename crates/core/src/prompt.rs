@@ -77,7 +77,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file(files[])/grep/glob; prefer edit_file(edits[]/files[],verify=<cmd>)/write_file; chain bash. Act concisely, answer-first without repeating file contents."
+        Parallel read_file/grep/glob; edit_file/write_file; chain bash; without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -294,10 +294,11 @@ fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<S
     let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| project_root.join(f).is_file().then_some(t));
     let test = test_runner_hint(project_root);
     let test_head = test.and_then(|c| c.split_whitespace().next());
-    let mut parts = Vec::with_capacity(4);
+    let mut parts = Vec::with_capacity(5);
     parts.extend(git_head_hint(project_root));
     if let Some(m) = manifest.filter(|&m| test_head != Some(m)) { parts.push(m.into()); }
     if let Some(c) = test { parts.push(format!("test:{c}")); }
+    if project_root.join(".venv/bin/python").is_file() { parts.push("venv:.venv/bin/python".into()); }
     let bin = if let Some(rest) = bin_hint.strip_prefix("bin:") {
         let mut items = rest.split(',');
         let mut out = String::from("bin:");
@@ -398,66 +399,105 @@ fn map_ignored(
     }
     false
 }
+fn load_local_gitignore(dir: &Path, in_git: bool) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
+    if !in_git { return None; }
+    let gi_path = dir.join(".gitignore");
+    if !gi_path.is_file() { return None; }
+    let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
+    (!gi.is_empty()).then(|| std::sync::Arc::new(gi))
+}
+fn entry_ignored(
+    path: &Path, is_dir: bool, local_gi: Option<&ignore::gitignore::Gitignore>,
+    chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> bool {
+    if let Some(gi) = local_gi {
+        let m = gi.matched(path, is_dir);
+        if m.is_ignore() { return true; }
+        if m.is_whitelist() { return false; }
+    }
+    map_ignored(path, is_dir, chain, global)
+}
 fn list_map_dir(
     dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
     global: Option<(&Path, &ignore::gitignore::Gitignore)>,
-) -> (Vec<(bool, std::path::PathBuf)>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>) {
-    let mut local_gi = None;
-    if in_git {
-        let gi_path = dir.join(".gitignore");
-        if gi_path.is_file() {
-            let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
-            if !gi.is_empty() { local_gi = Some(std::sync::Arc::new(gi)); }
-        }
-    }
+) -> (Vec<(bool, std::ffi::OsString)>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>) {
+    let local_gi = load_local_gitignore(dir, in_git);
     let Ok(rd) = std::fs::read_dir(dir) else { return (Vec::new(), local_gi) };
+    let need_gi = in_git && (local_gi.is_some() || !chain.is_empty() || global.is_some());
+    let mut scratch = if need_gi { dir.to_path_buf() } else { std::path::PathBuf::new() };
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b".") { continue; }
-        let path = entry.path();
-        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir());
-        if in_git {
-            if let Some(ref gi) = local_gi {
-                let m = gi.matched(&path, is_dir);
-                if m.is_ignore() { continue; }
-                if !m.is_whitelist() && map_ignored(&path, is_dir, chain, global) { continue; }
-            } else if map_ignored(&path, is_dir, chain, global) { continue; }
+        let is_dir = match entry.file_type() { Ok(ft) => ft.is_dir(), Err(_) => dir.join(&name).is_dir() };
+        if need_gi {
+            scratch.push(&name);
+            let drop_it = entry_ignored(&scratch, is_dir, local_gi.as_deref(), chain, global);
+            scratch.pop();
+            if drop_it { continue; }
         }
-        out.push((!is_dir, path));
+        out.push((!is_dir, name));
     }
     (out, local_gi)
+}
+fn count_map_dir_entries(
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> usize {
+    let local_gi = load_local_gitignore(dir, in_git);
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let need_gi = in_git && (local_gi.is_some() || !chain.is_empty() || global.is_some());
+    let mut scratch = if need_gi { dir.to_path_buf() } else { std::path::PathBuf::new() };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") { continue; }
+        if need_gi {
+            let is_dir = match entry.file_type() { Ok(ft) => ft.is_dir(), Err(_) => dir.join(&name).is_dir() };
+            scratch.push(&name);
+            let drop_it = entry_ignored(&scratch, is_dir, local_gi.as_deref(), chain, global);
+            scratch.pop();
+            if drop_it { continue; }
+        }
+        count += 1;
+    }
+    count
 }
 fn peek_single_child_dir(
     dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
     global: Option<(&Path, &ignore::gitignore::Gitignore)>,
 ) -> Option<(std::path::PathBuf, Option<std::sync::Arc<ignore::gitignore::Gitignore>>)> {
-    let mut local_gi = None;
-    if in_git {
-        let gi_path = dir.join(".gitignore");
-        if gi_path.is_file() {
-            let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
-            if !gi.is_empty() { local_gi = Some(std::sync::Arc::new(gi)); }
-        }
-    }
+    let local_gi = load_local_gitignore(dir, in_git);
     let rd = std::fs::read_dir(dir).ok()?;
+    let need_gi = in_git && (local_gi.is_some() || !chain.is_empty() || global.is_some());
+    let mut scratch = if need_gi { dir.to_path_buf() } else { std::path::PathBuf::new() };
     let mut only_dir = None;
     for entry in rd.flatten() {
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b".") { continue; }
-        let path = entry.path();
-        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir());
-        if in_git {
-            if let Some(ref gi) = local_gi {
-                let m = gi.matched(&path, is_dir);
-                if m.is_ignore() { continue; }
-                if !m.is_whitelist() && map_ignored(&path, is_dir, chain, global) { continue; }
-            } else if map_ignored(&path, is_dir, chain, global) { continue; }
+        let is_dir = match entry.file_type() { Ok(ft) => ft.is_dir(), Err(_) => dir.join(&name).is_dir() };
+        if need_gi {
+            scratch.push(&name);
+            let drop_it = entry_ignored(&scratch, is_dir, local_gi.as_deref(), chain, global);
+            scratch.pop();
+            if drop_it { continue; }
         }
         if !is_dir || only_dir.is_some() { return None; }
-        only_dir = Some(path);
+        only_dir = Some(dir.join(&name));
     }
     only_dir.map(|p| (p, local_gi))
+}
+fn collapse_single_child_chain(
+    mut full_child: std::path::PathBuf, in_git: bool, child_chain: &mut Vec<std::sync::Arc<ignore::gitignore::Gitignore>>,
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> std::path::PathBuf {
+    for _ in 0..MAX_MAP_CHAIN_HOPS {
+        let Some((next_dir, hop_gi)) = peek_single_child_dir(&full_child, in_git, child_chain, global) else { break };
+        if let Some(gi) = hop_gi { child_chain.push(gi); }
+        full_child = next_dir;
+    }
+    full_child
 }
 fn project_map(project_root: &Path) -> Option<String> {
     use std::collections::BTreeMap;
@@ -481,11 +521,7 @@ fn project_map(project_root: &Path) -> Option<String> {
         anc.push(gr);
         for d in anc.into_iter().rev() {
             if d == project_root { continue; }
-            let gi_path = d.join(".gitignore");
-            if gi_path.is_file() {
-                let (gi, _) = ignore::gitignore::Gitignore::new(&gi_path);
-                if !gi.is_empty() { base_chain.push(Arc::new(gi)); }
-            }
+            if let Some(gi) = load_local_gitignore(d, true) { base_chain.push(gi); }
         }
     }
     let flat = |p: &Path, sl: &str| {
@@ -499,65 +535,117 @@ fn project_map(project_root: &Path) -> Option<String> {
             crate::text::one_line(&format!("{s}{sl}"))
         }
     };
+    let flat_child = |parent_s: Option<&str>, name: &std::ffi::OsStr, sl: &str| {
+        let s = name.to_string_lossy();
+        let pre = parent_s.unwrap_or("");
+        if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            let mut out = String::with_capacity(pre.len() + s.len() + sl.len());
+            out.push_str(pre);
+            out.push_str(&s);
+            out.push_str(sl);
+            out
+        } else {
+            crate::text::one_line(&format!("{pre}{s}{sl}"))
+        }
+    };
     let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0usize, 0usize, Vec::<String>::new(), BTreeMap::<String, Vec<String>>::new(), HashSet::<String>::new());
     type GiChain = Vec<Arc<ignore::gitignore::Gitignore>>;
-    type MapNode = (PathBuf, usize, Option<String>, GiChain);
-    type MapEntry = (bool, String, Option<String>, String, PathBuf, usize, GiChain);
+    type MapNode = (PathBuf, usize, Option<usize>, GiChain);
+    // (is_file, full_s, parent_idx, rel_buf_for_dir, nd, chain_for_dir, collapsed)
+    type MapEntry = (bool, String, Option<usize>, Option<PathBuf>, usize, Option<GiChain>, bool);
+    let mut parents: Vec<String> = Vec::new();
     let mut frontier: Vec<MapNode> = vec![(PathBuf::new(), 0, None, base_chain)];
     for tier in 0u8..=(MAX_MAP_DEPTH.saturating_sub(2) as u8) {
         if frontier.is_empty() { break; }
         let mut tier_entries: Vec<MapEntry> = Vec::new();
         let mut next_frontier = Vec::new();
         let mut expand = std::mem::take(&mut frontier);
-        while let Some((dir_rel, depth, parent_label, mut chain)) = expand.pop() {
+        while let Some((dir_rel, depth, parent_idx, mut chain)) = expand.pop() {
             let full_dir = if dir_rel.as_os_str().is_empty() { project_root.to_path_buf() } else { project_root.join(&dir_rel) };
             let (children, local_gi) = list_map_dir(&full_dir, in_git, &chain, global);
             if let Some(gi) = local_gi { chain.push(gi); }
             let nd = depth + 1;
-            for (is_file, mut full_child) in children {
+            for (is_file, name) in children {
+                if is_file {
+                    let full_s = flat_child(parent_idx.map(|i| parents[i].as_str()), &name, "");
+                    tier_entries.push((true, full_s, parent_idx, None, nd, None, true));
+                    continue;
+                }
                 let mut child_chain = chain.clone();
-                if !is_file && nd < MAX_MAP_DEPTH {
-                    for _ in 0..MAX_MAP_CHAIN_HOPS {
-                        let Some((next_dir, hop_gi)) = peek_single_child_dir(&full_child, in_git, &child_chain, global) else { break };
-                        if let Some(gi) = hop_gi { child_chain.push(gi); }
-                        full_child = next_dir;
-                    }
+                let eager_collapse = tier == 0 && depth == 0 && nd < MAX_MAP_DEPTH;
+                let (rel_buf, full_s, collapsed) = if eager_collapse {
+                    let full_child = collapse_single_child_chain(full_dir.join(&name), in_git, &mut child_chain, global);
+                    let Ok(rel) = full_child.strip_prefix(project_root) else { continue };
+                    let rel_buf = rel.to_path_buf();
+                    let full_s = flat(&rel_buf, "/");
+                    (rel_buf, full_s, true)
+                } else {
+                    let rel_buf = if dir_rel.as_os_str().is_empty() { PathBuf::from(&name) } else { dir_rel.join(&name) };
+                    let full_s = flat_child(parent_idx.map(|i| parents[i].as_str()), &name, "/");
+                    (rel_buf, full_s, nd >= MAX_MAP_DEPTH)
+                };
+                if eager_collapse {
+                    let child_pidx = parents.len();
+                    parents.push(full_s.clone());
+                    expand.push((rel_buf.clone(), nd, Some(child_pidx), child_chain.clone()));
                 }
-                let Ok(rel) = full_child.strip_prefix(project_root) else { continue };
-                let rel_buf = rel.to_path_buf();
-                let sl = if is_file { "" } else { "/" };
-                let full_s = flat(&rel_buf, sl);
-                let name_s = flat(rel_buf.strip_prefix(&dir_rel).unwrap_or(&rel_buf), sl);
-                if tier == 0 && depth == 0 && !is_file && nd < MAX_MAP_DEPTH {
-                    expand.push((rel_buf.clone(), nd, Some(full_s.clone()), child_chain.clone()));
-                }
-                tier_entries.push((is_file, full_s, parent_label.clone(), name_s, rel_buf, nd, child_chain));
+                tier_entries.push((false, full_s, parent_idx, Some(rel_buf), nd, Some(child_chain), collapsed));
             }
         }
-        tier_entries.sort_by(|a, b| (a.0, &a.1, &a.2, &a.3).cmp(&(b.0, &b.1, &b.2, &b.3)));
-        for (is_file, path, parent, name, rel_buf, nd, child_chain) in tier_entries {
-            if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
-            let cost = map_name(&path).len() + 1;
+        tier_entries.sort_by(|a, b| {
+            let pa = a.2.map(|i| parents[i].as_str());
+            let pb = b.2.map(|i| parents[i].as_str());
+            (a.0, &a.1, pa).cmp(&(b.0, &b.1, pb))
+        });
+        for (is_file, mut path, parent_idx, rel_opt, nd, chain_opt, collapsed) in tier_entries {
+            if parent_idx.is_some_and(|i| !shown.contains(parents[i].as_str())) { omitted += 1; continue; }
+            let mut cost = map_name(&path).len() + 1;
             if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+            let (mut rel_buf, mut child_chain) = (rel_opt, chain_opt);
+            if !is_file && !collapsed && nd < MAX_MAP_DEPTH {
+                if let (Some(rb), Some(mut ch)) = (rel_buf.take(), child_chain.take()) {
+                    let full_child = collapse_single_child_chain(project_root.join(&rb), in_git, &mut ch, global);
+                    if let Ok(rel) = full_child.strip_prefix(project_root) {
+                        let new_rb = rel.to_path_buf();
+                        if new_rb != rb {
+                            path = flat(&new_rb, "/");
+                            cost = map_name(&path).len() + 1;
+                            if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+                        }
+                        rel_buf = Some(new_rb);
+                        child_chain = Some(ch);
+                    } else {
+                        continue;
+                    }
+                }
+            }
             spent += cost;
             if !is_file {
                 shown.insert(path.clone());
                 if nd < MAX_MAP_DEPTH && !(tier == 0 && nd == 1) {
-                    next_frontier.push((rel_buf, nd, Some(path.clone()), child_chain));
+                    if let (Some(rb), Some(ch)) = (rel_buf, child_chain) {
+                        let next_pidx = parents.len();
+                        parents.push(path.clone());
+                        next_frontier.push((rb, nd, Some(next_pidx), ch));
+                    }
                 }
             }
-            match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(&name)), None => top.push(path) }
+            match parent_idx {
+                Some(i) => {
+                    let p = &parents[i];
+                    let name = path.strip_prefix(p.as_str()).unwrap_or(&path);
+                    by_dir.entry(p.clone()).or_default().push(map_name(name));
+                }
+                None => top.push(path),
+            }
         }
-        let min_next_cost = next_frontier.iter().map(|(_, _, p, _)| p.as_deref().map_or(0, str::len) + 2).min().unwrap_or(usize::MAX);
+        let min_next_cost = next_frontier.iter().map(|(_, _, p, _)| p.map_or(0, |i| parents[i].len()) + 2).min().unwrap_or(usize::MAX);
         if spent.saturating_add(min_next_cost) > MAX_MAP_BYTES {
             if !next_frontier.is_empty() && omitted == 0 {
                 // Only peek if nothing was omitted yet, so empty deeper dirs never fabricate an omitted count.
-                let mut any_child = false;
                 for (dir_rel, _, _, chain) in &next_frontier {
-                    let (ch, _) = list_map_dir(&project_root.join(dir_rel), in_git, chain, global);
-                    if !ch.is_empty() { omitted += ch.len(); any_child = true; }
+                    omitted += count_map_dir_entries(&project_root.join(dir_rel), in_git, chain, global);
                 }
-                let _ = any_child;
             }
             break;
         }
@@ -750,5 +838,36 @@ mod tests {
         let non_py = TempProj::bare("nopy");
         std::fs::write(non_py.join("setup.cfg"), "[metadata]\nname = foo\n").unwrap();
         assert_eq!(test_runner_hint(non_py.path()), None);
+    }
+
+    #[test]
+    fn apex_v12_builder3_venv_grounding_and_lazy_project_map() {
+        let p = TempProj::bare("venv");
+        let without = project_grounding_with_path(p.path(), None).unwrap();
+        assert!(!without.contains("venv:"));
+        std::fs::create_dir_all(p.join(".venv/bin")).unwrap();
+        std::fs::write(p.join(".venv/bin/python"), "#!/bin/sh\n").unwrap();
+        let with = project_grounding_with_path(p.path(), None).unwrap();
+        assert!(with.contains("venv:.venv/bin/python"), "{with}");
+        assert!(with.len() - without.len() <= 25, "venv hint delta must stay <= 25 B: {}", with.len() - without.len());
+
+        // Lazy single-child collapse + accurate omitted deeper count (0 for empty deeper dirs).
+        let m = TempProj::bare("map");
+        std::fs::create_dir_all(m.join("a/b/c")).unwrap();
+        std::fs::write(m.join("a/b/c/leaf.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(m.join("empty_top/empty_sub")).unwrap();
+        let rendered = project_map(m.path()).unwrap();
+        assert!(rendered.contains("a/b/c/") && rendered.contains("leaf.rs"), "{rendered}");
+        assert!(!rendered.contains("more entries"), "small tree must not omit entries: {rendered}");
+
+        // Tight budget triggers omitted count only when deeper entries actually exist.
+        let big = TempProj::bare("bigmap");
+        for i in 0..80 {
+            let d = big.join(format!("pkg_{i:02}_module_dir/nested_sub"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("item.rs"), "").unwrap();
+        }
+        let big_map = project_map(big.path()).unwrap();
+        assert!(big_map.contains("more entries"), "{big_map}");
     }
 }
