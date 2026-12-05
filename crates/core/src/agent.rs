@@ -447,7 +447,8 @@ async fn run_loop(
             if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, m).await { continue 'turns; }
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             if !capped && !silent && spend.admits_output() && written_call.is_none() {
-                let fc = (core, sid, root, &ep, &client, &perms, mode, caps, &cancelled, factor, &estimate as &(dyn Fn(&ChatMessage) -> usize + Sync));
+                let creds = crate::providers::credentials(crate::lock(&core.settings).api_key.as_deref(), &core.data_dir);
+                let fc = (core, sid, root, &ep, &client, &perms, &hooks, creds.as_slice(), mode, caps, &cancelled, factor, &estimate as &(dyn Fn(&ChatMessage) -> usize + Sync));
                 if maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
                     || (iter + 1 < max_iterations && crate::falsifier::maybe_falsify(fc, &mut closing, &mut spend, m).await)
                 {
