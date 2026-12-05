@@ -431,6 +431,8 @@ struct ChromeCache {
     header_line: Line<'static>,
     status_line: Line<'static>,
     quit_armed: bool,
+    /// The level the effort key last chose, shown in the status line until another key.
+    effort_stepped: Option<&'static str>,
 }
 
 pub struct App {
@@ -1213,6 +1215,9 @@ impl App {
 
     async fn on_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.chrome.effort_stepped.take().is_some() {
+            self.dirty.mark_chrome();
+        }
         if self.mode == Mode::Sessions
             && self
                 .sessions_panel
@@ -1397,10 +1402,13 @@ impl App {
                 .position(|l| *l == from)
                 .map_or(0, |i| (i + 1) % levels.len())];
             let effort = config::ReasoningEffort::parse(next).unwrap_or_default();
+            // The status line says the level: a key pressed to step through
+            // them writes nothing into the conversation.
             match self.core.set_reasoning_effort(effort, false) {
-                Ok(_) => self.note(&format!("reasoning effort {next} for this session")),
+                Ok(_) => self.chrome.effort_stepped = Some(next),
                 Err(error) => self.error(&error),
             }
+            self.dirty.mark_chrome();
             self.refresh_connection();
             return Ok(());
         }
@@ -4057,6 +4065,9 @@ impl App {
     }
 
     fn status_hint(&self) -> std::borrow::Cow<'static, str> {
+        if let (Some(level), None) = (self.chrome.effort_stepped, &self.pending_approval) {
+            return format!("effort {level} for this session · /effort saves").into();
+        }
         let hint: &'static str = if self.composer.has_selection() {
             "ctrl+c copy selection · esc clear"
         } else if self.transcript.has_text_selection() {
