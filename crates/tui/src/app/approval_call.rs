@@ -314,8 +314,9 @@ impl Call {
         lines.extend(granted);
         lines.extend(rows[top..top + shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
         if shown < total {
-            let held_below = rows[(top + shown).max(self.seen)..].iter().any(|(kind, _)| hold_all || *kind == Kind::Runs);
-            let (how, style) = if held_below && !read {
+            // Looked for only until the call is read: a frame then costs the rows in view.
+            let held_below = !read && rows[(top + shown).max(self.seen)..].iter().any(|(kind, _)| hold_all || *kind == Kind::Runs);
+            let (how, style) = if held_below {
                 ("pgdn shows the rest: read to the end to allow", theme::WARN_BOLD)
             } else {
                 ("pgup/pgdn scroll", Style::default().fg(theme::DIM))
@@ -339,7 +340,7 @@ impl Call {
             self.seen = self.seen.max(end);
         }
         let hold_all = self.hold_all;
-        self.read |= rows.iter().skip(self.seen).all(|(kind, _)| !hold_all && *kind != Kind::Runs);
+        self.read = self.read || rows.iter().skip(self.seen).all(|(kind, _)| !hold_all && *kind != Kind::Runs);
     }
 
     /// A frame drew only `line` of the call, whole, as a card with no room for more does.
