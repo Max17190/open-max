@@ -1024,12 +1024,17 @@ fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u
 fn read_proc_small<const N: usize, T>(path: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     use io::Read as _;
     let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; N];
-    let n = f.read(&mut buf).ok()?;
-    if let Some(v) = parse(&buf[..n]) { return Some(v); }
-    if n < N { return None; }
+    let (mut buf, mut pos) = ([0u8; N], 0);
+    while pos < N {
+        match f.read(&mut buf[pos..]) {
+            Ok(0) => return parse(&buf[..pos]),
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
     let mut rest = Vec::with_capacity(N * 2);
-    rest.extend_from_slice(&buf[..n]);
+    rest.extend_from_slice(&buf);
     f.read_to_end(&mut rest).ok()?;
     parse(&rest)
 }
@@ -2665,5 +2670,51 @@ mod tests {
             );
             assert!(tick_ok && scan_res.1.is_empty());
         }
+    }
+
+    #[test]
+    fn apex_v14a_h1_read_proc_small_short_reads_and_boundary() {
+        let dir = std::env::temp_dir().join(format!("omx-m3-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let parse_forks = |bytes: &[u8]| -> Option<u64> {
+            let s = memchr::memmem::find(bytes, b"\nprocesses ")? + 11;
+            let rest = &bytes[s..];
+            let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            std::str::from_utf8(&rest[..end]).ok()?.trim().parse().ok()
+        };
+
+        // Boundary split: `processes 987654321\n` crosses the 64-byte stack buffer edge -> must NOT truncate to 987.
+        let p_bound = dir.join("stat_bound");
+        let payload = format!("{}\nprocesses 987654321\n", "c".repeat(50));
+        fs::write(&p_bound, payload.as_bytes()).unwrap();
+        assert_eq!(read_proc_small::<64, _>(&p_bound, parse_forks), Some(987_654_321));
+
+        // Short-read FIFO: writer sends two <N chunks separated by a pause (simulating Linux seq_file 4 KiB pages).
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.join("stat_fifo");
+            let cname = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+            let fw = fifo.clone();
+            let writer = std::thread::spawn(move || {
+                let mut f = fs::OpenOptions::new().write(true).open(&fw).unwrap();
+                for i in 0..80 {
+                    let _ = writeln!(f, "cpu{i} 10 0 20 300 0 0 0 0 0 0");
+                }
+                let _ = f.flush();
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = writeln!(f, "processes 424242");
+                let _ = f.flush();
+            });
+            assert_eq!(read_proc_small::<16_384, _>(&fifo, parse_forks), Some(424_242));
+            writer.join().unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        assert!(proc_forks_count().is_some_and(|n| n > 0), "live /proc/stat proc_forks_count must succeed");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

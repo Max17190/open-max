@@ -792,16 +792,18 @@ fn plan_stale_observations(
                 if !stale { continue; }
                 ("read_file", rps.first().map_or_else(|| "?".into(), |p| clip_one_line(p, 64)), false, true)
             } else if name == "bash" {
-                let cmd = parsed.as_ref().and_then(|v| v["command"].as_str()).unwrap_or("?");
-                let fam = crate::notes::split_shell_segments(cmd).into_iter().find_map(|(s, _)| {
-                    let ws = crate::notes::shell_words(s);
-                    let h = crate::notes::seg_cmd_slice(&ws).0.rsplit('/').next().unwrap_or("");
-                    (!h.is_empty() && h != "cd").then(|| h.into())
-                }).unwrap_or_else(|| clip_one_line(cmd, 24));
-                let stale = !err || last_ok.get(&fam).is_some_and(|&ok| ok > idx);
-                if !err && !fam.is_empty() { last_ok.entry(fam).or_insert(idx); }
-                if !stale { continue; }
-                ("bash", clip_one_line(cmd, 56), err, false)
+                let cmds = parsed.as_ref().map(crate::tools::bash_commands_for_notes).unwrap_or_default();
+                let fams: Vec<String> = cmds.iter().map(|c| {
+                    crate::notes::split_shell_segments(c).into_iter().find_map(|(s, _)| {
+                        let ws = crate::notes::shell_words(s);
+                        let h = crate::notes::seg_cmd_slice(&ws).0.rsplit('/').next().unwrap_or("");
+                        (!h.is_empty() && h != "cd").then(|| h.into())
+                    }).unwrap_or_else(|| clip_one_line(c, 24))
+                }).collect();
+                if err && (fams.is_empty() || !fams.iter().all(|f| last_ok.get(f).is_some_and(|&ok| ok > idx))) { continue; }
+                if !err { for f in fams { if !f.is_empty() { last_ok.entry(f).or_insert(idx); } } }
+                let cmd_s = if cmds.is_empty() { "?".into() } else { cmds.join(" && ") };
+                ("bash", clip_one_line(&cmd_s, 56), err, false)
             } else if matches!(name, "grep" | "glob") && !body.starts_with("Error: ") {
                 let pat = parsed.as_ref().and_then(|v| v["pattern"].as_str()).unwrap_or("?");
                 (name, clip_one_line(pat, 48), false, false)
@@ -2711,6 +2713,57 @@ pub(crate) mod tests {
         );
         run_marathon(&glm_256k, 240_000, 110_000, 6, 2, "GLM-5:1-256k");
         run_marathon(&ds_1m, 900_000, 135_000, 6, 1, "DeepSeek-33:1-1M");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apex_v14a_h1_obs_prune_bash_commands_array() {
+        let base = std::env::temp_dir().join(format!("omx-l1-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let glm = frontier_endpoint(
+            200_000,
+            Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+
+        // Unresolved array-form bash(commands=["pytest -q"]) MUST NOT be collapsed to "?" or falsely resolved by bash(commands=["echo ok"]).
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        ms.extend(tool_exchange("py_fail", "bash", r#"{"commands":["pytest -q"]}"#, &format!("exit code 1\n{}", "f".repeat(16_000))));
+        ms.extend(tool_exchange("echo_ok", "bash", r#"{"commands":["echo ok"]}"#, &format!("ok\n{}", "e".repeat(16_000))));
+        for i in 0..8 {
+            ms.extend(tool_exchange(&format!("pad_{i}"), "grep", r#"{"pattern":"x"}"#, &"g".repeat(12_000)));
+        }
+        for i in 0..14 {
+            ms.extend(tool_exchange(&format!("tail_{i}"), "read_file", &format!(r#"{{"path":"t_{i}.rs"}}"#), &"t".repeat(10_000)));
+        }
+        let tail = tier2_tail_start(&ms, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        let (picks, _) = plan_stale_observations(&project, &glm, &ms, (2, tail), (40, true), 1.0, est).expect("must plan picks");
+        let mut rc = crate::tools::ReadCache::new(&project);
+        apply_stale_observations(&project, &mut ms, 2, picks, &mut rc);
+        let py_fail_m = ms.iter().find(|m| m.tool_call_id.as_deref() == Some("py_fail")).unwrap();
+        assert!(!is_obs_prune_stub(py_fail_m), "unresolved array-form pytest failure must NOT be falsely resolved by echo ok: {:?}", py_fail_m.content);
+        let echo_ok_m = ms.iter().find(|m| m.tool_call_id.as_deref() == Some("echo_ok")).unwrap();
+        assert!(is_obs_prune_stub(echo_ok_m) && echo_ok_m.content.as_deref().unwrap().contains("`echo ok`") && !echo_ok_m.content.as_deref().unwrap().contains("`?`"), "{:?}", echo_ok_m.content);
+
+        // When resolved by a later array-form bash(commands=["cargo check", "pytest -q"]), failing pytest IS resolved and stubbed with its command label (not "?").
+        let mut ms2 = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        ms2.extend(tool_exchange("py_fail2", "bash", r#"{"commands":["pytest -q"]}"#, &format!("exit code 1\n{}", "f".repeat(16_000))));
+        ms2.extend(tool_exchange("both_ok", "bash", r#"{"commands":["cargo check","pytest -q"]}"#, &format!("ok\n{}", "o".repeat(16_000))));
+        for i in 0..8 {
+            ms2.extend(tool_exchange(&format!("pad_{i}"), "grep", r#"{"pattern":"x"}"#, &"g".repeat(12_000)));
+        }
+        for i in 0..14 {
+            ms2.extend(tool_exchange(&format!("tail_{i}"), "read_file", &format!(r#"{{"path":"t_{i}.rs"}}"#), &"t".repeat(10_000)));
+        }
+        let tail2 = tier2_tail_start(&ms2, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        let (picks2, _) = plan_stale_observations(&project, &glm, &ms2, (2, tail2), (40, true), 1.0, est).expect("must plan picks");
+        apply_stale_observations(&project, &mut ms2, 2, picks2, &mut rc);
+        let pf2 = ms2.iter().find(|m| m.tool_call_id.as_deref() == Some("py_fail2")).unwrap();
+        assert!(is_obs_prune_stub(pf2) && pf2.content.as_deref().unwrap().contains("`pytest -q` resolved err"), "{:?}", pf2.content);
+        let bo2 = ms2.iter().find(|m| m.tool_call_id.as_deref() == Some("both_ok")).unwrap();
+        assert!(is_obs_prune_stub(bo2) && bo2.content.as_deref().unwrap().contains("`cargo check && pytest -q` exit 0"), "{:?}", bo2.content);
 
         let _ = std::fs::remove_dir_all(&base);
     }
