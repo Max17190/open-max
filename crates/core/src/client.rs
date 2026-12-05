@@ -216,8 +216,9 @@ fn serialize_chat_request_body(
     let (origin, comp, i) = (client.origin(), client.use_max_completion_tokens, client.images);
     let (m, p) = (client.cache_marks(), client.prefers_reasoning_details());
     let flags = u8::from(i) | 2 | (u8::from(m) << 2) | (u8::from(p) << 3);
-    let mut freeze = messages.iter().rposition(|x| !blank_on_wire(x, x.reasoning_origin.as_deref() == Some(&origin))).unwrap_or(0);
-    while freeze > 0 && messages[freeze - 1].role == "tool" { freeze -= 1; }
+    let is_blank = |x: &ChatMessage| blank_on_wire(x, x.reasoning_origin.as_deref() == Some(&origin));
+    let mut freeze = messages.iter().rposition(|x| !is_blank(x)).unwrap_or(0);
+    while freeze > 0 && (messages[freeze - 1].role == "tool" || is_blank(&messages[freeze - 1])) { freeze -= 1; }
     let mut cache = client.chat_prefix.lock().unwrap_or_else(|e| e.into_inner());
     let start = cache.prepare((origin.clone(), flags), &messages[..freeze], &[]);
     if freeze > start {

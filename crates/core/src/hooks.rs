@@ -100,7 +100,7 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
         for path in files {
             registry::watch_push(&path, false, &mut watched, &mut ok);
             let bytes = std::fs::read(&path);
-            if registry::is_script_ext(&path) && bytes.as_ref().is_ok_and(|b| std::str::from_utf8(b).ok().is_none_or(|t| matches!(registry::extract_openmax_header(t), Ok(None)))) { continue; }
+            if registry::is_script_ext(&path) && bytes.as_deref().is_ok_and(registry::is_unmarked_script) { continue; }
             (&path, bytes.as_ref().ok()).hash(&mut h);
             let parsed = bytes.map_err(|e| format!("unreadable: {e}"))
                 .and_then(|b| String::from_utf8(b).map_err(|_| "not valid UTF-8".into()))
@@ -381,8 +381,25 @@ pub(crate) fn missing_interpreter_script<'a>(command: &str, args: &'a [String], 
 }
 pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
     let stem = Path::new(command.trim()).file_name()?.to_string_lossy();
-    if !["sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "ruby", "perl", "deno", "bun"].iter().any(|&i| stem == i) { return None; }
-    let arg = args.iter().map(|a| a.trim()).find(|a| !a.is_empty())?;
+    let (stops, val_flags): (&[&str], &[&str]) = match stem.as_ref() {
+        "python" | "python3" => (&["-c", "-m"], &["-W", "-X", "--check-hash-based-pycs"]),
+        "node" => (&["-e", "-p", "--eval", "--print"], &["-r", "--require", "--import", "--loader", "--conditions", "-C"]),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => (&["-c"], &["-o", "+o"]),
+        "ruby" | "perl" => (&["-e", "-E"], &["-I", "-r"]),
+        "deno" | "bun" => (&["eval", "-e"], &["--config", "-c"]),
+        _ => return None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        if a.is_empty() { i += 1; continue; }
+        if a == "--" { i += 1; break; }
+        if stops.contains(&a) { return None; }
+        if val_flags.contains(&a) { i += 2; continue; }
+        if a.starts_with('-') { i += 1; continue; }
+        break;
+    }
+    let arg = args.get(i).map(|a| a.trim()).filter(|a| !a.is_empty())?;
     (!arg.starts_with('-') && Path::new(arg).extension().and_then(|e| e.to_str()).is_some_and(|e| ["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"].contains(&e))).then_some(arg)
 }
 fn missing_interpreter_script_on<'a>(cmd: &str, args: &'a [String], cwd: &Path, path_dirs: impl FnOnce() -> Vec<PathBuf>) -> Option<&'a str> {
@@ -428,7 +445,7 @@ fn eval_matcher(m: &HookMatcher, ev: &str, sid: &str, cwd: &Path, pre: Option<(&
     let Some(parts) = m.field.as_deref() else {
         return text.map_or_else(|| pre.is_some_and(|(_, a)| match_val(&m.regex, a)), |t| m.regex.is_match(t));
     };
-    let dot = |a: &Value, ps: &[String]| ps.iter().try_fold(a, |c, p| c.get(p.as_str())).is_some_and(|v| match_val(&m.regex, v));
+    let dot = |a: &Value, ps: &[String]| ps.iter().try_fold(a, |c, p| c.get(p.as_str()).or_else(|| p.parse::<usize>().ok().and_then(|i| c.get(i)))).is_some_and(|v| match_val(&m.regex, v));
     match parts {
         [k] if k == "session_id" => m.regex.is_match(sid),
         [k] if k == "cwd" => m.regex.is_match(&cwd.to_string_lossy()),
@@ -510,7 +527,15 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
         _ => None,
     };
     if let Some(kind) = wkind {
-        return match worker::call_hook(kind, &hook.source_path, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel).await {
+        let target = if registry::is_script_ext(&hook.source_path) {
+            &hook.source_path
+        } else {
+            interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command))
+        };
+        if matches!(kind, WorkerKind::Python | WorkerKind::Node) && !cwd.join(target).exists() {
+            return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display()));
+        }
+        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel).await {
             Ok((0, _, _)) => HookRun::Allow,
             Ok((c, so, se)) => block_reason(hook, c, &so, &se),
             Err(_) if cancel.is_cancelled() => HookRun::Cancelled,

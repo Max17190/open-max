@@ -394,11 +394,7 @@ async fn run_loop(
                         continue 'turns;
                     }
                     let (usual, raised) = (ep.reply_limit(used_real), roomy.is_some() || cs.raise > 0);
-                    if !length && !raised && accepted == 0 && limit >= 16_384 && limit > ep.reply_reserve {
-                        let half = (limit / 2).max(ep.reply_reserve);
-                        (ep.max_tokens, ep.reply_ceiling, client.reply_bounds.0) = (ep.max_tokens.min(half), ep.reply_ceiling.min(half), client.reply_bounds.0.min(half));
-                        continue 'turns;
-                    }
+                    if !length && !raised && accepted == 0 && ep.step_down_half(limit, &mut client.reply_bounds.0) { continue 'turns; }
                     at_reserve = !(ep.reply_reserve < usual && usual < limit && raised);
                     if accepted > 0 && raised { client.reply_bounds.0 = client.reply_bounds.0.min(accepted); }
                     no_room = true;

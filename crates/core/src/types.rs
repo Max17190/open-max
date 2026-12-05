@@ -92,7 +92,16 @@ impl ChatMessage {
             if let Some(raw) = self.reasoning_details.as_deref() {
                 let (b, n) = (raw.get().as_bytes(), raw.get().len());
                 let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
-                h = h.rotate_left(17) ^ u64::from(b[0]) ^ ((b[n / 2] as u64) << 8) ^ ((b[n - 1] as u64) << 16);
+                let step = (n / 16).max(1);
+                let mut i = 0usize;
+                while i < n {
+                    let end = (i + 8).min(n);
+                    let mut w = 0u64;
+                    for &byte in &b[i..end] { w = (w << 8) | u64::from(byte); }
+                    h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    i = if i < 64 && step > 8 { i + 8 } else { i + step };
+                }
+                h ^= u64::from(b[n - 1]);
                 let tag = (1u64 << 63) | (((h ^ (h >> 30)) & 0x3fff_ffff) << 32);
                 let c = self.tok_cache.0.load(Ordering::Relaxed);
                 let (v, e) = if (c & 0xbfff_ffff_0000_0000) == tag { ((c & (1 << 62)) != 0, c as u32 as usize) } else {

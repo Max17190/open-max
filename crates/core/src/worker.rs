@@ -17,8 +17,8 @@ use crate::tools::{self, OutputCaps, ToolOutcome};
 const MAX_RESP: usize = 16 * 1024 * 1024;
 const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
-const PY_RUNNER: &str = "import contextlib,io,json,os,sys,traceback,types\npfd=os.dup(1)\nos.dup2(2,1)\nproto=os.fdopen(pfd,'w',encoding='utf-8',buffering=1)\nmods={}\nfor raw in sys.stdin:\n raw=raw.strip()\n if not raw: continue\n out,err=io.StringIO(),io.StringIO()\n try:\n  req=json.loads(raw); p=req['path']; sha=req.get('sha','')\n  if req.get('syntax_only'):\n   with open(p,'rb') as f: compile(f.read(),p,'exec')\n   proto.write('{\"ok\":true,\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\"}\\n'); continue\n  k=(p,sha); mod=mods.get(k)\n  if mod is None:\n   if len(mods)>=128: mods.clear()\n   with open(p,'rb') as f: code_obj=compile(f.read(),p,'exec')\n   mod=types.ModuleType('_omx_'+sha[:16]); mod.__file__=p; exec(code_obj,mod.__dict__); mods[k]=mod\n  ih=req.get('kind')=='hook'; fn=getattr(mod,'check' if ih else 'run',None)\n  if fn is None: raise AttributeError(('check' if ih else 'run')+'() not defined in '+p)\n  img=req.get('image_dir'); prev=os.environ.get('OPENMAX_IMAGE_DIR')\n  if img: os.environ['OPENMAX_IMAGE_DIR']=img\n  else: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n  code=0; res=None\n  try:\n   with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):\n    res=fn(req.get('event')) if ih else fn(**(req.get('args') or {}))\n  except SystemExit as e:\n   c=e.code\n   if c is None: code=0\n   elif isinstance(c,int): code=c\n   else: err.write(str(c)); code=1\n  finally:\n   if prev is None: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n   else: os.environ['OPENMAX_IMAGE_DIR']=prev\n  so,se=out.getvalue(),err.getvalue()\n  if ih:\n   if code==0 and res is not None:\n    if isinstance(res,bool): code=0 if res else 1\n    elif isinstance(res,int): code=res\n    elif isinstance(res,str) and res: code=1; so=(so+('\\n' if so and not so.endswith('\\n') else '')+res)\n  elif res is not None:\n   r=res if isinstance(res,str) else json.dumps(res)\n   so=(so+('\\n' if so and not so.endswith('\\n') else '')+r) if so else r\n  proto.write(json.dumps({'ok':code==0,'exit_code':code,'stdout':so,'stderr':se})+'\\n')\n except Exception:\n  proto.write(json.dumps({'ok':False,'exit_code':1,'stdout':out.getvalue(),'stderr':err.getvalue()+traceback.format_exc()})+'\\n')\n";
-const NODE_RUNNER: &str = "const fs=require('fs'),path=require('path'),rl=require('readline'),url=require('url'),vm=require('vm'),cp=require('child_process');const pfd=Number(process.env.OPENMAX_PROTO_FD||1);delete process.env.OPENMAX_PROTO_FD;const send=o=>{const b=Buffer.from(JSON.stringify(o)+'\\n');for(let i=0;i<b.length;)i+=fs.writeSync(pfd,b,i,b.length-i);};const mods=new Map(),oo=process.stdout.write.bind(process.stdout),oe=process.stderr.write.bind(process.stderr);(async()=>{for await(const raw of rl.createInterface({input:process.stdin,crlfDelay:Infinity})){const l=raw.trim();if(!l)continue;let out='',err='';try{const req=JSON.parse(l),ap=path.resolve(req.path),sha=req.sha||'';if(req.syntax_only){const s=fs.readFileSync(ap,'utf8');try{new vm.Script(s,{filename:ap});}catch(e){const m=String(e&&e.message||e);if(ap.endsWith('.mjs')||m.includes('import')||m.includes('export')){const r=cp.spawnSync(process.execPath,['--check',ap],{encoding:'utf8'});if(r.status!==0)throw new Error((r.stderr||m).trim());}else throw e;}send({ok:true,exit_code:0,stdout:'',stderr:''});continue;}const k=ap+'\\0'+sha;let mod=mods.get(k);if(!mod){if(mods.size>=128)mods.clear();try{delete require.cache[require.resolve(ap)];}catch{}mod=await import(url.pathToFileURL(ap).href+'?v='+sha);mods.set(k,mod);}const ih=req.kind==='hook',fn=mod[ih?'check':'run']||(mod.default&&mod.default[ih?'check':'run']);if(typeof fn!=='function')throw new Error((ih?'check':'run')+'() not defined in '+ap);const prev=process.env.OPENMAX_IMAGE_DIR;if(req.image_dir)process.env.OPENMAX_IMAGE_DIR=req.image_dir;else delete process.env.OPENMAX_IMAGE_DIR;process.stdout.write=c=>{out+=String(c);return true;};process.stderr.write=c=>{err+=String(c);return true;};let res,code=0;try{res=await fn(ih?req.event:(req.args||{}));}finally{process.stdout.write=oo;process.stderr.write=oe;if(prev===undefined)delete process.env.OPENMAX_IMAGE_DIR;else process.env.OPENMAX_IMAGE_DIR=prev;}if(ih){if(res===false)code=1;else if(typeof res==='number')code=res;else if(typeof res==='string'&&res){code=1;out=out?(out.endsWith('\\n')?out+res:out+'\\n'+res):res;}}else if(res!==undefined&&res!==null){const r=typeof res==='string'?res:JSON.stringify(res);out=out?(out.endsWith('\\n')?out+r:out+'\\n'+r):r;}send({ok:code===0,exit_code:code,stdout:out,stderr:err});}catch(e){send({ok:false,exit_code:1,stdout:out,stderr:err+(e&&e.stack?e.stack:String(e))});}}})();";
+const PY_RUNNER: &str = "import contextlib,io,json,os,sys,traceback,types\npfd=os.dup(1); os.set_inheritable(pfd,False)\nifd=os.dup(0); os.set_inheritable(ifd,False)\ndn=os.open(os.devnull,os.O_RDONLY); os.dup2(dn,0); os.close(dn); os.dup2(2,1)\nproto=os.fdopen(pfd,'w',encoding='utf-8',buffering=1); pin=os.fdopen(ifd,'r',encoding='utf-8')\nbc=os.getcwd(); be=dict(os.environ); mods={}\nfor raw in pin:\n raw=raw.strip()\n if not raw: continue\n out,err=io.StringIO(),io.StringIO(); code=0\n try:\n  req=json.loads(raw); p=req['path']; sha=req.get('sha','')\n  if req.get('syntax_only'):\n   with open(p,'rb') as f: compile(f.read(),p,'exec')\n   proto.write('{\"ok\":true,\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\"}\\n'); continue\n  k=(p,sha); mod=mods.get(k); res=None\n  img=req.get('image_dir')\n  if img: os.environ['OPENMAX_IMAGE_DIR']=img\n  else: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n  try:\n   with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):\n    if mod is None:\n     if len(mods)>=128: mods.clear()\n     with open(p,'rb') as f: code_obj=compile(f.read(),p,'exec')\n     mod=types.ModuleType('_omx_'+sha[:16]); mod.__file__=p; exec(code_obj,mod.__dict__); mods[k]=mod\n    ih=req.get('kind')=='hook'; fn=getattr(mod,'check' if ih else 'run',None)\n    if fn is None: raise AttributeError(('check' if ih else 'run')+'() not defined in '+p)\n    res=fn(req.get('event')) if ih else fn(**(req.get('args') or {}))\n  except SystemExit as e:\n   c=e.code\n   if c is None: code=0\n   elif isinstance(c,int): code=c\n   else: err.write(str(c)); code=1\n  finally:\n   try: os.chdir(bc)\n   except OSError: pass\n   os.environ.clear(); os.environ.update(be)\n  so,se=out.getvalue(),err.getvalue()\n  if ih:\n   if code==0 and res is not None:\n    if isinstance(res,bool): code=0 if res else 1\n    elif isinstance(res,int): code=res\n    elif isinstance(res,str) and res: code=1; so=(so+('\\n' if so and not so.endswith('\\n') else '')+res)\n  elif res is not None:\n   r=res if isinstance(res,str) else json.dumps(res)\n   so=(so+('\\n' if so and not so.endswith('\\n') else '')+r) if so else r\n  proto.write(json.dumps({'ok':code==0,'exit_code':code,'stdout':so,'stderr':se})+'\\n')\n except BaseException:\n  proto.write(json.dumps({'ok':False,'exit_code':1,'stdout':out.getvalue(),'stderr':err.getvalue()+traceback.format_exc()})+'\\n')\n";
+const NODE_RUNNER: &str = "const fs=require('fs'),path=require('path'),rl=require('readline'),url=require('url'),vm=require('vm'),cp=require('child_process');let pfd=Number(process.env.OPENMAX_PROTO_FD||1),ifd=Number(process.env.OPENMAX_IN_FD||0);delete process.env.OPENMAX_PROTO_FD;delete process.env.OPENMAX_IN_FD;if(pfd>2){try{const n=fs.openSync('/dev/fd/'+pfd,'w');fs.closeSync(pfd);pfd=n;}catch{}}if(ifd>2){try{const n=fs.openSync('/dev/fd/'+ifd,'r');fs.closeSync(ifd);ifd=n;}catch{}}const send=o=>{const b=Buffer.from(JSON.stringify(o)+'\\n');for(let i=0;i<b.length;)i+=fs.writeSync(pfd,b,i,b.length-i);};const bc=process.cwd(),be={...process.env},mods=new Map(),oo=process.stdout.write.bind(process.stdout),oe=process.stderr.write.bind(process.stderr),ox=process.exit.bind(process);class Ex extends Error{constructor(c){super();this.c=c===undefined?0:Number(c)||0;}}const inp=ifd?fs.createReadStream(null,{fd:ifd,encoding:'utf8'}):process.stdin;(async()=>{for await(const raw of rl.createInterface({input:inp,crlfDelay:Infinity})){const l=raw.trim();if(!l)continue;let out='',err='';try{const req=JSON.parse(l),ap=path.resolve(req.path),sha=req.sha||'';if(req.syntax_only){const s=fs.readFileSync(ap,'utf8');try{new vm.Script(s,{filename:ap});}catch(e){const m=String(e&&e.message||e);if(ap.endsWith('.mjs')||m.includes('import')||m.includes('export')){const r=cp.spawnSync(process.execPath,['--check',ap],{encoding:'utf8'});if(r.status!==0)throw new Error((r.stderr||m).trim());}else throw e;}send({ok:true,exit_code:0,stdout:'',stderr:''});continue;}const k=ap+'\\0'+sha;let mod=mods.get(k);if(!mod){if(mods.size>=128)mods.clear();try{delete require.cache[require.resolve(ap)];}catch{}mod=await import(url.pathToFileURL(ap).href+'?v='+sha);mods.set(k,mod);}const ih=req.kind==='hook',fn=mod[ih?'check':'run']||(mod.default&&mod.default[ih?'check':'run']);if(typeof fn!=='function')throw new Error((ih?'check':'run')+'() not defined in '+ap);if(req.image_dir)process.env.OPENMAX_IMAGE_DIR=req.image_dir;else delete process.env.OPENMAX_IMAGE_DIR;const cap=(dst)=>(c,enc,cb)=>{dst(String(c));const f=typeof enc==='function'?enc:cb;if(typeof f==='function')f();return true;};process.stdout.write=cap(s=>{out+=s;});process.stderr.write=cap(s=>{err+=s;});process.exit=c=>{throw new Ex(c);};let res,code=0;try{res=await fn(ih?req.event:(req.args||{}));}catch(e){if(e instanceof Ex)code=e.c;else throw e;}finally{process.stdout.write=oo;process.stderr.write=oe;process.exit=ox;try{process.chdir(bc);}catch{}for(const kk of Object.keys(process.env))if(!(kk in be))delete process.env[kk];Object.assign(process.env,be);}if(ih){if(code===0){if(res===false)code=1;else if(typeof res==='number')code=res;else if(typeof res==='string'&&res){code=1;out=out?(out.endsWith('\\n')?out+res:out+'\\n'+res):res;}}}else if(res!==undefined&&res!==null){const r=typeof res==='string'?res:JSON.stringify(res);out=out?(out.endsWith('\\n')?out+r:out+'\\n'+r):r;}send({ok:code===0,exit_code:code,stdout:out,stderr:err});}catch(e){send({ok:false,exit_code:1,stdout:out,stderr:err+(e&&e.stack?e.stack:String(e))});}}})();";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WorkerKind { Python, Node, Ndjson(String, Vec<String>), Mcp(String, Vec<String>) }
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -51,17 +51,31 @@ fn file_version(path: &Path, cwd: &Path, fallback: &str) -> String {
     let Ok(m) = fs::metadata(&abs) else { return fallback.into() };
     tools::stat_stamp(&m).map(|s| format!("s{:x}", hash_val((s.dev, s.ino, s.len, s.mtime, s.ctime)))).or_else(|| fs::read(&abs).ok().map(|b| sha256_hex(&b))).unwrap_or_else(|| fallback.into())
 }
-pub(crate) fn make_image_dir(data: &Path, on: bool) -> Option<PathBuf> {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let ns = on.then(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))?;
-    let dir = data.join("tool-images").join(format!("w-{}-{ns}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)));
-    (fs::create_dir_all(dir.parent()?).is_ok() && fs::create_dir(&dir).is_ok()).then_some(dir)
+pub(crate) struct ImageDirGuard(Option<PathBuf>);
+impl ImageDirGuard {
+    pub(crate) fn path(&self) -> Option<&Path> { self.0.as_deref() }
+    pub(crate) fn take_into(mut self, out: &mut ToolOutcome, attach: bool) {
+        let Some(d) = self.0.take() else { return };
+        if attach {
+            let (imgs, omitted) = tools::take_tool_images(&d);
+            out.images = imgs;
+            for l in omitted { out.output = format!("{}\n{l}", out.output.trim_end()); }
+        } else {
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
 }
-pub(crate) fn attach_images(out: &mut ToolOutcome, dir: Option<PathBuf>) {
-    let Some(d) = dir else { return };
-    let (imgs, omitted) = tools::take_tool_images(&d);
-    out.images = imgs;
-    for l in omitted { out.output = format!("{}\n{l}", out.output.trim_end()); }
+impl Drop for ImageDirGuard {
+    fn drop(&mut self) { if let Some(d) = self.0.take() { let _ = fs::remove_dir_all(&d); } }
+}
+pub(crate) fn make_image_dir(data: &Path, on: bool) -> ImageDirGuard {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let dir = on.then(|| {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let d = data.join("tool-images").join(format!("w-{}-{ns}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)));
+        (fs::create_dir_all(d.parent()?).is_ok() && fs::create_dir(&d).is_ok()).then_some(d)
+    }).flatten();
+    ImageDirGuard(dir)
 }
 fn pool_key(kind: WorkerKind, cwd: &Path, allow: Option<Vec<String>>) -> PoolKey {
     let fp = match &allow {
@@ -90,10 +104,20 @@ fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
     #[cfg(unix)]
     {
         let fd3 = matches!(k.0, WorkerKind::Node);
-        if fd3 { c.env("OPENMAX_PROTO_FD", "3"); }
+        if fd3 { c.env("OPENMAX_PROTO_FD", "3").env("OPENMAX_IN_FD", "4"); }
         unsafe {
             c.pre_exec(move || {
-                if fd3 && (libc::dup2(1, 3) == -1 || libc::dup2(2, 1) == -1) { return Err(std::io::Error::last_os_error()); }
+                if fd3 {
+                    if libc::dup2(1, 3) == -1 || libc::dup2(0, 4) == -1 || libc::dup2(2, 1) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let dn = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if dn >= 0 {
+                        let r = libc::dup2(dn, 0);
+                        libc::close(dn);
+                        if r == -1 { return Err(std::io::Error::last_os_error()); }
+                    }
+                }
                 (libc::setsid() != -1).then_some(()).ok_or_else(std::io::Error::last_os_error)
             });
         }
@@ -129,7 +153,7 @@ async fn mcp_req(w: &mut Worker, method: &str, params: Value) -> Result<Result<V
         let msg: Value = serde_json::from_str(t).map_err(|e| format!("MCP invalid JSON: {e}"))?;
         if msg["jsonrpc"].as_str() != Some("2.0") { return Err("MCP reply not JSON-RPC 2.0".into()); }
         if let Some(m) = msg["method"].as_str() {
-            if let Some(rid) = msg.get("id") {
+            if let Some(rid) = msg.get("id").filter(|v| !v.is_null()) {
                 let rep = if m == "ping" { json!({"jsonrpc": "2.0", "id": rid, "result": {}}) } else { json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": m}}) };
                 send_json(w, &rep).await?;
             }
@@ -146,8 +170,13 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, op: 
     if cancel.is_cancelled() { return Err((true, "cancelled".into())); }
     let pooled = lk(&POOL).get_mut(&key).and_then(|v| loop {
         let mut w = v.pop()?;
-        if matches!(w.child.try_wait(), Ok(None)) { break Some(w); }
-        w.kill_now();
+        match w.child.try_wait() {
+            Ok(None) => break Some(w),
+            Ok(Some(_)) => {
+                if let Some(p) = w.pid.take() { lk(&PGIDS).retain(|&x| x != p); }
+            }
+            Err(_) => w.kill_now(),
+        }
     });
     let fm = pooled.is_none() && matches!(key.0, WorkerKind::Mcp(..));
     let mut w = match pooled { Some(w) => w, None => spawn_worker(&key).map_err(|e| (false, e))? };
@@ -195,13 +224,15 @@ fn render_mcp(res: &Value, img_dir: Option<&Path>) -> Result<(bool, String), Str
         items.iter().map(|it| match it["type"].as_str().unwrap_or("") {
             "text" => it["text"].as_str().unwrap_or_default().into(),
             "image" => {
-                let (d, m) = (it["data"].as_str().unwrap_or("").trim_end(), it["mimeType"].as_str().unwrap_or(""));
+                let (raw_d, m) = (it["data"].as_str().unwrap_or(""), it["mimeType"].as_str().unwrap_or(""));
+                let clean: Vec<u8> = raw_d.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
                 let mut lbl = String::new();
-                if let (Some(dir), Ok(b)) = (img_dir, base64::engine::general_purpose::STANDARD.decode(d)) {
-                    if tools::image_mime(&b).is_some() && crate::sessions::write_atomic(&dir.join(format!("{n:04}")), &b).is_ok() { (lbl, n) = (format!("{n:04}, "), n + 1); }
+                if let (Some(dir), Ok(b)) = (img_dir, base64::engine::general_purpose::STANDARD.decode(&clean)) {
+                    #[expect(clippy::disallowed_methods, reason = "ephemeral tool-images dir read immediately and deleted on drop")]
+                    if tools::image_mime(&b).is_some() && fs::write(dir.join(format!("{n:04}")), &b).is_ok() { (lbl, n) = (format!("{n:04}, "), n + 1); }
                 }
-                let pad = d.bytes().rev().take_while(|&b| b == b'=').count();
-                format!("[image {lbl}{m}, {} bytes]", (d.len() / 4 * 3).saturating_sub(pad))
+                let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
+                format!("[image {lbl}{m}, {} bytes]", (clean.len() / 4 * 3).saturating_sub(pad))
             }
             "resource" => {
                 let u = it["resource"]["uri"].as_str().unwrap_or("");
@@ -218,23 +249,33 @@ pub(crate) async fn call_tool(
     data: &Path, cwd: &Path, timeout_secs: u64, caps: OutputCaps, cancel: Arc<CancelToken>,
 ) -> ToolOutcome {
     let img_dir = make_image_dir(data, caps.images);
-    let img_s = img_dir.as_ref().map(|d| d.display().to_string());
+    let img_s = img_dir.path().map(|d| d.display().to_string());
     let op = match &kind {
         WorkerKind::Mcp(..) => {
-            let mux = args["tool"].is_string() && (args.get("arguments").is_some() || args.as_object().is_some_and(|m| m.len() == 1));
-            Op::Mcp(if mux { args["tool"].as_str().unwrap() } else { name }.into(), if mux { args.get("arguments").cloned().unwrap_or_else(|| json!({})) } else { args.clone() })
+            let mux = args["tool"].is_string()
+                && args.get("arguments").is_some_and(|v| v.is_object() || v.is_null())
+                && args.as_object().is_some_and(|m| m.len() == 2);
+            let mcp_name = if mux { args["tool"].as_str().unwrap() } else { name };
+            let mcp_args = if mux {
+                args.get("arguments").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}))
+            } else {
+                args.clone()
+            };
+            Op::Mcp(mcp_name.into(), mcp_args)
         }
         WorkerKind::Python | WorkerKind::Node => Op::Ndjson(json!({"kind": "tool", "path": script.display().to_string(), "sha": file_version(script, cwd, sha), "args": args, "image_dir": img_s})),
         WorkerKind::Ndjson(..) => Op::Ndjson(json!({"tool": name, "args": args, "image_dir": img_s})),
     };
     let cap = caps.command_bytes;
-    let mut out = match run_guarded(pool_key(kind, cwd, Some(env.to_vec())), crate::execution::timeout_secs(timeout_secs), &cancel, op).await {
-        Ok(Resp::Mcp(Ok(r))) => render_mcp(&r, img_dir.as_deref()).map_or_else(|e| ToolOutcome::err(format!("external tool '{name}' failed: {e}")), |(ok, raw)| make_outcome(ok, raw, 0, cap)),
+    let res = run_guarded(pool_key(kind, cwd, Some(env.to_vec())), crate::execution::timeout_secs(timeout_secs), &cancel, op).await;
+    let attach = res.is_ok();
+    let mut out = match res {
+        Ok(Resp::Mcp(Ok(r))) => render_mcp(&r, img_dir.path()).map_or_else(|e| ToolOutcome::err(format!("external tool '{name}' failed: {e}")), |(ok, raw)| make_outcome(ok, raw, 0, cap)),
         Ok(Resp::Ndjson(c, so, se)) => make_outcome(c == 0, if so.is_empty() { se } else if se.is_empty() { so } else { format!("{}\n{se}", so.trim_end_matches('\n')) }, c, cap),
         Ok(Resp::Mcp(Err(e))) | Err((false, e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
         Err((true, _)) => ToolOutcome::err(format!("external tool '{name}' cancelled by user")),
     };
-    attach_images(&mut out, img_dir);
+    img_dir.take_into(&mut out, attach);
     out
 }
 fn make_outcome(ok: bool, raw: String, code: i32, cap: usize) -> ToolOutcome {
@@ -249,8 +290,10 @@ pub(crate) async fn call_hook(kind: WorkerKind, path: &Path, sha: &str, payload:
 }
 #[allow(dead_code)]
 pub(crate) async fn syntax_check(kind: WorkerKind, path: &Path, sha: &str) -> Result<(), String> {
-    let req = json!({"path": path.display().to_string(), "sha": sha, "syntax_only": true});
-    match run_guarded(pool_key(kind, path.parent().unwrap_or_else(|| Path::new(".")), Some(Vec::new())), Duration::from_secs(5), &CancelToken::default(), Op::Ndjson(req)).await {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { env::current_dir().map_or_else(|_| path.to_path_buf(), |c| c.join(path)) };
+    let dir = abs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let req = json!({"path": abs.display().to_string(), "sha": sha, "syntax_only": true});
+    match run_guarded(pool_key(kind, dir, Some(Vec::new())), Duration::from_secs(5), &CancelToken::default(), Op::Ndjson(req)).await {
         Ok(Resp::Ndjson(0, _, _)) => Ok(()),
         Ok(Resp::Ndjson(_, _, se)) => Err(one_line(se.trim())),
         Ok(_) => unreachable!(),

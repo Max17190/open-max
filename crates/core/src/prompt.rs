@@ -384,19 +384,23 @@ fn global_gitignore() -> Option<&'static ignore::gitignore::Gitignore> {
         (!gi.is_empty()).then_some(gi)
     }).as_ref()
 }
-fn map_ignored(path: &Path, is_dir: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>) -> bool {
+fn map_ignored(
+    path: &Path, is_dir: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
+) -> bool {
     for gi in chain.iter().rev() {
         let m = gi.matched(path, is_dir);
         if !m.is_none() { return m.is_ignore(); }
     }
-    if let Some(gi) = global {
-        let m = gi.matched(path, is_dir);
+    if let Some((gr, gi)) = global {
+        let m = gi.matched(path.strip_prefix(gr).unwrap_or(path), is_dir);
         if !m.is_none() { return m.is_ignore(); }
     }
     false
 }
 fn list_map_dir(
-    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>,
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
 ) -> (Vec<(bool, std::path::PathBuf)>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>) {
     let mut local_gi = None;
     if in_git {
@@ -412,7 +416,7 @@ fn list_map_dir(
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b".") { continue; }
         let path = entry.path();
-        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()));
+        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir());
         if in_git {
             if let Some(ref gi) = local_gi {
                 let m = gi.matched(&path, is_dir);
@@ -425,7 +429,8 @@ fn list_map_dir(
     (out, local_gi)
 }
 fn peek_single_child_dir(
-    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>], global: Option<&ignore::gitignore::Gitignore>,
+    dir: &Path, in_git: bool, chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
+    global: Option<(&Path, &ignore::gitignore::Gitignore)>,
 ) -> Option<(std::path::PathBuf, Option<std::sync::Arc<ignore::gitignore::Gitignore>>)> {
     let mut local_gi = None;
     if in_git {
@@ -441,7 +446,7 @@ fn peek_single_child_dir(
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b".") { continue; }
         let path = entry.path();
-        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()));
+        let is_dir = entry.file_type().ok().map_or_else(|| path.is_dir(), |ft| ft.is_dir());
         if in_git {
             if let Some(ref gi) = local_gi {
                 let m = gi.matched(&path, is_dir);
@@ -460,13 +465,17 @@ fn project_map(project_root: &Path) -> Option<String> {
     use std::sync::Arc;
     let git_root = project_root.ancestors().find(|a| a.join(".git").exists());
     let in_git = git_root.is_some();
-    let global = if in_git { global_gitignore() } else { None };
+    let global = git_root.and_then(|gr| global_gitignore().map(|gi| (gr, gi)));
     let mut base_chain: Vec<Arc<ignore::gitignore::Gitignore>> = Vec::new();
     if let Some(gr) = git_root {
-        let excl = gr.join(".git/info/exclude");
+        let commondir = crate::notes::resolve_git_dirs(gr).map_or_else(|| gr.join(".git"), |(_, _, cd)| cd);
+        let excl = commondir.join("info/exclude");
         if excl.is_file() {
-            let (gi, _) = ignore::gitignore::Gitignore::new(&excl);
-            if !gi.is_empty() { base_chain.push(Arc::new(gi)); }
+            let mut gb = ignore::gitignore::GitignoreBuilder::new(gr);
+            let _ = gb.add(&excl);
+            if let Ok(gi) = gb.build() {
+                if !gi.is_empty() { base_chain.push(Arc::new(gi)); }
+            }
         }
         let mut anc: Vec<&Path> = project_root.ancestors().take_while(|a| *a != gr).collect();
         anc.push(gr);

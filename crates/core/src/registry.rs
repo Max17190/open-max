@@ -140,7 +140,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
                     None
                 }
             };
-            if script && bytes.as_deref().is_some_and(|b| std::str::from_utf8(b).ok().is_none_or(|t| matches!(extract_openmax_header(t), Ok(None)))) { continue; }
+            if script && bytes.as_deref().is_some_and(is_unmarked_script) { continue; }
             (&path, &bytes).hash(&mut h);
             let Some(bytes) = bytes else { continue };
             read_paths.push((path.clone(), hbytes(&bytes)));
@@ -715,6 +715,12 @@ fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Resu
     }
     Ok(())
 }
+pub(crate) fn is_unmarked_script(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => matches!(extract_openmax_header(t), Ok(None)),
+        Err(_) => !bytes[..bytes.len().min(4096)].windows(8).any(|w| w == b"@openmax"),
+    }
+}
 #[allow(clippy::too_many_arguments)]
 async fn spawn_external(
     name: &str, tool: &ExternalTool, args: &Value, data_dir: &Path, root: &Path,
@@ -734,8 +740,9 @@ async fn spawn_external(
         },
         env_allowlist: Some(tool.env.clone()),
         self_link: false,
-        env: image_dir.iter().map(|d| (tools::IMAGE_DIR_ENV.into(), d.clone().into_os_string())).collect(),
+        env: image_dir.path().map(|d| vec![(tools::IMAGE_DIR_ENV.into(), d.to_path_buf().into_os_string())]).unwrap_or_default(),
     };
+    let mut attach = false;
     let mut outcome = match execution::run_process(request, cancel).await {
         Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!("failed to start external tool '{name}' (command '{}', defined in {}): {e}", tool.command, tool.source_path.display())),
         Err(ProcessError::Wait(e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
@@ -745,10 +752,13 @@ async fn spawn_external(
                 let (text, truncated) = tools::render_process_output(&output, caps.command_bytes);
                 ToolOutcome::from_process(false, format!("external tool '{name}' timed out after {}s; output until the kill:\n{text}", tool.timeout_secs), &output, truncated)
             }
-            Termination::Exited(status) => tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false),
+            Termination::Exited(status) => {
+                attach = true;
+                tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false)
+            }
         },
     };
-    worker::attach_images(&mut outcome, image_dir);
+    image_dir.take_into(&mut outcome, attach);
     outcome
 }
 #[cfg(test)]

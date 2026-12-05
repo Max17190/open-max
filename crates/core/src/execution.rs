@@ -611,7 +611,16 @@ fn is_oneshot_sync_cmd(cmd: &str) -> bool {
             } else { break; }
             i += 1;
         }
-        let Some((h, args)) = ws.get(i).map(|w| (w.rsplit('/').next().unwrap_or(w), &ws[i + 1..])) else { return false };
+        let Some(&raw_h) = ws.get(i) else { return false };
+        let h = if !raw_h.contains('/') {
+            raw_h
+        } else if let Some(b) = ["/usr/bin/", "/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"].iter().find_map(|p| raw_h.strip_prefix(p)) {
+            if b.contains('/') { return false; }
+            b
+        } else {
+            return false;
+        };
+        let args = &ws[i + 1..];
         let sub = |ov: &str, bad: &str| -> Option<&str> {
             if args.iter().any(|a| has(bad, a) || bad.split(' ').any(|p| p.ends_with('=') && a.starts_with(p))) { return None; }
             let mut j = 0;
@@ -622,12 +631,12 @@ fn is_oneshot_sync_cmd(cmd: &str) -> bool {
             None
         };
         match h {
-            _ if has("rustc rustfmt gcc g++ clang clang++ tsc mypy ruff flake8 black eslint prettier", h) => true,
+            _ if has("rustc rustfmt gcc g++ clang clang++ ruff flake8 black prettier", h) => true,
             "cargo" => sub("--target-dir --manifest-path -C", "--config --config=").is_some_and(|s| has("check clippy fmt doc metadata", s)),
             "go" => sub("-C", "-exec -toolexec -exec= -toolexec=").is_some_and(|s| has("vet fmt doc list", s)),
             "git" => (!args.iter().any(|a| a.starts_with("-c")))
                 && sub("-C --git-dir --work-tree", "-p --paginate --ext-diff --textconv --config-env --exec-path --config-env= --exec-path=")
-                    .is_some_and(|s| has("diff log show status branch rev-parse add checkout switch stash restore reset grep ls-files blame", s)),
+                    .is_some_and(|s| has("diff log show status branch rev-parse grep ls-files blame", s)),
             _ => crate::compaction::is_trivial_inspect_bash(t),
         }
     })
@@ -699,8 +708,7 @@ pub(crate) async fn run_process_watching(
     let pipe = |e| ProcessError::Wait(io::Error::other(e));
     let stdout = child.stdout.take().ok_or_else(|| pipe("stdout pipe unavailable"))?;
     let stderr = child.stderr.take().ok_or_else(|| pipe("stderr pipe unavailable"))?;
-    static SPAM_OFF: OnceLock<bool> = OnceLock::new();
-    let off = *SPAM_OFF.get_or_init(|| std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+    let off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let cfg = (SPAM_MIN_BYTES, timeout_secs(15), timeout_secs(5), timeout_secs(45), off);
     let spam = Arc::new(SpamWatch { started, cfg, triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() });
     let ctx = DrainCtx {
@@ -1202,6 +1210,7 @@ pub fn kill_process_groups() {
         std::thread::sleep(Duration::from_millis(5));
     }
     for &pid in lock(&LIVE_GROUPS).iter() { stop_group(None, Some(pid), true); }
+    crate::worker::shutdown_pool();
     change_record(RecordChange::Clear);
 }
 struct GroupGuard(Option<u32>);
@@ -1498,7 +1507,7 @@ fn for_each_proc_stat(proc: &Path, mut f: impl FnMut(u32, &[u8], &str)) -> bool 
         let name = unsafe { std::ffi::CStr::from_ptr(ptr).to_bytes() };
         let pid = if name.len() <= 26 && name.first().is_some_and(u8::is_ascii_digit) { std::str::from_utf8(name).ok().and_then(positive_pid) } else { None };
         let Some(pid) = pid else { continue };
-        if unsafe { libc::fstatat(dfd, ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 || st.st_uid != euid { continue; }
+        if unsafe { libc::fstatat(dfd, ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 || (euid != 0 && st.st_uid != euid) { continue; }
         p[..name.len()].copy_from_slice(name);
         p[name.len()..name.len() + 6].copy_from_slice(b"/stat\0");
         let fd = unsafe { libc::openat(dfd, p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };

@@ -294,16 +294,26 @@ impl ToolRoundCtx<'_, '_> {
                 }
             }
         }
-        if notes.is_empty() && *self.mode == ApprovalMode::Auto {
+        if notes.is_empty() && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
             let fresh = Registry::build(&self.core.data_dir, self.root);
+            let fresh_perms = crate::permissions::Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+            let mut ex_caps = self.caps;
+            ex_caps.images = false;
             for spec in &fresh.tools {
                 let crate::registry::ToolKind::External(ext) = &spec.kind else { continue };
                 let Some(ex) = &ext.example else { continue };
-                if spec.mutating { continue; }
+                if spec.mutating || !ext.env.is_empty() { continue; }
                 let src = ext.source_path.canonicalize().unwrap_or_else(|_| ext.source_path.clone());
                 if !written_set.contains(&src) { continue; }
-                match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, self.caps, self.cancel.clone())).await {
+                let allow_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
+                if !allow_p(tools::evaluate_permissions(self.perms, &spec.name, &ex.args)) || !allow_p(fresh_perms.evaluate(&spec.name, &ex.args)) {
+                    continue;
+                }
+                if !matches!(self.hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow) {
+                    continue;
+                }
+                match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, ex_caps, self.cancel.clone())).await {
                     Err(_) => notes.push(format!("{}: [example] check timed out (>2s)", spec.name)),
                     Ok(res) if !res.ok => notes.push(format!("{}: [example] check failed: {}", spec.name, crate::text::one_line(&res.output))),
                     Ok(res) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&res.output))) => {

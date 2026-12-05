@@ -85,7 +85,7 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
 pub(crate) struct StoreMemo {
     listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool, bool)>, manifests: HashMap<String, String>,
 }
-type EventBuf = (String, Option<(u64, u64, u64)>);
+type EventBuf = (String, Option<Stamp>);
 #[derive(Default)]
 pub(crate) struct EventLog { pending: HashMap<String, EventBuf> }
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
@@ -104,11 +104,14 @@ pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) ->
 fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
     if let Ok(line) = envelope.to_json_line() { lines.push_str(&line); lines.push('\n'); }
 }
-fn write_events(core: &Core, id: &str, lines: &mut String, w: &mut Option<(u64, u64, u64)>) {
+fn write_events(core: &Core, id: &str, lines: &mut String, w: &mut Option<Stamp>) {
     if lines.is_empty() { return; }
     let path = session_file(core, id, "events.jsonl");
-    let clean = w.is_some_and(|prev| stamp(&path).is_some_and(|s| (s.0, s.1, s.2) == prev && s.2 > 0));
-    *w = append_records(&path, EVENTS_HEADER, std::mem::take(lines).as_bytes(), false, clean).ok().flatten().map(|s| (s.0, s.1, s.2));
+    let clean = w.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
+    let res = append_records(&path, EVENTS_HEADER, lines.as_bytes(), false, clean)
+        .or_else(|_| if clean { append_records(&path, EVENTS_HEADER, lines.as_bytes(), false, false) } else { Err(String::new()) });
+    lines.clear();
+    *w = res.ok().flatten();
 }
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
@@ -439,10 +442,14 @@ fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
 }
 fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<Option<Stamp>, String> {
     (|| -> io::Result<Option<Stamp>> {
-        let mut file = OpenOptions::new().create(!clean).append(true).read(!clean).open(path)?;
+        let mut file = OpenOptions::new().create(!clean).append(true).read(true).open(path)?;
         let len = file.metadata()?.len();
         let (mut keep, mut need_nl) = (len, false);
-        if !clean {
+        let fast_clean = clean && len > 0 && {
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::Start(len - 1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] == b'\n'
+        };
+        if !fast_clean {
             let (mut block, mut end, mut start) = ([0u8; 4096], len, 0u64);
             while end > 0 {
                 let begin = end.saturating_sub(block.len() as u64);
@@ -695,7 +702,8 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         let cur_st = stamp(&path);
         let clean = cur_st.and_then(|s| {
             let &(t, ok, ours) = memo.transcripts.get(id)?;
-            (t == s && (ours || s.4.0 < (unix_now() as i64).saturating_sub(1))).then_some(ok)
+            let aged = cfg!(unix) && s.4.0 < (unix_now() as i64).saturating_sub(1);
+            (t == s && (aged || (ours && !needs_rewrite))).then_some(ok)
         });
         let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
         if need_check && load_messages_locked(core, id)?.is_some() && !needs_rewrite {

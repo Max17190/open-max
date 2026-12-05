@@ -1080,4 +1080,117 @@ fn empty_file_and_non_utf8_script_handled_cleanly() {
     let reg = t.registry();
     assert!(reg.broken.is_empty(), "non-UTF8 helper script without @openmax should be ignored");
     assert!(Path::new(&p).is_file());
+    // A script with @openmax header + invalid UTF-8 later MUST surface as broken (L1)
+    let bad = t.root.join(".openmax/tools/marked_bad.py");
+    let mut raw = b"# @openmax {\"description\":\"bad\"}\ndef run():\n    return \"".to_vec();
+    raw.extend_from_slice(&[0xff, 0xfe, b'"', b'\n']);
+    fs::write(&bad, raw).unwrap();
+    assert!(t.registry().broken.iter().any(|(bp, r)| bp == &bad && r.contains("UTF-8")));
+}
+
+#[tokio::test]
+async fn toml_python_hook_behind_flags_and_array_dotpath_work() {
+    let t = TempProj::new("h2-l2");
+    t.write(
+        ".openmax/hooks/py_flag.toml",
+        "event = \"pre_tool_use\"\ncommand = \"python3\"\nargs = [\"-O\", \"scripts/guard.py\"]\nprotocol = \"python\"\n",
+    );
+    // Missing script fails closed as unstarted; creating it invalidates HOOKS_CACHE
+    let r_miss = t.hooks().pre_tool_use("s", "bash", &json!({"command": "echo hi"}), &t.root, &cancel()).await;
+    assert!(matches!(r_miss, PreToolResult::Block { .. }), "r_miss={r_miss:?}");
+    t.write("scripts/guard.py", "def check(ev):\n    return 'nope' if 'forbid' in ev['args'].get('command','') else True\n");
+    let r_ok = t.hooks().pre_tool_use("s", "bash", &json!({"command": "echo ok"}), &t.root, &cancel()).await;
+    assert_eq!(r_ok, PreToolResult::Allow);
+    let r_blk = t.hooks().pre_tool_use("s", "bash", &json!({"command": "forbid"}), &t.root, &cancel()).await;
+    assert_eq!(r_blk, PreToolResult::Block { reason: "nope".into() });
+
+    // L2: declarative dot-path indexing JSON arrays
+    t.write(
+        ".openmax/hooks/arr.json",
+        r#"{"event":"pre_tool_use","tool":"edit_file","match":{"field":"args.edits.0.old_string","regex":"SECRET"},"deny":"no-secret"}"#,
+    );
+    let r_arr = t.hooks().pre_tool_use("s", "edit_file", &json!({"edits":[{"old_string":"SECRET_KEY","new_string":"x"}]}), &t.root, &cancel()).await;
+    assert_eq!(r_arr, PreToolResult::Block { reason: "no-secret".into() });
+}
+
+#[tokio::test]
+async fn warm_workers_isolate_cwd_env_stdin_and_exit() {
+    let t = TempProj::new("h4-iso");
+    fs::create_dir_all(t.root.join("sub")).unwrap();
+    t.write(
+        ".openmax/tools/py_dirty.py",
+        "# @openmax {\"description\":\"mutates cwd/env and reads stdin\"}\nimport os, sys\ndef run():\n    os.chdir('sub')\n    os.environ['POLLUTE'] = '1'\n    data = sys.stdin.read()\n    return f'dirty:{len(data)}'\n",
+    );
+    t.write(
+        ".openmax/tools/py_clean.py",
+        "# @openmax {\"description\":\"checks clean cwd/env\"}\nimport os\ndef run():\n    return f\"{os.path.basename(os.getcwd())}:{os.environ.get('POLLUTE','none')}\"\n",
+    );
+    t.write(
+        ".openmax/tools/js_exit.js",
+        "// @openmax {\"description\":\"calls stdout callback and process.exit(0)\"}\nmodule.exports = { run: async () => {\n  await new Promise(r => process.stdout.write('cb_ok', r));\n  process.chdir('sub');\n  process.env.JS_POLLUTE = '1';\n  process.exit(0);\n} };\n",
+    );
+    t.write(
+        ".openmax/tools/js_clean.js",
+        "// @openmax {\"description\":\"checks clean node cwd/env\"}\nmodule.exports = { run: () => `${require('path').basename(process.cwd())}:${process.env.JS_POLLUTE || 'none'}` };\n",
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("py_dirty", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r1.output.trim() == "dirty:0", "r1={}:{}", r1.ok, r1.output);
+    let r2 = reg.execute("py_clean", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r2.ok && r2.output.trim() == "proj:none", "r2={}:{}", r2.ok, r2.output);
+    let r3 = reg.execute("js_exit", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r3.ok && r3.output.trim() == "cb_ok", "r3={}:{}", r3.ok, r3.output);
+    let r4 = reg.execute("js_clean", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r4.ok && r4.output.trim() == "proj:none", "r4={}:{}", r4.ok, r4.output);
+}
+
+#[tokio::test]
+async fn grep_glob_and_bash_promote_edge_cases() {
+    let t = TempProj::new("h1-m4-m5");
+    t.write("nl.txt", "foo\n");
+    t.write("nonl.txt", "foo");
+    t.write("empty.txt", "");
+    t.write("crlf.txt", "foo\r\nbar\r\n");
+    t.write(".env", "SECRET=1\n");
+    let reg = t.registry();
+    // H1: no phantom line N+1 on trailing newline, no double count on nonl, no empty-file phantom, no CRLF \r false positive
+    let g1 = reg.execute("grep", &json!({"pattern": "^$", "path": "nl.txt"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(g1.ok && g1.output.contains("no matches"), "g1={}", g1.output);
+    let g2 = reg.execute("grep", &json!({"pattern": ".*", "path": "nonl.txt"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(g2.ok && g2.output.matches("1: foo").count() == 1, "g2={}", g2.output);
+    let g3 = reg.execute("grep", &json!({"pattern": "^$", "path": "empty.txt"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(g3.ok && g3.output.contains("no matches"), "g3={}", g3.output);
+    let g4 = reg.execute("grep", &json!({"pattern": "foo.", "path": "crlf.txt"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(g4.ok && g4.output.contains("no matches"), "g4={}", g4.output);
+    // M5: *.env matches dotfiles .env in both glob and grep
+    let gl = reg.execute("glob", &json!({"pattern": "*.env"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(gl.ok && gl.output.contains(".env"), "gl={}", gl.output);
+    let ge = reg.execute("grep", &json!({"pattern": "SECRET", "glob": "*.env"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(ge.ok && ge.output.contains(".env"), "ge={}", ge.output);
+    // M4: cd /nonexistent && cat <abs> must NOT falsely succeed
+    let abs_nl = t.root.join("nl.txt");
+    let b = reg.execute("bash", &json!({"command": format!("cd /nonexistent_omx_dir_xyz && cat {}", abs_nl.display())}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!b.ok, "bash with bad cd must fail: {}", b.output);
+}
+
+#[test]
+fn project_map_ignores_dir_symlinks_and_honors_git_info_exclude() {
+    let t = TempProj::new("h3-map");
+    t.write(".git/HEAD", "ref: refs/heads/main\n");
+    t.write(".git/info/exclude", "/ignored_dir/\n/secret.txt\n");
+    t.write("ignored_dir/a.rs", "fn main() {}\n");
+    t.write("secret.txt", "shh\n");
+    t.write("kept/main.rs", "fn main() {}\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", t.root.join("loop")).unwrap();
+        std::os::unix::fs::symlink("..", t.root.join("up")).unwrap();
+    }
+    let reg = t.registry();
+    let (prompt, _) = open_max_core::prompt::system_prompt_with_breakdown(&t.root, &reg, 4096);
+    assert!(prompt.contains("kept/"), "prompt={prompt}");
+    assert!(!prompt.contains("ignored_dir"), "info/exclude must hide /ignored_dir/: {prompt}");
+    assert!(!prompt.contains("secret.txt"), "info/exclude must hide /secret.txt: {prompt}");
+    assert!(!prompt.contains("loop/loop"), "symlink dir loop must not be traversed: {prompt}");
+    assert!(!prompt.contains("up/data"), "symlink dir escape must not be traversed: {prompt}");
 }

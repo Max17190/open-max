@@ -189,6 +189,12 @@ impl ActiveEndpoint {
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
+    pub(crate) fn step_down_half(&mut self, limit: usize, bound: &mut usize) -> bool {
+        if limit < 16_384 || limit <= self.reply_reserve { return false; }
+        let half = (limit / 2).max(self.reply_reserve);
+        (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
+        true
+    }
 }
 #[derive(Default)]
 pub(crate) struct CutState {
@@ -254,6 +260,7 @@ impl CutState {
             self.raise -= 1;
             self.base_raise = self.base_raise.min(self.raise);
             endpoint.reply_ceiling = endpoint.reply_ceiling.min(lower);
+            endpoint.reply_room = endpoint.reply_room.min(lower);
             lower
         })
     }

@@ -839,7 +839,14 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // joined before the turn's other writes and its end, with the manifest
     // held in the store's memo until then) adds 159, raising the baseline to
     // 33,466.
-    const BASELINE: usize = 33_466;
+    // Apex v12 adds the persistent warm-worker self-extension engine (Python,
+    // Node, NDJSON, persistent MCP), single-file @openmax extensions with
+    // zero-spawn schema synthesis, zero-fork declarative hooks, JSON permissions,
+    // StatStamp discovery/snapshot caches, lock-free token estimation memo,
+    // wire prefix byte caching, zero-Value SSE fast paths, zero-alloc /proc
+    // scans, ReadCache anti-boomerang/staleness, and 3x turn-density ACI,
+    // raising the baseline to 35,770 (6,726 lines under the 42,496 ceiling).
+    const BASELINE: usize = 35_770;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

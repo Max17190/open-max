@@ -162,7 +162,7 @@ pub(crate) fn git_out(root: &Path, args: &[&str]) -> String {
         _ => String::new(),
     }
 }
-fn resolve_git_dirs(root: &Path) -> Opt<(PathBuf, PathBuf, PathBuf)> {
+pub(crate) fn resolve_git_dirs(root: &Path) -> Opt<(PathBuf, PathBuf, PathBuf)> {
     let top = root.ancestors().find(|d| d.join(".git").exists())?;
     let dot = top.join(".git");
     let gitdir = if dot.is_dir() {
@@ -183,14 +183,20 @@ pub(crate) fn git_head(root: &Path) -> Opt<String> {
     let is_hex = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
     if let Some((_, gd, cd)) = resolve_git_dirs(root) {
         if let Ok(head) = fs::read_to_string(gd.join("HEAD")) {
-            let t = head.trim();
-            if is_hex(t) { return Some(t.to_string()); }
-            if let Some(rf) = t.strip_prefix("ref:").map(str::trim) {
+            let mut cur = head.trim().to_string();
+            for _ in 0..8 {
+                if is_hex(&cur) { return Some(cur); }
+                let Some(rf) = cur.strip_prefix("ref:").map(str::trim) else { break };
+                let mut next = None;
                 for base in [&gd, &cd] {
                     if let Ok(v) = fs::read_to_string(base.join(rf)) {
-                        let s = v.trim();
-                        if is_hex(s) { return Some(s.to_string()); }
+                        next = Some(v.trim().to_string());
+                        break;
                     }
+                }
+                if let Some(v) = next {
+                    cur = v;
+                    continue;
                 }
                 if let Ok(packed) = fs::read_to_string(cd.join("packed-refs")) {
                     for line in packed.lines() {
@@ -200,6 +206,7 @@ pub(crate) fn git_head(root: &Path) -> Opt<String> {
                     }
                 }
                 if !gd.join("reftable").exists() && !cd.join("reftable").exists() { return None; }
+                break;
             }
         }
     }

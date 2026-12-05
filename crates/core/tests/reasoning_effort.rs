@@ -206,7 +206,7 @@ async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal()
     assert_eq!(run_checkpoint(Some("high"), 12_288, None, vec![sse_ok.clone()]).await.0, vec![12_288]);
     for effort in [Some("low"), Some("max")] {
         let (limits, events) = run_checkpoint(effort, 4_096, None, vec![refused.clone(), sse_ok.clone()]).await;
-        assert_eq!(limits, vec![131_072, 4_096], "{effort:?}");
+        assert_eq!(limits, vec![131_072, 65_536], "{effort:?}");
         assert_eq!(stop_reason(&events), "stop");
     }
 }

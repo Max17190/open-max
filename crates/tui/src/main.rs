@@ -1127,6 +1127,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
     )
     .await;
     restore_terminal();
+    execution::kill_process_groups();
     open_max_core::chatgpt::finish_refreshes().await;
     let code = end_session(result, warnings, None);
     print_lines(&summary.head);
@@ -1728,6 +1729,7 @@ async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
                     array.push(check_json_row("example", project, "err", &reason));
                 }
             }
+            execution::kill_process_groups();
         }
         println!("{}", serde_json::Value::Array(array));
         return i32::from(failed);
@@ -1756,6 +1758,7 @@ async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
             let _ = io::stdout().flush();
         })
         .await;
+        execution::kill_process_groups();
         match res {
             Err(reason) => {
                 println!(

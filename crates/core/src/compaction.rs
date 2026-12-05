@@ -657,6 +657,7 @@ impl EpochController {
     }
     pub(crate) fn on_cut(&mut self, forced: bool, fold: bool, ms: &[Msg], f: f64, est: Est<'_>) {
         self.soft_spent = None;
+        self.rd_cache = Default::default();
         if fold {
             (self.folds, self.turns_since_fold) = (self.folds.saturating_add(1), 0);
             self.prev_tier2_tok = Some(real_tok(&ms[t1_end(ms)..], f, est));
