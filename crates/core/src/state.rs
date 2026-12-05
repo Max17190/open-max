@@ -71,7 +71,7 @@ pub struct Core {
 #[derive(Default)]
 struct ProjectModes {
     live: BTreeMap<PathBuf, ApprovalMode>,
-    stamp: Option<crate::sessions::Stamp>,
+    stamp: Option<Option<crate::sessions::Stamp>>,
 }
 fn tightened(
     live: &BTreeMap<PathBuf, ApprovalMode>,
@@ -129,13 +129,13 @@ impl Core {
         let mut modes = lock(&self.project_approval_modes);
         // Stamp before read so concurrent writes re-trigger refresh.
         let seen = crate::sessions::stamp(&crate::trust::trust_path(&self.data_dir));
-        if seen.is_some() && seen == modes.stamp {
+        if modes.stamp == Some(seen) {
             return;
         }
         if let Ok(saved) = crate::trust::approval_modes(&self.data_dir) {
             modes.live = tightened(&modes.live, &saved, default);
+            modes.stamp = Some(seen);
         }
-        modes.stamp = seen;
     }
     pub fn new(
         data_dir: PathBuf,
@@ -143,7 +143,7 @@ impl Core {
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = std::fs::create_dir_all(&data_dir);
         let settings = crate::config::load(&data_dir)?;
-        let stamp = crate::sessions::stamp(&crate::trust::trust_path(&data_dir));
+        let stamp = Some(crate::sessions::stamp(&crate::trust::trust_path(&data_dir)));
         let modes = crate::trust::approval_modes(&data_dir)?;
         Ok((Self::with(data_dir, settings, ProjectModes { live: modes, stamp }, tx), rx))
     }

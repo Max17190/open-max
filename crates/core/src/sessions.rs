@@ -48,7 +48,7 @@ fn check_transcript(core: &Core, memo: &mut StoreMemo, id: &str, force: bool) ->
     let seen = stamp(&session_file(core, id, "messages.json"));
     if force || seen.is_none() || memo.transcripts.get(id).map(|t| &t.0) != seen.as_ref() {
         let clean = load_messages_locked(core, id)?.is_some_and(|(_, c)| c);
-        remember_transcript(memo, id, seen.map(|s| (s, clean)));
+        remember_transcript(memo, id, seen.map(|s| (s, clean, false)));
     }
     Ok(())
 }
@@ -83,30 +83,32 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
 }
 #[derive(Default)]
 pub(crate) struct StoreMemo {
-    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool)>, manifests: HashMap<String, String>,
+    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool, bool)>, manifests: HashMap<String, String>,
 }
+type EventBuf = (String, Option<(u64, u64, u64)>);
 #[derive(Default)]
-pub(crate) struct EventLog { pending: HashMap<String, String> }
+pub(crate) struct EventLog { pending: HashMap<String, EventBuf> }
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
-    let Some(lines) = log.pending.get_mut(&envelope.session_id) else { return };
+    let Some((lines, w)) = log.pending.get_mut(&envelope.session_id) else { return };
     push_event(lines, envelope);
-    if lines.len() >= EVENTS_BATCH { write_events(core, &envelope.session_id, lines); }
+    if lines.len() >= EVENTS_BATCH { write_events(core, &envelope.session_id, lines, w); }
 }
 pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) -> Vec<AgentEventEnvelope> {
     let receipts: Vec<_> = events.into_iter().map(|event| AgentEventEnvelope { session_id: id.into(), event }).collect();
-    if let Some(lines) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
+    if let Some((lines, w)) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
         receipts.iter().for_each(|r| push_event(lines, r));
-        write_events(core, id, lines);
+        write_events(core, id, lines, w);
     }
     receipts
 }
 fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
     if let Ok(line) = envelope.to_json_line() { lines.push_str(&line); lines.push('\n'); }
 }
-fn write_events(core: &Core, id: &str, lines: &mut String) {
-    if !lines.is_empty() {
-        let _ = append_records(&session_file(core, id, "events.jsonl"), EVENTS_HEADER, std::mem::take(lines).as_bytes(), false, false);
-    }
+fn write_events(core: &Core, id: &str, lines: &mut String, w: &mut Option<(u64, u64, u64)>) {
+    if lines.is_empty() { return; }
+    let path = session_file(core, id, "events.jsonl");
+    let clean = w.is_some_and(|prev| stamp(&path).is_some_and(|s| (s.0, s.1, s.2) == prev && s.2 > 0));
+    *w = append_records(&path, EVENTS_HEADER, std::mem::take(lines).as_bytes(), false, clean).ok().flatten().map(|s| (s.0, s.1, s.2));
 }
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
@@ -134,15 +136,15 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     out.flush().map_err(|e| format!("cannot write the replay: {e}"))
 }
 pub(crate) type Stamp = (u64, u64, u64, SystemTime, (i64, i64));
-pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
+fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
     #[cfg(unix)]
     let (dev, ino, changed) = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec())) };
     #[cfg(not(unix))]
     let (dev, ino, changed) = (0, 0, (0, 0));
     Some((dev, ino, meta.len(), meta.modified().ok()?, changed))
 }
-fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<(Stamp, bool)>) {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> { stamp_meta(&fs::metadata(path).ok()?) }
+fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<(Stamp, bool, bool)>) {
     match seen { Some(s) => { memo.transcripts.insert(id.into(), s); } None => { memo.transcripts.remove(id); } }
 }
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
@@ -167,7 +169,7 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     memo.listed.remove(id);
     memo.transcripts.remove(id);
     let mut log = core.event_log.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut lines) = log.pending.remove(id) { write_events(core, id, &mut lines); }
+    if let Some((mut lines, mut w)) = log.pending.remove(id) { write_events(core, id, &mut lines, &mut w); }
     drop((log, memo));
     owners.remove(id);
 }
@@ -361,7 +363,7 @@ pub(crate) fn commit_compaction(
             Err(r) => format!("{error}; the replay boundaries could not be restored either: {r}"),
         });
     }
-    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| (s, !messages.is_empty())));
+    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| (s, !messages.is_empty(), true)));
     Ok(())
 }
 fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
@@ -435,8 +437,8 @@ fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
-fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(), String> {
-    (|| -> io::Result<()> {
+fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<Option<Stamp>, String> {
+    (|| -> io::Result<Option<Stamp>> {
         let mut file = OpenOptions::new().create(!clean).append(true).read(!clean).open(path)?;
         let len = file.metadata()?.len();
         let (mut keep, mut need_nl) = (len, false);
@@ -477,7 +479,7 @@ fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean:
             return Err(e);
         }
         if ordered { sync(&file, path)?; sync_dir(parent_dir(path))?; }
-        Ok(())
+        Ok(stamp_meta(&file.metadata()?))
     })().map_err(|e| e.to_string())
 }
 fn is_torn(line: &[u8]) -> bool {
@@ -612,7 +614,7 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     save_index(core, &metas)?;
     memo.manifests.remove(id);
     memo.listed.remove(id);
-    memo.transcripts.remove(id);
+    remember_transcript(&mut memo, id, None);
     memo.removed.insert(id.into());
     core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.remove(id);
     for ext in ["messages.json", "manifest.json", "compaction.jsonl", "archive.jsonl", "usage.jsonl", "events.jsonl", "lock"] {
@@ -691,26 +693,25 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         flush_manifest(&mut memo, core, id);
         if !indexed_locked(&memo, core, id)? { return Ok(()); }
         let cur_st = stamp(&path);
-        let not_racy = cur_st.is_some_and(|s| s.4.0 < (unix_now() as i64).saturating_sub(1));
-        let clean = cur_st.filter(|_| not_racy).and_then(|s| memo.transcripts.get(id).filter(|t| t.0 == s).map(|t| t.1));
+        let clean = cur_st.and_then(|s| {
+            let &(t, ok, ours) = memo.transcripts.get(id)?;
+            (t == s && (ours || s.4.0 < (unix_now() as i64).saturating_sub(1))).then_some(ok)
+        });
         let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
         if need_check && load_messages_locked(core, id)?.is_some() && !needs_rewrite {
             return Err("an existing transcript must be loaded before appending".into());
         }
         let (known, wrote) = (whole || clean.is_some(), payload.is_some());
         let res = match payload {
-            Some(bytes) if whole => write_atomic(&path, bytes),
+            Some(bytes) if whole => write_atomic(&path, bytes).map(|()| stamp(&path)),
             Some(bytes) => append_records(&path, "", &bytes, false, clean == Some(true)).or_else(|a| {
-                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b))
+                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b)).map(|()| stamp(&path))
                     .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
             }),
-            None => Ok(()),
+            None => Ok(None),
         };
-        if let Err(e) = res { memo.transcripts.remove(id); return Err(e); }
-        if wrote {
-            let st = known.then(|| stamp(&path)).flatten();
-            remember_transcript(&mut memo, id, st.map(|s| (s, !messages.is_empty())));
-        }
+        let Ok(st) = res else { memo.transcripts.remove(id); return res.map(|_| ()); };
+        if wrote { remember_transcript(&mut memo, id, st.filter(|_| known).map(|s| (s, !messages.is_empty(), true))); }
         *persisted = messages.len();
         Ok(())
     };
@@ -854,7 +855,7 @@ fn events_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "event
 fn archive_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "archive.jsonl") }
 #[cfg(test)]
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
-    append_records(path, "", text.as_bytes(), ordered, false)
+    append_records(path, "", text.as_bytes(), ordered, false).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1234,5 +1235,24 @@ mod tests {
         future.version = crate::registry::MANIFEST_VERSION + 1;
         save_manifest(&env.core, &id, &future);
         assert!(load_manifest(&env.core, &id).is_none());
+
+        // Same-second consecutive appends reuse clean fast-path while catching external torn tails.
+        let fast = env.session("/proj/fast");
+        let mut hist = vec![ChatMessage::user("m0")];
+        let mut persisted = 0;
+        assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
+        for i in 1..=5 {
+            hist.push(ChatMessage::assistant(Some(format!("r{i}")), None));
+            assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
+            assert_eq!(persisted, hist.len());
+        }
+        assert_eq!(load_messages(&env.core, &fast).unwrap().unwrap().len(), hist.len());
+        let p = session_file(&env.core, &fast, "messages.json");
+        let mut torn = fs::read(&p).unwrap();
+        torn.extend_from_slice(b"{\"role\":\"user\",\"content\":\"cut");
+        fs::write(&p, &torn).unwrap();
+        hist.push(ChatMessage::user("after-torn"));
+        assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
+        assert_eq!(load_messages(&env.core, &fast).unwrap().unwrap().len(), hist.len());
     }
 }

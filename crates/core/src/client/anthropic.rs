@@ -1,24 +1,15 @@
 use super::*;
 use ring::digest::{Context, SHA256};
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct PrefixCache {
     key: (String, bool, String, Vec<Value>),
     changes: Vec<(usize, ReasoningEffort)>,
     msgs: Vec<ChatMessage>,
-    state: Option<(Context, Vec<Value>)>,
+    state: Option<(Context, Vec<Value>, Vec<Vec<u8>>)>,
 }
-fn msg_eq(a: &ChatMessage, b: &ChatMessage, img: bool) -> bool {
-    let (ca, cb) = (a.tool_calls.as_deref(), b.tool_calls.as_deref());
-    a.role == b.role && a.content == b.content && a.tool_call_id == b.tool_call_id
-        && a.reasoning_origin == b.reasoning_origin
-        && a.reasoning_details.as_deref().map(RawValue::get) == b.reasoning_details.as_deref().map(RawValue::get)
-        && ca.map(<[_]>::len) == cb.map(<[_]>::len)
-        && ca.into_iter().flatten().zip(cb.into_iter().flatten())
-            .all(|(p, q)| p.id == q.id && p.function.name == q.function.name && p.function.arguments == q.function.arguments)
-        && (!img || a.images == b.images)
-}
-type ParsedTools = (Vec<Value>, Vec<u8>);
+type ParsedTools = (Vec<u8>, Option<Vec<u8>>);
 fn parse_tools(tools: &str) -> Result<Arc<ParsedTools>, String> {
     static CACHE: ToolCache<ParsedTools> = std::sync::OnceLock::new();
     cached_tools(&CACHE, tools, |raw| {
@@ -32,26 +23,10 @@ fn parse_tools(tools: &str) -> Result<Arc<ParsedTools>, String> {
             fns.push(t);
         }
         let mut bytes = serde_json::to_vec(&fns).map_err(|_| "invalid Messages tool schema")?;
+        let raw_fns = (!fns.is_empty()).then(|| bytes.clone());
         bytes.push(b'\n');
-        Ok((fns, bytes))
+        Ok((bytes, raw_fns))
     })
-}
-#[derive(Serialize)]
-struct WireBody<'a> {
-    max_tokens: usize,
-    messages: &'a [Value],
-    model: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<Value>,
-    stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<&'a [Value]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<&'a [Value]>,
 }
 #[cfg(test)]
 pub(crate) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
@@ -62,37 +37,32 @@ pub(super) fn serialize_with_prefix(
 ) -> Result<(Vec<u8>, ring::digest::Digest, bool), String> {
     let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
     let parsed_tools = parse_tools(tools)?;
-    let (fns, fn_bytes) = (&parsed_tools.0, &parsed_tools.1);
-    let system: Vec<Value> = messages.iter()
-        .filter(|m| m.role == "system")
-        .filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty()))
-        .map(|text| json!({"type":"text","text":text}))
-        .collect();
+    let (fn_bytes, fn_raw) = (&parsed_tools.0, parsed_tools.1.as_deref());
+    let mut system: Vec<Value> = messages.iter().filter(|m| m.role == "system")
+        .filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty())).map(|text| json!({"type":"text","text":text})).collect();
     let mut cache = client.anthropic_prefix.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (origin.clone(), client.images, tools.to_owned(), system.clone());
     let n = cache.msgs.len();
-    let same_key = cache.key.0 == origin && cache.key.1 == client.images && cache.key.2 == tools && cache.key.3 == system;
-    let hit = cache.state.is_some() && same_key && messages.len() >= n
-        && changes.iter().take_while(|(at, _)| *at < n).eq(cache.changes.iter())
-        && cache.msgs.iter().zip(messages).all(|(a, b)| msg_eq(a, b, client.images));
-    let start = if hit { n } else {
+    let ch_ok = changes.iter().take_while(|(at, _)| *at < n).eq(&cache.changes);
+    let start = if cache.state.is_some() && cache.key == key && ch_ok && prefix_hit(&cache.msgs, messages, client.images, false) {
+        n
+    } else {
         let mut p = Context::new(&SHA256);
         p.update(b"native-prefix-v1\n");
         let _ = serde_json::to_writer(HashWriter(&mut p), &system);
         p.update(b"\n");
         p.update(fn_bytes);
-        cache.key = (origin.clone(), client.images, tools.to_owned(), system);
-        cache.msgs.clear();
-        cache.state = Some((p, Vec::new()));
+        (cache.key, cache.msgs, cache.state) = (key, Vec::new(), Some((p, Vec::new(), Vec::new())));
         0
     };
-    let PrefixCache { key, state, msgs, changes: c_changes } = &mut *cache;
-    let (prefix, input) = state.as_mut().unwrap();
+    let PrefixCache { state, msgs, changes: c_changes, .. } = &mut *cache;
+    let (prefix, input, wire_items) = state.as_mut().unwrap();
     let appended: Result<(), String> = (|| {
         for (i, m) in messages.iter().enumerate().skip(start) {
             if m.role == "system" { continue; }
             let text = m.content.as_deref().unwrap_or_default();
             if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
-                if let Some(last) = input.last() { hash_message(prefix, last); }
+                freeze_last(prefix, input, wire_items)?;
                 input.push(json!({"role":"system","content":[],"output_config":{"effort":level}}));
             }
             let role = if m.role == "tool" { "user" } else { &m.role };
@@ -140,7 +110,7 @@ pub(super) fn serialize_with_prefix(
                 if role == "user" && input.last().is_some_and(|x| x["role"] == role) {
                     input.last_mut().unwrap()["content"].as_array_mut().unwrap().extend(blocks);
                 } else {
-                    if let Some(last) = input.last() { hash_message(prefix, last); }
+                    freeze_last(prefix, input, wire_items)?;
                     input.push(json!({"role":role,"content":blocks}));
                 }
             }
@@ -165,18 +135,31 @@ pub(super) fn serialize_with_prefix(
         for (mi, bi) in [ms, tail].into_iter().flatten() { set(&mut inp[mi]["content"][bi]); }
         if let Some(s) = sys.last_mut() { set(s); }
     };
-    mark(input, &mut key.3, true);
-    let wire = serde_json::to_vec(&WireBody {
-        max_tokens: limit, messages: input, model: &client.model,
-        output_config: effort.map(|e| json!({"effort": e})), stream: true,
-        system: (!key.3.is_empty()).then_some(&key.3), temperature: client.temperature,
-        tool_choice: (!fns.is_empty()).then(|| json!({"type": "auto"})), tools: (!fns.is_empty()).then_some(fns),
-    }).map_err(|_| "cannot serialize Messages request");
-    mark(input, &mut key.3, false);
-    msgs.extend(messages[start..].iter().cloned());
+    mark(input, &mut system, true);
+    let mut body = json!({"max_tokens": limit, "model": client.model, "stream": true});
+    if let Some(e) = effort { body["output_config"] = json!({"effort": e}); }
+    if !system.is_empty() { body["system"] = json!(&system); }
+    if let Some(t) = client.temperature { body["temperature"] = json!(t); }
+    if fn_raw.is_some() { body["tool_choice"] = json!({"type": "auto"}); }
+    let wire = serde_json::to_vec(&body).and_then(|mut buf| {
+        buf.pop();
+        buf.extend_from_slice(b",\"messages\":[");
+        let (mi, ti) = (ms.map(|m| m.0), tail.map(|t| t.0));
+        for (i, v) in input.iter().enumerate() {
+            if i > 0 { buf.push(b','); }
+            if let Some(b) = wire_items.get(i).filter(|_| Some(i) != mi && Some(i) != ti) { buf.extend_from_slice(b); }
+            else { serde_json::to_writer(&mut buf, v)?; }
+        }
+        buf.push(b']');
+        if let Some(t) = fn_raw { buf.extend_from_slice(b",\"tools\":"); buf.extend_from_slice(t); }
+        buf.push(b'}');
+        Ok(buf)
+    });
+    mark(input, &mut system, false);
+    msgs.extend_from_slice(&messages[start..]);
     let has_changes = !changes.is_empty();
     *c_changes = changes;
-    Ok((wire?, digest, has_changes))
+    Ok((wire.map_err(|_| "cannot serialize Messages request")?, digest, has_changes))
 }
 struct HashWriter<'a>(&'a mut Context);
 impl std::io::Write for HashWriter<'_> {
@@ -186,6 +169,14 @@ impl std::io::Write for HashWriter<'_> {
 fn hash_message(hash: &mut Context, value: &Value) {
     let _ = serde_json::to_writer(HashWriter(hash), value);
     hash.update(b"\n");
+}
+fn freeze_last(prefix: &mut Context, input: &[Value], wire: &mut Vec<Vec<u8>>) -> Result<(), String> {
+    let Some(last) = input.last() else { return Ok(()) };
+    let b = serde_json::to_vec(last).map_err(|_| "cannot serialize Messages item")?;
+    prefix.update(&b);
+    prefix.update(b"\n");
+    wire.push(b);
+    Ok(())
 }
 pub(super) fn stamp_prefix(reply: &mut CompletionResult, prefix: &ring::digest::Digest) -> Result<(), String> {
     let Some(content) = reply.reasoning_details.take() else { return Ok(()) };
@@ -256,7 +247,43 @@ struct StreamState {
     dropped_cut_tool_use: bool,
     dropped_cut_thinking: bool,
 }
+#[derive(Deserialize)]
+struct AnthDelta<'a> {
+    #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
+    index: usize,
+    #[serde(borrow)] delta: AnthD<'a>,
+}
+#[derive(Deserialize)]
+struct AnthD<'a> {
+    #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
+    #[serde(default, borrow)] text: Option<Cow<'a, str>>,
+    #[serde(default, borrow)] thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow)] signature: Option<Cow<'a, str>>,
+    #[serde(default, borrow)] partial_json: Option<Cow<'a, str>>,
+}
 impl StreamState {
+    fn try_delta(&mut self, data: &[u8], r: &mut CompletionResult, on: &mut impl FnMut(StreamDelta), p: &mut bool) -> Result<bool, String> {
+        let Some(ev) = data.windows(21).any(|w| w == b"\"content_block_delta\"").then(|| serde_json::from_slice::<AnthDelta>(data).ok()).flatten() else { return Ok(false); };
+        if ev.kind != "content_block_delta" { return Ok(false); }
+        if is_cut(self.reason.as_deref()) { return Ok(true); }
+        let b = self.blocks.get_mut(ev.index).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
+        let d = ev.delta;
+        let (key, val) = match (b.value["type"].as_str(), d.kind.as_ref()) {
+            (Some("text"), "text_delta") => ("text", d.text),
+            (Some("thinking"), "thinking_delta") => ("thinking", d.thinking),
+            (Some("thinking"), "signature_delta") => ("signature", d.signature),
+            (Some("tool_use"), "input_json_delta") => ("input", d.partial_json),
+            _ => return Err("unsupported Messages block delta".into()),
+        };
+        let v = val.ok_or("invalid Messages delta value")?;
+        if key == "input" { b.arguments.push_str(&v); return Ok(true); }
+        if b.value[key].is_null() { b.value[key] = json!(""); }
+        let Value::String(s) = &mut b.value[key] else { return Err("invalid Messages block field".into()); };
+        s.push_str(&v);
+        if key == "text" { r.content.push_str(&v); on(StreamDelta::Content(v.into_owned())); }
+        else if key == "thinking" { *p |= !v.is_empty(); on(StreamDelta::Reasoning(v.into_owned())); }
+        Ok(true)
+    }
     fn apply(
         &mut self, event: &Value, reply: &mut CompletionResult, on_delta: &mut impl FnMut(StreamDelta), partial: &mut bool,
     ) -> Result<(), String> {
@@ -293,32 +320,12 @@ impl StreamState {
             Some("content_block_delta" | "content_block_stop") => {
                 let idx = event["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid Messages block index")?;
                 let b = self.blocks.get_mut(idx).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
-                if event["type"] == "content_block_stop" {
-                    if b.value["type"] == "tool_use" && !b.arguments.is_empty() {
-                        b.value["input"] = serde_json::from_str(&b.arguments).map_err(|_| "invalid Messages tool JSON")?;
-                    }
-                    validate_blocks(std::slice::from_ref(&b.value))?;
-                    b.closed = true;
-                } else {
-                    let d = &event["delta"];
-                    let (key, src) = match (b.value["type"].as_str(), d["type"].as_str()) {
-                        (Some("text"), Some("text_delta")) => ("text", "text"),
-                        (Some("thinking"), Some("thinking_delta")) => ("thinking", "thinking"),
-                        (Some("thinking"), Some("signature_delta")) => ("signature", "signature"),
-                        (Some("tool_use"), Some("input_json_delta")) => ("input", "partial_json"),
-                        _ => return Err("unsupported Messages block delta".into()),
-                    };
-                    let val = d[src].as_str().ok_or("invalid Messages delta value")?;
-                    if key == "input" {
-                        b.arguments.push_str(val);
-                    } else {
-                        if b.value[key].is_null() { b.value[key] = json!(""); }
-                        let Value::String(text) = &mut b.value[key] else { return Err("invalid Messages block field".into()); };
-                        text.push_str(val);
-                        if key == "text" { reply.content.push_str(val); on_delta(StreamDelta::Content(val.into())); }
-                        if key == "thinking" { *partial |= !val.is_empty(); on_delta(StreamDelta::Reasoning(val.into())); }
-                    }
+                if event["type"] != "content_block_stop" { return Err("invalid Messages delta value".into()); }
+                if b.value["type"] == "tool_use" && !b.arguments.is_empty() {
+                    b.value["input"] = serde_json::from_str(&b.arguments).map_err(|_| "invalid Messages tool JSON")?;
                 }
+                validate_blocks(std::slice::from_ref(&b.value))?;
+                b.closed = true;
             }
             Some("message_delta") => {
                 let stop = event["delta"]["stop_reason"].as_str();
@@ -382,6 +389,14 @@ pub(super) async fn read(
             SseFeed::Ended(u) => { reply.usage = parse_usage(&st.usage).filter(|_| st.started); return (reply, Some(u)); }
         }
         while let Some(data) = events.next_event() {
+            match st.try_delta(data, &mut reply, on_delta, partial) {
+                Ok(true) => {
+                    if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
+                    continue;
+                }
+                Err(e) => return (reply, fatal(e)),
+                Ok(false) => {}
+            }
             let Ok(event) = serde_json::from_slice::<Value>(data) else { return (reply, fatal("invalid Messages event")); };
             let applied = st.apply(&event, &mut reply, on_delta, partial);
             if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }

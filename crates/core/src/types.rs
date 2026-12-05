@@ -1,7 +1,8 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallFunction { pub name: String, pub arguments: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +34,11 @@ impl Image {
     }
 }
 
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct TokCache(AtomicU64);
+impl Clone for TokCache { fn clone(&self) -> Self { Self::default() } }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -59,6 +65,9 @@ pub struct ChatMessage {
     pub archived_tool_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Image>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub tok_cache: TokCache,
 }
 
 impl ChatMessage {
@@ -81,9 +90,18 @@ impl ChatMessage {
         let mut embedded = false;
         if replay {
             if let Some(raw) = self.reasoning_details.as_deref() {
-                let (has_vis, eff) = inspect_reasoning_details(raw);
-                embedded = has_vis;
-                chars += eff;
+                let (b, n) = (raw.get().as_bytes(), raw.get().len());
+                let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
+                h = h.rotate_left(17) ^ u64::from(b[0]) ^ ((b[n / 2] as u64) << 8) ^ ((b[n - 1] as u64) << 16);
+                let tag = (1u64 << 63) | (((h ^ (h >> 30)) & 0x3fff_ffff) << 32);
+                let c = self.tok_cache.0.load(Ordering::Relaxed);
+                let (v, e) = if (c & 0xbfff_ffff_0000_0000) == tag { ((c & (1 << 62)) != 0, c as u32 as usize) } else {
+                    let r = inspect_reasoning_details(raw);
+                    let packed = tag | (u64::from(r.0) << 62) | r.1 as u64;
+                    if r.1 <= u32::MAX as usize { self.tok_cache.0.store(packed, Ordering::Relaxed); }
+                    r
+                };
+                (embedded, chars) = (v, chars + e);
             }
             if let Some(calls) = &self.tool_calls {
                 chars += calls.iter().filter_map(|c| c.extra_content.as_deref()).map(|e| e.get().len()).sum::<usize>();
@@ -315,5 +333,17 @@ mod tests {
             {"type":"message","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
         ]));
         assert!((1_950..=2_250).contains(&interleaved), "{interleaved}");
+
+        // TokCache hits on repeated calls and invalidates on mutation or clone.
+        let mut m = ChatMessage::assistant(Some("short".into()), None);
+        m.reasoning_details = Some(RawValue::from_string(json!([{"type":"reasoning","encrypted_content":b64}]).to_string()).unwrap());
+        let first = m.estimated_tokens();
+        assert_eq!(m.estimated_tokens(), first);
+        assert_eq!(m.clone().estimated_tokens(), first);
+        m.content = Some("a".repeat(400));
+        assert!(m.estimated_tokens() > first + 80);
+        let after_content = m.estimated_tokens();
+        m.reasoning_details = Some(RawValue::from_string(json!({"content":[{"type":"thinking","thinking":"t".repeat(12_000)}]}).to_string()).unwrap());
+        assert!(m.estimated_tokens() > after_content + 1_500);
     }
 }

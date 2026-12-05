@@ -699,7 +699,7 @@ fn hidden_part(word: &[u8], words: &[&[u8]]) -> Option<std::ops::Range<usize>> {
 #[cfg(not(target_os = "linux"))]
 fn hide_from_command_line<'a>(_: impl Iterator<Item = &'a String>) {}
 
-const HEADLESS_WORKERS: usize = 1;
+const HEADLESS_WORKERS: usize = 2;
 
 fn runtime_workers(cli: &CliArgs) -> Option<usize> {
     (cli.print || cli.stdio).then_some(HEADLESS_WORKERS)
@@ -2385,7 +2385,7 @@ mod tests {
         for (args, name) in &all_ops {
             let cli = cli_of(args);
             assert_eq!(operation(&cli), Ok((!name.is_empty()).then_some(*name)));
-            assert_eq!(runtime_workers(&cli), (*name == "--print" || name.contains("--stdio")).then_some(1));
+            assert_eq!(runtime_workers(&cli), (*name == "--print" || name.contains("--stdio")).then_some(HEADLESS_WORKERS));
         }
         let ops: Vec<_> = all_ops.iter().filter(|(_, n)| !n.is_empty() && *n != "--check --stdio").collect();
         for (i, (a, an)) in ops.iter().enumerate() {

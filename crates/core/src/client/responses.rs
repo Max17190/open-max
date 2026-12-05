@@ -1,6 +1,8 @@
 use super::*;
-fn parse_tools(tools: &str) -> Result<Arc<Vec<Value>>, String> {
-    static CACHE: ToolCache<Vec<Value>> = std::sync::OnceLock::new();
+use std::borrow::Cow;
+type ParsedRespTools = Option<(Vec<u8>, Vec<u8>)>;
+fn parse_tools(tools: &str) -> Result<Arc<ParsedRespTools>, String> {
+    static CACHE: ToolCache<ParsedRespTools> = std::sync::OnceLock::new();
     cached_tools(&CACHE, tools, |raw| {
         let mut functions = Vec::new();
         for schema in serde_json::from_str::<Vec<Value>>(raw).map_err(|_| "invalid frozen tools")? {
@@ -16,13 +18,18 @@ fn parse_tools(tools: &str) -> Result<Arc<Vec<Value>>, String> {
             if !strict { f.insert("strict".into(), json!(false)); }
             functions.push(Value::Object(f));
         }
-        Ok(functions)
+        if functions.is_empty() { return Ok(None); }
+        let t = serde_json::to_vec(&functions).map_err(|_| "invalid function schema")?;
+        let a = serde_json::to_vec(&json!({"type":"additional_tools","role":"developer","tools":&functions})).map_err(|_| "invalid function schema")?;
+        Ok(Some((t, a)))
     })
 }
 pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
     let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
+    let mut cache = client.responses_prefix.lock().unwrap_or_else(|e| e.into_inner());
+    let start = cache.prepare((origin.clone(), u8::from(client.images)), messages, &changes);
     let mut input = Vec::new();
-    for (i, m) in messages.iter().enumerate() {
+    for (i, m) in messages.iter().enumerate().skip(start) {
         let content = m.content.as_deref().unwrap_or_default();
         if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
             input.push(json!({"type":"configuration_update","reasoning":{"effort":level}}));
@@ -72,17 +79,19 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
             }
         }
     }
+    for it in &input {
+        let dst = if cache.head.is_empty() && cache.bytes.is_empty() && it["role"] == "developer" { &mut cache.head } else { &mut cache.bytes };
+        push_json_elem(dst, &serde_json::to_vec(it).map_err(|_| "cannot serialize Responses request")?);
+    }
+    cache.msgs.extend_from_slice(&messages[start..]);
+    cache.changes = changes;
     let functions = parse_tools(tools)?;
+    let fns = functions.as_ref().as_ref();
     let openai = client.chatgpt.is_some()
         || providers::url_host(&client.base_url).is_some_and(|h| h == "api.openai.com" || providers::is_loopback_host(&h, false));
-    let in_item = !functions.is_empty() && openai
+    let in_item = fns.is_some() && openai
         && !providers::TOOLS_FIELD.iter().any(|(h, p)| providers::serves(&client.base_url, &client.model, h, p));
-    if in_item {
-        let at = usize::from(input.first().is_some_and(|it| it["role"] == "developer"));
-        input.insert(at, json!({"type":"additional_tools","role":"developer","tools":&*functions}));
-    }
-    let mut body = json!({"model":client.model,"input":input,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
-    if !functions.is_empty() && !in_item { body["tools"] = json!(&*functions); }
+    let mut body = json!({"model":client.model,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
     if let Some(e) = effort { body["reasoning"] = json!({"effort": e}); }
     if providers::route_supports_text_verbosity(&client.model) { body["text"] = json!({"verbosity": "low"}); }
     if let Some(key) = &client.cache_key { body["prompt_cache_key"] = json!(key); }
@@ -90,7 +99,11 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         body["max_output_tokens"] = json!(limit);
         if let Some(t) = client.temperature { body["temperature"] = json!(t); }
     }
-    serde_json::to_vec(&body).map_err(|_| "cannot serialize Responses request".into())
+    let mut out = serde_json::to_vec(&body).map_err(|_| "cannot serialize Responses request")?;
+    let mid = if in_item { &fns.unwrap().1[..] } else { &[] };
+    let ts = fns.filter(|_| !in_item).map(|(t, _)| &t[..]);
+    splice_array(&mut out, b",\"input\":[", &[&cache.head, mid, &cache.bytes], ts);
+    Ok(out)
 }
 pub(super) fn usage_hint(message: String, raw: &str) -> String {
     if raw.contains("subscription_sharing_usage_limit_exceeded") {
@@ -206,6 +219,11 @@ fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
     result.reasoning_details = (keep && !replay.is_empty()).then(|| serde_json::value::to_raw_value(&replay).ok()).flatten();
     result
 }
+#[derive(Deserialize)]
+struct RespDelta<'a> {
+    #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
+    #[serde(default, borrow)] delta: Option<Cow<'a, str>>,
+}
 pub(super) async fn read(
     resp: reqwest::Response,
     cancelled: &CancelToken,
@@ -230,19 +248,22 @@ pub(super) async fn read(
             SseFeed::Ended(u) => return (result, Some(u)),
         }
         while let Some(data) = events.next_event() {
+            if data.windows(7).any(|w| w == b".delta\"") {
+                if let Ok(ev) = serde_json::from_slice::<RespDelta>(data) {
+                    if let Some(t) = ev.delta {
+                        match ev.kind.as_ref() {
+                            "response.output_text.delta" | "response.refusal.delta" => { result.content.push_str(&t); on_delta(StreamDelta::Content(t.into_owned())); continue; }
+                            "response.reasoning_summary_text.delta" => { *partial |= !t.is_empty(); on_delta(StreamDelta::Reasoning(t.into_owned())); continue; }
+                            "response.function_call_arguments.delta" | "response.reasoning_text.delta" => { *partial |= !t.is_empty(); continue; }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             let Ok(mut ev) = serde_json::from_slice::<Value>(data) else {
                 return (result, Some(Unfinished::Interrupted("invalid Responses event".into())));
             };
             match ev["type"].as_str() {
-                Some("response.output_text.delta" | "response.refusal.delta") => {
-                    if let Some(t) = ev["delta"].as_str() { result.content.push_str(t); on_delta(StreamDelta::Content(t.into())); }
-                }
-                Some("response.reasoning_summary_text.delta") => {
-                    if let Some(t) = ev["delta"].as_str() { *partial |= !t.is_empty(); on_delta(StreamDelta::Reasoning(t.into())); }
-                }
-                Some("response.function_call_arguments.delta" | "response.reasoning_text.delta") => {
-                    *partial |= ev["delta"].as_str().is_some_and(|s| !s.is_empty());
-                }
                 Some("response.output_item.done") => {
                     let Some(idx) = ev["output_index"].as_u64() else {
                         return (result, failed(&json!({"message":"Responses output item lacks an index"})));

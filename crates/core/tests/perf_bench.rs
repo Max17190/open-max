@@ -89,6 +89,16 @@ fn bench_token_estimation_reasoning_details() {
     bench("estimated_tokens_40x40KB_reasoning", 5, 100, || {
         sink = sink.wrapping_add(msgs.iter().map(ChatMessage::estimated_tokens).sum::<usize>());
     });
+    let msgs200: Vec<ChatMessage> = (0..200).map(|i| {
+        let mut m = ChatMessage::assistant(Some(format!("Turn {i}: {}", "summary ".repeat(20))), None);
+        if i % 4 == 0 { m.reasoning_details = Some(raw.clone()); }
+        m
+    }).collect();
+    bench("estimated_tokens_200_msgs_50x", 2, 20, || {
+        for _ in 0..50 {
+            sink = sink.wrapping_add(msgs200.iter().map(ChatMessage::estimated_tokens).sum::<usize>());
+        }
+    });
     assert!(sink > 0);
 }
 
@@ -252,6 +262,29 @@ fn bench_sessions_replay_and_jsonl() {
     let msgs: Vec<ChatMessage> = (0..300).map(|i| ChatMessage::user(format!("message {i}: {}", "payload ".repeat(60)))).collect();
     bench("sessions_save_messages_300", 2, 20, || {
         assert!(sessions::save_messages(&core, &id, &msgs, &mut 0, true));
+    });
+    let (core2, _rx2, id2) = ws.core_session();
+    let mut growing: Vec<ChatMessage> = (0..200).map(|i| ChatMessage::user(format!("seed {i}: {}", "payload ".repeat(40)))).collect();
+    let mut persisted = 0usize;
+    assert!(sessions::save_messages(&core2, &id2, &growing, &mut persisted, false));
+    bench("sessions_save_messages_same_sec_append", 5, 50, || {
+        growing.push(ChatMessage::assistant(Some("turn output payload".into()), None));
+        growing.push(ChatMessage::user("next prompt"));
+        assert!(sessions::save_messages(&core2, &id2, &growing, &mut persisted, false));
+    });
+}
+
+#[test]
+#[ignore = "run with --release -- --ignored --nocapture"]
+fn bench_bash_zero_fork_exit() {
+    let rt = bench_rt();
+    let ws = TempWorkspace::new("perf-bash");
+    let (cancel, caps) = (Arc::new(CancelToken::default()), OutputCaps::default());
+    rt.block_on(async {
+        bench("bash_zero_fork_exit", 3, 25, || {
+            let out = rt_block(tools::execute("bash", &json!({"command": "echo ok"}), &ws.data, &ws.project, caps, cancel.clone()));
+            assert!(out.ok && out.output.contains("ok"));
+        });
     });
 }
 

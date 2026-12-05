@@ -286,7 +286,7 @@ async fn run_turn_events(
     opts: RunOptions,
 ) -> (i32, Option<String>) {
     let json = args.json;
-    let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
+    let (mut out, mut stderr) = (io::BufWriter::with_capacity(16 * 1024, Waiting(io::stdout())), io::stderr());
     let (mut saw_tokens, mut error_printed, mut declined, mut lost) = (false, false, 0usize, false);
     let (mut stopping, mut settle): (Option<i32>, Option<tokio::sync::oneshot::Receiver<()>>) =
         (None, None);
@@ -302,10 +302,11 @@ async fn run_turn_events(
             stopping = Some(crate::quit_status());
             settle = Some(crate::deadline(by));
         }
-        let env = tokio::select! {
+        let first_env = tokio::select! {
             event = core_rx.recv() => match event {
                 Some(event) => event,
                 None => {
+                    let _ = flush_out(&mut out);
                     let _ = writeln!(stderr, "openmax: event channel closed");
                     return (1, None);
                 }
@@ -314,177 +315,109 @@ async fn run_turn_events(
                 *stop_by = Some(Instant::now() + crate::stop_settle());
                 continue;
             }
-            _ = crate::wait_opt(&mut settle), if settle.is_some() => return (stopping.unwrap_or(1), None),
+            _ = crate::wait_opt(&mut settle), if settle.is_some() => {
+                let _ = flush_out(&mut out);
+                return (stopping.unwrap_or(1), None);
+            }
         };
-        if env.session_id != session_id {
-            continue;
-        }
-        if json
-            && !((args.internal_checker || opts.defer_done)
-                && matches!(&env.event, AgentEvent::Done { .. }))
-        {
-            if let Ok(line) = env.to_json_line() {
-                lost |= !put_out(&mut stdout, capture, format_args!("{line}\n"));
+        let mut next = Some(first_env);
+        for _ in 0..256 {
+            let Some(env) = next.take().or_else(|| core_rx.try_recv().ok()) else { break };
+            if env.session_id != session_id { continue; }
+            if json && !((args.internal_checker || opts.defer_done) && matches!(&env.event, AgentEvent::Done { .. })) {
+                if let Ok(line) = env.to_json_line() { lost |= !put_out(&mut out, capture, format_args!("{line}\n")); }
             }
-        }
-
-        match &env.event {
-            AgentEvent::ApprovalRequest {
-                approval_id,
-                name,
-                summary,
-                ..
-            } => {
-                declined += 1;
-                let _ = writeln!(stderr, "openmax: declining {}", call_line(name, summary));
-                core.respond_approval(approval_id, false);
+            if !matches!(&env.event, AgentEvent::Token { .. } | AgentEvent::MessageDone { .. } | AgentEvent::Done { .. } | AgentEvent::Retry { .. }) {
+                lost |= !flush_out(&mut out);
             }
-            AgentEvent::Error { message } => error_printed |= print_error(&mut stderr, message),
-            AgentEvent::Done { stop_reason } => {
-                if !json {
-                    if !args.internal_checker {
-                        lost |= !put_out(&mut stdout, capture, format_args!("\n"));
+            match &env.event {
+                AgentEvent::ApprovalRequest { approval_id, name, summary, .. } => {
+                    declined += 1;
+                    let _ = writeln!(stderr, "openmax: declining {}", call_line(name, summary));
+                    core.respond_approval(approval_id, false);
+                }
+                AgentEvent::Error { message } => {
+                    error_printed |= print_error(&mut stderr, message);
+                }
+                AgentEvent::Done { stop_reason } => {
+                    if !json && !args.internal_checker {
+                        lost |= !put_out(&mut out, capture, format_args!("\n"));
                     }
-                    let reported = stop_reason == "error" && error_printed;
-                    if let Some(cap_line) = format_cap_stop_line(core, stop_reason) {
-                        if !args.internal_checker && !opts.defer_done {
-                            let _ = writeln!(stderr, "{cap_line}");
+                    lost |= !flush_out(&mut out);
+                    if !json {
+                        let reported = stop_reason == "error" && error_printed;
+                        if let Some(cap_line) = format_cap_stop_line(core, stop_reason) {
+                            if !args.internal_checker && !opts.defer_done {
+                                let _ = writeln!(stderr, "{cap_line}");
+                            }
+                        } else if stop_reason != "stop" && stop_reason != "tool_calls" && !reported {
+                            let _ = writeln!(stderr, "openmax: stopped ({stop_reason})");
                         }
-                    } else if stop_reason != "stop" && stop_reason != "tool_calls" && !reported {
-                        let _ = writeln!(stderr, "openmax: stopped ({stop_reason})");
                     }
+                    if declined > 0 {
+                        let s = if declined == 1 { "" } else { "s" };
+                        let _ = writeln!(stderr, "openmax: declined {declined} approval request{s}: {}", select_auto(core, &args.project));
+                    }
+                    let exit_code = match stop_reason.as_str() {
+                        "length" | "max_iterations" | "budget_exhausted" | "unverified" => 4,
+                        "stop" | "tool_calls" | "cancelled" if declined > 0 => 3,
+                        "stop" | "tool_calls" | "cancelled" => 0,
+                        _ => 1,
+                    };
+                    let code = if lost && stopping.is_none() {
+                        output_gone(&args.quit);
+                        crate::quit_status()
+                    } else {
+                        stopping.unwrap_or(exit_code)
+                    };
+                    return (code, Some(stop_reason.clone()));
                 }
-                if declined > 0 {
-                    let s = if declined == 1 { "" } else { "s" };
-                    let _ = writeln!(
-                        stderr,
-                        "openmax: declined {declined} approval request{s}: {}",
-                        select_auto(core, &args.project)
-                    );
+                _ if json => {}
+                AgentEvent::Token { text } => {
+                    saw_tokens = true;
+                    lost |= !put_out(&mut out, capture, format_args!("{text}"));
                 }
-                let exit_code = match stop_reason.as_str() {
-                    "length" | "max_iterations" | "budget_exhausted" | "unverified" => 4,
-                    "stop" | "tool_calls" | "cancelled" if declined > 0 => 3,
-                    "stop" | "tool_calls" | "cancelled" => 0,
-                    _ => 1,
-                };
-                let code = if lost && stopping.is_none() {
-                    output_gone(&args.quit);
-                    crate::quit_status()
-                } else {
-                    stopping.unwrap_or(exit_code)
-                };
-                return (code, Some(stop_reason.clone()));
-            }
-            _ if json => {}
-            AgentEvent::Token { text } => {
-                saw_tokens = true;
-                lost |= !put_out(&mut stdout, capture, format_args!("{text}"));
-            }
-            AgentEvent::MessageDone { text } if !text.is_empty() => {
-                let unprinted = if saw_tokens { "" } else { text.as_str() };
-                let end = if text.ends_with('\n') { "" } else { "\n" };
-                lost |= !put_out(&mut stdout, capture, format_args!("{unprinted}{end}"));
-                saw_tokens = false;
-            }
-            AgentEvent::ToolStart {
-                name,
-                args: tool_args,
-                ..
-            } => {
-                let summary = registry::summarize_call(name, tool_args);
-                let _ = writeln!(stderr, "→ {}", call_line(name, &summary))
-                    .and_then(|()| stderr.flush());
-            }
-            AgentEvent::ToolEnd { ok, output, .. } => {
-                let _ = writeln!(
-                    stderr,
-                    "← {}: {}",
-                    if *ok { "ok" } else { "err" },
-                    truncate_line(output, 120)
-                )
-                .and_then(|()| stderr.flush());
-            }
-            AgentEvent::Refrozen {
-                tools,
-                skills,
-                changes,
-                ..
-            } => {
-                let what = if changes.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", changes.join(", "))
-                };
-                let _ = writeln!(
-                    stderr,
-                    "openmax: re-frozen ({tools} tools, {skills} skills){what}"
-                );
-            }
-            AgentEvent::Compacted {
-                tokens_before,
-                tokens_after,
-                compacted_messages,
-            } => {
-                let _ = writeln!(stderr, "openmax: compacted ~{tokens_before} to ~{tokens_after} tokens ({compacted_messages} messages archived)");
-            }
-            AgentEvent::Retry {
-                attempt,
-                max_attempts,
-                reason,
-            } => {
-                if std::mem::take(&mut saw_tokens) {
-                    lost |= !put_out(&mut stdout, capture, format_args!("\n"));
+                AgentEvent::MessageDone { text } if !text.is_empty() => {
+                    let unprinted = if saw_tokens { "" } else { text.as_str() };
+                    let end = if text.ends_with('\n') { "" } else { "\n" };
+                    lost |= !put_out(&mut out, capture, format_args!("{unprinted}{end}"));
+                    saw_tokens = false;
                 }
-                let _ = writeln!(
-                    stderr,
-                    "openmax: {}; retrying ({attempt} of {max_attempts})",
-                    one_line(reason)
-                );
+                AgentEvent::ToolStart { name, args: tool_args, .. } => {
+                    let summary = registry::summarize_call(name, tool_args);
+                    let _ = writeln!(stderr, "→ {}", call_line(name, &summary)).and_then(|()| stderr.flush());
+                }
+                AgentEvent::ToolEnd { ok, output, .. } => {
+                    let _ = writeln!(stderr, "← {}: {}", if *ok { "ok" } else { "err" }, truncate_line(output, 120)).and_then(|()| stderr.flush());
+                }
+                AgentEvent::Refrozen { tools, skills, changes, .. } => {
+                    let what = if changes.is_empty() { String::new() } else { format!(": {}", changes.join(", ")) };
+                    let _ = writeln!(stderr, "openmax: re-frozen ({tools} tools, {skills} skills){what}");
+                }
+                AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages } => {
+                    let _ = writeln!(stderr, "openmax: compacted ~{tokens_before} to ~{tokens_after} tokens ({compacted_messages} messages archived)");
+                }
+                AgentEvent::Retry { attempt, max_attempts, reason } => {
+                    if std::mem::take(&mut saw_tokens) { lost |= !put_out(&mut out, capture, format_args!("\n")); }
+                    lost |= !flush_out(&mut out);
+                    let _ = writeln!(stderr, "openmax: {}; retrying ({attempt} of {max_attempts})", one_line(reason));
+                }
+                AgentEvent::CompactionSkipped { reason } => {
+                    let _ = writeln!(stderr, "openmax: no notes for the context cut: {}", one_line(reason));
+                }
+                AgentEvent::SchemasOverBudget { schema_tokens, budget_tokens } => {
+                    let _ = writeln!(stderr, "openmax: tool schemas cost ~{schema_tokens} tokens of the ~{budget_tokens} this context window can spend; history is compacted early and turns may not fit at all. Remove tools (openmax --spec usage) for the next session, or raise context_tokens");
+                }
+                AgentEvent::HookFailed { hook, event, detail } => {
+                    let _ = writeln!(stderr, "openmax: hook '{hook}' failed on {event}: {}", one_line(detail));
+                }
+                AgentEvent::TurnRefused { hook, reason, continuation, continuations_left } => {
+                    let _ = writeln!(stderr, "openmax: turn_end gate '{hook}' refused completion (refusal {} of this turn; this gate may refuse {} more): {}", continuation + 1, continuations_left.saturating_sub(1), one_line(reason));
+                }
+                _ => {}
             }
-            AgentEvent::CompactionSkipped { reason } => {
-                let _ = writeln!(
-                    stderr,
-                    "openmax: no notes for the context cut: {}",
-                    one_line(reason)
-                );
-            }
-            AgentEvent::SchemasOverBudget {
-                schema_tokens,
-                budget_tokens,
-            } => {
-                let _ = writeln!(
-                    stderr,
-                    "openmax: tool schemas cost ~{schema_tokens} tokens of the ~{budget_tokens} this context window can spend; history is compacted early and turns may not fit at all. Remove tools (openmax --spec usage) for the next session, or raise context_tokens"
-                );
-            }
-            AgentEvent::HookFailed {
-                hook,
-                event,
-                detail,
-            } => {
-                let _ = writeln!(
-                    stderr,
-                    "openmax: hook '{hook}' failed on {event}: {}",
-                    one_line(detail)
-                );
-            }
-            AgentEvent::TurnRefused {
-                hook,
-                reason,
-                continuation,
-                continuations_left,
-            } => {
-                let _ = writeln!(
-                    stderr,
-                    "openmax: turn_end gate '{hook}' refused completion (refusal {} of this turn; this gate may refuse {} more): {}",
-                    continuation + 1,
-                    continuations_left.saturating_sub(1),
-                    one_line(reason),
-                );
-            }
-            _ => {}
         }
+        lost |= !flush_out(&mut out);
     }
 }
 
@@ -548,8 +481,7 @@ impl OutputSpool {
     #[cold]
     #[inline(never)]
     pub(crate) fn write_to_stdout(&mut self) -> io::Result<bool> {
-        let mut stdout = io::stdout();
-        match self.flush_to(&mut Waiting(&mut stdout)) {
+        match self.flush_to(&mut Waiting(io::stdout())) {
             Err(e) if reader_left(&e) => Ok(false),
             Err(e) => Err(e),
             Ok(()) => Ok(true),
@@ -564,7 +496,7 @@ impl Drop for OutputSpool {
 }
 
 fn put_out(
-    stdout: &mut io::Stdout,
+    out: &mut io::BufWriter<Waiting>,
     capture: &mut Option<&mut OutputSpool>,
     text: std::fmt::Arguments,
 ) -> bool {
@@ -572,13 +504,17 @@ fn put_out(
         spool.write_fmt(text);
         return true;
     }
-    let mut out = Waiting(stdout);
-    out.write_fmt(text)
-        .and_then(|()| out.flush())
-        .map_or_else(|e| !reader_left(&e), |()| true)
+    out.write_fmt(text).map_or_else(|e| !reader_left(&e), |()| true)
 }
 
-struct Waiting<'a>(&'a mut io::Stdout);
+fn flush_out(out: &mut io::BufWriter<Waiting>) -> bool {
+    if out.buffer().is_empty() {
+        return true;
+    }
+    out.flush().map_or_else(|e| !reader_left(&e), |()| true)
+}
+
+struct Waiting(io::Stdout);
 
 fn retry_would_block<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
@@ -589,7 +525,7 @@ fn retry_would_block<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-impl Write for Waiting<'_> {
+impl Write for Waiting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         retry_would_block(|| self.0.write(buf))
     }

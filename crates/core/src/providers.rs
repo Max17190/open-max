@@ -171,17 +171,19 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     } else {
         reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let (ask, mult) = if !pinned && soft { (ceiling, 2) } else { (base_ask, 4) };
+    let ask = if !pinned && soft { if entry.is_some() { ceiling } else { ceiling.min(16_384) } } else { base_ask };
+    let mult = if !pinned && soft { 2 } else { 4 };
     (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
 }
 impl ActiveEndpoint {
+    fn headroom(&self) -> usize { (self.context_tokens / 32).clamp(1024, 8192) }
     pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
         let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX)).min(self.reply_ceiling).max(self.max_tokens);
-        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_reserve, ask)
+        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_reserve, ask)
     }
     pub(crate) fn reply_room(&self, prompt: usize) -> usize {
-        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
+        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
     }
     pub(crate) fn keeps_base_ask(&self) -> bool { is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens }
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
@@ -258,12 +260,12 @@ impl CutState {
 }
 
 pub fn providers_path(data_dir: &Path) -> PathBuf { data_dir.join("providers.json") }
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Default)]
 struct ProvidersCache {
     data_dir: PathBuf,
     content_hash: Option<u64>,
-    map: BTreeMap<String, ProviderConfig>,
+    map: Arc<BTreeMap<String, ProviderConfig>>,
     parse_error: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,10 +279,10 @@ static PROVIDERS_CACHE: OnceLock<Mutex<ProvidersCache>> = OnceLock::new();
 pub fn invalidate_providers_cache() {
     if let Some(Ok(mut cache)) = PROVIDERS_CACHE.get().map(|l| l.lock()) { *cache = ProvidersCache::default(); }
 }
-fn content_hash(text: &str) -> u64 {
+fn content_hash(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
+    bytes.hash(&mut h);
     h.finish()
 }
 fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, String> {
@@ -352,21 +354,24 @@ fn unknown_key_warnings(val: &serde_json::Value) -> Vec<String> {
     }
     out
 }
-pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { load_snapshot(data_dir).0 }
-fn load_snapshot(data_dir: &Path) -> (BTreeMap<String, ProviderConfig>, Option<String>) {
+pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { (*load_snapshot(data_dir).0).clone() }
+fn load_snapshot(data_dir: &Path) -> (Arc<BTreeMap<String, ProviderConfig>>, Option<String>) {
     let cache = refreshed_cache(data_dir);
-    (cache.map.clone(), cache.parse_error.clone())
+    (Arc::clone(&cache.map), cache.parse_error.clone())
 }
 fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersCache> {
     let mut cache = PROVIDERS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let text = std::fs::read_to_string(providers_path(data_dir)).ok();
-    let hash = text.as_deref().map(content_hash);
+    let bytes = std::fs::read(providers_path(data_dir)).ok();
+    let hash = bytes.as_deref().map(content_hash);
     if cache.data_dir == data_dir && cache.content_hash == hash { return cache; }
-    let (map, parse_error) = match text {
+    let (map, parse_error) = match bytes {
         None => (BTreeMap::new(), None),
-        Some(t) => match parse_providers_file(&t) { Ok(m) => (m, None), Err(e) => (BTreeMap::new(), Some(e)) },
+        Some(b) => match std::str::from_utf8(&b).map_err(|e| e.to_string()).and_then(parse_providers_file) {
+            Ok(m) => (m, None),
+            Err(e) => (BTreeMap::new(), Some(e)),
+        },
     };
-    (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, map, parse_error);
+    (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, Arc::new(map), parse_error);
     cache
 }
 pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
@@ -550,7 +555,7 @@ pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Ve
         .collect();
     found.extend(settings_key(settings_api_key).map(|k| ("settings api_key".into(), k)));
     found.extend(crate::chatgpt::stored_tokens(data_dir));
-    for (name, p) in load_snapshot(data_dir).0 {
+    for (name, p) in load_snapshot(data_dir).0.iter() {
         found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
         found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
         for (h, v) in expand_headers(&p.headers) {
@@ -566,17 +571,17 @@ fn secret_name(name: &str) -> bool {
     "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD".split('|').any(|e| up.ends_with(e))
 }
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    let mut vals: Vec<_> = found
-        .iter()
-        .flat_map(|(l, v)| v.split(['\n', '\r']).chain([v.as_str()]).map(move |x| (l, x.trim())))
-        .filter(|(_, v)| v.len() >= 12)
-        .collect();
-    vals.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let mut out = std::borrow::Cow::Borrowed(text);
-    for (label, value) in vals {
-        if out.contains(value) { out = out.replace(value, &format!("[redacted {}]", crate::text::one_line(label))).into(); }
-    }
-    out
+    if found.is_empty() || text.len() < 12 { return text.into(); }
+    let mut hits: Vec<_> = found.iter().flat_map(|(l, v)| {
+        let w = v.trim();
+        std::iter::once(w).chain(v.split(['\n', '\r']).map(str::trim).filter(move |&p| p != w))
+            .filter(|p| p.len() >= 12 && text.contains(p)).map(move |p| (l.as_str(), p))
+    }).collect();
+    if hits.is_empty() { return text.into(); }
+    hits.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut out = text.to_owned();
+    for (l, v) in hits { if out.contains(v) { out = out.replace(v, &format!("[redacted {}]", crate::text::one_line(l))); } }
+    out.into()
 }
 pub(crate) fn same_server(a: &str, b: &str) -> bool {
     let srv = |u: &str| { let u = reqwest::Url::parse(u.trim()).ok()?; Some((u.scheme().to_string(), u.host_str()?.to_string(), u.port_or_known_default()?)) };
@@ -743,7 +748,13 @@ mod tests {
             assert_eq!((ep.max_tokens, ep.reply_ceiling, ep.keeps_base_ask()), (393_216, 393_216, false));
         }
         let undecl = resolve(&Settings { base_url: "http://t/v1".into(), model: "unknown".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
-        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (65_536, 4096, 65_536, false));
+        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (16_384, 4096, 65_536, true));
+        // Undeclared official Anthropic/Responses models also start safely at 16_384 instead of 262_144.
+        dir.write_providers(r#"{"providers":{"ant":{"base_url":"https://api.anthropic.com/v1","wire_api":"anthropic"}}}"#);
+        let ant_u = resolve(&Settings { provider: Some("ant".into()), model: "claude-x".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
+        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (16_384, 262_144, true));
+        assert_eq!((tiny.headroom(), ant_u.headroom()), (1024, 8192));
+        dir.write_providers(r#"{"providers":{"p":{"base_url":"http://t/v1","models":[{"id":"m","context_tokens":1048576,"max_tokens":393216},{"id":"tiny","context_tokens":4096,"max_tokens":100000}]}}}"#);
         // Synthetic keeps_base_ask endpoint still exercises CutState step-up and sticky base_raise logic.
         let mut ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
         ep.max_tokens = 16_384;
