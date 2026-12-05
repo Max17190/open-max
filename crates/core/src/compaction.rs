@@ -615,7 +615,7 @@ impl EpochController {
             let c_eff = if self.verified_clean { c.saturating_add(c / 2).min(cap) } else { c };
             fold = can_fold && act >= c_eff && tail > t1 && act > 0 && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
             let floor = [OBS_PRUNE_ACT_LOW_RATIO, OBS_PRUNE_ACT_HIGH_RATIO][usize::from(cache_ratio(ep) > 12.0)];
-            if can_prune && (fold || act >= floor) {
+            if can_prune && (fold || (!self.verified_clean && act >= floor) || act >= OBS_PRUNE_ANTI_ROT_ACT) {
                 let pt = tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est);
                 if let Some(ptail) = (pt > t1).then_some(pt).or(fold.then_some(tail)) {
                     prune = Some((t1, ptail, act, c_eff, ep_turns));

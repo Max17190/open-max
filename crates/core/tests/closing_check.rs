@@ -281,8 +281,8 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
     assert!(reply("rc1").starts_with("1 l1\n2 l2\n"));
     assert!(reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"));
     assert!(reply("r4").starts_with("[unchanged: a.txt (lines 1-3)"));
-    assert_eq!(reply("r5"), "1 alpha\n2 BETA\n3 gamma\n");
-    assert!(reply("br_a").starts_with("[unchanged: a.txt (lines 1-3)"));
+    assert!(reply("r5").starts_with("[unchanged: a.txt (lines 1-3) unchanged since your edit; pass ranges to inspect specific lines]"));
+    assert_eq!(reply("br_a"), "1 alpha\n2 BETA\n3 gamma\n");
     assert_eq!(reply("br_b1"), "1 one\n2 two\n");
     assert_eq!(reply("br_b2"), "[unchanged: b.txt (lines 1-2) is already in context above; edit directly or pass a different offset/limit]");
     assert!(reply("r6").starts_with("[unchanged: b.txt (lines 1-2)"));

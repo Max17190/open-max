@@ -3219,7 +3219,8 @@ fn maybe_chmod_exec(root: &Path, path: &Path, existed: bool, content: &str) {
         let rel = rel_display(&rc, path);
         let rel = rel.strip_prefix("./").unwrap_or(&rel);
         let in_dir = [".openmax/tools/", ".openmax/hooks/"].iter().any(|d| rel.starts_with(d) || rel.contains(&format!("/{d}")));
-        if content.starts_with("#!") || in_dir {
+        let is_manifest = matches!(path.extension().and_then(|e| e.to_str()), Some("toml" | "json" | "md" | "yaml" | "yml"));
+        if in_dir && (!is_manifest || content.starts_with("#!")) {
             let _ = fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755));
         }
     }
@@ -3355,12 +3356,14 @@ fn format_miss_block(actual: &[&str], start: usize, old_lines: usize, focus: usi
     let end = (start + old_lines + EDIT_MISS_CTX).min(actual.len());
     let mut best = (String::new(), None);
     for from in [start.saturating_sub(EDIT_MISS_CTX), focus.saturating_sub(EDIT_MISS_CTX), focus.min(actual.len() - 1)] {
-        let (mut block, mut hi) = (String::new(), 0usize);
+        let (mut block, mut hi, mut eff_cap) = (String::new(), 0usize, cap);
         for (idx, &raw) in actual.iter().enumerate().take(end.max(from + 1)).skip(from) {
             let (prev, text) = (block.len(), strip_line_ending(raw));
-            push_numbered_line(&mut block, idx + 1, " ", text, text.len(), MAX_LINE_CHARS);
+            let lim = if text.len() > 450 { 450 } else { MAX_LINE_CHARS };
+            if text.len() > 450 { eff_cap = eff_cap.min(1_490); }
+            push_numbered_line(&mut block, idx + 1, " ", text, text.len(), lim);
             if !raw.ends_with('\n') && idx + 1 == actual.len() { block.push_str("[no newline at end of file]\n"); }
-            if hi > 0 && block.len() > cap { block.truncate(prev); break; }
+            if hi > 0 && block.len() > eff_cap { block.truncate(prev); break; }
             hi = idx + 1;
         }
         let span = (hi > from).then_some((from + 1, hi));
@@ -3396,7 +3399,9 @@ fn anchored_hint(content: &str, old: &str, until: Instant, cancel: &CancelToken)
     if expected.len() < 2 || cancel.is_cancelled() || Instant::now() >= until { return None; }
     let stopped = |i: usize| i & 1023 == 0 && (cancel.is_cancelled() || Instant::now() >= until);
     let actual: Vec<&str> = content.split_inclusive('\n').collect();
-    let mut cands: Vec<(usize, &str)> = expected.iter().copied().enumerate().filter(|&(_, e)| !e.trim().is_empty()).collect();
+    let first = expected[0];
+    let first_ambig = !first.trim().is_empty() && actual.iter().enumerate().any(|(i, &l)| !stopped(i) && l.ends_with(first) && l.trim() != first.trim());
+    let mut cands: Vec<(usize, &str)> = expected.iter().copied().enumerate().filter(|&(ei, e)| !e.trim().is_empty() && !(ei == 0 && first_ambig)).collect();
     cands.sort_by_key(|&(ei, exp)| (usize::from(ei != 0), std::cmp::Reverse(exp.trim().len()), ei));
     let (mut exact, mut trimmed) = (HashMap::<&str, Option<Option<usize>>>::with_capacity(cands.len()), HashMap::with_capacity(cands.len()));
     for (i, &(_, exp)) in cands.iter().enumerate() {
@@ -8395,11 +8400,13 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             use std::os::unix::fs::PermissionsExt;
             let _ = write_file(&root, &json!({"path": ".openmax/tools/mytool", "content": "echo hi\n"}));
             let _ = write_file(&root, &json!({"path": ".openmax/hooks/h.sh", "content": "echo hook\n"}));
+            let _ = write_file(&root, &json!({"path": ".openmax/tools/m.toml", "content": "name = \"m\"\n"}));
             let _ = write_file(&root, &json!({"path": "scripts/run.py", "content": "#!/usr/bin/env python3\nprint(1)\n"}));
             let _ = write_file(&root, &json!({"path": "src/plain.txt", "content": "hello\n"}));
             assert_eq!(std::fs::metadata(root.join(".openmax/tools/mytool")).unwrap().permissions().mode() & 0o777, 0o755);
             assert_eq!(std::fs::metadata(root.join(".openmax/hooks/h.sh")).unwrap().permissions().mode() & 0o777, 0o755);
-            assert_eq!(std::fs::metadata(root.join("scripts/run.py")).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(std::fs::metadata(root.join(".openmax/tools/m.toml")).unwrap().permissions().mode() & 0o111, 0);
+            assert_eq!(std::fs::metadata(root.join("scripts/run.py")).unwrap().permissions().mode() & 0o111, 0);
             assert_eq!(std::fs::metadata(root.join("src/plain.txt")).unwrap().permissions().mode() & 0o111, 0);
             // Pre-existing file keeps its existing mode even when overwritten with shebang.
             std::fs::write(root.join("src/existing.sh"), "plain\n").unwrap();
