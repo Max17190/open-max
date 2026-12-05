@@ -59,46 +59,81 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
         [a, c] => matches!((a.to_ascii_lowercase(), c.to_ascii_lowercase()), (b'r', b'f' | b'b') | (b'f' | b'b', b'r')),
         _ => false,
     };
-    let (mut dot, mut os, mut imp, mut par, mut ias, mut cont) = (false, 0u8, 0u8, 0u32, false, false);
+    let (mut dot, mut os, mut imp, mut par, mut ias, mut cont, mut bare_imp) = (false, 0u8, 0u8, 0u32, false, false, 0u8);
+    let mut fstack: Vec<(u8, bool, bool, u32)> = Vec::new();
+    let skip_str = |i: &mut usize, q: u8, tri: bool, raw: bool, is_f: bool, fstack: &mut Vec<(u8, bool, bool, u32)>| {
+        while *i < b.len() {
+            if b[*i] == b'\\' && *i + 1 < b.len() { *i += 2 + usize::from(!raw && b[*i + 1] == b'\r' && b.get(*i + 2) == Some(&b'\n')); continue; }
+            if is_f && b[*i] == b'{' {
+                if b.get(*i + 1) == Some(&b'{') { *i += 2; continue; }
+                fstack.push((q, tri, raw, 1));
+                *i += 1;
+                return;
+            }
+            if is_f && b[*i] == b'}' && b.get(*i + 1) == Some(&b'}') { *i += 2; continue; }
+            if tri && b[*i..].starts_with(&[q, q, q]) { *i += 3; return; }
+            if !tri && (b[*i] == q || b[*i] == b'\n') { *i += usize::from(b[*i] == q); return; }
+            *i += 1;
+        }
+    };
     while i < b.len() {
         match b[i] {
             b'#' => { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
             b' ' | b'\t' | b'\r' => { i += 1; continue; }
             b'\\' => { (cont, i) = (true, i + 1); continue; }
-            b'\n' => { if !cont && par == 0 { (imp, ias) = (0, false); } (cont, i) = (false, i + 1); continue; }
+            b'\n' => { if !cont && par == 0 { (imp, ias, bare_imp) = (0, false, 0); } (cont, i) = (false, i + 1); continue; }
             _ => cont = false,
         }
-        let str_raw = if id(b[i]) {
+        let str_kind = if id(b[i]) {
             let s = i; while i < b.len() && id(b[i]) { i += 1; }
             let tok = &src[s..i];
             if matches!(b.get(i), Some(b'\'' | b'"')) && pfx(tok.as_bytes()) {
-                Some(tok.as_bytes().iter().any(|x| x.eq_ignore_ascii_case(&b'r')))
+                Some((
+                    tok.as_bytes().iter().any(|x| x.eq_ignore_ascii_case(&b'r')),
+                    tok.as_bytes().iter().any(|x| x.eq_ignore_ascii_case(&b'f')),
+                ))
             } else {
                 if matches!(tok, "subprocess" | "multiprocessing" | "ctypes" | "logging" | "pty") || (os == 2 && is_os_unsafe(tok)) { return false; }
                 os = u8::from(!dot && tok == "os");
+                match bare_imp {
+                    0 if imp == 0 && !dot && tok == "import" => bare_imp = 1,
+                    1 if tok == "os" => bare_imp = 2,
+                    2 if tok == "as" => return false,
+                    1 | 2 => bare_imp = u8::from(tok == "os") * 2 + u8::from(tok != "os"),
+                    _ => bare_imp = 0,
+                }
                 match imp {
                     0 if !dot && tok == "from" => imp = 1, 1 if tok == "os" => imp = 2, 2 if tok == "import" => (imp, ias) = (3, false),
                     3 if tok == "as" => ias = true, 3 => { if !ias && is_os_unsafe(tok) { return false; } ias = false; } _ => (imp, ias) = (0, false),
                 }
                 dot = false; continue;
             }
-        } else { matches!(b[i], b'\'' | b'"').then_some(false) };
-        if let Some(raw) = str_raw {
+        } else { matches!(b[i], b'\'' | b'"').then_some((false, false)) };
+        if let Some((raw, is_f)) = str_kind {
             let (q, tri) = (b[i], b.get(i + 1) == Some(&b[i]) && b.get(i + 2) == Some(&b[i]));
             i += if tri { 3 } else { 1 };
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() { i += 2 + usize::from(!raw && b[i + 1] == b'\r' && b.get(i + 2) == Some(&b'\n')); continue; }
-                if tri && b[i..].starts_with(&[q, q, q]) { i += 3; break; }
-                if !tri && (b[i] == q || b[i] == b'\n') { i += usize::from(b[i] == q); break; }
-                i += 1;
-            }
-            (dot, os) = (false, 0); continue;
+            skip_str(&mut i, q, tri, raw, is_f, &mut fstack);
+            (dot, os, bare_imp) = (false, 0, 0); continue;
         }
         match b[i] {
+            b'{' if !fstack.is_empty() => { fstack.last_mut().unwrap().3 += 1; (dot, os, bare_imp) = (false, 0, 0); }
+            b'}' if !fstack.is_empty() => {
+                let top = fstack.last_mut().unwrap();
+                top.3 -= 1;
+                if top.3 == 0 {
+                    let (q, tri, raw, _) = fstack.pop().unwrap();
+                    i += 1;
+                    skip_str(&mut i, q, tri, raw, true, &mut fstack);
+                    (dot, os, bare_imp) = (false, 0, 0);
+                    continue;
+                }
+                (dot, os, bare_imp) = (false, 0, 0);
+            }
             b'.' => { os = u8::from(os == 1) * 2; if imp == 1 || imp == 2 { imp = 0; } dot = true; }
+            b',' if bare_imp > 0 => { bare_imp = 1; (dot, os) = (false, 0); }
             b'(' | b')' if imp == 3 => { par = if b[i] == b'(' { par + 1 } else { par.saturating_sub(1) }; (dot, os) = (false, 0); }
-            b'*' if imp == 3 => return false, b';' => (dot, os, imp, par, ias) = (false, 0, 0, 0, false),
-            _ => { (dot, os) = (false, 0); if imp < 3 { imp = 0; } }
+            b'*' if imp == 3 => return false, b';' => (dot, os, imp, par, ias, bare_imp) = (false, 0, 0, 0, false, 0),
+            _ => { (dot, os) = (false, 0); if imp < 3 { imp = 0; } bare_imp = 0; }
         }
         i += 1;
     }

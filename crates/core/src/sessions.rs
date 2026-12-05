@@ -275,13 +275,8 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     owners.remove(id);
 }
 fn sessions_dir(core: &Core) -> PathBuf {
-    static CREATED: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = std::sync::OnceLock::new();
     let dir = core.data_dir.join("sessions");
-    let mut set = CREATED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if !set.contains(&dir) && fs::create_dir_all(&dir).is_ok() {
-        if set.len() >= 512 { set.clear(); }
-        set.insert(dir.clone());
-    }
+    let _ = fs::create_dir_all(&dir);
     dir
 }
 fn session_file(core: &Core, id: &str, ext: &str) -> PathBuf { sessions_dir(core).join(format!("{id}.{ext}")) }

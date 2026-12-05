@@ -875,7 +875,14 @@ fn fast_plain_str(b: &[u8]) -> Option<(&str, &[u8])> {
 }
 #[inline]
 fn fast_uint(b: &[u8]) -> Option<&[u8]> {
-    match *b.first()? { b'0' => (!b.get(1).is_some_and(u8::is_ascii_digit)).then_some(&b[1..]), b'1'..=b'9' => Some(&b[b.iter().position(|c| !c.is_ascii_digit()).unwrap_or(b.len())..]), _ => None }
+    match *b.first()? {
+        b'0' => (!b.get(1).is_some_and(u8::is_ascii_digit)).then_some(&b[1..]),
+        b'1'..=b'9' => {
+            let n = b.iter().position(|c| !c.is_ascii_digit()).unwrap_or(b.len());
+            (n <= 18).then_some(&b[n..])
+        }
+        _ => None,
+    }
 }
 #[inline]
 fn fast_content_delta(data: &[u8]) -> Option<&str> {

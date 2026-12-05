@@ -1024,7 +1024,7 @@ fn extract_probe_tag(seg: &str, saved_rc: Opt<&str>, pipe_only: bool) -> Opt<Str
     (!tag.trim().is_empty()).then(|| tag.to_owned())
 }
 pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt<bool> {
-    const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed|grep|rg|egrep|fgrep|sort|uniq";
+    const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|sort|uniq";
     const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
     const SETUP: &str = "chmod|mkdir|rm|touch|ln|sleep|pkill|kill|killall|service|systemctl|nginx";
     let (triv, segs) = (crate::compaction::is_trivial_inspect_bash, split_shell_segments(cmd));
@@ -1068,11 +1068,12 @@ pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt
         idx += 1;
     }
     let tag = (work && semi).then(|| extract_probe_tag(segs[last].0, saved_rc, pipe_m)).flatten()?;
-    let (ob, id0, mut found, mut all0, mut pos) = (output.as_bytes(), tag.as_bytes()[0].is_ascii_alphanumeric() || tag.as_bytes()[0] == b'_', false, true, 0);
-    while let Some(off) = output[pos..].find(&tag) {
+    let tail_line = output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let (ob, id0, mut found, mut all0, mut pos) = (tail_line.as_bytes(), tag.as_bytes()[0].is_ascii_alphanumeric() || tag.as_bytes()[0] == b'_', false, true, 0);
+    while let Some(off) = tail_line[pos..].find(&tag) {
         let i = pos + off; pos = i + tag.len();
         if id0 && i > 0 && (ob[i - 1].is_ascii_alphanumeric() || ob[i - 1] == b'_') { continue; }
-        let rest = &output[pos..];
+        let rest = &tail_line[pos..];
         let n = rest.bytes().take_while(u8::is_ascii_digit).count();
         if n == 0 || rest.as_bytes().get(n).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { continue; }
         found = true; all0 &= &rest[..n] == "0";
@@ -1242,6 +1243,7 @@ fn looks_incomplete_reply(reply: &str) -> bool {
 pub(crate) struct BashSnapshot {
     files: BTreeMap<PathBuf, Stamp>,
     before_pids: Option<HashSet<u32>>,
+    live_daemons: Vec<u32>,
 }
 type RepeatSig = ([u8; 32], [u8; 32], bool);
 #[derive(Default)]
@@ -1249,6 +1251,7 @@ pub(crate) struct ClosingState {
     pub(crate) mutated: BTreeMap<PathBuf, Stamp>,
     verified: BTreeMap<PathBuf, Stamp>,
     tool_edited: HashSet<PathBuf>,
+    bash_created: HashSet<PathBuf>,
     edit_counts: HashMap<PathBuf, usize>,
     loop_nudged: HashSet<PathBuf>,
     daemons: Vec<Daemon>,
@@ -1527,7 +1530,8 @@ impl<'a> ClosingCheck<'a> {
         let rep = s.bash_repeat.is_some_and(|((p, _, _), n, _)| n >= 2 && ws_digest(&cmd, true) == p);
         if !may && !pager && !rep && crate::compaction::is_trivial_inspect_bash(&cmd) { return None; }
         let files = if s.daemons.is_empty() { s.last_ws.clone() } else { None }.unwrap_or_else(|| self.snap());
-        Some(BashSnapshot { files, before_pids: may.then(proc_watch::pids) })
+        let live_daemons = s.daemons.iter().filter(|d| proc_watch::alive_start(d.0) == Some(d.1)).map(|d| d.0).collect();
+        Some(BashSnapshot { files, before_pids: may.then(proc_watch::pids), live_daemons })
     }
     fn mark_verified(&mut self) {
         let s = &mut self.st;
@@ -1656,26 +1660,38 @@ impl<'a> ClosingCheck<'a> {
         self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         if !self.st.daemons.is_empty() && split_shell_segments(&cmd).iter().any(|(s, _)| matches!(seg_cmd_slice(&shell_words(clean_seg(s))).0, "kill" | "pkill" | "killall")) {
-            self.st.daemons.retain(|d| proc_watch::alive_start(d.0) == Some(d.1));
+            let pre_live = pre.as_ref().map(|s| s.live_daemons.as_slice()).unwrap_or(&[]);
+            self.st.daemons.retain(|d| !(pre_live.contains(&d.0) && proc_watch::alive_start(d.0) != Some(d.1)));
         }
         self.add_daemons(detached_from_output(output), &cmd);
         if let Some(b) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) { self.add_daemons(proc_watch::new_daemons(b, &self.root_canon), &cmd); }
         let (mut chg, mut del, mut del_tr, mut post_ws) = (Vec::new(), false, false, None);
         if let Some(snap) = pre {
-            let (mut after, mut rm_bash) = (self.snap(), Vec::new());
-            let bash_tmp = |p: &Path| !self.st.tool_edited.contains(p) && self.st.mutated.contains_key(p) && !self.initial_files.contains_key(p);
+            let (mut after, mut rm_bash, mut add_created) = (self.snap(), Vec::new(), Vec::new());
+            let bash_tmp = |p: &Path| !self.st.tool_edited.contains(p) && self.st.bash_created.contains(p);
             for (p, &st) in &after {
                 if snap.files.get(p) == Some(&st) || is_scratch(&p.to_string_lossy()) { continue; }
                 if st.is_none() && !p.exists() {
                     if bash_tmp(p) { rm_bash.push(p.clone()); } else { chg.push((p.clone(), None)); (del, del_tr) = (true, true); }
-                } else { chg.push((p.clone(), st)); }
+                } else {
+                    if !snap.files.contains_key(p) && !self.st.mutated.contains_key(p) && !self.st.tool_edited.contains(p) {
+                        let is_new = if self.is_git {
+                            p.strip_prefix(&self.root_canon).ok().and_then(|r| r.to_str()).is_some_and(|rel| git_out(&self.root_canon, &["ls-files", "--", rel]).trim().is_empty())
+                        } else {
+                            !self.initial_truncated && !self.initial_files.contains_key(p)
+                        };
+                        if is_new { add_created.push(p.clone()); }
+                    }
+                    chg.push((p.clone(), st));
+                }
             }
             for p in snap.files.keys().filter(|p| !after.contains_key(*p) && !p.exists()) {
                 if is_scratch(&p.to_string_lossy()) { continue; }
                 if bash_tmp(p) { rm_bash.push(p.clone()); } else { chg.push((p.clone(), None)); (del, del_tr) = (true, true); }
             }
+            for p in add_created { self.st.bash_created.insert(p); }
             for p in rm_bash {
-                self.st.mutated.remove(&p); self.st.verified.remove(&p); self.st.edit_counts.remove(&p); after.remove(&p);
+                self.st.bash_created.remove(&p); self.st.mutated.remove(&p); self.st.verified.remove(&p); self.st.edit_counts.remove(&p); after.remove(&p);
             }
             post_ws = Some(after);
         }
@@ -1735,7 +1751,7 @@ impl<'a> ClosingCheck<'a> {
         let trailing_v = (eff_end > 1).then(|| segs[..eff_end - 1].iter().rposition(|(_, op)| *op == ShellOp::And)).flatten().is_some_and(|i| {
             let has_work = segs[..=i].iter().any(|(s, _)| {
                 let w = cmd_head(clean_seg(s)).0;
-                !w.is_empty() && !has_tok("cd|export|set|unset|shopt|umask|local|readonly|true|:", w)
+                !w.is_empty() && !has_tok("cd|export|set|unset|shopt|umask|local|readonly|true|:|mkdir|rm|chmod|touch|ln", w)
             });
             let r = &segs[i + 1..eff_end];
             let is_mut_tail = |t: &str| {
@@ -1818,8 +1834,7 @@ impl<'a> ClosingCheck<'a> {
             let c = crate::text::one_line(s.failed_test_cmds.first().map_or("", |e| e.2.as_str()));
             Some(format!("[harness: earlier failing test suite (`{}`) has not been re-run to green yet; run the full failing test command before finishing.]", crate::compaction::take_note_bytes(&c, 120)))
         } else if pre && r >= 3 && !s.asked[1] {
-            let live_names: HashSet<&str> = s.daemons.iter().filter(|d| proc_watch::alive_start(d.0) == Some(d.1)).map(|d| d.2.as_str()).collect();
-            let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1) && !live_names.contains(d.2.as_str())).then(|| format!("{} (pid {})", d.2, d.0));
+            let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1)).then(|| format!("{} (pid {})", d.2, d.0));
             let ds: Vec<_> = s.daemons.iter().filter_map(dead).collect();
             (!ds.is_empty()).then(|| { s.asked[1] = true; format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", ds.join(", ")) })
         } else { None };

@@ -319,7 +319,16 @@ impl RootScan {
     }
     fn find(&self, name: &str) -> Option<Option<std::fs::FileType>> {
         let w = std::ffi::OsStr::new(name);
-        self.entries.iter().find(|(n, _)| n.as_os_str() == w).map(|(_, ft)| *ft)
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.entries.iter().find(|(n, _)| {
+                n.as_os_str() == w || n.to_str().is_some_and(|s| s.eq_ignore_ascii_case(name))
+            }).map(|(_, ft)| *ft)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            self.entries.iter().find(|(n, _)| n.as_os_str() == w).map(|(_, ft)| *ft)
+        }
     }
     fn has_file(&self, root: &Path, name: &str) -> bool {
         if !self.ok { return root.join(name).is_file(); }

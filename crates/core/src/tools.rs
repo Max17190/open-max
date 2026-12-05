@@ -481,6 +481,7 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
 fn resolve_with_canon(root: &Path, root_canon: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.trim();
     if rel.is_empty() || rel == "." { return Ok(root_canon.to_path_buf()); }
+    #[cfg(target_os = "linux")]
     if !rel.contains(['/', '\\']) && rel != ".." {
         let p = root_canon.join(rel);
         if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) { return Ok(p); }
@@ -2486,7 +2487,6 @@ impl NotRegular {
     }
 }
 pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotRegular> {
-    #[cfg(not(unix))]
     if let Some(bad) = fs::metadata(path).ok().as_ref().and_then(not_regular) { return Err(bad); }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -3156,6 +3156,7 @@ fn hint_text(line: &str) -> &str {
 fn lcs_ascii_bp(a: &[u8], b: &[u8]) -> usize {
     let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let m = a.len();
+    if m == 0 { return 0; }
     if m <= 128 {
         let mut pm = [0u128; 128];
         for (i, &c) in a.iter().enumerate() { pm[(c & 127) as usize] |= 1u128 << i; }
@@ -3404,7 +3405,7 @@ fn for_each_anchor_window<'a>(
         let after = pos + anchor_t.len();
         let nl = memchr::memchr(b'\n', &hb[after..]).map(|i| after + i);
         let raw_end = match nl { Some(n) if n > line_start && hb[n - 1] == b'\r' => n - 1, Some(n) => n, None => hb.len() };
-        if !hb[after..raw_end].iter().all(|&b| b == b' ' || b == b'\t') { continue; }
+        if after > raw_end || !hb[after..raw_end].iter().all(|&b| b == b' ' || b == b'\t') { continue; }
         let (mut ws, mut ok) = (line_start, true);
         for _ in 0..anchor_k {
             if ws == 0 { ok = false; break; }
@@ -4211,6 +4212,14 @@ pub(crate) fn global_gitignore() -> Option<&'static Gitignore> {
     static G: OnceLock<Option<Gitignore>> = OnceLock::new();
     G.get_or_init(|| { let (g, _) = Gitignore::global(); (!g.is_empty()).then_some(g) }).as_ref()
 }
+#[cfg(unix)]
+struct FdGuard(libc::c_int);
+#[cfg(unix)]
+impl Drop for FdGuard { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
+#[cfg(all(unix, not(target_os = "linux")))]
+struct DirGuard(*mut libc::DIR);
+#[cfg(all(unix, not(target_os = "linux")))]
+impl Drop for DirGuard { fn drop(&mut self) { unsafe { libc::closedir(self.0); } } }
 #[cfg(target_os = "linux")]
 fn visit_dir_fd(fd: libc::c_int, mut cb: impl FnMut(libc::c_int, &[u8], *const libc::c_char, u8) -> bool) {
     #[repr(align(8))]
@@ -4218,13 +4227,19 @@ fn visit_dir_fd(fd: libc::c_int, mut cb: impl FnMut(libc::c_int, &[u8], *const l
     let mut buf = Buf([0u8; 8192]);
     'outer: loop {
         let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.0.as_mut_ptr(), buf.0.len()) };
-        if n <= 0 { break; }
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            break;
+        }
+        if n == 0 { break; }
         let (n, mut off) = (n as usize, 0usize);
         while off + 19 < n {
             let reclen = u16::from_ne_bytes([buf.0[off + 16], buf.0[off + 17]]) as usize;
             if reclen < 20 || off + reclen > n { break; }
-            let np = unsafe { buf.0.as_ptr().add(off + 19).cast::<libc::c_char>() };
-            if !cb(fd, unsafe { std::ffi::CStr::from_ptr(np) }.to_bytes(), np, buf.0[off + 18]) { break 'outer; }
+            let Some(nul) = memchr::memchr(0, &buf.0[off + 19..off + reclen]) else { break };
+            let nb = &buf.0[off + 19..off + 19 + nul];
+            let np = nb.as_ptr().cast::<libc::c_char>();
+            if !cb(fd, nb, np, buf.0[off + 18]) { break 'outer; }
             off += reclen;
         }
     }
@@ -4237,14 +4252,15 @@ pub(crate) fn visit_dir_raw(dir: &Path, cb: impl FnMut(libc::c_int, &[u8], *cons
     {
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if fd < 0 { return None; }
+        let _fg = FdGuard(fd);
         visit_dir_fd(fd, cb);
-        unsafe { libc::close(fd); }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let mut cb = cb;
         let d = unsafe { libc::opendir(cpath.as_ptr()) };
         if d.is_null() { return None; }
+        let _dg = DirGuard(d);
         let dfd = unsafe { libc::dirfd(d) };
         loop {
             let ent = unsafe { libc::readdir(d) };
@@ -4252,7 +4268,6 @@ pub(crate) fn visit_dir_raw(dir: &Path, cb: impl FnMut(libc::c_int, &[u8], *cons
             let np = unsafe { (*ent).d_name.as_ptr() };
             if !cb(dfd, unsafe { std::ffi::CStr::from_ptr(np) }.to_bytes(), np, unsafe { (*ent).d_type }) { break; }
         }
-        unsafe { libc::closedir(d); }
     }
     Some(())
 }
@@ -4270,23 +4285,27 @@ mod unix_walk {
     use std::os::unix::ffi::OsStrExt;
     use std::sync::{atomic::Ordering::{AcqRel, Acquire}, Condvar};
 
-    struct Pool { q: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>, cv: Condvar, threads: usize }
+    struct Pool { q: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>, cv: Condvar, threads: AtomicUsize }
     fn pool() -> &'static Arc<Pool> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         POOL.get_or_init(|| {
-            let threads = walk_threads();
-            let p = Arc::new(Pool { q: Mutex::new(Vec::with_capacity(32)), cv: Condvar::new(), threads });
-            for _ in 0..threads {
+            let want = walk_threads();
+            let p = Arc::new(Pool { q: Mutex::new(Vec::with_capacity(32)), cv: Condvar::new(), threads: AtomicUsize::new(0) });
+            let mut spawned = 0usize;
+            for _ in 0..want {
                 let wp = p.clone();
-                let _ = std::thread::Builder::new().name("omx-walk".into()).spawn(move || loop {
+                if std::thread::Builder::new().name("omx-walk".into()).spawn(move || loop {
                     let task = {
                         let mut q = wp.q.lock().unwrap_or_else(|e| e.into_inner());
                         while q.is_empty() { q = wp.cv.wait(q).unwrap_or_else(|e| e.into_inner()); }
                         q.pop().unwrap()
                     };
-                    task();
-                });
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task()));
+                }).is_ok() {
+                    spawned += 1;
+                }
             }
+            p.threads.store(spawned, Relaxed);
             p
         })
     }
@@ -4308,9 +4327,11 @@ mod unix_walk {
     }
     struct DecGuard<'a>(&'a Barrier);
     impl Drop for DecGuard<'_> { fn drop(&mut self) { self.0.dec(); } }
+    struct WorkerGuard<'a>(&'a AtomicUsize);
+    impl Drop for WorkerGuard<'_> { fn drop(&mut self) { self.0.fetch_sub(1, AcqRel); } }
     pub(super) fn par_run(n: usize, work: Arc<dyn Fn() + Send + Sync>) {
         let p = pool();
-        let spawn = n.saturating_sub(1).min(p.threads);
+        let spawn = n.saturating_sub(1).min(p.threads.load(Relaxed));
         if spawn == 0 { work(); return; }
         let bar = Arc::new(Barrier::new(spawn));
         {
@@ -4324,16 +4345,15 @@ mod unix_walk {
         work();
         bar.wait();
     }
-    struct FdGuard(libc::c_int);
-    impl Drop for FdGuard { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
     struct FileBatch { _fg: FdGuard, dfd: libc::c_int, dir: PathBuf, names: Vec<u8>, files: Vec<(u32, u32, bool)> }
     struct Scratch { names: Vec<u8>, ents: Vec<(u32, u32, u8)>, buf: Vec<u8> }
     thread_local! {
         static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch { names: Vec::with_capacity(4096), ents: Vec::with_capacity(128), buf: Vec::new() });
     }
-    struct IgCfg { repo_root: Option<PathBuf>, exclude: Option<Arc<Gitignore>>, global: Option<&'static Gitignore> }
+    type IgLevel = (Option<Arc<Gitignore>>, Option<Arc<Gitignore>>);
+    struct IgCfg { repo_root: Option<PathBuf>, exclude: Option<Arc<Gitignore>>, global: Option<&'static Gitignore>, remap: Option<(PathBuf, PathBuf)> }
     impl IgCfg {
-        fn build(scope_canon: &Path, canon: &Path) -> (Self, Vec<Arc<Gitignore>>, Vec<Arc<Gitignore>>) {
+        fn build(scope_canon: &Path, walk_root: &Path, canon: &Path) -> (Self, Vec<IgLevel>) {
             let repo_root = canon.ancestors().find(|d| d.join(".git").exists() || d.join(".jj").exists()).map(Path::to_path_buf);
             let exclude = repo_root.as_deref().and_then(|rr| {
                 let dg = rr.join(".git");
@@ -4344,23 +4364,33 @@ mod unix_walk {
                 let _ = gb.add(&ex);
                 gb.build().ok().filter(|g| !g.is_empty()).map(Arc::new)
             });
-            let (mut init_gi, mut init_ig) = (Vec::new(), Vec::new());
+            let mut levels = Vec::new();
             let anc_top = repo_root.as_deref().unwrap_or(scope_canon);
             if let Ok(rel) = canon.strip_prefix(anc_top) {
                 let mut cur = anc_top.to_path_buf();
                 for comp in rel.components() {
-                    for (name, dst) in [(".gitignore", &mut init_gi), (".ignore", &mut init_ig)] {
+                    let load = |name: &str| {
                         let p = cur.join(name);
-                        if p.is_file() { let (r, _) = Gitignore::new(&p); if !r.is_empty() { dst.push(Arc::new(r)); } }
-                    }
+                        p.is_file().then(|| { let (r, _) = Gitignore::new(&p); (!r.is_empty()).then(|| Arc::new(r)) }).flatten()
+                    };
+                    let (gi, ig) = (load(".gitignore"), load(".ignore"));
+                    if gi.is_some() || ig.is_some() { levels.push((gi, ig)); }
                     cur.push(comp);
                 }
             }
             let global = repo_root.as_ref().and_then(|_| global_gitignore());
-            (Self { repo_root, exclude, global }, init_gi, init_ig)
+            let remap = (walk_root != canon).then(|| (walk_root.to_path_buf(), canon.to_path_buf()));
+            (Self { repo_root, exclude, global, remap }, levels)
         }
-        fn dropped(&self, gi: &[Arc<Gitignore>], ig: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> bool {
-            for r in ig.iter().rev().chain(gi.iter().rev()) { let m = r.matched(path, is_dir); if !m.is_none() { return m.is_ignore(); } }
+        fn dropped(&self, levels: &[IgLevel], raw_path: &Path, is_dir: bool) -> bool {
+            let mapped;
+            let path = if let Some((from, to)) = &self.remap {
+                if let Ok(rel) = raw_path.strip_prefix(from) { mapped = to.join(rel); mapped.as_path() } else { raw_path }
+            } else { raw_path };
+            for (gi, ig) in levels.iter().rev() {
+                if let Some(r) = ig { let m = r.matched(path, is_dir); if !m.is_none() { return m.is_ignore(); } }
+                if let Some(r) = gi { let m = r.matched(path, is_dir); if !m.is_none() { return m.is_ignore(); } }
+            }
             if let Some(ex) = &self.exclude { let m = ex.matched(path, is_dir); if !m.is_none() { return m.is_ignore(); } }
             if let (Some(g), Some(rr)) = (self.global, self.repo_root.as_deref()) {
                 let m = g.matched(path.strip_prefix(rr).unwrap_or(path), is_dir);
@@ -4369,9 +4399,9 @@ mod unix_walk {
             false
         }
     }
-    struct DirWork { dir: PathBuf, depth: usize, gi: Vec<Arc<Gitignore>>, ig: Vec<Arc<Gitignore>> }
+    struct DirWork { dir: PathBuf, depth: usize, levels: Vec<IgLevel> }
     enum Work { Dir(DirWork), Files(Arc<FileBatch>, usize, usize) }
-    struct Job<S, F, FL> { cfg: IgCfg, work: Mutex<Vec<Work>>, bar: Barrier, on_file: F, flush: FL, _m: std::marker::PhantomData<fn() -> S> }
+    struct Job<S, F, FL> { cfg: IgCfg, work: Mutex<Vec<Work>>, bar: Barrier, workers: AtomicUsize, on_file: F, flush: FL, _m: std::marker::PhantomData<fn() -> S> }
     pub(super) fn run<S, F, FL>(scope_canon: &Path, walk_root: &Path, canon: &Path, on_file: F, flush: FL)
     where
         S: Default + 'static,
@@ -4389,10 +4419,10 @@ mod unix_walk {
             return;
         }
         if !meta.is_dir() { return; }
-        let (cfg, init_gi, init_ig) = IgCfg::build(scope_canon, canon);
+        let (cfg, init_levels) = IgCfg::build(scope_canon, walk_root, canon);
         let job = Arc::new(Job {
-            cfg, work: Mutex::new(vec![Work::Dir(DirWork { dir: walk_root.to_path_buf(), depth: 0, gi: init_gi, ig: init_ig })]),
-            bar: Barrier::new(1), on_file, flush, _m: std::marker::PhantomData,
+            cfg, work: Mutex::new(vec![Work::Dir(DirWork { dir: walk_root.to_path_buf(), depth: 0, levels: init_levels })]),
+            bar: Barrier::new(1), workers: AtomicUsize::new(0), on_file, flush, _m: std::marker::PhantomData,
         });
         drain_job(&job);
         job.bar.wait();
@@ -4427,9 +4457,19 @@ mod unix_walk {
     {
         if rem == 0 { return; }
         let p = pool();
-        let wake = rem.min(p.threads);
+        let target = rem.min(p.threads.load(Relaxed));
+        if target == 0 { return; }
+        let wake = loop {
+            let cur = job.workers.load(Acquire);
+            if cur >= target { return; }
+            let add = target - cur;
+            if job.workers.compare_exchange_weak(cur, cur + add, AcqRel, Acquire).is_ok() { break add; }
+        };
         let mut pq = p.q.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..wake { let j2 = job.clone(); pq.push(Arc::new(move || drain_job(&j2))); }
+        for _ in 0..wake {
+            let j2 = job.clone();
+            pq.push(Arc::new(move || { let _wg = WorkerGuard(&j2.workers); drain_job(&j2); }));
+        }
         drop(pq);
         if wake == 1 { p.cv.notify_one(); } else { p.cv.notify_all(); }
     }
@@ -4460,9 +4500,17 @@ mod unix_walk {
             match item {
                 Work::Files(batch, lo, hi) => run_batch(job, &mut local, &batch, lo, hi),
                 Work::Dir(item) => if let Ok(c_dir) = CString::new(item.dir.as_os_str().as_bytes()) {
-                    let dfd = unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-                    if dfd >= 0 {
-                        let fg = FdGuard(dfd);
+                    #[cfg(target_os = "linux")]
+                    let open_dir = {
+                        let dfd = unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+                        (dfd >= 0).then(|| (FdGuard(dfd), dfd))
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let open_dir = {
+                        let d = unsafe { libc::opendir(c_dir.as_ptr()) };
+                        (!d.is_null()).then(|| { let dfd = unsafe { libc::dirfd(d) }; (DirGuard(d), dfd) })
+                    };
+                    if let Some((dir_handle, dfd)) = open_dir {
                         let mut shard = None;
                         SCRATCH.with(|sc| {
                             let Scratch { names, ents, buf } = &mut *sc.borrow_mut();
@@ -4478,11 +4526,27 @@ mod unix_walk {
                             #[cfg(target_os = "linux")]
                             visit_dir_fd(dfd, |_, nb, _, dt| { push_ent(nb, dt); true });
                             #[cfg(not(target_os = "linux"))]
-                            let _ = visit_dir_raw(&item.dir, |_, nb, _, dt| { push_ent(nb, dt); true });
-                            let (mut gi, mut ig) = (item.gi, item.ig);
-                            if saw_gi { let (r, _) = Gitignore::new(item.dir.join(".gitignore")); if !r.is_empty() { gi.push(Arc::new(r)); } }
-                            if saw_ig { let (r, _) = Gitignore::new(item.dir.join(".ignore")); if !r.is_empty() { ig.push(Arc::new(r)); } }
-                            let has_rules = !gi.is_empty() || !ig.is_empty() || job.cfg.exclude.is_some() || job.cfg.global.is_some();
+                            loop {
+                                let ent = unsafe { libc::readdir(dir_handle.0) };
+                                if ent.is_null() { break; }
+                                let np = unsafe { (*ent).d_name.as_ptr() };
+                                push_ent(unsafe { std::ffi::CStr::from_ptr(np) }.to_bytes(), unsafe { (*ent).d_type });
+                            }
+                            let mut levels = item.levels;
+                            if saw_gi || saw_ig {
+                                let load = |on: bool, name: &str| {
+                                    on.then(|| {
+                                        let p = if let Some((from, to)) = &job.cfg.remap {
+                                            item.dir.strip_prefix(from).map_or_else(|_| item.dir.join(name), |r| to.join(r).join(name))
+                                        } else { item.dir.join(name) };
+                                        let (r, _) = Gitignore::new(&p);
+                                        (!r.is_empty()).then(|| Arc::new(r))
+                                    }).flatten()
+                                };
+                                let (g, i) = (load(saw_gi, ".gitignore"), load(saw_ig, ".ignore"));
+                                if g.is_some() || i.is_some() { levels.push((g, i)); }
+                            }
+                            let has_rules = !levels.is_empty() || job.cfg.exclude.is_some() || job.cfg.global.is_some();
                             let mut scratch_path = if has_rules { item.dir.clone() } else { PathBuf::new() };
                             let big_dir = ents.len() > 64;
                             let (mut bnames, mut bfiles) = if big_dir { (Vec::with_capacity(names.len()), Vec::with_capacity(ents.len())) } else { (Vec::new(), Vec::new()) };
@@ -4492,13 +4556,13 @@ mod unix_walk {
                                 let Some((is_dir, is_lnk)) = classify(dfd, c_ptr, dt) else { continue };
                                 if has_rules {
                                     scratch_path.push(OsStr::from_bytes(nb));
-                                    let drop_it = job.cfg.dropped(&gi, &ig, &scratch_path, is_dir);
+                                    let drop_it = job.cfg.dropped(&levels, &scratch_path, is_dir);
                                     scratch_path.pop();
                                     if drop_it { continue; }
                                 }
                                 if is_dir {
                                     if item.depth + 1 < 24 {
-                                        pushed.push(Work::Dir(DirWork { dir: item.dir.join(OsStr::from_bytes(nb)), depth: item.depth + 1, gi: gi.clone(), ig: ig.clone() }));
+                                        pushed.push(Work::Dir(DirWork { dir: item.dir.join(OsStr::from_bytes(nb)), depth: item.depth + 1, levels: levels.clone() }));
                                     }
                                 } else if big_dir {
                                     let bo = bnames.len() as u32;
@@ -4512,18 +4576,28 @@ mod unix_walk {
                         });
                         if let Some((bnames, bfiles)) = shard {
                             let n = bfiles.len();
-                            let batch = Arc::new(FileBatch { _fg: fg, dfd, dir: item.dir, names: bnames, files: bfiles });
-                            if n > 48 {
-                                for lo in (48..n).step_by(48) { pushed.push(Work::Files(batch.clone(), lo, (lo + 48).min(n))); }
-                                let rem = {
-                                    let mut w = job.work.lock().unwrap_or_else(|e| e.into_inner());
-                                    job.bar.pending.fetch_add(pushed.len(), Relaxed);
-                                    w.extend(pushed.drain(..));
-                                    w.len()
-                                };
-                                wake_pool(job, rem);
+                            #[cfg(target_os = "linux")]
+                            let batch_fg = Some((dir_handle, dfd));
+                            #[cfg(not(target_os = "linux"))]
+                            let batch_fg = {
+                                let dup_fd = unsafe { libc::fcntl(dfd, libc::F_DUPFD_CLOEXEC, 0) };
+                                drop(dir_handle);
+                                (dup_fd >= 0).then(|| (FdGuard(dup_fd), dup_fd))
+                            };
+                            if let Some((fg, bdfd)) = batch_fg {
+                                let batch = Arc::new(FileBatch { _fg: fg, dfd: bdfd, dir: item.dir, names: bnames, files: bfiles });
+                                if n > 48 {
+                                    for lo in (48..n).step_by(48) { pushed.push(Work::Files(batch.clone(), lo, (lo + 48).min(n))); }
+                                    let rem = {
+                                        let mut w = job.work.lock().unwrap_or_else(|e| e.into_inner());
+                                        job.bar.pending.fetch_add(pushed.len(), Relaxed);
+                                        w.extend(pushed.drain(..));
+                                        w.len()
+                                    };
+                                    wake_pool(job, rem);
+                                }
+                                run_batch(job, &mut local, &batch, 0, n.min(48));
                             }
-                            run_batch(job, &mut local, &batch, 0, n.min(48));
                         }
                     }
                 },
@@ -5005,7 +5079,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
                     loop {
                         match file.read(&mut buf[n..65_536]) {
                             Ok(0) => break,
-                            Ok(k) => { n += k; if n == 65_536 || (k < 65_536 && (k & 4095) != 0) { break; } }
+                            Ok(k) => { n += k; if n == 65_536 { break; } }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                             Err(_) => { c_c[4].fetch_add(1, Relaxed); return; }
                         }

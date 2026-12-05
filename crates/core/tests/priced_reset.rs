@@ -249,9 +249,9 @@ async fn epoch_cooldown_blocks_consecutive_folds_within_sixteen_turns() {
         let cmd = format!("python3 -c \"print('{i}:' + 'a' * 60000)\"");
         replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": cmd}), 55_000 + i * 15_000));
     }
-    replies.extend([text_reply("done", 235_000), text_reply("spec audit ok", 236_000)]);
+    replies.push(text_reply("done", 235_000));
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
-    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (16, 1, 1));
+    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (15, 1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
