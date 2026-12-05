@@ -1500,13 +1500,13 @@ mod tests {
         let off = run_paced(None).await;
         let on = run_paced(Some(2.0)).await;
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!((off.len(), on.len()), (9, 9));
+        assert_eq!((off.len(), on.len()), (10, 10));
         assert_eq!(off[..4], on[..4]);
         let notes = |b: &Value| {
             b["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
                 .matches(crate::notes::BUDGET_NOTE_MARK).count()
         };
-        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3]);
+        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3, 3]);
     }
 
     #[tokio::test]

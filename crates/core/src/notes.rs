@@ -629,7 +629,7 @@ fn file_redir_state(s: &str) -> (bool, bool) {
 }
 pub(crate) fn has_file_redir(s: &str) -> bool { file_redir_state(s).0 }
 fn is_art_redir_v(t: &str) -> bool {
-    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf";
+    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf|gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as";
     let ws = shell_words(clean_seg(t));
     let (w, a) = seg_cmd_slice(&ws);
     !t.contains("<<") && !is_pure_file_write_cmd(t) && !is_bash_file_edit(t)
@@ -1768,6 +1768,7 @@ impl<'a> ClosingCheck<'a> {
                 match seg_cmd_slice(&ws) {
                     ("cargo", a) => a.first() == Some(&"fmt"),
                     ("git", a) => matches!(a.first().copied(), Some("checkout" | "restore" | "reset" | "apply" | "stash")),
+                    ("gcc" | "g++" | "clang" | "clang++" | "cc" | "c++" | "rustc" | "ar" | "ld" | "as", _) => true,
                     _ => is_bash_file_edit(t),
                 }
             };
@@ -3430,6 +3431,15 @@ mod tests {
         assert!(cc_h6.is_dirty(), "H6: pure redirect segment chained with artifact redirect must stay dirty");
         rec_bash(&mut cc_h6, "gcc main.c -o app && ./app", true, "ok\n", || { fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x01").unwrap(); });
         assert!(!cc_h6.is_dirty(), "H6: compile && run must mark verified");
+        // Greptile P2: `cat > main.c && gcc main.c -o app > build.log` must stay dirty (compilation != run).
+        let mut cc_p2 = ClosingCheck::new(&dir);
+        cc_p2.st.executed_rounds = 6;
+        rec_bash(&mut cc_p2, "cat > main.c && gcc main.c -o app > build.log", true, "", || {
+            fs::write(&main_c, "int main(){return 1;}\n").unwrap();
+            fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x02").unwrap();
+            fs::write(dir.join("build.log"), "ok\n").unwrap();
+        });
+        assert!(cc_p2.is_dirty(), "Greptile P2: compile redirected to build.log must stay dirty");
 
         let (paths, staged) = parse_porcelain_z("M  staged.rs\0?? new.txt\0R  new_name.rs\0old_name.rs\0", &dir);
         assert!(staged && paths == vec![dir.join("staged.rs"), dir.join("new.txt"), dir.join("new_name.rs")]);

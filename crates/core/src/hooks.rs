@@ -548,7 +548,7 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
             Ok((0, _, _)) => return HookRun::Allow,
             Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
             Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
-            Err(e) if hook.protocol == ToolProtocol::PythonScript && (e.contains("worker exited unexpectedly") || e.contains("invalid worker JSON")) => {}
+            Err(e) if hook.protocol == ToolProtocol::PythonScript && e == worker::PY_HANDSHAKE_ERR => {}
             Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
             Err(e) => return HookRun::Block(format!("hook '{}' {e}", hook.source_path.display())),
         }

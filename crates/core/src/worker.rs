@@ -16,6 +16,7 @@ use crate::state::CancelToken;
 use crate::text::{ceil_char_boundary, one_line, sha256_hex};
 use crate::tools::{self, OutputCaps, ToolOutcome};
 const MAX_RESP: usize = 16 * 1024 * 1024;
+pub(crate) const PY_HANDSHAKE_ERR: &str = "python worker handshake failed";
 const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
 const PY_RUNNER: &str = "\
@@ -25,6 +26,7 @@ ifd=os.dup(0); os.set_inheritable(ifd,False)
 dn=os.open(os.devnull,os.O_RDONLY); os.dup2(dn,0); os.close(dn); os.dup2(2,1)
 proto=os.fdopen(pfd,'w',encoding='utf-8',buffering=1); pin=os.fdopen(ifd,'r',encoding='utf-8')
 bc=os.getcwd(); be=dict(os.environ); mods={}; codes={}
+proto.write('{\"ready\":1}\\n'); proto.flush()
 class _Stdin(io.StringIO):
  encoding='utf-8'
  def __init__(self,s):
@@ -376,6 +378,7 @@ async fn run_guarded(
         }
     });
     let fm = pooled.is_none() && matches!(key.0, WorkerKind::Mcp(..));
+    let fp = pooled.is_none() && matches!(key.0, WorkerKind::Python | WorkerKind::PythonBin(_));
     let mut w = match pooled { Some(w) => w, None => spawn_worker(&key).map_err(|e| (false, e))? };
     if let Some(data) = want_img_data {
         let img_root = data.join("tool-images");
@@ -388,6 +391,10 @@ async fn run_guarded(
         }
     }
     let work = async {
+        if fp {
+            let rdy = read_line(&mut w.stdout).await?.ok_or(PY_HANDSHAKE_ERR)?;
+            if rdy.trim_ascii() != br#"{"ready":1}"# { return Err(PY_HANDSHAKE_ERR.into()); }
+        }
         if fm {
             let p = json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}});
             let init = mcp_req(&mut w, "initialize", p).await??;
@@ -463,7 +470,7 @@ pub(crate) async fn call_tool(
     kind: WorkerKind, name: &str, script: &Path, sha: &str, args: &Value, env: &[String],
     data: &Path, cwd: &Path, timeout_secs: u64, caps: OutputCaps, cancel: Arc<CancelToken>,
     script_argv: Option<&[String]>, meta: Option<&fs::Metadata>,
-) -> ToolOutcome {
+) -> Result<ToolOutcome, ()> {
     let managed = matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node);
     let want_img = (managed && caps.images).then_some(data);
     let ndjson_img = make_image_dir(data, matches!(kind, WorkerKind::Ndjson(..)) && caps.images);
@@ -514,11 +521,12 @@ pub(crate) async fn call_tool(
             if let Some(d) = taken_img { drain_image_dir(&d, &mut o); }
             o
         }
+        Err((false, e)) if e == PY_HANDSHAKE_ERR && script_argv.is_some() => return Err(()),
         Ok(Resp::Mcp(Err(e))) | Err((false, e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
         Err((true, _)) => ToolOutcome::err(format!("external tool '{name}' cancelled by user")),
     };
     ndjson_img.take_into(&mut out, attach);
-    out
+    Ok(out)
 }
 fn make_outcome(ok: bool, raw: String, code: i32, cap: usize) -> ToolOutcome {
     let total = raw.len() as u64;

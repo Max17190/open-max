@@ -1788,4 +1788,19 @@ async fn apex_v13_venv_python_hooks_auto_warm_and_fresh_py_hot_reload() {
         let r = reg.execute("fresh_py", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
         assert!(r.ok && r.output.trim() == format!("{ver}|{warm_pid}"), "rapid edit {ver} must reload cleanly on same warm PID {warm_pid}: got {}", r.output);
     }
+
+    // 3. Greptile P1: failed PythonScript emitting "invalid worker JSON" MUST run exactly once (never retried cold!).
+    let log_file = t.root.join("once.log");
+    t.write(
+        "scripts/fail_once.py",
+        "import sys\n_ = sys.stdin.read()\nopen('once.log', 'a').write('ran\\n')\nsys.exit('invalid worker JSON')\n",
+    );
+    t.write(
+        ".openmax/tools/fail_once.toml",
+        "name = \"fail_once\"\ndescription = \"Fails with worker-error text\"\ncommand = \"python3\"\nargs = [\"scripts/fail_once.py\"]\n",
+    );
+    let reg3 = t.registry();
+    let fo = reg3.execute("fail_once", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!fo.ok && fo.output.contains("invalid worker JSON"), "fo={}:{}", fo.ok, fo.output);
+    assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1, "failed script must NEVER run twice");
 }
