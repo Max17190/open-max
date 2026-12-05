@@ -71,6 +71,8 @@ async fn approval_esc_ctrl_o_find_sessions_and_event_safety() {
     let (mut app, dir) = app_fixture();
     let mut turn = wait_turn(&app, "ap");
     app.on_agent_event(approval("ap"));
+    // An answer counts once the card has been drawn with the whole call in it.
+    frame(&mut app, 60, 20);
     app.approval_keys.settle();
     press(&mut app, key(KeyCode::Enter)).await;
     let rep = KeyEvent { kind: KeyEventKind::Repeat, ..key(KeyCode::Char('y')) };

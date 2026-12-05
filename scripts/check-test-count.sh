@@ -28,8 +28,8 @@ set -u -o pipefail
 # Wave-5 dead-test pruning removed 72,326 formatted LOC of cosmetic, prose, and
 # redundant micro-tests while consolidating overlapping cases into table-driven
 # and property tests (P1..P6) with 100% real-bug/security/thesis coverage intact.
-linux_floor=614
-macos_floor=607
+linux_floor=616
+macos_floor=609
 target=2000
 
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
