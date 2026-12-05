@@ -38,10 +38,7 @@ pub fn default_report(findings: &[Finding]) -> (Vec<&Finding>, Option<String>) {
     let counts: Vec<String> = counted.into_iter().map(|(k, ps)| match (k, ps.len()) {
         ("memory", 1) => format!("1 memory{tail}"),
         ("memory", n) => format!("{n} memories{tail}"),
-        (k, 1) if k.ends_with('s') => format!("1 {k} file"),
-        (k, n) if k.ends_with('s') => format!("{n} {k} files"),
-        (k, 1) => format!("1 {k}"),
-        (k, n) => format!("{n} {k}s"),
+        (k, n) => format!("{n} {k}{}{}", if k.ends_with('s') { " file" } else { "" }, if n == 1 { "" } else { "s" }),
     }).collect();
     (rows, Some(format!("ok: {} (openmax --check --all lists them)", counts.join(", "))))
 }
@@ -88,12 +85,9 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
             Ok((text, s)) => {
                 id = Some(s.name.clone());
                 tmeta.push((s.name.clone(), path.clone()));
-                let i = tf.len();
-                let val = registry::raw_manifest_value(&text);
-                let tc = clamped(val.as_ref(), "timeout_secs", " seconds", "tool", registry::MIN_TIMEOUT_SECS, registry::MAX_TIMEOUT_SECS);
-                tclamps.extend(tc.map(|r| (i, r)));
+                let (i, val) = (tf.len(), registry::raw_manifest_value(&text));
                 let raw_d = val.as_ref().and_then(|v| v.get("description")?.as_str()).map(|d| one_line(d.trim()));
-                tclamps.extend(desc_gap(raw_d.as_deref(), &s.name, true).map(|r| (i, r)));
+                tclamps.extend(clamped(val.as_ref(), "timeout_secs", "tool", registry::MIN_TIMEOUT_SECS, registry::MAX_TIMEOUT_SECS).into_iter().chain(desc_issue(raw_d.as_deref(), &s.name, 0)).map(|r| (i, r)));
                 let miss = match &s.kind {
                     ToolKind::External(e) => {
                         if registry::is_tool_manifest(&path) { record_refs(&mut refs, root, &e.command, &e.args); }
@@ -138,13 +132,12 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
                 continue;
             }
             let mut id = None;
-            let st = match fs::read_to_string(&path).map_err(|er| format!("unreadable: {er}")).and_then(|t| skills::parse_skill_source(&path, &t).map(|s| (t, s))) {
+            let st = match registry::read_utf8_text(&path).and_then(|t| skills::parse_skill_source(&path, &t).map(|s| (t, s))) {
                 Ok((text, s)) => {
                     id = Some(s.name.clone());
                     smeta.push((s.name.clone(), path.clone()));
                     let i = sf.len();
-                    snotes.extend(desc_gap(skills::raw_description(&text).as_deref(), &s.name, false).map(|r| (i, r)));
-                    snotes.extend(agent_skills_name_issue(&s.name).map(|r| (i, r)));
+                    snotes.extend(desc_issue(skills::raw_description(&text).as_deref(), &s.name, 1).into_iter().chain(agent_skills_name_issue(&s.name)).map(|r| (i, r)));
                     if let Some(found) = miscased_skill_file(&e) {
                         let f = found.file_name().unwrap_or_default().to_string_lossy();
                         let exact = fs::read_dir(&e).ok().is_some_and(|rd| rd.flatten().any(|x| x.file_name() == "SKILL.md"));
@@ -176,14 +169,11 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
         for path in sorted_dir_entries(&dir) {
             if !path.is_file() || registry::ext_str(&path) != "md" { continue; }
             let mut id = None;
-            let st = match fs::read_to_string(&path).map_err(|e| format!("unreadable: {e}")).and_then(|t| templates::parse_template_source(&path, &t).map(|v| (t, v))) {
+            let st = match registry::read_utf8_text(&path).and_then(|t| templates::parse_template_source(&path, &t).map(|v| (t, v))) {
                 Ok((text, t)) => {
                     id = Some(t.name.clone());
                     let pfx = format!("/{}", t.name);
-                    if let Some(w) = templates::raw_description(&text) {
-                        let d = desc_cap(&w, templates::MAX_TEMPLATE_DESC_CHARS, &pfx, "description:", "the completion popup", "");
-                        tplnotes.extend(d.map(|r| (tplf.len(), r)));
-                    }
+                    if let Some(r) = desc_issue(templates::raw_description(&text).as_deref(), &pfx, 2) { tplnotes.push((tplf.len(), r)); }
                     Status::Ok(format!("template /{}", t.name))
                 }
                 Err(r) => Status::Err(r),
@@ -197,25 +187,19 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
     let (mut hf, mut hev, mut hex, mut hcl) = (Vec::<Entry>::new(), Vec::new(), Vec::new(), Vec::new());
     for path in ext_candidates(&hooks::hook_dirs(data, root), false) {
         let Some(read) = read_ext_candidate(&path) else { continue };
-        let id = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+        let id = registry::stem_str(&path).map(str::to_string);
         let st = match read.and_then(|t| hooks::parse_hook_source(&path, &t).map(|h| (t, h))) {
             Ok((text, h)) => {
                 for f in h.tool_filters() {
                     if let Some(r) = unknown_tool_reason(f, &known, &path, root, "this hook never runs", false) { hex.push(fwarn("hook", path.clone(), r)); }
                 }
-                let i = hf.len();
-                let max_t = hooks::max_timeout_secs(h.event, h.blocking);
-                let val = registry::raw_manifest_value(&text);
-                if let Some(mut r) = clamped(val.as_ref(), "timeout_secs", " seconds", "hook", hooks::MIN_TIMEOUT_SECS, max_t) {
+                let (i, val, mt) = (hf.len(), registry::raw_manifest_value(&text), hooks::max_timeout_secs(h.event, h.blocking));
+                if let Some(mut r) = clamped(val.as_ref(), "timeout_secs", "hook", hooks::MIN_TIMEOUT_SECS, mt) {
                     if h.gates() { r.push_str("; a gate that times out blocks"); }
-                    else if h.event == HookEvent::TurnEnd {
-                        let mx = tools::BASH_MAX_TIMEOUT_SECS;
-                        r.push_str(&format!("; with `blocking = true`, a completion gate may set up to {mx}"));
-                    }
+                    else if h.event == HookEvent::TurnEnd { r.push_str(&format!("; with `blocking = true`, a completion gate may set up to {}", tools::BASH_MAX_TIMEOUT_SECS)); }
                     hcl.push((i, r));
                 }
-                let mr = clamped(val.as_ref(), "max_refusals", "", "gate's max_refusals", 1, hooks::MAX_TURN_END_CONTINUATIONS as u64);
-                hcl.extend(mr.map(|r| (i, r)));
+                if let Some(r) = clamped(val.as_ref(), "max_refusals", "gate's max_refusals", 1, hooks::MAX_TURN_END_CONTINUATIONS as u64) { hcl.push((i, r)); }
                 hev.push(Some(h.event.as_str()));
                 if h.is_declarative() { Status::Ok(format!("declarative hook on {}", h.event.as_str())) }
                 else {
@@ -296,7 +280,8 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
         findings.push(fnd("settings", spath, st));
     }
     if let Some((path, reason)) = sessions::index_damage(data) {
-        let aside = (1..).map(|n| path.with_extension(if n == 1 { "json.damaged".into() } else { format!("json.damaged-{n}") })).find(|p| fs::symlink_metadata(p).is_err()).unwrap();
+        let ext = |n| if n == 1 { "json.damaged".into() } else { format!("json.damaged-{n}") };
+        let aside = (1..).map(|n| path.with_extension(ext(n))).find(|p| fs::symlink_metadata(p).is_err()).unwrap();
         let idx = shell_quote(&path);
         findings.push(ferr("sessions", path, format!("{reason}; close every openmax, then move it aside to start a new index: mv -n {idx} {} && test ! -e {idx} || {{ echo 'the index was not moved; run openmax --check again'; false; }}", shell_quote(&aside))));
     }
@@ -313,7 +298,7 @@ pub fn shell_quote(path: &Path) -> String { format!("'{}'", path.to_string_lossy
 pub fn trust_command(project: &Path) -> String { format!("cd {} && openmax --trust-project", shell_quote(project)) }
 fn find_in_dir(dir: &Path, pred: fn(&Path) -> bool) -> Option<PathBuf> {
     for p in fs::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')) else { continue };
+        let Some(name) = registry::name_str(&p).filter(|n| !n.starts_with('.')) else { continue };
         if p.is_dir() { if let Some(f) = find_in_dir(&p, pred) { return Some(PathBuf::from(name).join(f)); } }
         else if pred(&p) { return Some(PathBuf::from(name)); }
     }
@@ -338,13 +323,11 @@ fn memory_findings(project_root: &Path) -> Vec<Finding> {
             }
             continue;
         }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        let is_file = tgt.is_some_and(|p| p.is_file());
+        let (stem, is_file) = (registry::stem_str(&path).unwrap_or_default(), tgt.is_some_and(|p| p.is_file()));
         if let Some(m) = scan.entries.iter().find(|e| e.name == stem && is_file) {
             let vis = if m.in_index { "indexed at the next prompt freeze (session start, /reload, or any refreeze); a running session sees it once its prefix rebuilds".into() }
                 else { format!("{MEMORY_NOT_INDEXED} (unused; a read_file revives it)") };
-            let cap = memory::MAX_DESCRIPTION_CHARS;
-            let st = if m.description_clipped() { Status::Warn(format!("memory '{stem}' is {vis}, but its first line runs past the {cap}-char index cap: the line a future session reads is clipped there, so keep it a one-line summary and put the rest in the body")) }
+            let st = if m.description_clipped() { Status::Warn(format!("memory '{stem}' is {vis}, but its first line runs past the {}-char index cap: the line a future session reads is clipped there, so keep it a one-line summary and put the rest in the body", memory::MAX_DESCRIPTION_CHARS)) }
                 else { Status::Ok(format!("memory '{stem}' — {vis}")) };
             out.push(fnd("memory", path, st));
             continue;
@@ -367,7 +350,7 @@ pub async fn run_examples(root: &Path, data: &Path, report: impl FnMut(&ExampleV
 }
 async fn run_examples_within(root: &Path, data: &Path, stack: &str, mut report: impl FnMut(&ExampleVerdict)) -> Result<Vec<ExampleVerdict>, String> {
     use crate::{hooks::PreToolResult, permissions::PermissionDecision};
-    let rkey = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).display().to_string();
+    let rkey = crate::state::canonical_root(root).display().to_string();
     if stack.lines().any(|r| r == rkey) { return Err(format!("examples for {rkey} are already running in a parent process; an example must not invoke openmax --run-examples")); }
     if !trust::is_trusted(data, root)? { return Err(format!("project {} is not trusted; inspect it, then trust it once from a terminal with `{}`", root.display(), trust_command(root))); }
     let settings = config::load(data)?;
@@ -406,16 +389,17 @@ async fn run_examples_within(root: &Path, data: &Path, stack: &str, mut report: 
     Ok(results)
 }
 fn example_verdict(outcome: &tools::ToolOutcome, example: &registry::ToolExample) -> Result<(), String> {
-    if !outcome.ok { return Err(format!("example run failed; got:\n{}", detail(&outcome.output))); }
+    let d = || detail(&outcome.output);
+    if !outcome.ok { return Err(format!("example run failed; got:\n{}", d())); }
     let Some(pat) = &example.expect_regex else { return Ok(()) };
     let re = regex::Regex::new(pat).map_err(|e| one_line(&format!("example.expect_regex does not compile: {e}")))?;
-    if re.is_match(outcome.output.trim_end()) { Ok(()) } else { Err(format!("want expect_regex {pat:?}, got:\n{}", detail(&outcome.output))) }
+    if re.is_match(outcome.output.trim_end()) { Ok(()) } else { Err(format!("want expect_regex {pat:?}, got:\n{}", d())) }
 }
 fn detail(output: &str) -> String {
     let text = output.trim_end();
     if text.is_empty() { return "        (no output)".into(); }
-    let start = text.char_indices().rev().take(EXAMPLE_DETAIL_CHARS).last().map_or(0, |(i, _)| i);
-    let mut lines = if start > 0 { vec!["        ...".into()] } else { Vec::new() };
+    let start = text.char_indices().rev().nth(EXAMPLE_DETAIL_CHARS - 1).map_or(0, |(i, _)| i);
+    let mut lines: Vec<String> = (start > 0).then(|| "        ...".into()).into_iter().collect();
     lines.extend(text[start..].lines().map(|l| format!("        {l}")));
     lines.join("\n")
 }
@@ -436,15 +420,14 @@ fn watch_cancel_signals(cancel: std::sync::Arc<crate::state::CancelToken>) {
 #[cfg(not(unix))]
 fn watch_cancel_signals(_: std::sync::Arc<crate::state::CancelToken>) {}
 fn hygiene_findings(root: &Path, data: &Path, tools: &[(String, PathBuf)], skills: &[(String, PathBuf)]) -> Vec<Finding> {
-    let Ok(u) = sessions::load_extension_usage(data, root) else { return Vec::new() };
-    if u.total_calls < 50 { return Vec::new(); }
-    let mut out = Vec::new();
-    for (k, es, map, verb, tail) in [
-        ("tool", tools, &u.tools, "called", "; its schema is pure prompt tax - consider deleting it"),
-        ("skill", skills, &u.skills, "read", "; consider deleting or merging it"),
+    let Some(u) = sessions::load_extension_usage(data, root).ok().filter(|u| u.total_calls >= 50) else { return Vec::new() };
+    let (mut out, tot) = (Vec::new(), u.total_calls);
+    for (k, es, map, msg) in [
+        ("tool", tools, &u.tools, format!("called across {tot} recorded calls; its schema is pure prompt tax - consider deleting it")),
+        ("skill", skills, &u.skills, format!("read across {tot} recorded calls; consider deleting or merging it")),
     ] {
-        for (n, p) in es.iter().filter(|(n, _)| map.get(n).map_or(0, |e| e.calls) == 0) {
-            out.push(fwarn(k, p.clone(), format!("'{n}' was never {verb} across {} recorded calls{tail}", u.total_calls)));
+        for (n, p) in es {
+            if map.get(n).map_or(0, |e| e.calls) == 0 { out.push(fwarn(k, p.clone(), format!("'{n}' was never {msg}"))); }
         }
     }
     out
@@ -461,8 +444,7 @@ pub(crate) fn missing_command_reason(command: &str, root: &Path) -> Option<(Stri
         let path = root.join(cmd);
         if !path.is_file() { return Some(("create it".into(), format!("command '{cmd}' does not exist from the project root"))); }
         if !fs::metadata(&path).is_ok_and(|m| registry::is_exec(&m)) {
-            let q = shell_quote(Path::new(cmd));
-            return Some((format!("run `chmod +x {q}`"), format!("command '{cmd}' exists but is not executable")));
+            return Some((format!("run `chmod +x {}`", shell_quote(Path::new(cmd))), format!("command '{cmd}' exists but is not executable")));
         }
         return None;
     }
@@ -475,27 +457,28 @@ fn missing_target_reason(command: &str, args: &[String], root: &Path) -> Option<
         Some(("create it".into(), format!("command '{}' runs '{s}', which does not exist from the project root", command.trim())))
     })
 }
-fn clamped(val: Option<&serde_json::Value>, key: &str, unit: &str, what: &str, min: u64, max: u64) -> Option<String> {
+fn clamped(val: Option<&serde_json::Value>, key: &str, what: &str, min: u64, max: u64) -> Option<String> {
     let v = val?;
     let w = v.get(key).or_else(|| (key == "timeout_secs").then(|| v.get("timeout")).flatten())?.as_i64()?;
     let eff = w.clamp(min as i64, max as i64);
+    let unit = if key == "timeout_secs" { " seconds" } else { "" };
     (w != eff).then(|| format!("{key} = {w} is outside the documented {min}..{max} range, so this {what} is clamped to {eff}{unit}, not {w}"))
 }
-fn desc_cap(w: &str, cap: usize, pfx: &str, fld: &str, where_: &str, tail: &str) -> Option<String> {
+fn desc_issue(raw: Option<&str>, name: &str, kind: u8) -> Option<String> {
+    const SPEC: [(usize, &str, &str, &str); 3] = [
+        (registry::MAX_EXTERNAL_DESC_CHARS, "description", "the schema", ", so whatever the tail says never reaches the model"),
+        (skills::MAX_SKILL_DESC_CHARS, "description:", "the frozen skills index", ", so whatever the tail says (often the \"when\") never reaches the model"),
+        (templates::MAX_TEMPLATE_DESC_CHARS, "description:", "the completion popup", ""),
+    ];
+    let (cap, fld, wh, tail) = SPEC[kind as usize];
+    let w = match (kind, raw.map(str::trim)) {
+        (1, None | Some("")) => return Some(format!("'{name}' has {} `description:`, so its line in the frozen skills index is a bare name: the index line cannot say when to use it, and the model has nothing else to go on", if raw.is_some() { "an empty" } else { "no" })),
+        (0, Some("")) => return Some(format!("'{name}' has an empty `description`: the schema line is the model's only knowledge of this tool, and it says nothing")),
+        (_, None) => return None,
+        _ => raw.unwrap(),
+    };
     let n = w.chars().count();
-    (n > cap).then(|| format!("'{pfx}' has a {n}-char `{fld}`, past the {cap}-char cap: {where_} shows the first {cap} chars and cuts the rest{tail}"))
-}
-fn desc_gap(raw: Option<&str>, name: &str, is_tool: bool) -> Option<String> {
-    if is_tool {
-        let w = raw?;
-        if w.trim().is_empty() { return Some(format!("'{name}' has an empty `description`: the schema line is the model's only knowledge of this tool, and it says nothing")); }
-        desc_cap(w, registry::MAX_EXTERNAL_DESC_CHARS, name, "description", "the schema", ", so whatever the tail says never reaches the model")
-    } else if raw.is_none_or(|s| s.trim().is_empty()) {
-        let art = if raw.is_some() { "an empty" } else { "no" };
-        Some(format!("'{name}' has {art} `description:`, so its line in the frozen skills index is a bare name: the index line cannot say when to use it, and the model has nothing else to go on"))
-    } else {
-        desc_cap(raw.unwrap(), skills::MAX_SKILL_DESC_CHARS, name, "description:", "the frozen skills index", ", so whatever the tail says (often the \"when\") never reaches the model")
-    }
+    (n > cap).then(|| format!("'{name}' has a {n}-char `{fld}`, past the {cap}-char cap: {wh} shows the first {cap} chars and cuts the rest{tail}"))
 }
 fn mark_shadowed(entries: &mut [Entry], first_wins: bool, shown: &dyn Fn(&Path) -> PathBuf) -> HashSet<usize> {
     let mut win = HashMap::new();
@@ -506,8 +489,7 @@ fn mark_shadowed(entries: &mut [Entry], first_wins: bool, shown: &dyn Fn(&Path) 
     for i in 0..entries.len() {
         let Some(id) = entries[i].1.as_deref() else { continue };
         let Some(&w) = win.get(id).filter(|&&w| w != i) else { continue };
-        let wp = shown(&entries[w].0.path);
-        entries[i].0.status = Status::Warn(format!("shadowed by {}, where {} '{id}' resolves", wp.display(), entries[i].0.kind));
+        entries[i].0.status = Status::Warn(format!("shadowed by {}, where {} '{id}' resolves", shown(&entries[w].0.path).display(), entries[i].0.kind));
         sh.insert(i);
     }
     sh
@@ -540,7 +522,7 @@ fn unread_paths(root: &Path, data_dir: Option<&Path>) -> Vec<Finding> {
     let mut out = Vec::new();
     for parent in [".openmax", ".agents"] {
         for path in sorted_dir_entries(&root.join(parent)) {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let Some(name) = registry::name_str(&path).map(str::to_string) else { continue };
             let n = name.as_str();
             if path.is_file() {
                 if !(parent == ".openmax" && matches!(n, "permissions.toml" | "permissions.json")) && matches!(registry::ext_str(&path), "toml" | "md") {
@@ -556,7 +538,7 @@ fn unread_paths(root: &Path, data_dir: Option<&Path>) -> Vec<Finding> {
         }
     }
     for path in data_dir.into_iter().flat_map(sorted_dir_entries) {
-        let Some(name) = path.is_dir().then(|| path.file_name().and_then(|n| n.to_str())).flatten() else { continue };
+        let Some(name) = path.is_dir().then(|| registry::name_str(&path)).flatten() else { continue };
         if has_tok(GLOBAL_DIRS, name) { push_wrong_ext(&mut out, &path, name, &format!("the global {name}/")); }
         else if !dir_is_empty(&path) {
             if let Some(c) = GLOBAL_DIRS.split('|').find(|c| near(c, name)) { out.push(fwarn("path", path, format!("not read; did you mean the global {c}/"))); }
@@ -564,6 +546,7 @@ fn unread_paths(root: &Path, data_dir: Option<&Path>) -> Vec<Finding> {
     }
     out
 }
+pub(crate) fn is_ext_rel(rel: &str) -> bool { rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/") }
 pub(crate) fn rel_ext_path(raw: &str, root: &Path) -> Option<String> {
     let rel = Path::new(raw).strip_prefix(root).unwrap_or_else(|_| Path::new(raw)).to_string_lossy();
     let rel = rel.strip_prefix("./").unwrap_or(&rel);
@@ -572,8 +555,7 @@ pub(crate) fn rel_ext_path(raw: &str, root: &Path) -> Option<String> {
 pub fn validate_written_paths(paths: &[String], root: &Path, data_dir: &Path, mode: ApprovalMode) -> Vec<String> {
     let targets: Vec<_> = paths.iter().filter_map(|p| rel_ext_path(p, root)).map(|r| (root.join(&r), r)).collect();
     if targets.is_empty() { return Vec::new(); }
-    let mut refs = HashSet::new();
-    let mut out = Vec::new();
+    let (mut refs, mut out) = (HashSet::new(), Vec::new());
     let findings = check_with(root, data_dir, false, Some(mode), Some(&mut refs));
     for (abs, rel) in &targets {
         let before = out.len();
@@ -581,10 +563,9 @@ pub fn validate_written_paths(paths: &[String], root: &Path, data_dir: &Path, mo
             let hit = f.path == *abs || (f.path.is_dir() && abs.starts_with(&f.path) && matches!(f.kind, "path" | "memory"));
             if !matches!(f.status, Status::Ok(_)) && hit { out.push(format!("{rel}: {}", f.status.summary())); }
         }
-        let in_ext = rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/");
-        let no_hdr = out.len() == before && abs.is_file() && in_ext && registry::is_script_ext(abs)
+        let no_hdr = out.len() == before && abs.is_file() && is_ext_rel(rel) && registry::is_script_ext(abs)
             && fs::read_to_string(abs).ok().is_some_and(|t| matches!(registry::extract_openmax_header(&t), Ok(None)));
-        if no_hdr && !refs.contains(abs) && !fs::canonicalize(abs).ok().is_some_and(|c| refs.contains(&c)) {
+        if no_hdr && !refs.contains(abs) && !refs.contains(&crate::state::canonical_root(abs)) {
             out.push(format!("{rel}: script has no '@openmax' header in first 32 lines (add `# @openmax {{...}}` or reference it from a manifest)"));
         }
     }
@@ -592,17 +573,16 @@ pub fn validate_written_paths(paths: &[String], root: &Path, data_dir: &Path, mo
 }
 fn agent_skills_name_issue(name: &str) -> Option<String> {
     let len = name.chars().count();
-    let mut issues = Vec::new();
-    if len == 0 || len > 64 { issues.push("must be 1 to 64 characters"); }
-    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') { issues.push("may hold only lowercase letters, digits, and hyphens"); }
-    if name.starts_with('-') || name.ends_with('-') { issues.push("must not start or end with a hyphen"); }
-    if name.contains("--") { issues.push("must not contain consecutive hyphens"); }
-    if issues.is_empty() { return None; }
-    let why = issues.join("; ");
-    Some(format!("skill name '{name}' is not a portable Agent Skills name ({why}); Open Max loads it, but a standard skills consumer will not"))
+    let why: Vec<_> = [
+        (len == 0 || len > 64, "must be 1 to 64 characters"),
+        (!name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "may hold only lowercase letters, digits, and hyphens"),
+        (name.starts_with('-') || name.ends_with('-'), "must not start or end with a hyphen"),
+        (name.contains("--"), "must not contain consecutive hyphens"),
+    ].into_iter().filter_map(|(bad, m)| bad.then_some(m)).collect();
+    (!why.is_empty()).then(|| format!("skill name '{name}' is not a portable Agent Skills name ({}); Open Max loads it, but a standard skills consumer will not", why.join("; ")))
 }
 fn miscased_skill_file(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md")))
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| registry::name_str(p).is_some_and(|n| n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md")))
 }
 fn dir_is_empty(dir: &Path) -> bool { fs::read_dir(dir).map_or(true, |mut rd| rd.next().is_none()) }
 pub(crate) fn near(a: &str, b: &str) -> bool {
@@ -614,11 +594,11 @@ pub(crate) fn near(a: &str, b: &str) -> bool {
     long[i + 1..] == short[i + 1..] || (i + 1 < long.len() && long[i] == short[i + 1] && long[i + 1] == short[i] && long[i + 2..] == short[i + 2..])
 }
 fn read_ext_candidate(path: &Path) -> Option<Result<String, String>> {
-    match fs::read_to_string(path) {
+    match registry::read_utf8_text(path) {
         Ok(t) if registry::is_script_ext(path) && matches!(registry::extract_openmax_header(&t), Ok(None)) => None,
         Ok(t) => Some(Ok(t)),
         Err(_) if registry::is_script_ext(path) => None,
-        Err(e) => Some(Err(format!("unreadable: {e}"))),
+        Err(e) => Some(Err(e)),
     }
 }
 pub(crate) fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {

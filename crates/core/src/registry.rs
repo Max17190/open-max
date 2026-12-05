@@ -32,13 +32,17 @@ pub(crate) fn script_interp_cmd(ext: &str) -> Option<String> {
     Some(if matches!(ip, "sh" | "bash") { format!("/bin/{ip}") } else { ip.into() })
 }
 pub(crate) fn ext_str(p: &Path) -> &str { p.extension().and_then(|e| e.to_str()).unwrap_or("") }
+pub(crate) fn name_str(p: &Path) -> Option<&str> { p.file_name()?.to_str() }
+pub(crate) fn stem_str(p: &Path) -> Option<&str> { p.file_stem()?.to_str() }
+pub(crate) fn read_utf8_text(p: &Path) -> Result<String, String> { fs::read_to_string(p).map_err(|e| format!("unreadable: {e}")) }
 pub(crate) fn is_exec(m: &fs::Metadata) -> bool {
     #[cfg(unix)] { meta_mode(m) & 0o111 != 0 }
     #[cfg(not(unix))] { let _ = m; true }
 }
-fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
+pub(crate) fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
+fn is_id_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String]) -> Option<(&'a str, &'a [String])> {
-    if !Path::new(command.trim()).file_name().is_some_and(|n| n == "python3" || n == "python") { return None; }
+    if !matches!(name_str(Path::new(command.trim())), Some("python3" | "python")) { return None; }
     let i = args.iter().position(|a| {
         let a = a.trim();
         !(a.len() >= 2 && a.starts_with('-') && a.as_bytes()[1..].iter().all(|b| matches!(b, b'u' | b'B')))
@@ -52,10 +56,10 @@ fn is_os_unsafe(t: &str) -> bool {
 }
 pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
     let b = src.as_bytes();
-    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let is_id = |c: u8| is_id_byte(c) || c >= 0x80;
     let (mut i, mut dot, mut os, mut imp, mut par, mut ias, mut cont, mut bi) = (0, false, 0u8, 0u8, 0u32, false, false, 0u8);
     let mut fstack: Vec<(u8, bool, bool, u32)> = Vec::new();
-    let skip_str = |i: &mut usize, q: u8, tri: bool, raw: bool, is_f: bool, fs: &mut Vec<(u8, bool, bool, u32)>| {
+    let skip_str = |i: &mut usize, (q, tri, raw, is_f): (u8, bool, bool, bool), fs: &mut Vec<(u8, bool, bool, u32)>| {
         while *i < b.len() {
             match b[*i] {
                 b'\\' if *i + 1 < b.len() => *i += 2 + usize::from(!raw && b[*i + 1] == b'\r' && b.get(*i + 2) == Some(&b'\n')),
@@ -68,16 +72,17 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
         }
     };
     while i < b.len() {
-        match b[i] {
-            b'#' => { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
-            b' ' | b'\t' | b'\r' => { i += 1; continue; }
-            b'\\' => { (cont, i) = (true, i + 1); continue; }
-            b'\n' => { if !cont && par == 0 { (imp, ias, bi) = (0, false, 0); } (cont, i) = (false, i + 1); continue; }
-            _ => cont = false,
+        if b[i] == b'#' { while b.get(i).is_some_and(|&x| x != b'\n') { i += 1; } continue; }
+        if b" \t\r\\\n".contains(&b[i]) {
+            if b[i] == b'\n' && !cont && par == 0 { (imp, ias, bi) = (0, false, 0); }
+            if matches!(b[i], b'\\' | b'\n') { cont = b[i] == b'\\'; }
+            i += 1;
+            continue;
         }
+        cont = false;
         let str_kind = if is_id(b[i]) {
             let s = i;
-            while i < b.len() && is_id(b[i]) { i += 1; }
+            while b.get(i).is_some_and(|&x| is_id(x)) { i += 1; }
             let (tok, tb) = (&src[s..i], &b[s..i]);
             let pfx = matches!(tb, [x] if matches!(x | 32, b'r' | b'u' | b'b' | b'f'))
                 || matches!(tb, [x, y] if matches!((x | 32, y | 32), (b'r', b'f' | b'b') | (b'f' | b'b', b'r')));
@@ -86,22 +91,21 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
             } else {
                 if has_tok("subprocess|multiprocessing|ctypes|pty", tok) || (os == 2 && is_os_unsafe(tok)) { return false; }
                 os = u8::from(!dot && tok == "os");
-                bi = match bi {
-                    0 if imp == 0 && !dot && tok == "import" => 1,
-                    1 if tok == "os" => 2,
-                    2 if tok == "as" => return false,
-                    1 | 2 => 1 + u8::from(tok == "os"),
+                bi = match (bi, tok) {
+                    (0, "import") if imp == 0 && !dot => 1,
+                    (2, "as") => return false,
+                    (1 | 2, _) => 1 + u8::from(tok == "os"),
                     _ => 0,
                 };
-                match imp {
-                    0 if !dot && tok == "from" => imp = 1,
-                    1 if tok == "os" => imp = 2,
-                    2 if tok == "import" => (imp, ias) = (3, false),
-                    3 if tok == "as" => ias = true,
-                    3 if !ias && is_os_unsafe(tok) => return false,
-                    3 => ias = false,
-                    _ => (imp, ias) = (0, false),
-                }
+                (imp, ias) = match (imp, tok) {
+                    (0, "from") if !dot => (1, ias),
+                    (1, "os") => (2, ias),
+                    (2, "import") => (3, false),
+                    (3, "as") => (3, true),
+                    (3, _) if !ias && is_os_unsafe(tok) => return false,
+                    (3, _) => (3, false),
+                    _ => (0, false),
+                };
                 dot = false;
                 continue;
             }
@@ -109,7 +113,7 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
         if let Some((raw, is_f)) = str_kind {
             let (q, tri) = (b[i], b.get(i + 1) == Some(&b[i]) && b.get(i + 2) == Some(&b[i]));
             i += if tri { 3 } else { 1 };
-            skip_str(&mut i, q, tri, raw, is_f, &mut fstack);
+            skip_str(&mut i, (q, tri, raw, is_f), &mut fstack);
             (dot, os, bi) = (false, 0, 0);
             continue;
         }
@@ -118,10 +122,12 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
         if c == b'.' { os = u8::from(os == 1) * 2; if imp == 1 || imp == 2 { imp = 0; } dot = true; continue; }
         (dot, os) = (false, 0);
         match c {
-            b'{' if !fstack.is_empty() => { fstack.last_mut().unwrap().3 += 1; bi = 0; }
-            b'}' if !fstack.is_empty() => {
-                fstack.last_mut().unwrap().3 -= 1;
-                if fstack.last().unwrap().3 == 0 { let (q, tri, raw, _) = fstack.pop().unwrap(); skip_str(&mut i, q, tri, raw, true, &mut fstack); }
+            b'{' | b'}' if !fstack.is_empty() => {
+                let d = &mut fstack.last_mut().unwrap().3;
+                if c == b'{' { *d += 1; } else if *d > 1 { *d -= 1; } else {
+                    let (q, tri, raw, _) = fstack.pop().unwrap();
+                    skip_str(&mut i, (q, tri, raw, true), &mut fstack);
+                }
                 bi = 0;
             }
             b',' if bi > 0 => bi = 1,
@@ -134,115 +140,92 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
     true
 }
 pub(crate) fn shell_script_target<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
-    let ok = Path::new(command.trim()).file_name().is_some_and(|n| n == "sh");
-    let t = (ok && args.len() == 1).then(|| args[0].trim())?;
+    let t = (name_str(Path::new(command.trim())) == Some("sh") && args.len() == 1).then(|| args[0].trim())?;
     (!t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']) && ext_str(Path::new(t)) == "sh").then_some(t)
 }
 fn param_exp_is_posix(b: &[u8], start: usize) -> bool {
-    let mut j = start + 2;
-    let has_len = b.get(j) == Some(&b'#');
-    if has_len { j += 1; }
+    let has_len = b.get(start + 2) == Some(&b'#');
+    let mut j = start + 2 + usize::from(has_len);
     let Some(&c) = b.get(j) else { return false };
     if c.is_ascii_alphabetic() || c == b'_' {
         let s = j;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+        while b.get(j).is_some_and(|&x| is_id_byte(x)) { j += 1; }
         if b[s..j].starts_with(b"BASH_") { return false; }
-    } else if matches!(c, b'1'..=b'9' | b'@' | b'*' | b'?' | b'-' | b'#') {
-        j += 1;
-    } else { return false; }
+    } else if matches!(c, b'1'..=b'9' | b'@' | b'*' | b'?' | b'-' | b'#') { j += 1; }
+    else { return false; }
     if has_len { return b.get(j) == Some(&b'}'); }
-    match b.get(j) {
-        Some(b'}' | b'-' | b'=' | b'?' | b'+' | b'%' | b'#') => true,
-        Some(b':') => matches!(b.get(j + 1), Some(b'-' | b'=' | b'?' | b'+')),
-        _ => false,
-    }
+    matches!(b.get(j), Some(b'}' | b'-' | b'=' | b'?' | b'+' | b'%' | b'#'))
+        || (b.get(j) == Some(&b':') && matches!(b.get(j + 1), Some(b'-' | b'=' | b'?' | b'+')))
 }
 pub(crate) fn shell_src_is_warm_safe(src: &str) -> bool {
     const BAD_PFX: &str = "[[|((|<<<|<(|>(|${0|BASH_|/dev/fd/|>&3|>&4|<&3|<&4|3>|4>|3<|4<|+=|=(|$'|{..";
     const BAD_KW: &str = "exec|trap|eval|kill|return|source|declare|typeset|shopt|function|coproc|disown|jobs|fg|bg|suspend|wait|pipefail|mapfile|readarray|builtin";
     const CMD_PFX: &str = "if|then|else|elif|while|until|do|time|command";
+    const SH_DELIM: &[u8] = b" \t\n\r;|&()";
     if let Some(sb) = src.lines().next().and_then(|l| l.strip_prefix("#!")) {
         let ts: Vec<&str> = sb.split_whitespace().collect();
-        let ok = match ts.as_slice() {
-            [p] => *p == "/bin/sh" || *p == "/usr/bin/sh",
-            [e, a] => (*e == "/usr/bin/env" || *e == "/bin/env") && *a == "sh",
-            _ => false,
-        };
-        if !ok { return false; }
+        if !matches!(ts.as_slice(), ["/bin/sh" | "/usr/bin/sh"] | ["/usr/bin/env" | "/bin/env", "sh"]) { return false; }
     }
     let (b, mut i, mut q, mut cmd_pos, mut in_assign, mut cur_cmd) = (src.as_bytes(), 0, 0u8, true, false, 0u8);
     let bad_v = |j: usize| (b[j] == b'$' && matches!(b.get(j + 1), Some(b'$' | b'0'))) || b[j..].starts_with(b"${0") || b[j..].starts_with(b"BASH_");
     while i < b.len() {
-        let c = b[i];
+        let (c, prev, next) = (b[i], i.checked_sub(1).map(|j| b[j]), b.get(i + 1).copied());
         match (q, c) {
-            (b'\'', b'\'') => { q = 0; i += 1; }
-            (b'\'', _) => i += 1,
+            (b'\'', _) => { if c == b'\'' { q = 0; } i += 1; }
             (b'"', b'\\') if i + 1 < b.len() => i += 2,
             (b'"', b'"') => { q = 0; i += 1; }
-            (b'"', b'`') => return false,
-            (b'"', b'$') if b.get(i + 1) == Some(&b'(') => return false,
-            (b'"', b'$') if b.get(i + 1) == Some(&b'{') => {
+            (b'"' | 0, b'$') if next == Some(b'{') => {
                 if !param_exp_is_posix(b, i) { return false; }
+                if q == 0 && !in_assign { (cmd_pos, cur_cmd) = (false, 0); }
                 i += 2;
             }
-            (b'"', _) if bad_v(i) => return false,
+            (b'"', _) if c == b'`' || (c == b'$' && next == Some(b'(')) || bad_v(i) => return false,
             (b'"', _) => i += 1,
             (0, b'\\') => return false,
-            (0, b'#') if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')') => {
-                while i < b.len() && b[i] != b'\n' { i += 1; }
-            }
+            (0, b'#') if prev.is_none_or(|x| SH_DELIM.contains(&x)) => while b.get(i).is_some_and(|&x| x != b'\n') { i += 1; },
             (0, b' ' | b'\t' | b'\r') => { in_assign = false; i += 1; }
-            (0, b'\n' | b';' | b'|' | b'(' | b')') => { cmd_pos = true; in_assign = false; cur_cmd = 0; i += 1; }
-            (0, b'&') if b.get(i + 1) == Some(&b'&') => { cmd_pos = true; in_assign = false; cur_cmd = 0; i += 2; }
-            (0, b'&') if matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b'>' | b'<')) => {
+            (0, b'\n' | b';' | b'|' | b'(' | b')' | b'&') if c != b'&' || next == Some(b'&') => {
+                (cmd_pos, in_assign, cur_cmd) = (true, false, 0);
+                i += 1 + usize::from(c == b'&');
+            }
+            (0, b'&') if matches!(prev, Some(b'>' | b'<')) => {
                 if b[i + 1..].iter().find(|x| !matches!(x, b' ' | b'\t')).is_some_and(|x| matches!(x, b'3' | b'4')) { return false; }
                 i += 1;
             }
             (0, b'&') => return false,
             (0, b'\'' | b'"') => {
-                if (cur_cmd == 1 && b.get(i + 1) == Some(&b'-')) || (cur_cmd == 2 && b[i + 1..].starts_with(b"-v")) { return false; }
-                if !in_assign { cmd_pos = false; cur_cmd = 0; }
-                q = c;
-                i += 1;
+                if (cur_cmd == 1 && next == Some(b'-')) || (cur_cmd == 2 && b[i + 1..].starts_with(b"-v")) { return false; }
+                if !in_assign { (cmd_pos, cur_cmd) = (false, 0); }
+                (q, i) = (c, i + 1);
             }
-            (0, b'.') if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t')) => return false,
-            (0, b'{') if i == 0 || b[i - 1] != b'$' => {
-                let end = b[i + 1..].iter().position(|x| matches!(x, b'}' | b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&'));
+            (0, b'.') if cmd_pos && !in_assign && matches!(next, Some(b' ' | b'\t')) => return false,
+            (0, b'{') if prev != Some(b'$') => {
+                let end = b[i + 1..].iter().position(|x| b" \t\n\r;|&}".contains(x));
                 if end.is_some_and(|e| b[i + 1 + e] == b'}' && b[i + 1..i + 1 + e].windows(2).any(|w| w == b"..")) { return false; }
-                if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t' | b'\n')) { cmd_pos = true; }
-                else if !in_assign { cmd_pos = false; cur_cmd = 0; }
+                if cmd_pos && !in_assign && matches!(next, Some(b' ' | b'\t' | b'\n')) { cmd_pos = true; }
+                else if !in_assign { (cmd_pos, cur_cmd) = (false, 0); }
                 i += 1;
-            }
-            (0, b'$') if b.get(i + 1) == Some(&b'{') => {
-                if !param_exp_is_posix(b, i) { return false; }
-                if !in_assign { cmd_pos = false; cur_cmd = 0; }
-                i += 2;
             }
             (0, _) if bad_v(i) || BAD_PFX.split('|').any(|p| b[i..].starts_with(p.as_bytes())) => return false,
-            (0, b'-') if cur_cmd != 0 && matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b' ' | b'\t')) => {
+            (0, b'-') if cur_cmd != 0 && matches!(prev, Some(b' ' | b'\t')) => {
                 let s = i;
-                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')') { i += 1; }
+                while b.get(i).is_some_and(|x| !SH_DELIM.contains(x)) { i += 1; }
                 let flag = &src[s..i];
                 if flag == "--" { cur_cmd = 0; }
                 else if (cur_cmd == 1 && flag != "-r") || (cur_cmd == 2 && flag.starts_with("-v")) { return false; }
             }
             (0, _) if c.is_ascii_alphabetic() || c == b'_' => {
                 let s = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                while b.get(i).is_some_and(|&x| is_id_byte(x)) { i += 1; }
                 let tok = &src[s..i];
                 if has_tok(BAD_KW, tok) || tok.ends_with("pipefail") { return false; }
                 if cmd_pos && !in_assign {
                     if b.get(i) == Some(&b'=') { in_assign = true; }
-                    else if tok == "read" { cmd_pos = false; cur_cmd = 1; }
-                    else if tok == "printf" { cmd_pos = false; cur_cmd = 2; }
-                    else if !has_tok(CMD_PFX, tok) { cmd_pos = false; cur_cmd = 0; }
+                    else if !has_tok(CMD_PFX, tok) { (cmd_pos, cur_cmd) = (false, match tok { "read" => 1, "printf" => 2, _ => 0 }); }
                 } else if !in_assign { cur_cmd = 0; }
             }
-            (0, b'!') if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t')) => i += 1,
-            _ => {
-                if !in_assign && !matches!(c, b'<' | b'>') { cmd_pos = false; cur_cmd = 0; }
-                i += 1;
-            }
+            (0, b'!') if cmd_pos && !in_assign && matches!(next, Some(b' ' | b'\t')) => i += 1,
+            _ => { if !in_assign && !matches!(c, b'<' | b'>') { (cmd_pos, cur_cmd) = (false, 0); } i += 1; }
         }
     }
     q == 0
@@ -250,24 +233,20 @@ pub(crate) fn shell_src_is_warm_safe(src: &str) -> bool {
 static WARM_SAFE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (StatStamp, bool)>>> = OnceLock::new();
 fn script_warm_safe_meta(cwd: &Path, target: &str, check: fn(&str) -> bool) -> Option<fs::Metadata> {
     let path = cwd.join(target);
-    let lock = || WARM_SAFE_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let cache = WARM_SAFE_CACHE.get_or_init(Default::default);
     let meta = fs::metadata(&path).ok()?;
     if let Some(cur) = tools::stat_stamp(&meta) {
-        if let Some(&(_, ok)) = lock().get(&path).filter(|&&(st, _)| st == cur) { return ok.then_some(meta); }
+        if let Some(&(_, ok)) = crate::lock(cache).get(&path).filter(|&&(st, _)| st == cur) { return ok.then_some(meta); }
     }
-    let mut f = fs::File::open(&path).ok()?;
-    let mut bytes = Vec::new();
+    let (mut f, mut bytes) = (fs::File::open(&path).ok()?, Vec::new());
     let pre = f.metadata().ok().as_ref().and_then(tools::stat_stamp);
     std::io::Read::read_to_end(&mut f, &mut bytes).ok()?;
     let safe = std::str::from_utf8(&bytes).is_ok_and(check);
-    let mut g = lock();
-    match pre.filter(|s| f.metadata().ok().as_ref().and_then(tools::stat_stamp) == Some(*s)) {
-        Some(st) => {
-            if g.len() >= 256 && !g.contains_key(&path) { g.clear(); }
-            g.insert(path, (st, safe));
-        }
-        None => { g.remove(&path); }
-    }
+    let mut g = crate::lock(cache);
+    if let Some(st) = pre.filter(|s| f.metadata().ok().as_ref().and_then(tools::stat_stamp) == Some(*s)) {
+        if g.len() >= 256 && !g.contains_key(&path) { g.clear(); }
+        g.insert(path, (st, safe));
+    } else { g.remove(&path); }
     safe.then_some(meta)
 }
 pub(crate) fn ext_script_target<'a>(source: &'a Path, command: &'a str, args: &'a [String]) -> &'a Path {
@@ -456,18 +435,15 @@ impl WatchGuard {
     #[cfg(target_os = "linux")]
     fn try_watch_dir(&mut self, dir: &Path) -> bool {
         let Some(ino) = &mut self.inotify else { return false };
-        if dir.ancestors().skip(1).take(16).any(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())) {
-            return false;
-        }
+        let non_empty = |p: &Path| !p.as_os_str().is_empty();
+        if dir.ancestors().skip(1).take(16).any(|a| non_empty(a) && fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())) { return false; }
         match fs::symlink_metadata(dir) {
             Ok(sm) if sm.is_dir() && Self::add_dir(ino, dir) => {
-                if let Some(p) = dir.parent().filter(|p| !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
-                    Self::add_dir(ino, p);
-                }
+                if let Some(p) = dir.parent().filter(|p| non_empty(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) { Self::add_dir(ino, p); }
                 true
             }
             Err(e) if is_nf(&e) => {
-                for anc in dir.ancestors().skip(1).take(4).take_while(|p| !p.as_os_str().is_empty()) {
+                for anc in dir.ancestors().skip(1).take(4).take_while(|p| non_empty(p)) {
                     match fs::symlink_metadata(anc) {
                         Ok(sm) if sm.is_dir() && Self::add_dir(ino, anc) => {
                             if !fs::symlink_metadata(dir).is_err_and(|e2| is_nf(&e2)) { self.ok = false; }
@@ -491,15 +467,16 @@ impl WatchGuard {
         #[cfg(target_os = "linux")]
         if self.inotify.is_some() {
             if let Some(par) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if !self.inotify.as_ref().is_some_and(|i| i.dirs.contains(par)) { self.watch_dir(par); }
-                if self.inotify.as_ref().is_some_and(|i| i.dirs.contains(par)) {
+                let has = |w: &Self| w.inotify.as_ref().is_some_and(|i| i.dirs.contains(par));
+                if !has(self) { self.watch_dir(par); }
+                if has(self) {
                     match fs::symlink_metadata(path) {
                         Ok(sm) if sm.is_file() && std::os::unix::fs::MetadataExt::nlink(&sm) <= 1 => return,
                         Err(e) if is_nf(&e) => return,
                         Err(_) => { self.ok = false; return; }
                         _ => {}
                     }
-                } else if fs::symlink_metadata(par).is_err_and(|e| is_nf(&e)) && fs::symlink_metadata(path).is_err_and(|e| is_nf(&e)) { return; }
+                } else if [par, path].into_iter().all(|p| fs::symlink_metadata(p).is_err_and(|e| is_nf(&e))) { return; }
             }
         }
         watch_push(path, false, &mut self.fallback, &mut self.ok);
@@ -544,6 +521,12 @@ impl<K: Eq + Hash, V: Clone> WatchCache<K, V> {
     }
 }
 type ToolIndex = (Vec<ToolSpec>, Arc<Value>, Arc<str>, Arc<HashMap<String, usize>>);
+fn sort_cap<T>(xs: &mut Vec<T>, cap: usize, key: impl Fn(&T) -> &str) -> usize {
+    xs.sort_by(|a, b| key(a).cmp(key(b)));
+    let omitted = xs.len().saturating_sub(cap);
+    xs.truncate(cap);
+    omitted
+}
 fn build_tool_index(mut external: Vec<ToolSpec>) -> ToolIndex {
     let mut tools_list = builtin_specs();
     external.retain(|t| !tools::TOOL_NAMES.contains(&t.name.as_str()));
@@ -595,12 +578,9 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
     for (path, mut reason, brank, decl) in broken_at {
         if let Some(name) = decl.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())) {
             if let Some(&(lrank, _)) = ext_map.get(&name) {
-                if brank > lrank {
-                    reason.push_str(&format!("; the lower-precedence definition of '{name}' is withheld until this override is fixed or removed"));
-                    ext_map.remove(&name);
-                } else {
-                    reason.push_str(&format!("; a higher-precedence definition of '{name}' is active and callable"));
-                }
+                let tail = if brank > lrank { ext_map.remove(&name); "the lower-precedence definition of '{name}' is withheld until this override is fixed or removed" }
+                    else { "a higher-precedence definition of '{name}' is active and callable" };
+                reason.push_str(&format!("; {}", tail.replace("{name}", &name)));
             }
             broken_tools.push((path.clone(), name));
         }
@@ -646,13 +626,9 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
     }
     root.join(crate::memory::MEMORY_DIR).hash(&mut h);
     let mut external: Vec<_> = ext_map.into_values().map(|(_, v)| v).filter(|t| !tools::TOOL_NAMES.contains(&t.name.as_str())).collect();
-    external.sort_by(|a, b| a.name.cmp(&b.name));
-    let tools_omitted = external.len().saturating_sub(MAX_EXTERNAL_TOOLS);
-    external.truncate(MAX_EXTERNAL_TOOLS);
+    let tools_omitted = sort_cap(&mut external, MAX_EXTERNAL_TOOLS, |t| &t.name);
     let mut skills: Vec<_> = sk_map.into_values().collect();
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    let skills_omitted = skills.len().saturating_sub(skills::MAX_SKILLS);
-    skills.truncate(skills::MAX_SKILLS);
+    let skills_omitted = sort_cap(&mut skills, skills::MAX_SKILLS, |s| &s.name);
     let inc: HashSet<_> = crate::prompt::skill_index_costs(root, &skills).into_iter().filter(|(_, c)| *c > 0).map(|(n, _)| n).collect();
     for (n, _, _, idx) in &mut shadowed_skills { *idx = inc.contains(n); }
     let fingerprint = h.finish();
@@ -762,15 +738,11 @@ impl Registry {
         let matched = self.broken_tools.iter().rev().find(|(_, o)| o == name)
             .and_then(|(p, _)| self.broken.iter().find(|(bp, _)| bp == p))
             .or_else(|| self.broken.iter().find(|(p, _)| {
-                p.file_stem().is_some_and(|s| s == name)
-                    || (p.file_name().is_some_and(|f| f == "SKILL.md") && p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == name))
+                stem_str(p) == Some(name) || (name_str(p) == Some("SKILL.md") && p.parent().and_then(name_str) == Some(name))
             }));
         let names = self.tool_names().join(", ");
         match matched {
-            Some((p, r)) => {
-                let d = p.strip_prefix(root).unwrap_or(p).display();
-                ToolOutcome::err(format!("unknown tool: {name}; {d} exists but did NOT load: {r}. Fix the file and verify with bash: openmax --check. The available tools are {names}"))
-            }
+            Some((p, r)) => ToolOutcome::err(format!("unknown tool: {name}; {} exists but did NOT load: {r}. Fix the file and verify with bash: openmax --check. The available tools are {names}", p.strip_prefix(root).unwrap_or(p).display())),
             None => ToolOutcome::err(format!("unknown tool: {name}; the available tools are {names}")),
         }
     }
@@ -955,6 +927,7 @@ fn split_pair(s: &str, delim: u8) -> (&str, Option<&str>) {
     (ps[0].trim(), (ps.len() > 1).then(|| s[ps[0].len() + 1..].trim()))
 }
 fn jtype(t: &str) -> Value { json!({"type": t}) }
+fn arr_schema(el: Value) -> Value { json!({"type": "array", "items": el}) }
 fn py_type_to_schema(raw: &str) -> Value {
     let t = raw.trim().trim_matches(['"', '\'']).trim();
     let u = split_top(t, b'|');
@@ -964,22 +937,16 @@ fn py_type_to_schema(raw: &str) -> Value {
     match (head, inner) {
         ("Optional", Some(i)) => py_type_to_schema(i),
         ("Union", Some(i)) => py_type_to_schema(split_top(i, b',').into_iter().map(str::trim).find(|p| *p != "None").unwrap_or("str")),
-        ("int", _) => jtype("integer"),
-        ("float", _) => jtype("number"),
-        ("bool", _) => jtype("boolean"),
-        ("dict" | "Dict" | "Mapping", _) => jtype("object"),
-        ("list" | "List" | "Sequence" | "Iterable" | "set" | "Set" | "tuple" | "Tuple", i) => {
-            let el = i.and_then(|s| split_top(s, b',').first().copied()).map_or_else(|| jtype("string"), py_type_to_schema);
-            json!({"type": "array", "items": el})
-        }
+        ("list" | "List" | "Sequence" | "Iterable" | "set" | "Set" | "tuple" | "Tuple", i) =>
+            arr_schema(i.and_then(|s| split_top(s, b',').first().copied()).map_or_else(|| jtype("string"), py_type_to_schema)),
         ("Literal", Some(i)) => {
-            let vs: Vec<Value> = split_top(i, b',').into_iter().map(str::trim).filter(|v| !v.is_empty()).map(|v| {
-                if v == "True" || v == "False" { Value::Bool(v == "True") }
-                else { v.parse::<i64>().map_or_else(|_| Value::String(v.trim_matches(['"', '\'']).into()), Value::from) }
+            let vs: Vec<Value> = split_top(i, b',').into_iter().map(str::trim).filter(|v| !v.is_empty()).map(|v| match v {
+                "True" | "False" => Value::Bool(v == "True"),
+                _ => v.parse::<i64>().map_or_else(|_| Value::String(v.trim_matches(['"', '\'']).into()), Value::from),
             }).collect();
             if vs.is_empty() { jtype("string") } else { json!({"enum": vs}) }
         }
-        _ => jtype("string"),
+        (h, _) => jtype(match h { "int" => "integer", "float" => "number", "bool" => "boolean", "dict" | "Dict" | "Mapping" => "object", _ => "string" }),
     }
 }
 pub(crate) fn synthesize_python_run_schema(text: &str) -> Option<Value> {
@@ -991,8 +958,7 @@ pub(crate) fn synthesize_python_run_schema(text: &str) -> Option<Value> {
         let rest = l.strip_prefix("def ")?.trim_start().strip_prefix("run")?.trim_start();
         rest.starts_with('(').then(|| cur + line.find('(').unwrap() + 1)
     })?;
-    let mut buf = String::new();
-    let (mut depth, mut q, mut esc, mut com) = (1i32, 0u8, false, false);
+    let (mut buf, mut depth, mut q, mut esc, mut com) = (String::new(), 1i32, 0u8, false, false);
     for c in text[off..].chars() {
         if com { com = c != '\n'; if !com { buf.push(' '); } continue; }
         if quote_step(&mut q, &mut esc, if c.is_ascii() { c as u8 } else { 0 }) { buf.push(c); continue; }
@@ -1006,8 +972,7 @@ pub(crate) fn synthesize_python_run_schema(text: &str) -> Option<Value> {
         buf.push(if matches!(c, '\n' | '\r') { ' ' } else { c });
     }
     if depth != 0 { return None; }
-    let mut props = Map::new();
-    let mut req = Vec::new();
+    let (mut props, mut req) = (Map::new(), Vec::new());
     for p in split_top(&buf, b',').into_iter().map(str::trim) {
         if p.is_empty() || p == "/" || p.starts_with('*') { continue; }
         let (lhs, def) = split_pair(p, b'=');
@@ -1017,7 +982,7 @@ pub(crate) fn synthesize_python_run_schema(text: &str) -> Option<Value> {
             Some("True" | "False") => jtype("boolean"),
             Some(d) if d.parse::<i64>().is_ok() => jtype("integer"),
             Some(d) if d.parse::<f64>().is_ok() => jtype("number"),
-            Some(d) if d.starts_with('[') => json!({"type": "array", "items": {"type": "string"}}),
+            Some(d) if d.starts_with('[') => arr_schema(jtype("string")),
             Some(d) if d.starts_with('{') => jtype("object"),
             _ => jtype("string"),
         });
@@ -1035,16 +1000,15 @@ pub(crate) fn normalize_params_shorthand(v: Value) -> Value {
     let ok_map = |m: &Map<String, Value>| !m.is_empty() && !["type", "properties", "required"].iter().any(|k| m.contains_key(*k)) && m.values().all(|x| x.is_string() || x.is_object());
     let Some(map) = v.as_object().filter(|m| ok_map(m)) else { return v };
     fn norm(s: &str) -> &str { match s { "str" => "string", "int" => "integer", "float" => "number", "bool" => "boolean", o => o } }
-    let mut props = Map::new();
-    let mut req = Vec::new();
+    let (mut props, mut req) = (Map::new(), Vec::new());
     for (raw_k, val) in map {
         let (k, opt) = raw_k.strip_suffix('?').map_or((raw_k.as_str(), false), |s| (s, true));
         if !opt { req.push(Value::String(k.into())); }
         let schema = match val {
             Value::String(s) => {
                 let (ty, desc) = s.split_once(": ").map_or((s.trim(), None), |(a, b)| (a.trim(), Some(b.trim())));
-                let mut m = if let Some(el) = ty.strip_suffix("[]") { json!({"type": "array", "items": {"type": norm(el.trim())}}) }
-                    else if ty == "array" { json!({"type": "array", "items": {"type": "string"}}) }
+                let mut m = if let Some(el) = ty.strip_suffix("[]") { arr_schema(jtype(norm(el.trim()))) }
+                    else if ty == "array" { arr_schema(jtype("string")) }
                     else { jtype(norm(ty)) };
                 if let Some(d) = desc.filter(|d| !d.is_empty()) { m["description"] = d.into(); }
                 m
@@ -1092,9 +1056,11 @@ pub(crate) fn normalize_ext_manifest(val: &mut Value, is_hook: bool, stem: Optio
     if let Some(s) = obj.get("args").and_then(Value::as_str).map(str::to_string) { obj.insert("args".into(), json!([s])); }
     if is_hook {
         if !obj.contains_key("tools") && obj.get("tool").is_some_and(Value::is_array) {
-            if let Some(v) = obj.remove("tool") { obj.insert("tools".into(), v); }
+            let v = obj.remove("tool").unwrap();
+            obj.insert("tools".into(), v);
         } else if !obj.contains_key("tool") && obj.get("tools").is_some_and(Value::is_string) {
-            if let Some(v) = obj.remove("tools") { obj.insert("tools".into(), Value::Array(vec![v])); }
+            let v = obj.remove("tools").unwrap();
+            obj.insert("tools".into(), Value::Array(vec![v]));
         }
         if let Some(ev) = obj.get("event").and_then(Value::as_str).map(normalize_event_name) { obj.insert("event".into(), ev.into()); }
     } else if !obj.contains_key("name") {
@@ -1109,7 +1075,7 @@ pub(crate) fn parse_ext_manifest<T: serde::de::DeserializeOwned>(path: &Path, te
         _ if script => serde_json::from_str(&extract_openmax_header(text)?.ok_or("missing @openmax header")?).map_err(jerr)?,
         _ => serde_json::to_value(toml::from_str::<toml::Value>(text).map_err(|e| crate::spec::manifest_toml_error(&e, surface))?).map_err(|e| format!("invalid TOML: {e}"))?,
     };
-    normalize_ext_manifest(&mut val, is_hook, path.file_stem().and_then(|s| s.to_str()));
+    normalize_ext_manifest(&mut val, is_hook, stem_str(path));
     if let Some(obj) = val.as_object_mut() {
         if !is_hook && script { obj.entry("command").or_insert_with(|| "".into()); }
         let allowed = if is_hook { HOOK_KEYS } else { TOOL_KEYS };
@@ -1129,35 +1095,26 @@ pub(crate) fn parse_ext_manifest<T: serde::de::DeserializeOwned>(path: &Path, te
 pub(crate) fn resolve_ext_protocol(ext: &str, implicit_cmd: bool, cmd: &str, args: &[String], explicit: Option<ToolProtocol>, isolate: bool) -> ToolProtocol {
     use ToolProtocol::*;
     if isolate { return Oneshot; }
-    let def_p = if implicit_cmd {
-        match ext {
-            "py" => Python,
-            "js" | "mjs" => Node,
-            "sh" => ShellScript,
-            _ => Oneshot,
-        }
-    } else if python_script_target(cmd, args).is_some() {
-        PythonScript
-    } else if shell_script_target(cmd, args).is_some() {
-        ShellScript
-    } else {
-        Oneshot
+    let def_p = match (implicit_cmd, ext) {
+        (true, "py") => Python,
+        (true, "js" | "mjs") => Node,
+        (true, "sh") => ShellScript,
+        (false, _) if python_script_target(cmd, args).is_some() => PythonScript,
+        (false, _) if shell_script_target(cmd, args).is_some() => ShellScript,
+        _ => Oneshot,
     };
     match explicit {
-        None | Some(Oneshot) if matches!(def_p, PythonScript | ShellScript) => def_p,
+        Some(Oneshot) if matches!(def_p, PythonScript | ShellScript) => def_p,
         Some(p) => p,
         None => def_p,
     }
 }
 pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, String> {
-    let sha = sha256_hex(text.as_bytes());
-    let ext = ext_str(path);
-    let script = is_script_ext(path);
+    let (sha, ext, script) = (sha256_hex(text.as_bytes()), ext_str(path), is_script_ext(path));
     let file: ExternalToolFile = parse_ext_manifest(path, text, false)?;
     let name = file.name.trim().to_string();
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        let n = one_line(&name);
-        return Err(format!("invalid tool name '{n}': 1-64 chars of [a-zA-Z0-9_-] required"));
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| is_id_byte(b) || b == b'-') {
+        return Err(format!("invalid tool name '{}': 1-64 chars of [a-zA-Z0-9_-] required", one_line(&name)));
     }
     let (command, args, protocol) = if script && file.command.trim().is_empty() {
         let (p, proto) = (path.display().to_string(), resolve_ext_protocol(ext, true, "", &[], file.protocol, file.isolate));
@@ -1175,19 +1132,15 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     };
     let mut description = one_line(file.description.trim());
     if description.chars().count() > MAX_EXTERNAL_DESC_CHARS {
-        description = description.chars().take(MAX_EXTERNAL_DESC_CHARS).collect::<String>() + "…";
+        description = format!("{}…", description.chars().take(MAX_EXTERNAL_DESC_CHARS).collect::<String>());
     }
-    let example = if let Some(ex) = file.example {
+    let example = file.example.map(|ex| -> Result<_, String> {
         if let Some(p) = ex.expect_regex.as_deref() {
             regex_syntax::parse(p).map_err(|e| one_line(&format!("example.expect_regex is invalid: {e}")))?;
         }
-        let args = match ex.args {
-            None => json!({}),
-            Some(v) if v.is_object() => v,
-            Some(_) => return Err("example.args must be a table".into()),
-        };
-        Some(ToolExample { args, expect_regex: ex.expect_regex })
-    } else { None };
+        let args = match ex.args { None => json!({}), Some(v) if v.is_object() => v, _ => return Err("example.args must be a table".into()) };
+        Ok(ToolExample { args, expect_regex: ex.expect_regex })
+    }).transpose()?;
     let raw_p = file.params.map(normalize_params_shorthand).or_else(|| (ext == "py").then(|| synthesize_python_run_schema(text)).flatten());
     let parameters = match raw_p {
         Some(p) if p.is_object() => {
@@ -1207,14 +1160,11 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
         None => json!({"type": "object", "properties": {}}),
     };
     if file.env.len() > MAX_ENV_NAMES {
-        let n = file.env.len();
-        return Err(format!("env lists {n} variables; at most {MAX_ENV_NAMES} may be declared"));
+        return Err(format!("env lists {} variables; at most {MAX_ENV_NAMES} may be declared", file.env.len()));
     }
     for v in &file.env {
-        let bs = v.as_bytes();
-        if bs.is_empty() || !(bs[0].is_ascii_alphabetic() || bs[0] == b'_') || !bs.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-            let clean = one_line(v);
-            return Err(format!("invalid env var name '{clean}': [A-Za-z_][A-Za-z0-9_]* required"));
+        if !(crate::notes::is_ident(v) && !v.as_bytes()[0].is_ascii_digit()) {
+            return Err(format!("invalid env var name '{}': [A-Za-z_][A-Za-z0-9_]* required", one_line(v)));
         }
     }
     let ext_t = ExternalTool {
@@ -1223,14 +1173,14 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     };
     Ok(ToolSpec { name, description, parameters, mutating: file.mutating, kind: ToolKind::External(ext_t) })
 }
-const JSON_SCHEMA_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+const JSON_SCHEMA_TYPES: &str = "object|array|string|number|integer|boolean|null";
 fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     let p = one_line(path);
     let Some(map) = schema.as_object() else { return Err(format!("{p} must be a table describing one parameter, not a bare value")); };
-    let ts = JSON_SCHEMA_TYPES.join(", ");
+    let ts = JSON_SCHEMA_TYPES.replace('|', ", ");
     let declared = match map.get("type") {
-        Some(Value::String(t)) if JSON_SCHEMA_TYPES.contains(&t.as_str()) => Some(t.as_str()),
-        Some(o) => { let s = one_line(&o.to_string()); return Err(format!("{p}.type must be one of {ts}, not {s}")); }
+        Some(Value::String(t)) if has_tok(JSON_SCHEMA_TYPES, t) => Some(t.as_str()),
+        Some(o) => return Err(format!("{p}.type must be one of {ts}, not {}", one_line(&o.to_string()))),
         None if map.contains_key("enum") => None,
         None => return Err(format!("{p}.type is required: every parameter says what it holds (one of {ts}). A dotted header like [params.properties.a.b] makes this shape by accident - write [params.properties.a] with type = \"object\" and put b under its own properties table.")),
     };
@@ -1262,8 +1212,7 @@ fn validate_properties(map: &Map<String, Value>, path: &str) -> Result<(), Strin
         for n in list {
             let n = n.as_str().ok_or_else(|| format!("{p}.required must list property names as strings, not {}", one_line(&n.to_string())))?;
             if !names.is_some_and(|ns| ns.contains_key(n)) {
-                let c = one_line(n);
-                return Err(format!("{p}.required names '{c}', which is not in {p}.properties"));
+                return Err(format!("{p}.required names '{}', which is not in {p}.properties", one_line(n)));
             }
         }
     }

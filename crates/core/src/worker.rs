@@ -4,17 +4,20 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, LazyLock, Mutex, MutexGuard},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use crate::lock;
+use crate::registry::hash_val;
 use crate::state::CancelToken;
 use crate::text::{ceil_char_boundary, one_line, sha256_hex};
 use crate::tools::{self, OutputCaps, ToolOutcome};
 const MAX_RESP: usize = 16 * 1024 * 1024;
+const MAX_RESP_ERR: &str = "worker response exceeded 16 MiB limit";
 pub(crate) const PY_HANDSHAKE_ERR: &str = "python worker handshake failed";
 pub(crate) const SH_HANDSHAKE_ERR: &str = "shell worker handshake failed";
 pub(crate) const SH_FRAME_ERR: &str = "shell worker framing rejects CR/LF";
@@ -32,8 +35,8 @@ struct PoolKey(WorkerKind, PathBuf, Option<Vec<String>>, u64, tokio::runtime::Id
 struct Worker { child: Child, pid: Option<u32>, stdin: ChildStdin, stdout: BufReader<ChildStdout>, next_id: u64, image_dir: Option<PathBuf> }
 static PGIDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default);
 static POOL: LazyLock<Mutex<HashMap<PoolKey, Vec<Worker>>>> = LazyLock::new(Default::default);
-fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 fn now_ns() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
+fn allow_env(ns: &[String]) -> impl Iterator<Item = &str> { BASE_ENV.into_iter().chain(ns.iter().map(String::as_str)) }
 fn kill_pgid(pid: u32) {
     #[cfg(unix)]
     if let Ok(pg) = libc::pid_t::try_from(pid) { unsafe { libc::kill(-pg, libc::SIGKILL) }; }
@@ -41,7 +44,7 @@ fn kill_pgid(pid: u32) {
 }
 impl Worker {
     fn kill_now(&mut self) {
-        if let Some(p) = self.pid.take() { kill_pgid(p); lk(&PGIDS).retain(|&x| x != p); }
+        if let Some(p) = self.pid.take() { kill_pgid(p); lock(&PGIDS).retain(|&x| x != p); }
         let _ = self.child.start_kill();
     }
 }
@@ -52,10 +55,9 @@ impl Drop for Worker {
     }
 }
 pub(crate) fn shutdown_pool() {
-    drop(lk(&POOL).drain().collect::<Vec<_>>());
-    for pid in std::mem::take(&mut *lk(&PGIDS)) { kill_pgid(pid); }
+    drop(lock(&POOL).drain().collect::<Vec<_>>());
+    for pid in std::mem::take(&mut *lock(&PGIDS)) { kill_pgid(pid); }
 }
-fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
 fn file_version(path: &Path, cwd: &Path, fallback: &str, meta: Option<&fs::Metadata>) -> String {
     let abs = cwd.join(path);
     let owned = meta.is_none().then(|| fs::metadata(&abs).ok()).flatten();
@@ -66,11 +68,10 @@ fn file_version(path: &Path, cwd: &Path, fallback: &str, meta: Option<&fs::Metad
 }
 fn create_image_dir(data: &Path) -> Option<PathBuf> {
     static CALLS: AtomicU64 = AtomicU64::new(0);
-    let tag = format!("w-{}-{}-{}", std::process::id(), now_ns(), CALLS.fetch_add(1, Ordering::Relaxed));
-    let d = data.join("tool-images").join(tag);
+    let d = data.join("tool-images").join(format!("w-{}-{}-{}", std::process::id(), now_ns(), CALLS.fetch_add(1, Ordering::Relaxed)));
     (fs::create_dir_all(d.parent()?).is_ok() && fs::create_dir(&d).is_ok()).then_some(d)
 }
-pub(crate) struct ImageDirGuard(Option<PathBuf>);
+pub(crate) struct ImageDirGuard(pub(crate) Option<PathBuf>);
 impl ImageDirGuard {
     pub(crate) fn path(&self) -> Option<&Path> { self.0.as_deref() }
     pub(crate) fn take_into(mut self, out: &mut ToolOutcome, attach: bool) {
@@ -93,15 +94,13 @@ pub(crate) fn make_image_dir(data: &Path, on: bool) -> ImageDirGuard {
 fn hash_env(allow: Option<&[String]>) -> u64 {
     if let Some(ns) = allow {
         let mut h = DefaultHasher::new();
-        for n in BASE_ENV.iter().copied().chain(ns.iter().map(String::as_str)) { (n, env::var_os(n)).hash(&mut h); }
+        for n in allow_env(ns) { (n, env::var_os(n)).hash(&mut h); }
         return h.finish();
     }
     let (mut xor_acc, mut sum_acc, mut cnt) = (0u64, 0u64, 0u64);
     for (k, v) in env::vars_os() {
         let x = hash_val((k, 0xffu8, v));
-        xor_acc ^= x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        sum_acc = sum_acc.wrapping_add(x);
-        cnt += 1;
+        (xor_acc, sum_acc, cnt) = (xor_acc ^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15), sum_acc.wrapping_add(x), cnt + 1);
     }
     hash_val((xor_acc, sum_acc, cnt))
 }
@@ -118,24 +117,19 @@ fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
             (if !p.is_absolute() && p.components().count() > 1 { k.1.join(p) } else { p.into() }, vec!["-B", "-u", "-c", PY_RUNNER])
         }
         Node => ("node".into(), vec!["-e", NODE_RUNNER]),
-        #[cfg(unix)]
-        Shell => ("/bin/sh".into(), vec!["-c", SH_RUNNER]),
-        #[cfg(not(unix))]
-        Shell => return Err(SH_HANDSHAKE_ERR.into()),
+        #[cfg(unix)] Shell => ("/bin/sh".into(), vec!["-c", SH_RUNNER]),
+        #[cfg(not(unix))] Shell => return Err(SH_HANDSHAKE_ERR.into()),
         Ndjson(c, a) | Mcp(c, a) => (c.into(), a.iter().map(String::as_str).collect()),
     };
     let mut c = Command::new(&prog);
     c.args(&args).current_dir(&k.1).kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(ns) = &k.2 {
-        c.env_clear();
-        for n in BASE_ENV.iter().copied().chain(ns.iter().map(String::as_str)) {
-            if let Some(v) = env::var_os(n) { c.env(n, v); }
-        }
+        c.env_clear().envs(allow_env(ns).filter_map(|n| env::var_os(n).map(|v| (n, v))));
     } else { c.env("GIT_TERMINAL_PROMPT", "0"); }
-    c.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
-    for (ek, ev) in [("EMAIL", "openmax@localhost"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")] {
-        if env::var_os(ek).is_none() { c.env(ek, ev); }
-    }
+    c.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST").envs(
+        [("EMAIL", "openmax@localhost"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")]
+            .into_iter().filter(|(ek, _)| env::var_os(ek).is_none()),
+    );
     if let Ok(exe) = env::current_exe() { c.env("OPENMAX_BIN", exe); }
     #[cfg(unix)]
     {
@@ -154,8 +148,7 @@ fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
         }
     }
     let mut child = c.spawn().map_err(|e| format!("failed to start worker '{}': {e}", prog.display()))?;
-    let pid = child.id();
-    if let Some(p) = pid { lk(&PGIDS).push(p); }
+    let pid = child.id().inspect(|&p| lock(&PGIDS).push(p));
     let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
     let stdout = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
     Ok(Worker { child, pid, stdin, stdout, next_id: 1, image_dir: None })
@@ -168,7 +161,7 @@ async fn send_json(w: &mut Worker, v: &Value) -> Result<(), String> { send_raw(w
 async fn read_line(r: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, String> {
     let mut out = Vec::new();
     let n = r.take(MAX_RESP as u64 + 1).read_until(b'\n', &mut out).await.map_err(|e| format!("worker read: {e}"))?;
-    if out.len() > MAX_RESP { return Err("worker response exceeded 16 MiB limit".into()); }
+    if out.len() > MAX_RESP { return Err(MAX_RESP_ERR.into()); }
     Ok((n > 0).then_some(out))
 }
 async fn mcp_req(w: &mut Worker, method: &str, params: Value) -> Result<Result<Value, String>, String> {
@@ -177,10 +170,8 @@ async fn mcp_req(w: &mut Worker, method: &str, params: Value) -> Result<Result<V
     send_json(w, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
     loop {
         let raw = read_line(&mut w.stdout).await?.ok_or_else(|| format!("MCP exited on {method}"))?;
-        let s = String::from_utf8_lossy(&raw);
-        let t = s.trim();
-        if t.is_empty() { continue; }
-        let msg: Value = serde_json::from_str(t).map_err(|e| format!("MCP invalid JSON: {e}"))?;
+        if raw.trim_ascii().is_empty() { continue; }
+        let msg: Value = serde_json::from_slice(&raw).map_err(|e| format!("MCP invalid JSON: {e}"))?;
         if msg["jsonrpc"].as_str() != Some("2.0") { return Err("MCP reply not JSON-RPC 2.0".into()); }
         if let Some(m) = msg["method"].as_str() {
             if let Some(rid) = msg.get("id").filter(|v| !v.is_null()) {
@@ -201,10 +192,7 @@ enum Op { Ndjson(Value), Shell(String, String, String), Mcp(String, Value) }
 enum Resp { Ndjson(i32, String, String, Option<PathBuf>), Mcp(Result<Value, String>) }
 fn shell_nonce() -> String { uuid::Uuid::new_v4().simple().to_string() }
 fn shell_framing_bad(cwd: &Path, path: &str, image_dir: &str, stdin: &str) -> bool {
-    cwd.to_string_lossy().contains(['\n', '\r'])
-        || path.contains(['\n', '\r'])
-        || image_dir.contains(['\n', '\r'])
-        || stdin.contains(['\n', '\r'])
+    [cwd.to_string_lossy().as_ref(), path, image_dir, stdin].into_iter().any(|s| s.contains(['\n', '\r']))
 }
 async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut op: Op, want_img: Option<&Path>) -> Result<Resp, (bool, String)> {
     use WorkerKind::*;
@@ -212,11 +200,11 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut 
     if let Op::Shell(ref p, ref s, ref d) = op {
         if shell_framing_bad(&key.1, p, d, s) { return Err((false, SH_FRAME_ERR.into())); }
     }
-    let pooled = lk(&POOL).get_mut(&key).and_then(|v| loop {
+    let pooled = lock(&POOL).get_mut(&key).and_then(|v| loop {
         let mut w = v.pop()?;
         match w.child.try_wait() {
             Ok(None) => break Some(w),
-            Ok(Some(_)) => { if let Some(p) = w.pid.take() { lk(&PGIDS).retain(|&x| x != p); } }
+            Ok(Some(_)) => { if let Some(p) = w.pid.take() { lock(&PGIDS).retain(|&x| x != p); } }
             Err(_) => w.kill_now(),
         }
     });
@@ -233,17 +221,20 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut 
         }
     }
     let work = async {
-        if fresh && matches!(key.0, Python | PythonBin(_) | Shell) {
-            let herr = match key.0 { Shell => SH_HANDSHAKE_ERR, _ => PY_HANDSHAKE_ERR };
-            if read_line(&mut w.stdout).await?.ok_or(herr)?.trim_ascii() != br#"{"ready":1}"# { return Err(herr.into()); }
-        }
-        if fresh && matches!(key.0, Mcp(..)) {
-            let p = json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}});
-            let init = mcp_req(&mut w, "initialize", p).await??;
-            let ver = init["protocolVersion"].as_str().ok_or("MCP missing protocolVersion")?;
-            if !MCP_VERS.contains(&ver) { return Err(format!("unsupported MCP protocolVersion '{ver}'")); }
-            let n = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-            send_json(&mut w, &n).await?;
+        if fresh {
+            match &key.0 {
+                Python | PythonBin(_) | Shell => {
+                    let herr = if matches!(key.0, Shell) { SH_HANDSHAKE_ERR } else { PY_HANDSHAKE_ERR };
+                    if read_line(&mut w.stdout).await?.ok_or(herr)?.trim_ascii() != br#"{"ready":1}"# { return Err(herr.into()); }
+                }
+                Mcp(..) => {
+                    let init = mcp_req(&mut w, "initialize", json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}})).await??;
+                    let ver = init["protocolVersion"].as_str().ok_or("MCP missing protocolVersion")?;
+                    if !MCP_VERS.contains(&ver) { return Err(format!("unsupported MCP protocolVersion '{ver}'")); }
+                    send_json(&mut w, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
+                }
+                _ => {}
+            }
         }
         let eof = "worker exited unexpectedly (EOF)";
         match op {
@@ -259,10 +250,10 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut 
                         if buf.last() == Some(&b'\n') { buf.pop(); }
                         let rc = String::from_utf8_lossy(rest).trim().parse().unwrap_or(1);
                         let has = want_img.is_some() && w.image_dir.as_deref().is_some_and(|d| fs::read_dir(d).map_or(true, |mut r| r.next().is_some()));
-                        let out = String::from_utf8_lossy(&buf).into_owned();
-                        return Ok(Resp::Ndjson(rc, out, String::new(), has.then(|| w.image_dir.take()).flatten()));
+                        let (out, img) = (String::from_utf8_lossy(&buf).into_owned(), has.then(|| w.image_dir.take()).flatten());
+                        return Ok(Resp::Ndjson(rc, out, String::new(), img));
                     }
-                    if buf.len() + line.len() > MAX_RESP { return Err("worker response exceeded 16 MiB limit".into()); }
+                    if buf.len() + line.len() > MAX_RESP { return Err(MAX_RESP_ERR.into()); }
                     buf.extend_from_slice(&line);
                 }
             }
@@ -274,7 +265,8 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut 
                 if c == 0 && !v["ok"].as_bool().unwrap_or(v.get("error").is_none()) { c = 1; }
                 let fld = |ks: &[&str]| ks.iter().find_map(|k| v.get(*k)).filter(|x| !x.is_null()).map_or_else(String::new, |x| x.as_str().map_or_else(|| x.to_string(), str::to_string));
                 let taken = (want_img.is_some() && v["has_images"].as_bool().unwrap_or(true)).then(|| w.image_dir.take()).flatten();
-                Ok(Resp::Ndjson(c, fld(&["stdout", "output", "result"]), fld(&["stderr", "error"]), taken))
+                let (so, se) = (fld(&["stdout", "output", "result"]), fld(&["stderr", "error"]));
+                Ok(Resp::Ndjson(c, so, se, taken))
             }
         }
     };
@@ -284,12 +276,12 @@ async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, mut 
         r = tokio::time::timeout(timeout, work) => r.map_or_else(|_| Err((false, format!("timed out after {}s", timeout.as_secs()))), |x| x.map_err(|e| (false, e))),
     };
     let Ok(v) = res else { w.kill_now(); return res; };
-    let mut pool = lk(&POOL);
-    let rt = key.4;
-    let rt_n: usize = pool.iter().filter(|(k, _)| k.4 == rt).map(|(_, v)| v.len()).sum();
-    let evict = (rt_n >= 16).then_some(true).or_else(|| (pool.values().map(Vec::len).sum::<usize>() >= 64).then_some(false));
-    if let Some(same_rt) = evict {
-        if let Some((_, xs)) = pool.iter_mut().find(|(k, xs)| (k.4 == rt) == same_rt && !xs.is_empty()) { xs.remove(0); }
+    let mut pool = lock(&POOL);
+    let (mut rt_n, mut tot) = (0, 0);
+    for (k, xs) in pool.iter() { tot += xs.len(); if k.4 == key.4 { rt_n += xs.len(); } }
+    if rt_n >= 16 || tot >= 64 {
+        let same = rt_n >= 16;
+        if let Some((_, xs)) = pool.iter_mut().find(|(k, xs)| (k.4 == key.4) == same && !xs.is_empty()) { xs.remove(0); }
     }
     let list = pool.entry(key).or_default();
     if list.len() < 4 { list.push(w); }
@@ -304,15 +296,14 @@ fn render_mcp(res: &Value, img_dir: Option<&Path>) -> Result<(bool, String), Str
         items.iter().map(|it| match it["type"].as_str().unwrap_or("") {
             "text" => it["text"].as_str().unwrap_or_default().into(),
             "image" => {
-                let (raw_d, m) = (it["data"].as_str().unwrap_or(""), it["mimeType"].as_str().unwrap_or(""));
-                let clean: Vec<u8> = raw_d.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                let clean: Vec<u8> = it["data"].as_str().unwrap_or("").bytes().filter(|b| !b.is_ascii_whitespace()).collect();
                 let mut lbl = String::new();
                 if let (Some(dir), Ok(b)) = (img_dir, STANDARD.decode(&clean)) {
                     #[expect(clippy::disallowed_methods, reason = "ephemeral tool-images dir read immediately and deleted on drop")]
                     if tools::image_mime(&b).is_some() && fs::write(dir.join(format!("{n:04}")), &b).is_ok() { (lbl, n) = (format!("{n:04}, "), n + 1); }
                 }
                 let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
-                format!("[image {lbl}{m}, {} bytes]", (clean.len() / 4 * 3).saturating_sub(pad))
+                format!("[image {lbl}{}, {} bytes]", it["mimeType"].as_str().unwrap_or(""), (clean.len() / 4 * 3).saturating_sub(pad))
             }
             "resource" => {
                 let u = it["resource"]["uri"].as_str().unwrap_or("");
@@ -329,10 +320,11 @@ fn managed_op(kind: &WorkerKind, tgt: (&Path, &str, Option<&fs::Metadata>), payl
         Shell => Some(Op::Shell(cwd.join(tgt.0).display().to_string(), payload.to_string(), String::new())),
         Python | PythonBin(_) | Node => {
             let (ps, sv) = (tgt.0.display().to_string(), file_version(tgt.0, cwd, tgt.1, tgt.2));
-            Some(Op::Ndjson(if let Some(argv) = script_argv {
-                json!({"mode": "script", "path": ps, "sha": sv, "stdin": format!("{payload}\n"), "argv": argv, "image_dir": Value::Null})
-            } else if is_hook { json!({"kind": "hook", "path": ps, "sha": sv, "event": payload}) }
-            else { json!({"kind": "tool", "path": ps, "sha": sv, "args": payload, "image_dir": Value::Null}) }))
+            Some(Op::Ndjson(match (script_argv, is_hook) {
+                (Some(argv), _) => json!({"mode": "script", "path": ps, "sha": sv, "stdin": format!("{payload}\n"), "argv": argv, "image_dir": Value::Null}),
+                (None, true) => json!({"kind": "hook", "path": ps, "sha": sv, "event": payload}),
+                (None, false) => json!({"kind": "tool", "path": ps, "sha": sv, "args": payload, "image_dir": Value::Null}),
+            }))
         }
         _ => None,
     }
@@ -356,40 +348,37 @@ pub(crate) async fn call_tool(
         }
         _ => Op::Ndjson(json!({"tool": name, "args": args, "image_dir": ndjson_img.path().map(|d| d.display().to_string())})),
     });
-    let (key, to) = (pool_key(kind, cwd, Some(env.to_vec())), crate::execution::timeout_secs(timeout_secs));
-    let res = run_guarded(key, to, &cancel, op, want_img).await;
+    let (k, to) = (pool_key(kind, cwd, Some(env.to_vec())), crate::execution::timeout_secs(timeout_secs));
+    let res = run_guarded(k, to, &cancel, op, want_img).await;
     let attach = res.is_ok();
+    let fail = |e: String| ToolOutcome::err(format!("external tool '{name}' failed: {e}"));
     let mut out = match res {
         Ok(Resp::Mcp(Ok(r))) => {
             let has_img = r.get("content").and_then(Value::as_array).is_some_and(|xs| xs.iter().any(|x| x["type"] == "image"));
-            let mcp_img = make_image_dir(data, caps.images && has_img);
+            let mut mcp_img = make_image_dir(data, caps.images && has_img);
             match render_mcp(&r, mcp_img.path()) {
-                Ok((ok, raw)) => { let mut o = make_outcome(ok, raw, 0, caps.command_bytes); mcp_img.take_into(&mut o, true); o }
-                Err(e) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
+                Ok((ok, raw)) => make_outcome(ok, raw, 0, caps.command_bytes, mcp_img.0.take()),
+                Err(e) => fail(e),
             }
         }
-        Ok(Resp::Ndjson(c, so, se, taken_img)) => {
-            let raw = if so.is_empty() { se } else if se.is_empty() { so } else { format!("{}\n{se}", so.trim_end_matches('\n')) };
-            let mut o = make_outcome(c == 0, raw, c, caps.command_bytes);
-            if let Some(d) = taken_img { drain_image_dir(&d, &mut o); }
-            o
+        Ok(Resp::Ndjson(c, so, se, img)) => {
+            let raw = match (so.is_empty(), se.is_empty()) { (true, _) => se, (_, true) => so, _ => format!("{}\n{se}", so.trim_end_matches('\n')) };
+            make_outcome(c == 0, raw, c, caps.command_bytes, img)
         }
-        Err((false, e)) if (e == PY_HANDSHAKE_ERR && script_argv.is_some()) || (is_shell && (e == SH_HANDSHAKE_ERR || e == SH_FRAME_ERR || e.starts_with("failed to start worker "))) => return Err(()),
-        Ok(Resp::Mcp(Err(e))) | Err((false, e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
+        Err((false, e)) if (e == PY_HANDSHAKE_ERR && script_argv.is_some()) || (is_shell && (matches!(e.as_str(), SH_HANDSHAKE_ERR | SH_FRAME_ERR) || e.starts_with("failed to start worker "))) => return Err(()),
+        Ok(Resp::Mcp(Err(e))) | Err((false, e)) => fail(e),
         Err((true, _)) => ToolOutcome::err(format!("external tool '{name}' cancelled by user")),
     };
     ndjson_img.take_into(&mut out, attach);
     Ok(out)
 }
-fn make_outcome(ok: bool, raw: String, code: i32, cap: usize) -> ToolOutcome {
-    let total = raw.len() as u64;
-    let trunc = raw.len() > cap;
+fn make_outcome(ok: bool, raw: String, code: i32, cap: usize, img: Option<PathBuf>) -> ToolOutcome {
+    let (total, trunc) = (raw.len() as u64, raw.len() > cap);
     let mut output = if trunc { raw[ceil_char_boundary(&raw, raw.len() - cap)..].into() } else { raw };
-    if code != 0 {
-        let sep = if output.is_empty() { "" } else { "\n" };
-        output = format!("exit code {code}{sep}{output}");
-    }
-    ToolOutcome { ok, output, process_bytes: Some(total), process_truncated: trunc, ..ToolOutcome::default() }
+    if code != 0 { output = format!("exit code {code}{}{output}", if output.is_empty() { "" } else { "\n" }); }
+    let mut o = ToolOutcome { ok, output, process_bytes: Some(total), process_truncated: trunc, ..ToolOutcome::default() };
+    if let Some(d) = img { drain_image_dir(&d, &mut o); }
+    o
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn call_hook(
@@ -407,9 +396,9 @@ pub(crate) async fn syntax_check(kind: WorkerKind, path: &Path, sha: &str) -> Re
     let abs = env::current_dir().map_or_else(|_| path.to_path_buf(), |c| c.join(path));
     #[cfg(unix)] let dir = Path::new("/");
     #[cfg(not(unix))] let dir = abs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let key = pool_key(kind, dir, Some(Vec::new()));
+    let (k, to, c) = (pool_key(kind, dir, Some(Vec::new())), Duration::from_secs(2), CancelToken::default());
     let op = Op::Ndjson(json!({"path": abs.display().to_string(), "sha": sha, "syntax_only": true}));
-    match run_guarded(key, Duration::from_secs(2), &CancelToken::default(), op, None).await {
+    match run_guarded(k, to, &c, op, None).await {
         Ok(Resp::Ndjson(0, _, _, _)) => Ok(()),
         Ok(Resp::Ndjson(_, _, se, _)) => Err(one_line(se.trim())),
         Ok(_) => unreachable!(),
@@ -450,7 +439,7 @@ mod tests {
             shutdown_pool();
             assert!(POOL.lock().unwrap().is_empty() && PGIDS.lock().unwrap().is_empty());
         } else {
-            let mut pool = lk(&POOL);
+            let mut pool = lock(&POOL);
             pool.retain(|k, _| k.4 != rt);
             drop(pool);
             let out = std::process::Command::new(std::env::current_exe().unwrap())

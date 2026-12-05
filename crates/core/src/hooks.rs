@@ -55,7 +55,7 @@ pub struct HookSpec {
 }
 #[derive(Clone, Debug)]
 pub struct HookFailure { pub hook: String, pub event: &'static str, pub detail: String }
-fn stem_str(p: &Path) -> &str { p.file_stem().and_then(|s| s.to_str()).unwrap_or("?") }
+fn stem_str(p: &Path) -> &str { registry::stem_str(p).unwrap_or("?") }
 fn notice(p: &Path, event: &'static str, detail: String) -> HookFailure { HookFailure { hook: stem_str(p).into(), event, detail } }
 fn failure(h: &HookSpec, detail: String) -> HookFailure { notice(&h.source_path, h.event.as_str(), detail) }
 #[derive(Clone, Debug, Default)]
@@ -73,10 +73,7 @@ pub(crate) fn hook_ext_rank(p: &Path) -> u8 {
 #[cfg(test)]
 fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks { discover_and_fingerprint(dirs, None).0 }
 fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u64, WatchGuard) {
-    let mut by_stem = BTreeMap::new();
-    let mut bad_stem = BTreeMap::new();
-    let mut h = DefaultHasher::new();
-    let mut guard = WatchGuard::new();
+    let (mut by_stem, mut bad_stem, mut h, mut guard) = (BTreeMap::new(), BTreeMap::new(), DefaultHasher::new(), WatchGuard::new());
     for dir in dirs {
         dir.hash(&mut h);
         guard.watch_dir(dir);
@@ -97,26 +94,24 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
                     let p = r.join(raw);
                     if raw.is_empty() || raw.starts_with('-') || (ex && !p.is_file()) || seen.contains(&p) { return; }
                     guard.watch_file(&p);
-                    (&p, fs::read(&p).ok()).hash(&mut h);
-                    fs::metadata(&p).ok().map(|m| registry::is_exec(&m)).hash(&mut h);
+                    (&p, fs::read(&p).ok(), fs::metadata(&p).ok().map(|m| registry::is_exec(&m))).hash(&mut h);
                     seen.push(p);
                 };
                 if let Some(s) = hk.script() { watch(s, false); }
                 if hk.command.contains('/') || Path::new(&hk.command).is_absolute() { watch(&hk.command, true); }
                 for a in &hk.args { watch(a, true); }
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
-            if by_stem.contains_key(&stem) || bad_stem.contains_key(&stem) { continue; }
-            match parsed { Ok(s) => { by_stem.insert(stem, s); } Err(r) => { bad_stem.insert(stem, (path, r)); } }
+            let Some(stem) = registry::stem_str(&path).filter(|s| !s.is_empty()) else { continue };
+            if by_stem.contains_key(stem) || bad_stem.contains_key(stem) { continue; }
+            match parsed { Ok(s) => { by_stem.insert(stem.to_string(), s); } Err(r) => { bad_stem.insert(stem.to_string(), (path, r)); } }
         }
     }
     let mut hooks = Hooks { invalid: bad_stem.into_values().collect(), ..Hooks::default() };
     for s in by_stem.into_values() { hooks.by_event[s.event as usize].push(s); }
-    for list in &mut hooks.by_event {
-        if list.len() <= MAX_HOOKS_PER_EVENT { continue; }
+    for list in hooks.by_event.iter_mut().filter(|l| l.len() > MAX_HOOKS_PER_EVENT) {
         for s in list.split_off(MAX_HOOKS_PER_EVENT) {
-            let (sp, ev) = (s.source_path.display(), s.event.as_str());
-            let r = format!("{sp}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {ev}, so it does not run; consolidate or remove hooks for that event");
+            let ev = s.event.as_str();
+            let r = format!("{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {ev}, so it does not run; consolidate or remove hooks for that event", s.source_path.display());
             if s.gates() { hooks.not_running.push((s.source_path, r)); } else { hooks.notices.push(notice(&s.source_path, ev, r)); }
         }
     }
@@ -143,17 +138,14 @@ impl Hooks {
     pub fn notices(&self) -> Vec<HookFailure> { self.notices.clone() }
     pub fn is_empty(&self) -> bool { self.by_event.iter().all(Vec::is_empty) && self.invalid.is_empty() && self.not_running.is_empty() }
     pub(crate) fn fail_closed_reason(&self) -> Option<String> {
-        let mut ps = Vec::new();
-        for (es, p) in [
+        let ps: Vec<_> = [
             (&self.invalid, "invalid hook file(s), failing closed until fixed or removed (see openmax --check)"),
             (&self.not_running, "gate hook(s) cannot run, failing closed until they can (see openmax --check)"),
-        ] {
-            if !es.is_empty() { ps.push(format!("{p}: {}", describe(es))); }
-        }
+        ].into_iter().filter(|(es, _)| !es.is_empty()).map(|(es, p)| format!("{p}: {}", describe(es))).collect();
         (!ps.is_empty()).then(|| ps.join("; "))
     }
     fn repairs_failed_hook(&self, tool: &str, args: &Value, root: &Path) -> bool {
-        if !matches!(tool, "write_file" | "edit_file") { return false; }
+        if !crate::batch::is_file_write(tool) { return false; }
         let (Some(raw), Ok(r)) = (args["path"].as_str(), root.canonicalize()) else { return false };
         let Some(cand) = resolve_for_repair(&root.join(raw)).filter(|c| c.starts_with(&r)) else { return false };
         self.invalid.iter().chain(&self.not_running).any(|(p, _)| resolve_for_repair(p).as_ref() == Some(&cand))
@@ -299,7 +291,7 @@ impl HookSpec {
     }
     fn manifest_in_project(&self, root: &Path) -> bool { crate::tools::resolve(root, &self.source_path.to_string_lossy()).is_ok() }
     fn is_own_repair(&self, tool: &str, args: &Value, root: &Path) -> bool {
-        if !matches!(tool, "write_file" | "edit_file") { return false; }
+        if !crate::batch::is_file_write(tool) { return false; }
         let res = |p: &str| crate::tools::resolve(root, p).ok();
         let Some(tgt) = args["path"].as_str().and_then(res) else { return false };
         let man = self.source_path.to_string_lossy();
@@ -331,7 +323,7 @@ pub(crate) fn missing_interpreter_script<'a>(command: &str, args: &'a [String], 
     missing_interpreter_script_on(command, args, cwd, || std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default())
 }
 pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
-    let (stops, vals) = match Path::new(command.trim()).file_name()?.to_str()? {
+    let (stops, vals) = match registry::name_str(Path::new(command.trim()))? {
         "python" | "python3" => ("-c|-m", "-W|-X|--check-hash-based-pycs"),
         "node" => ("-e|-p|--eval|--print", "-r|--require|--import|--loader|--conditions|-C"),
         "sh" | "bash" | "zsh" | "dash" | "ksh" => ("-c", "-o|+o"),
@@ -341,8 +333,7 @@ pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Optio
     };
     let mut i = 0;
     while let Some(a) = args.get(i).map(|s| s.trim()) {
-        if a.is_empty() { i += 1; }
-        else if a == "--" { i += 1; break; }
+        if a.is_empty() || a == "--" { i += 1; if a == "--" { break; } }
         else if has_tok(stops, a) { return None; }
         else if has_tok(vals, a) { i += 2; }
         else if a.starts_with('-') { i += 1; }
@@ -354,7 +345,7 @@ pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Optio
 fn missing_interpreter_script_on<'a>(cmd: &str, args: &'a [String], cwd: &Path, path_dirs: impl FnOnce() -> Vec<PathBuf>) -> Option<&'a str> {
     let s = interpreter_script(cmd, args)?;
     if cwd.join(s).exists() { return None; }
-    let sh = Path::new(cmd.trim()).file_name().and_then(|n| n.to_str()).is_some_and(|n| has_tok("sh|bash|ksh|dash", n));
+    let sh = registry::name_str(Path::new(cmd.trim())).is_some_and(|n| has_tok("sh|bash|ksh|dash", n));
     (!(sh && !s.contains('/') && path_dirs().iter().any(|d| d.join(s).is_file()))).then_some(s)
 }
 pub(crate) fn shape_name(event: &str, blocking: bool) -> String {
@@ -402,48 +393,43 @@ fn eval_matcher(m: &HookMatcher, ev: &str, sid: &str, cwd: &Path, pre: Option<(&
     }
 }
 pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, String> {
-    let sha = sha256_hex(text.as_bytes());
-    let ext = registry::ext_str(path);
-    let script = registry::is_script_ext(path);
+    let (sha, ext, script) = (sha256_hex(text.as_bytes()), registry::ext_str(path), registry::is_script_ext(path));
     let file: HookFile = registry::parse_ext_manifest(path, text, true)?;
-    let event = HookEvent::parse(&file.event).ok_or_else(|| {
-        let ev = one_line(&file.event);
-        format!("unknown event '{ev}': expected pre_tool_use, post_tool_use, user_prompt_submit, session_start, compaction, or turn_end")
-    })?;
+    let event = HookEvent::parse(&file.event).ok_or_else(|| format!("unknown event '{}': expected pre_tool_use, post_tool_use, user_prompt_submit, session_start, compaction, or turn_end", one_line(&file.event)))?;
     if file.blocking && event != HookEvent::TurnEnd {
-        let ev = one_line(file.event.trim());
-        return Err(format!("blocking is only meaningful on turn_end: '{ev}' either always gates (pre_tool_use, user_prompt_submit) or never does"));
+        return Err(format!("blocking is only meaningful on turn_end: '{}' either always gates (pre_tool_use, user_prompt_submit) or never does", one_line(file.event.trim())));
     }
     if file.max_refusals.is_some() && !file.blocking {
         return Err("max_refusals bounds a completion gate's refusals: it needs event = \"turn_end\" and blocking = true".into());
     }
     let tools_filter = match (file.tool, file.tools) {
         (Some(_), Some(_)) => return Err("specify either tool or tools, not both".into()),
-        (Some(t), None) => t.trim().is_empty().then(Vec::new).unwrap_or_else(|| vec![t.trim().into()]),
+        (Some(t), None) => (!t.trim().is_empty()).then(|| t.trim().into()).into_iter().collect(),
         (None, Some(ts)) => {
-            let l: Vec<String> = ts.into_iter().map(|t| t.trim().into()).filter(|t: &String| !t.is_empty()).collect();
+            let l: Vec<String> = ts.into_iter().filter_map(|t| (!t.trim().is_empty()).then(|| t.trim().into())).collect();
             if l.is_empty() { return Err("tools list must not be empty".into()); }
             l
         }
         (None, None) => Vec::new(),
     };
     let tool_filter = (tools_filter.len() == 1).then(|| tools_filter[0].clone());
+    let cmd_raw = file.command.as_deref().map(str::trim).unwrap_or("");
     let (matcher, command, args, protocol) = if let Some(m) = file.matcher {
         if !event.is_gate() { return Err("match is only supported on pre_tool_use and user_prompt_submit".into()); }
-        if file.command.as_deref().is_some_and(|c| !c.trim().is_empty()) { return Err("specify either command or match, not both".into()); }
+        if !cmd_raw.is_empty() { return Err("specify either command or match, not both".into()); }
         let regex = Regex::new(&m.regex).map_err(|e| one_line(&format!("match.regex is invalid: {e}")))?;
         let field = m.field.map(|f| f.trim().split('.').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()).filter(|v| !v.is_empty());
         let deny = file.deny.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {}", stem_str(path)), one_line);
         (Some(HookMatcher { field, regex, deny }), String::new(), Vec::new(), ToolProtocol::Oneshot)
     } else {
         if file.deny.is_some() { return Err("deny requires match".into()); }
-        let (cmd, args, implicit_cmd) = match file.command {
-            Some(c) if !c.trim().is_empty() => (c.trim().into(), file.args, false),
-            _ if script => (registry::script_interp_cmd(ext).unwrap_or_else(|| "/bin/sh".into()), vec![path.display().to_string()], true),
-            Some(_) => return Err("command is empty".into()),
-            None => return Err("missing required field 'command': required fields are event, command (openmax --spec hooks)".into()),
+        let (cmd, args, imp) = match (file.command.is_some(), cmd_raw.is_empty(), script) {
+            (_, false, _) => (cmd_raw.into(), file.args, false),
+            (_, true, true) => (registry::script_interp_cmd(ext).unwrap_or_else(|| "/bin/sh".into()), vec![path.display().to_string()], true),
+            (true, true, false) => return Err("command is empty".into()),
+            (false, true, false) => return Err("missing required field 'command': required fields are event, command (openmax --spec hooks)".into()),
         };
-        let proto = registry::resolve_ext_protocol(ext, implicit_cmd, &cmd, &args, file.protocol, file.isolate);
+        let proto = registry::resolve_ext_protocol(ext, imp, &cmd, &args, file.protocol, file.isolate);
         (None, cmd, args, proto)
     };
     Ok(HookSpec {
@@ -458,46 +444,35 @@ fn unstartable_as_written(e: &std::io::Error) -> bool {
     #[cfg(not(unix))] { e.kind() == std::io::ErrorKind::NotFound }
 }
 fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
-    let sp = hook.source_path.display();
-    let s = [a, b].into_iter().map(str::trim).find(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {sp} (exit {code})"), str::to_string);
+    let mut s = [a, b].into_iter().map(str::trim).find(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {} (exit {code})", hook.source_path.display()), str::to_string);
     let cs: Vec<char> = s.chars().collect();
-    if cs.len() <= MAX_REASON_CHARS { return HookRun::Block(s); }
-    let head: String = cs[..245].iter().collect();
-    let tail: String = cs[cs.len() - 245..].iter().collect();
-    HookRun::Block(format!("{head}\n...\n{tail}"))
+    if cs.len() > MAX_REASON_CHARS {
+        s = format!("{}\n...\n{}", cs[..245].iter().collect::<String>(), cs[cs.len() - 245..].iter().collect::<String>());
+    }
+    HookRun::Block(s)
 }
 async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
     run_hook_inner(hook, payload, cwd, cancel, None).await
 }
 async fn run_hook_inner(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>, env_allowlist: Option<Vec<String>>) -> HookRun {
     if cancel.is_cancelled() { return HookRun::Cancelled; }
-    let sp = hook.source_path.display();
-    let to = Duration::from_secs(hook.timeout_secs);
-    if env_allowlist.is_none() {
-        if let Some((kind, target, argv, mut meta)) = registry::resolve_warm_worker(&hook.protocol, &hook.command, &hook.args, &hook.source_path, cwd, 0, false) {
-            if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && meta.is_none() {
-                match fs::metadata(cwd.join(target)) {
-                    Ok(m) => meta = Some(m),
-                    Err(_) => {
-                        let (c, t) = (&hook.command, target.display());
-                        return HookRun::Unstarted(format!("failed to start hook '{c}' ({sp}): script '{t}' does not exist"));
-                    }
-                }
-            }
-            match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, to, cancel, argv, meta.as_ref()).await {
-                Ok((0, _, _)) => return HookRun::Allow,
-                Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
-                Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
-                Err(e) if hook.protocol == ToolProtocol::PythonScript && e == worker::PY_HANDSHAKE_ERR => {}
-                Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
-                Err(e) => return HookRun::Block(format!("hook '{sp}' {e}")),
-            }
+    let (sp, to) = (hook.source_path.display(), Duration::from_secs(hook.timeout_secs));
+    let no_script = |s: &str| HookRun::Unstarted(format!("failed to start hook '{}' ({sp}): script '{s}' does not exist", hook.command));
+    if let Some((kind, target, argv, mut meta)) = env_allowlist.is_none().then(|| registry::resolve_warm_worker(&hook.protocol, &hook.command, &hook.args, &hook.source_path, cwd, 0, false)).flatten() {
+        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && meta.is_none() {
+            let Ok(m) = fs::metadata(cwd.join(target)) else { return no_script(&target.display().to_string()); };
+            meta = Some(m);
+        }
+        match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, to, cancel, argv, meta.as_ref()).await {
+            Ok((0, _, _)) => return HookRun::Allow,
+            Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
+            Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
+            Err(e) if hook.protocol == ToolProtocol::PythonScript && e == worker::PY_HANDSHAKE_ERR => {}
+            Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
+            Err(e) => return HookRun::Block(format!("hook '{sp}' {e}")),
         }
     }
-    if let Some(s) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
-        let c = &hook.command;
-        return HookRun::Unstarted(format!("failed to start hook '{c}' ({sp}): script '{s}' does not exist"));
-    }
+    if let Some(s) = missing_interpreter_script(&hook.command, &hook.args, cwd) { return no_script(s); }
     let capture = CaptureSpec { head_bytes: MAX_REASON_CHARS * 4, tail_bytes: MAX_REASON_CHARS * 4, spill_dir: None, spill_bytes_per_stream: 0, redraws: false };
     let req = ProcessRequest {
         program: hook.command.clone().into(), args: hook.args.iter().cloned().map(Into::into).collect(),
@@ -506,21 +481,16 @@ async fn run_hook_inner(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Ar
     };
     match execution::run_process(req, cancel.clone()).await {
         Err(ProcessError::Spawn(e)) => {
-            let c = &hook.command;
-            let r = format!("failed to start hook '{c}' ({sp}): {e}");
+            let r = format!("failed to start hook '{}' ({sp}): {e}", hook.command);
             if unstartable_as_written(&e) { HookRun::Unstarted(r) } else { HookRun::Block(r) }
         }
         Err(ProcessError::Wait(e)) => HookRun::Block(format!("hook '{sp}' failed: {e}")),
         Ok(o) => match o.termination {
             Termination::Cancelled => HookRun::Cancelled,
-            Termination::TimedOut | Termination::Stuck { .. } => {
-                let ts = hook.timeout_secs;
-                HookRun::Block(format!("hook '{sp}' timed out after {ts}s"))
-            }
+            Termination::TimedOut | Termination::Stuck { .. } => HookRun::Block(format!("hook '{sp}' timed out after {}s", hook.timeout_secs)),
             Termination::Exited(st) if st.success() => HookRun::Allow,
             Termination::Exited(st) => {
-                let so = o.stdout.rendered_bytes();
-                let se = o.stderr.rendered_bytes();
+                let (so, se) = (o.stdout.rendered_bytes(), o.stderr.rendered_bytes());
                 block_reason(hook, st.code().unwrap_or(-1), &String::from_utf8_lossy(&so), &String::from_utf8_lossy(&se))
             }
         },
@@ -533,28 +503,18 @@ pub(crate) async fn dry_run_hook(hook: &HookSpec, root: &Path, cancel: &Arc<Canc
     use HookEvent::*;
     const CRASH: &str = "Traceback|Error:|Exception:|syntax error|command not found|not defined|timed out|No such file|Permission denied|(exit 2)|(exit 126)|(exit 127)|unterminated|Unexpected token";
     if hook.is_declarative() || hook.cannot_start_reason(root).is_some() { return None; }
-    struct DryDir(PathBuf);
-    impl Drop for DryDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
     let dry_path = std::env::temp_dir().join(format!("omx-hook-dry-{}", uuid::Uuid::new_v4()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if fs::DirBuilder::new().mode(0o700).create(&dry_path).is_err() { return None; }
-    }
-    #[cfg(not(unix))]
-    if fs::create_dir(&dry_path).is_err() { return None; }
-    let dry_dir = DryDir(dry_path);
+    let mut db = fs::DirBuilder::new();
+    #[cfg(unix)] std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
+    db.create(&dry_path).ok()?;
+    let dry_dir = worker::ImageDirGuard(Some(dry_path));
+    let dp = dry_dir.path().unwrap();
     let mut dh = HookSpec { timeout_secs: 1, protocol: ToolProtocol::Oneshot, ..hook.clone() };
     match hook.protocol {
-        ToolProtocol::Python => {
+        ToolProtocol::Python | ToolProtocol::Node => {
             let tgt = root.join(registry::ext_script_target(&hook.source_path, &hook.command, &hook.args)).display().to_string();
-            dh.command = "python3".into();
-            dh.args = vec!["-B".into(), "-u".into(), "-c".into(), PY_HOOK_ONESHOT_SHIM.into(), tgt];
-        }
-        ToolProtocol::Node => {
-            let tgt = root.join(registry::ext_script_target(&hook.source_path, &hook.command, &hook.args)).display().to_string();
-            dh.command = "node".into();
-            dh.args = vec!["-e".into(), NODE_HOOK_ONESHOT_SHIM.into(), tgt];
+            let (cmd, flags): (&str, &[&str]) = if hook.protocol == ToolProtocol::Python { ("python3", &["-B", "-u", "-c", PY_HOOK_ONESHOT_SHIM]) } else { ("node", &["-e", NODE_HOOK_ONESHOT_SHIM]) };
+            (dh.command, dh.args) = (cmd.into(), flags.iter().map(|s| (*s).into()).chain(std::iter::once(tgt)).collect());
         }
         _ => {
             if dh.command.contains('/') { dh.command = root.join(&dh.command).display().to_string(); }
@@ -570,19 +530,19 @@ pub(crate) async fn dry_run_hook(hook: &HookSpec, root: &Path, cancel: &Arc<Canc
         "edit_file" => json!({"path": "README.md", "old_string": "a", "new_string": "a"}),
         _ => json!({"path": "README.md", "pattern": "ok"}),
     };
-    let (cwd, ok) = (dry_dir.0.display().to_string(), crate::tools::ToolOutcome::ok("ok\n".into()));
+    let (cwd, ok) = (dp.display().to_string(), crate::tools::ToolOutcome::ok("ok\n".into()));
     let payload = match dh.event {
-        PreToolUse => tool_payload(&dh, "dry-run", tool, &ta, &dry_dir.0, None),
-        PostToolUse => tool_payload(&dh, "dry-run", tool, &ta, &dry_dir.0, Some(&ok)),
+        PreToolUse => tool_payload(&dh, "dry-run", tool, &ta, dp, None),
+        PostToolUse => tool_payload(&dh, "dry-run", tool, &ta, dp, Some(&ok)),
         UserPromptSubmit => json!({"event": "user_prompt_submit", "session_id": "dry-run", "cwd": cwd, "text": "hello"}),
         SessionStart => json!({"event": "session_start", "session_id": "dry-run", "cwd": cwd}),
         Compaction => json!({"event": "compaction", "session_id": "dry-run", "cwd": cwd, "record": {}}),
         TurnEnd => json!({"event": "turn_end", "session_id": "dry-run", "cwd": cwd, "stop_reason": "stop", "blockable": dh.blocking, "continuation": 0, "continuations_left": 1}),
     };
-    match tokio::time::timeout(Duration::from_secs(2), run_hook_inner(&dh, payload, &dry_dir.0, cancel, Some(Vec::new()))).await {
+    match tokio::time::timeout(Duration::from_secs(2), run_hook_inner(&dh, payload, dp, cancel, Some(Vec::new()))).await {
         Err(_) => Some("hook dry-run timed out (>1s)".into()),
-        Ok(HookRun::Unstarted(r)) => Some(format!("hook dry-run failed: {}", one_line(&r))),
-        Ok(HookRun::Block(r)) if !dh.gates() || CRASH.split('|').any(|k| r.contains(k)) => Some(format!("hook dry-run failed: {}", one_line(&r))),
+        Ok(HookRun::Unstarted(m)) => Some(format!("hook dry-run failed: {}", one_line(&m))),
+        Ok(HookRun::Block(m)) if !dh.gates() || CRASH.split('|').any(|k| m.contains(k)) => Some(format!("hook dry-run failed: {}", one_line(&m))),
         Ok(_) => None,
     }
 }
