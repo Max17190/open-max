@@ -430,8 +430,9 @@ impl SetupPanel {
             KeyCode::Char('e') if ctrl => self.cursor = self.text.len(),
             KeyCode::Backspace => self.cut(self.beside(false)),
             KeyCode::Delete => {
-                self.cursor = self.beside(true);
-                self.cut(self.beside(false));
+                let end = self.beside(true);
+                self.text.replace_range(self.cursor..end, "");
+                self.selected = 0;
             }
             KeyCode::Char('u') if ctrl => {
                 self.cursor = self.text.len();
@@ -796,7 +797,8 @@ mod tests {
         assert_eq!(panel.key(KeyEvent::new(Char('w'), KeyModifiers::CONTROL)), Key::Stay);
         assert_eq!(panel.key(KeyEvent::from(KeyCode::Backspace)), Key::Stay);
         typed(&mut panel, "-mine");
-        for code in [KeyCode::Home, KeyCode::Delete, KeyCode::Right, KeyCode::Right, KeyCode::Left] {
+        // Delete takes the character after the cursor, and nothing at the end of the field.
+        for code in [KeyCode::Delete, KeyCode::Home, KeyCode::Delete, KeyCode::Right, KeyCode::Right, KeyCode::Left] {
             assert_eq!(panel.key(KeyEvent::from(code)), Key::Stay);
         }
         typed(&mut panel, "X");

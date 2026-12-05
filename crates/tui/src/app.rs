@@ -1757,11 +1757,19 @@ impl App {
         self.dirty = Dirty::all();
     }
 
-    /// Leaves no selection pointing at a connection that is gone: the next
-    /// prompt, and `/model`, then lead to one that is there.
+    /// Leaves no selection pointing at a connection that is gone, or at an
+    /// account that is signed out: the next prompt, and `/model`, then lead
+    /// to one that is there.
     fn after_disconnect(&mut self) {
+        use providers::ResolveError::{Authentication, UnknownProvider};
+        self.refresh_connection();
         let settings = self.settings().clone();
-        let gone = settings.provider.as_ref().is_some_and(|name| !providers::load_providers(&self.core.data_dir).contains_key(name));
+        let gone = match providers::resolve_endpoint(&settings, &self.core.data_dir) {
+            Err(UnknownProvider(_)) => true,
+            // A sign-out keeps the account's entry and its models; only its sign-in is gone.
+            Err(Authentication(_)) => self.chrome.chatgpt_account.is_some(),
+            _ => false,
+        };
         if gone {
             let next = config::Settings { provider: None, model: String::new(), ..settings };
             match self.core.save_settings(&next) {

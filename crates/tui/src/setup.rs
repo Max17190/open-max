@@ -308,7 +308,7 @@ async fn flow(
     let saved = entry["api_key"]
         .as_str()
         .and_then(|raw| providers::expand_headers(&[(String::from("k"), raw.to_owned())].into()).pop().map(|(_, key)| key))
-        .or_else(|| named.iter().find_map(|name| std::env::var(name.as_str()?).ok()).map(|key| key.trim().to_owned()))
+        .or_else(|| named.iter().find_map(|name| std::env::var(name.as_str()?).ok().map(|key| key.trim().to_owned()).filter(|key| !key.is_empty())))
         .filter(|key| !key.is_empty());
     let prompt = match env.filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty())) {
         _ if saved.is_some() => "API key (hidden; Enter keeps the saved key)".into(),

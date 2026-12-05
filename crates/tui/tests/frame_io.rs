@@ -690,11 +690,22 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
     assert!(s.ws.json_data("providers.json")["providers"]
         .get("fixture")
         .is_none());
+    // Signing out of the account in use clears the selection too: its entry and models stay.
+    s.write(b"/model\r");
+    s.see("work-model");
+    s.write(b"\r");
+    let chosen = s.screen_when(10, |t| t.contains("model set to work-model"));
+    assert!(chosen.contains("model set to work-model"), "{chosen}");
     for target in ["chatgpt", "plan-work"] {
         let before = s.screen_now().matches("account 'work' signed out").count();
         s.write(format!("/logout {target}\r").as_bytes());
         let shown = s.screen_when(10, |t| t.matches("account 'work' signed out").count() > before);
         assert!(shown.matches("account 'work' signed out").count() > before && !shown.contains("account 'main'"));
+        if target == "chatgpt" {
+            s.see("no model is selected. Use /model or /login.");
+            let cfg = open_max_core::config::load(&s.ws.data).unwrap();
+            assert_eq!((cfg.provider, cfg.model.as_str()), (None, ""));
+        }
     }
     assert_eq!(
         s.ws.json_data("chatgpt.json")["accounts"]["main"]["subject"],
