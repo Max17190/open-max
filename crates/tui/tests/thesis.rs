@@ -833,7 +833,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // Wave-4 core runtime & subsystems purge/simplification (+ DEV calibrations
     // for 120k large-context EOQ, once-per-turn SPEC_AUDIT_NOTE, and Linux child
     // oom_score_adj protection) lowers baseline to 32,819.
-    const BASELINE: usize = 32_819;
+    // Apex v10 grew the core to 33,307 inside the margin. Taking the session
+    // store's writes off the turn's start (the turn-start index update and a
+    // new session's first manifest run beside the first request and are
+    // joined before the turn's other writes and its end, with the manifest
+    // held in the store's memo until then) adds 159, raising the baseline to
+    // 33,466.
+    const BASELINE: usize = 33_466;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

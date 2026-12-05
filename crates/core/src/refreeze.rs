@@ -7,7 +7,7 @@ use crate::prompt::{session_context, trailing_note, PromptBreakdown};
 use crate::registry::{ExtensionSnapshot, ExternalTool, Registry, ToolKind};
 use crate::sessions;
 use crate::state::{Core, SessionData};
-use crate::transcript::{ensure_session_hydrated, land_deferred_resume_edits};
+use crate::transcript::{ensure_session_hydrated, land_deferred_resume_edits, Deferred};
 use crate::types::{AgentEvent, ChatMessage};
 
 pub async fn reload_session(
@@ -190,10 +190,11 @@ fn refreeze_receipts(root: &Path, old: &Registry, new: &Registry) -> (String, Ag
     (receipt, AgentEvent::Refrozen { tools: new.tools.len(), skills: new.skills.len(), changes, runs })
 }
 
-pub(crate) async fn refreeze_if_extensions_changed(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Option<String> {
+pub(crate) async fn refreeze_if_extensions_changed(core: &Arc<Core>, session_id: &str, project_root: &Path, touch: &mut Deferred) -> Option<String> {
     let snapshot = capture(core, project_root).await.ok()?;
     let sent = core.sessions.lock().await.get(session_id).filter(|d| !d.messages.is_empty()).map(|d| d.registry.clone())?;
     let (registry, note, rows) = next_generation(snapshot, &sent, project_root).await?;
+    touch.join().await;
     let (receipt, refrozen) = {
         let mut map = core.sessions.lock().await;
         match map.get_mut(session_id) {
@@ -423,7 +424,8 @@ mod tests {
         env.write_tool("deploy.toml", "name = \"deploy\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n");
         let reloaded = Arc::new(Registry::build(&env.core.data_dir, &env.project));
         let (started, release) = crate::memory::scan_test::hold(&env.project);
-        let (res, ()) = tokio::join!(refreeze_if_extensions_changed(&env.core, &id, &env.project), async {
+        let mut touch = Deferred::spawn(&env.core, &id, |_, _| {});
+        let (res, ()) = tokio::join!(refreeze_if_extensions_changed(&env.core, &id, &env.project, &mut touch), async {
             tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
             env.core.sessions.lock().await.get_mut(&id).unwrap().registry = reloaded.clone();
             release.send(()).unwrap();

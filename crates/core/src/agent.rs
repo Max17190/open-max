@@ -27,7 +27,7 @@ use crate::sessions;
 use crate::state::{CancelToken, Core};
 use crate::stream::{spawn_stale_flusher, TokenBatcher};
 use crate::tools::{self, ToolOutcome};
-use crate::transcript::{complete_pending_tool_replies, ensure_session_hydrated, save_messages, take_messages, MessageGuard};
+use crate::transcript::{complete_pending_tool_replies, ensure_session_hydrated, hydrate_for_turn, save_messages, take_messages, Deferred, MessageGuard};
 use crate::types::{AgentEvent, ChatMessage};
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
@@ -91,12 +91,11 @@ fn claim_session(core: &Arc<Core>, sid: &str, root: &Path, before: &str, steers:
         return Err(format!("project {} is not trusted; establish trust before {before}", root.display()));
     }
     let cancelled = Arc::new(CancelToken::default());
-    let mut running = core.running.lock().unwrap();
-    if running.contains(sid) { return Err("the agent is already working in this session".into()); }
-    sessions::attach(core, sid)?;
+    // Reserved before attach, which may wait on the store lock, so `running` is never held across that wait.
+    if !core.running.lock().unwrap().insert(sid.to_string()) { return Err("the agent is already working in this session".into()); }
+    if let Err(e) = sessions::attach(core, sid) { core.running.lock().unwrap().remove(sid); return Err(e); }
     core.cancel_flags.lock().unwrap().insert(sid.to_string(), cancelled.clone());
     if steers { core.steers.lock().unwrap().insert(sid.to_string(), Vec::new()); }
-    running.insert(sid.to_string());
     Ok(cancelled)
 }
 pub fn start_turn(core: Arc<Core>, sid: String, root: PathBuf, user_text: String) -> Result<(), String> {
@@ -262,13 +261,16 @@ async fn run_loop(
         PreToolResult::Cancelled => return "cancelled".into(),
         PreToolResult::Allow => {}
     }
-    sessions::set_title_if_new(core, sid, &user_text);
-    if let Err(message) = ensure_session_hydrated(core, sid, root).await {
+    let (conversation, hydrated) = (sessions::conversation_root(core, sid), hydrate_for_turn(core, sid, root).await);
+    let title = sessions::title_of(&user_text);
+    let mut touch = Deferred::spawn(core, sid, move |c, id| { sessions::set_turn_title(c, id, title); sessions::settle_manifest(c, id); });
+    if let Err(message) = hydrated {
+        touch.join().await;
         send_err(message);
         end_turn_hooks(core, sid, &hooks, root, "error", &[]).await;
         return "error".into();
     }
-    let turn_start_receipt = refreeze_if_extensions_changed(core, sid, root).await;
+    let turn_start_receipt = refreeze_if_extensions_changed(core, sid, root, &mut touch).await;
     let (messages, mut registry, mut note, take_seq, first_turn) = {
         let mut map = core.sessions.lock().await;
         let data = map.get_mut(sid).expect("session was hydrated");
@@ -299,12 +301,13 @@ async fn run_loop(
         Err(e) => {
             send_err(e.to_string());
             if guard.messages().last().is_some_and(|m| m.role == "user") { guard.messages().pop(); }
+            touch.join().await;
             guard.commit().await;
             end_turn_hooks(core, sid, &hooks, root, "error", &[]).await;
             return "error".into();
         }
     };
-    let mut client = ChatClient::from_endpoint(&ep).for_conversation(&sessions::conversation_root(core, sid));
+    let mut client = ChatClient::from_endpoint(&ep).for_conversation(&conversation);
     #[cfg(test)]
     reply_limit_tests::to_fixture(&mut client);
     if let Some(prompt) = guard.messages().last_mut() { prompt.effort = Some(client.effort_stamp()); }
@@ -365,6 +368,7 @@ async fn run_loop(
         };
         let flusher = spawn_stale_flusher(&batcher);
         let mut result = stream(limit).await;
+        touch.join().await;
         let retry = result.as_ref().err().filter(|_| limit == ep.reply_reserve)
             .and_then(|m| crate::compaction::counted_reply_room(m, limit, ep.chatgpt.is_none()));
         let charge_resends = |sp: &mut RequestSpend| {
@@ -731,6 +735,7 @@ async fn run_loop(
     };
     let stubs = unanswered.map(|n| complete_pending_tool_replies(guard.messages(), n)).unwrap_or_default();
     let rewrite = stubs.iter().any(|&at| at < guard.messages().len() - stubs.len());
+    touch.join().await;
     if save_messages(core, sid, guard.messages(), rewrite).await { sessions::end_turn(core, sid, guard.messages()); }
     else { sessions::touch(core, sid); }
     guard.commit().await;
@@ -948,6 +953,137 @@ mod tests {
         let (core, rx) = Core::new(dir.join("data")).unwrap();
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
         (core, rx, project)
+    }
+
+    /// A later turn's request reaches the endpoint while its turn-start index
+    /// touch (title if new, updated_at, the entry moved last) is held inside
+    /// the store lock, before that touch syncs anything; released, the turn
+    /// ends with the index a turn left before, and syncs the same paths: the
+    /// index's temporary file and the sessions directory, once for the touch
+    /// and once for the turn's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_later_turn_request_leaves_before_its_turn_start_index_sync() {
+        let dir = tmp_dir("touch-beside");
+        let (core, mut rx, project) = setup_trusted(&dir);
+        let (url, bodies) = mock_endpoint(&[STOP_SSE], |_, _| None).await;
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens) = (url, "stub".into(), Some(16_384));
+        }
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        start_turn(core.clone(), sid.clone(), project.clone(), "  name the session from this prompt   ".into()).unwrap();
+        assert_eq!(drive_events(&mut rx).await.0, "stop");
+        while core.is_running(&sid) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        let other = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let first = sessions::meta(&core, &sid).unwrap();
+        let synced = || sessions::SYNC_LOG.lock().unwrap().iter().filter(|p| p.starts_with(&dir)).cloned().collect::<Vec<_>>();
+        let mark = synced().len();
+
+        let ((held_tx, held), (release, release_rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        sessions::TOUCH_GATES.lock().unwrap().push((sid.clone(), held_tx, release_rx));
+        start_turn(core.clone(), sid.clone(), project.clone(), "second".into()).unwrap();
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the touch reaches the store lock");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while bodies.lock().unwrap().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "the request waited for the held turn-start touch");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(synced().len(), mark, "a sync preceded the request while the touch was held");
+        assert!(core.is_running(&sid));
+        release.send(()).unwrap();
+        assert_eq!(drive_events(&mut rx).await.0, "stop");
+        while core.is_running(&sid) { tokio::time::sleep(Duration::from_millis(2)).await; }
+
+        let metas = sessions::list(&core, &project.display().to_string()).unwrap();
+        let after = metas.iter().find(|m| m.id == sid).unwrap();
+        assert_eq!((after.title.as_str(), first.title.as_str()), ("name the session from this prompt", "name the session from this prompt"));
+        let len = sessions::load_messages(&core, &sid).unwrap().unwrap().len() as u64;
+        let ends = first.turn_ends.clone().unwrap();
+        assert_eq!(after.turn_ends.clone().unwrap(), [ends.clone(), vec![len]].concat());
+        assert!(len > ends[0] && after.updated_at >= first.updated_at && metas[0].id == sid && metas[1].id == other);
+        let index: Vec<sessions::SessionMeta> = serde_json::from_str(&std::fs::read_to_string(dir.join("data/sessions/index.json")).unwrap()).unwrap();
+        assert_eq!(index.last().unwrap().id, sid, "the turn's touch moves its entry last");
+        assert_eq!(sync_kinds(&synced()[mark..], &sid), ["index.json temp", "sessions", "index.json temp", "sessions"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What each synced path is, in order, a session's own files named without
+    /// its id: `manifest.json temp` for the temporary file an atomic write of
+    /// its manifest syncs, `sessions` for the directory.
+    fn sync_kinds(paths: &[PathBuf], sid: &str) -> Vec<String> {
+        paths.iter().map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let name = name.strip_prefix(&format!("{sid}.")).map_or(name.clone(), str::to_string);
+            if name.ends_with(".tmp") { name.split('.').take(2).collect::<Vec<_>>().join(".") + " temp" } else { name }
+        }).collect()
+    }
+
+    /// A new session's first request reaches the endpoint after the session's
+    /// create and before any other sync: while the turn-start touch holds the
+    /// store's memo, with the session's first manifest waiting behind it.
+    /// Released, the turn syncs what a first turn synced before, in the same
+    /// order: the touch, the manifest, the transcript, the turn's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_turn_request_leaves_before_its_manifest_and_touch_sync() {
+        let dir = tmp_dir("manifest-beside");
+        let (core, mut rx, project) = setup_trusted(&dir);
+        let (url, bodies) = mock_endpoint(&[STOP_SSE], |_, _| None).await;
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens) = (url, "stub".into(), Some(16_384));
+        }
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let synced = || sessions::SYNC_LOG.lock().unwrap().iter().filter(|p| p.starts_with(&dir)).cloned().collect::<Vec<_>>();
+        let mark = synced().len();
+        let ((held_tx, held), (release, release_rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        sessions::TOUCH_GATES.lock().unwrap().push((sid.clone(), held_tx, release_rx));
+        start_turn(core.clone(), sid.clone(), project.clone(), "first".into()).unwrap();
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the touch holds the memo");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while bodies.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "the first request waited for the manifest's write");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(synced().len(), mark, "a sync preceded the first request");
+        let manifest = dir.join(format!("data/sessions/{sid}.manifest.json"));
+        assert!(!manifest.exists() && core.is_running(&sid));
+        release.send(()).unwrap();
+        assert_eq!(drive_events(&mut rx).await.0, "stop");
+        while core.is_running(&sid) { tokio::time::sleep(Duration::from_millis(2)).await; }
+
+        assert!(sessions::load_manifest(&core, &sid).is_some() && sessions::meta(&core, &sid).unwrap().title == "first");
+        let expected = ["index.json temp", "sessions", "manifest.json temp", "sessions", "messages.json temp", "sessions", "index.json temp", "sessions"];
+        assert_eq!(sync_kinds(&synced()[mark..], &sid), expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A turn that panics while its turn-start touch, and the new session's
+    /// first manifest behind it, are still in flight ends only once both are
+    /// on disk: Done and the session's release wait for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_panicking_turn_ends_after_its_turn_start_writes() {
+        let dir = tmp_dir("deferred-panic");
+        let (core, mut rx, project) = setup_trusted(&dir);
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        sessions::attach(&core, &sid).unwrap();
+        sessions::defer_manifest(&core, &sid, &crate::registry::Registry::builtin_only().to_manifest());
+        core.running.lock().unwrap().insert(sid.clone());
+        let ((held_tx, held), (release, release_rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        sessions::TOUCH_GATES.lock().unwrap().push((sid.clone(), held_tx, release_rx));
+        let (w, wid) = (core.clone(), sid.clone());
+        spawn_guarded_turn(core.clone(), sid.clone(), async move {
+            let _touch = Deferred::spawn(&w, &wid, |c, id| { sessions::set_turn_title(c, id, "titled".into()); sessions::settle_manifest(c, id); });
+            tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(30))).await.unwrap().unwrap();
+            panic!("boom");
+        });
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap().unwrap().event, AgentEvent::Error { .. }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(core.is_running(&sid) && rx.try_recv().is_err() && sessions::load_manifest(&core, &sid).is_none());
+        release.send(()).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap().unwrap().event, AgentEvent::Done { .. }));
+        assert!(!core.is_running(&sid) && sessions::load_manifest(&core, &sid).is_some());
+        assert_eq!(sessions::meta(&core, &sid).unwrap().title, "titled");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 
 use crate::theme;
 use crate::ui::text::TAB_WIDTH;
-use crate::ui::transcript::wrap_lines;
+use crate::ui::transcript::{hanging_indent, wrap_lines};
 
 // Marks fence language headers so transcript copy paths strip them without touching code spans.
 pub const FENCE_LABEL: Style = Style::new().fg(theme::DIM);
@@ -77,6 +77,7 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
     out
 }
 
+// A text must extend the text of the update before it, or be shorter (which starts over).
 #[derive(Default)]
 pub struct StreamingMarkdown {
     width: u16,
@@ -85,9 +86,83 @@ pub struct StreamingMarkdown {
     committed_bytes: usize,
     state: LineState,
     complete_md: Vec<Line<'static>>,
+    // The row count of complete_md[..=i] at `width`, for each line measured.
+    ends: Vec<usize>,
+    // complete_wrapped holds the rows of complete_md[kept..], about the last KEEP_ROWS; the lines above are counted,
+    // and a frame that paints some of them wraps those lines alone into `view`, from line `view_from`.
+    kept: usize,
     complete_wrapped: Vec<Line<'static>>,
-    wrapped_md: usize,
+    view_from: usize,
+    view: Vec<Line<'static>>,
     partial_wrapped: Vec<Line<'static>>,
+    grow: Option<Grow>,
+}
+
+pub(crate) const KEEP_ROWS: usize = 1_024;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEEP_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn keep_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = KEEP_OVERRIDE.with(std::cell::Cell::get) {
+        return rows;
+    }
+    KEEP_ROWS
+}
+
+// How the partial line's rows grow while appended text only lengthens its last span.
+#[derive(Clone, Copy)]
+struct Grow {
+    content_at: usize,
+    style: Style,
+    indent: usize,
+    rail: Option<Style>,
+    fence: bool,
+}
+
+impl Grow {
+    // Only a head that no appended text can turn into another kind of line (a fence, heading, rule, quote or item)
+    // or give another hanging indent, wrapped to more than one row and ending in ASCII so no grapheme spans the join.
+    fn of(partial: &str, line: &Line<'static>, rows: usize, width: u16, fence: bool) -> Option<Grow> {
+        if rows < 2 || !partial.ends_with(|c: char| c.is_ascii()) {
+            return None;
+        }
+        let t = partial.trim_start();
+        let settled = if fence {
+            t.bytes().take(3).any(|b| b != b'`')
+        } else {
+            !partial.contains(['`', '*']) && !t.bytes().all(|b| b == b'#') && !matches!(t, "-" | "--" | "---" | ">")
+        };
+        let (content, head) = line.spans.split_last()?;
+        let content_at = partial.len().checked_sub(content.content.len())?;
+        if !settled || partial.get(content_at..)? != content.content {
+            return None;
+        }
+        let mut probe: String = head.iter().map(|s| s.content.as_ref()).collect();
+        probe.push_str(content.content.get(..64).unwrap_or(&content.content));
+        let rest = probe.trim_start_matches([' ', '\t']);
+        let mut chars = rest.chars();
+        let indent_settled = match (chars.next(), chars.next()) {
+            (Some('│'), Some(' ')) => chars.as_str().bytes().any(|b| !matches!(b, b' ' | b'\t')),
+            (Some(d), Some(_)) if d.is_ascii_digit() => rest.len() >= rest.bytes().take_while(u8::is_ascii_digit).count() + 2,
+            (_, second) => second.is_some(),
+        };
+        indent_settled.then(|| Grow {
+            content_at,
+            style: content.style,
+            indent: hanging_indent(&probe, width.max(8) as usize),
+            rail: (line.spans.len() >= 2 && line.spans[0].content == "│ ").then_some(line.spans[0].style),
+            fence,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GROWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl StreamingMarkdown {
@@ -99,41 +174,154 @@ impl StreamingMarkdown {
         self.text_len
     }
 
+    fn row_of(&self, line: usize) -> usize {
+        line.checked_sub(1).map_or(0, |i| self.ends[i])
+    }
+
+    // The complete lines' row count and the partial line's rows.
+    pub fn rows(&self) -> (usize, &[Line<'static>]) {
+        (self.row_of(self.ends.len()), &self.partial_wrapped)
+    }
+
+    #[cfg(test)]
+    pub fn held_rows(&self) -> usize {
+        self.complete_wrapped.len() + self.view.len()
+    }
+
+    // The reply's rows from..to, complete then partial; those above the rows kept for the end are wrapped first.
+    pub fn rows_in(&mut self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let (complete, partial) = (self.rows().0, self.partial_wrapped.len());
+        let (lo, hi) = (from.min(complete), to.max(from).min(complete));
+        self.reach(lo, hi);
+        let at = |row: usize| row.saturating_sub(complete).min(partial);
+        self.complete_rows(lo, hi).chain(&self.partial_wrapped[at(from)..at(to).max(at(from))])
+    }
+
+    fn complete_rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let (view_at, kept_at) = (self.row_of(self.view_from), self.row_of(self.kept));
+        let view_to = to.min(kept_at).min(view_at + self.view.len());
+        debug_assert!(from >= to.min(kept_at) || (from >= view_at && view_to >= to.min(kept_at)), "complete rows {from}..{to} not held");
+        let in_view = self.view.get(from.saturating_sub(view_at)..view_to.saturating_sub(view_at)).unwrap_or_default();
+        let held = from.max(kept_at) - kept_at..to.max(kept_at) - kept_at;
+        in_view.iter().chain(self.complete_wrapped.get(held).unwrap_or_default())
+    }
+
+    // Holds the complete rows from..to for a frame that paints them: those above the rows kept for the end are wrapped
+    // into the view, a screen to either side, unless it holds them already.
+    fn reach(&mut self, from: usize, to: usize) {
+        let kept_at = self.row_of(self.kept);
+        let to = to.min(kept_at);
+        let view_at = self.row_of(self.view_from);
+        if from >= to || (from >= view_at && to <= view_at + self.view.len()) {
+            return;
+        }
+        let margin = to - from;
+        let first = self.ends.partition_point(|&end| end <= from.saturating_sub(margin));
+        let last = (self.ends.partition_point(|&end| end < to + margin) + 1).min(self.kept);
+        self.view = wrap_lines(&self.complete_md[first..last.max(first)], self.width);
+        self.view_from = first;
+    }
+
     pub fn update(&mut self, text: &str, width: u16) {
         if text.len() < self.text_len {
             self.clear();
         }
         let width_changed = width != self.width;
         self.width = width;
+        let committed = self.committed_bytes;
         self.commit_complete_lines(text);
 
         if width_changed {
-            self.complete_wrapped = wrap_lines(&self.complete_md, width);
-            self.wrapped_md = self.complete_md.len();
-        } else if self.wrapped_md < self.complete_md.len() {
-            self.complete_wrapped
-                .extend(wrap_lines(&self.complete_md[self.wrapped_md..], width));
-            self.wrapped_md = self.complete_md.len();
+            (self.kept, self.complete_wrapped, self.view_from, self.view) = (0, Vec::new(), 0, Vec::new());
+            self.ends.clear();
+        }
+        // Each line is wrapped alone for its exact height; only about the last KEEP_ROWS rows are held.
+        let keep = keep_rows();
+        while let Some(line) = self.complete_md.get(self.ends.len()) {
+            let rows = wrap_lines(std::slice::from_ref(line), width);
+            self.ends.push(self.row_of(self.ends.len()) + rows.len());
+            self.complete_wrapped.extend(rows);
+            if self.complete_wrapped.len() > 2 * keep {
+                let first = self.row_of(self.kept);
+                let held = self.complete_wrapped.len();
+                self.kept += self.ends[self.kept..].partition_point(|&end| end - first <= held - keep);
+                self.complete_wrapped.drain(..self.row_of(self.kept) - first);
+            }
         }
 
-        self.partial_wrapped.clear();
-        let partial = &text[self.committed_bytes..];
-        if !partial.is_empty() {
+        let grown = !width_changed && committed == self.committed_bytes && self.grow_partial(text);
+        if !grown {
+            self.partial_wrapped.clear();
+            self.grow = None;
+            let partial = &text[self.committed_bytes..];
             let mut tmp = LineState {
                 in_fence: self.state.in_fence,
             };
-            if let Some(line) = render_line(partial, &mut tmp) {
-                self.partial_wrapped = wrap_lines(&[line], width);
+            if let Some(line) = Some(partial).filter(|p| !p.is_empty()).and_then(|p| render_line(p, &mut tmp)) {
+                self.partial_wrapped = wrap_lines(std::slice::from_ref(&line), width);
+                self.grow = Grow::of(partial, &line, self.partial_wrapped.len(), width, self.state.in_fence);
             }
         }
         self.text_len = text.len();
     }
 
+    // Appending printable ASCII to a partial line whose head is settled leaves every row but the last as it was, since
+    // greedy wrapping decides each earlier row from text before the old end; so only the last row is wrapped again.
+    fn grow_partial(&mut self, text: &str) -> bool {
+        let Some(g) = self.grow else { return false };
+        let partial = &text[self.committed_bytes..];
+        let old_end = self.text_len - self.committed_bytes;
+        let added = &partial.as_bytes()[old_end..];
+        let markers = |b: &u8| !g.fence && matches!(b, b'`' | b'*');
+        if added.iter().any(|b| !(0x20..0x7f).contains(b) || markers(b)) {
+            return false;
+        }
+        let inserted = match (g.indent, g.rail) {
+            (0, _) => 0,
+            (2.., Some(_)) => 2,
+            _ => 1,
+        };
+        let Some(last) = self.partial_wrapped.last() else { return false };
+        let [row] = &last.spans[inserted.min(last.spans.len())..] else { return false };
+        let len = row.content.len();
+        let Some(start) = old_end.checked_sub(len).filter(|&s| s >= g.content_at) else { return false };
+        let region = &partial.as_bytes()[start..old_end];
+        if row.style != g.style || region != row.content.as_bytes() || !region.iter().all(|b| (0x20..0x7f).contains(b)) {
+            return false;
+        }
+        self.partial_wrapped.pop();
+        let bytes = partial.as_bytes();
+        let avail = self.width.max(8) as usize - g.indent;
+        let mut from = start;
+        while from < bytes.len() {
+            let end = (from + avail).min(bytes.len());
+            let cut = if end == bytes.len() {
+                end
+            } else {
+                bytes[from + 1..end].iter().rposition(|&b| b == b' ').map_or(end, |s| from + s + 2)
+            };
+            let mut spans = Vec::with_capacity(inserted + 1);
+            if let (2.., Some(rail)) = (g.indent, g.rail) {
+                spans.push(Span::styled("│ ", rail));
+                spans.push(Span::raw(" ".repeat(g.indent - 2)));
+            } else if g.indent > 0 {
+                spans.push(Span::raw(" ".repeat(g.indent)));
+            }
+            spans.push(Span::styled(partial[from..cut].to_owned(), g.style));
+            self.partial_wrapped.push(Line::from(spans));
+            from = cut;
+        }
+        #[cfg(test)]
+        GROWN.with(|n| n.set(n.get() + 1));
+        true
+    }
+
     fn commit_complete_lines(&mut self, text: &str) {
-        let Some(last_nl) = text[self.committed_bytes..].rfind('\n') else {
+        let scanned = self.text_len.max(self.committed_bytes);
+        let Some(last_nl) = text[scanned..].rfind('\n') else {
             return;
         };
-        let commit_end = self.committed_bytes + last_nl + 1;
+        let commit_end = scanned + last_nl + 1;
         for raw in text[self.committed_bytes..commit_end].split_inclusive('\n') {
             let line = raw
                 .strip_suffix('\n')
@@ -143,17 +331,6 @@ impl StreamingMarkdown {
             }
         }
         self.committed_bytes = commit_end;
-    }
-
-    pub fn sync_into(&self, out: &mut Vec<Line<'static>>, stable_complete: usize) -> usize {
-        let stable = stable_complete
-            .min(self.complete_wrapped.len())
-            .min(out.len());
-        out.truncate(stable);
-        out.reserve(self.complete_wrapped.len() - stable + self.partial_wrapped.len());
-        out.extend(self.complete_wrapped[stable..].iter().cloned());
-        out.extend(self.partial_wrapped.iter().cloned());
-        self.complete_wrapped.len()
     }
 
     pub fn finish(&mut self, text: &str) -> Vec<Line<'static>> {
@@ -173,9 +350,9 @@ impl StreamingMarkdown {
     }
 
     #[cfg(test)]
-    pub fn copy_into(&self, out: &mut Vec<Line<'static>>) {
+    pub fn copy_into(&mut self, out: &mut Vec<Line<'static>>) {
         out.clear();
-        let _ = self.sync_into(out, 0);
+        out.extend(self.rows_in(0, usize::MAX).cloned());
     }
 }
 
@@ -247,6 +424,9 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
 }
 
 #[cfg(test)]
+pub(crate) mod stream_reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -287,9 +467,9 @@ mod tests {
         let mut sm = StreamingMarkdown::default();
         let mut out = Vec::new();
         sm.update("first\npart", 40);
-        let st = sm.sync_into(&mut out, 0);
         sm.update("first\npart2\nnext", 40);
-        assert_eq!(sm.sync_into(&mut out, st), 2);
+        assert_eq!((sm.rows().0, sm.rows().1.len()), (2, 1));
+        sm.copy_into(&mut out);
         assert_eq!(sig(&out), sig(&wrap_lines(&render("first\npart2\nnext"), 40)));
         let complete = "intro\n```rust\nfn main() {\n    x();\n}\n```\nend";
         let mut sm2 = StreamingMarkdown::default();
@@ -301,5 +481,103 @@ mod tests {
         assert_eq!(plain(&sm2.finish("short")), ["short"]);
         sm2.clear();
         assert_eq!(sm2.text_len(), 0);
+    }
+
+    #[test]
+    fn a_growing_partial_line_rewraps_only_its_last_row_and_matches_the_full_wrap() {
+        use stream_reference::OldStreamingMarkdown;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        const HEADS: &[&str] = &[
+            "", "", "- ", "  - ", "* ", "1. ", "123) ", "12", "> ", "# ", "### ", "####### ", "#", "-", "--", "---", ">", "    ", "\t",
+            "\t- ", "        ", "│ ", "• ", "  12. ", " ", "``", "`", "x",
+        ];
+        const BODY: &[&str] = &["ab", "cdefgh", " ", "  ", "{\"k\":1,", "QUJD", "9", ".", ")", "|", "x y", "-", "#"];
+        const RARE: &[&str] = &["`", "*", "**", "漢字", "e\u{301}", "\u{301}", "🦀", "\u{200d}💻", "\r", "é", "\u{fe0f}", "\x0c", "\t"];
+        let (mut steps, grown_before) = (0, GROWN.with(|n| n.get()));
+        let mut fallbacks = 0;
+        for round in 0..200 {
+            let fence = round % 3 == 0;
+            let mut text = String::from(if fence { "intro\n```rust\n" } else { "intro\n" });
+            text.push_str(HEADS[below(HEADS.len())]);
+            let mut width = [8u16, 9, 10, 12, 17, 24, 40, 79, 120, 200, 3][below(11)];
+            let mut sm = StreamingMarkdown::default();
+            for _ in 0..below(250) + 1 {
+                let piece_count = below(4) + 1;
+                for _ in 0..piece_count {
+                    let piece = if below(25) == 0 { RARE[below(RARE.len())] } else { BODY[below(BODY.len())] };
+                    text.push_str(piece);
+                }
+                if below(30) == 0 {
+                    width = (below(200) + 1) as u16;
+                }
+                if below(80) == 0 {
+                    text.push('\n');
+                }
+                let before = GROWN.with(|n| n.get());
+                sm.update(&text, width);
+                let (mut whole, mut want, mut got) = (OldStreamingMarkdown::default(), Vec::new(), Vec::new());
+                whole.update(&text, width);
+                whole.sync_into(&mut want, 0);
+                sm.copy_into(&mut got);
+                assert_eq!(got, want, "round {round} width {width} text {text:?}");
+                fallbacks += usize::from(GROWN.with(|n| n.get()) == before);
+                steps += 1;
+            }
+        }
+        let grown = GROWN.with(|n| n.get()) - grown_before;
+        println!("MEASURE a_growing_partial_line_rewraps_only_its_last_row steps={steps} grown={grown} full={fallbacks}");
+        assert!(grown > steps / 5 && fallbacks > steps / 10, "{grown} of {steps} updates grew the last row");
+    }
+
+    #[test]
+    fn a_150_kb_unbroken_line_streams_at_a_few_allocations_a_token() {
+        use stream_reference::OldStreamingMarkdown;
+        const BYTES: usize = 150_000;
+        const TOKEN: usize = 12;
+        let json: String = (0..).map(|i| format!("{{\"id\":{i},\"tag\":\"QUJDREVGR0g\"}},")).take_while({
+            let mut n = 0;
+            move |s: &String| { n += s.len(); n <= BYTES }
+        }).collect();
+        for (head, fence) in [("", false), ("- ", false), ("    ", true)] {
+            let reply = format!("{}{head}{json}", if fence { "```json\n" } else { "" });
+            let (mut sm, mut old) = (StreamingMarkdown::default(), OldStreamingMarkdown::default());
+            let (mut most, mut grown, mut updates) = (0, GROWN.with(|n| n.get()), 0);
+            let (mut new_time, mut old_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+            for end in (TOKEN..reply.len()).step_by(TOKEN) {
+                let allocations = crate::allocations();
+                let started = std::time::Instant::now();
+                sm.update(&reply[..end], 118);
+                new_time += started.elapsed();
+                if end > reply.len() / 2 {
+                    most = most.max(crate::allocations() - allocations);
+                    updates += 1;
+                }
+                if end % (TOKEN * 400) == 0 || end + TOKEN >= reply.len() {
+                    let started = std::time::Instant::now();
+                    old.update(&reply[..end], 118);
+                    old_time += started.elapsed() * 400;
+                    let (mut want, mut got) = (Vec::new(), Vec::new());
+                    old.sync_into(&mut want, 0);
+                    sm.copy_into(&mut got);
+                    assert_eq!(got, want, "{head:?} at {end} bytes");
+                }
+            }
+            grown = GROWN.with(|n| n.get()) - grown;
+            let tokens = reply.len() / TOKEN;
+            println!(
+                "MEASURE a_150_kb_unbroken_line_streams_at_a_few_allocations_a_token head={head:?} fence={fence} tokens={tokens} grown={grown} \
+                 most allocations an update={most} whole update ~{:.1} us, grown update {:.1} us",
+                old_time.as_secs_f64() * 1e6 / tokens as f64,
+                new_time.as_secs_f64() * 1e6 / tokens as f64
+            );
+            assert!(grown + 20 >= tokens, "{grown} of {tokens} updates grew the last row");
+            assert!(updates > 0 && most <= 8, "an update of the line's second half allocated {most} times");
+        }
     }
 }
