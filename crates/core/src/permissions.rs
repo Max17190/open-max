@@ -68,37 +68,68 @@ struct RuleFile {
     arg_regex: Option<String>,
 }
 enum FileLoad { Missing, Ok(Vec<Rule>), Invalid(String) }
-type PermsKey = (PathBuf, PathBuf, u8, Vec<Option<[u8; 32]>>);
+type PermsKey = (PathBuf, PathBuf, u8, Vec<(PathBuf, Option<[u8; 32]>)>);
 static PERMS_CACHE: LazyLock<Mutex<HashMap<PermsKey, Permissions>>> = LazyLock::new(Default::default);
+type PermsStampMap = HashMap<(PathBuf, PathBuf, u8), (crate::registry::WatchList, Permissions)>;
+static PERMS_STAMP_CACHE: LazyLock<Mutex<PermsStampMap>> = LazyLock::new(Default::default);
 #[cfg(test)]
 thread_local! { static STAT_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn perm_watch(cands: &[PathBuf]) -> Option<crate::registry::WatchList> {
+    cands.iter().map(|p| match std::fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((p.clone(), None)),
+        Ok(sm) => {
+            let m = if sm.is_symlink() { std::fs::metadata(p).ok()? } else { sm };
+            #[cfg(unix)]
+            let mode = { let x = std::os::unix::fs::PermissionsExt::mode(&m.permissions()); (x & 0o444 != 0).then_some(x)? };
+            #[cfg(not(unix))]
+            let mode = 0u32;
+            Some((p.clone(), Some((crate::tools::stat_stamp(&m)?, mode))))
+        }
+        Err(_) => None,
+    }).collect()
+}
 fn read_perm_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
+    let m = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("unreadable ({e}); failing closed")),
     };
-    if !(meta.is_file() || (meta.is_symlink() && path.is_file())) {
-        return Err("not a readable regular file; failing closed".into());
-    }
+    if !(m.is_file() || (m.is_symlink() && path.is_file())) { return Err("not a readable regular file; failing closed".into()); }
     std::fs::read(path).map(Some).map_err(|e| format!("unreadable ({e}); failing closed"))
 }
-impl Permissions {
-    pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
-        Self::discover_for_mode(project_root, data_dir, ApprovalMode::Ask)
+fn active_perm_in(dir: &Path) -> PathBuf {
+    let (t, j) = (dir.join("permissions.toml"), dir.join("permissions.json"));
+    let nf = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if nf(&t) && !nf(&j) { j } else { t }
+}
+fn cache_stamp(skey: (PathBuf, PathBuf, u8), stamps: Option<crate::registry::WatchList>, perms: &Permissions) {
+    if let (Some(cur), Ok(mut sm)) = (stamps, PERMS_STAMP_CACHE.lock()) {
+        if sm.len() >= 64 && !sm.contains_key(&skey) { sm.clear(); }
+        sm.insert(skey, (cur, perms.clone()));
     }
+}
+impl Permissions {
+    pub fn discover(project_root: &Path, data_dir: &Path) -> Self { Self::discover_for_mode(project_root, data_dir, ApprovalMode::Ask) }
     pub fn discover_for_mode(root: &Path, data: &Path, mode: ApprovalMode) -> Self {
+        let skey = (root.to_path_buf(), data.to_path_buf(), mode as u8);
+        let stamps = perm_watch(&[root.join(".openmax/permissions.toml"), root.join(".openmax/permissions.json"), data.join("permissions.toml"), data.join("permissions.json")]);
+        if let Some(hit) = stamps.as_ref().and_then(|cur| PERMS_STAMP_CACHE.lock().ok()?.get(&skey).filter(|(s, _)| s == cur).map(|(_, p)| p.clone())) {
+            #[cfg(test)]
+            STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            return hit;
+        }
         let paths = permission_files(data, root);
         let (mut raw, mut hashes) = (Vec::new(), Vec::new());
         for path in &paths {
             let bytes = match read_perm_bytes(path) { Ok(b) => b, Err(r) => return Self::fail_closed(root, path, &r) };
-            hashes.push(bytes.as_deref().map(crate::tools::sha256_bytes));
+            hashes.push((path.clone(), bytes.as_deref().map(crate::tools::sha256_bytes)));
             raw.push(bytes);
         }
         let key = (root.to_path_buf(), data.to_path_buf(), mode as u8, hashes);
         if let Some(p) = PERMS_CACHE.lock().ok().and_then(|m| m.get(&key).cloned()) {
             #[cfg(test)]
             STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            cache_stamp(skey, stamps, &p);
             return p;
         }
         let (mut rules, mut notices) = (Vec::new(), Vec::new());
@@ -113,6 +144,7 @@ impl Permissions {
             if m.len() >= 64 && !m.contains_key(&key) { m.clear(); }
             m.insert(key, perms.clone());
         }
+        cache_stamp(skey, stamps, &perms);
         perms
     }
     fn fail_closed(root: &Path, path: &Path, reason: &str) -> Self {
@@ -187,8 +219,9 @@ impl Permissions {
     }
 }
 fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
-    let global = data_dir.join("permissions.toml");
-    path == global || matches!((path.canonicalize(), global.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    [data_dir.join("permissions.toml"), data_dir.join("permissions.json")].iter().any(|global| {
+        path == global || matches!((path.canonicalize(), global.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    })
 }
 fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Option<(String, usize)> {
     if !is_global_permissions(path, data_dir) || !rules.iter().any(|r| r.effect == Effect::Allow) { return None; }
@@ -218,7 +251,7 @@ pub(crate) fn check_file_for_mode(path: &Path, data_dir: &Path, mode: ApprovalMo
     }
 }
 pub(crate) fn permission_files(data_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
-    vec![project_root.join(".openmax/permissions.toml"), data_dir.join("permissions.toml")]
+    vec![active_perm_in(&project_root.join(".openmax")), active_perm_in(data_dir)]
 }
 fn invalid(reason: String) -> Result<Vec<Rule>, String> { Err(crate::text::one_line(&reason)) }
 fn load_file(path: &Path) -> FileLoad {
@@ -229,47 +262,38 @@ fn load_file(path: &Path) -> FileLoad {
     }
 }
 fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Rule>, String> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(e) => return invalid(format!("unreadable ({e}); failing closed")),
-    };
+    let text = std::str::from_utf8(bytes).map_err(|e| crate::text::one_line(&format!("unreadable ({e}); failing closed")))?;
     if text.trim().is_empty() { return Ok(Vec::new()); }
-    let file: PermissionsFile = match toml::from_str(text) {
-        Ok(f) => f,
-        Err(e) => return invalid(format!("is malformed ({e}); failing closed")),
-    };
+    let file: PermissionsFile = if path.extension().is_some_and(|e| e == "json") {
+        serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "permissions"))
+    } else {
+        toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "permissions"))
+    }.map_err(|e| crate::text::one_line(&format!("is malformed ({e}); failing closed")))?;
     let mut rules = Vec::with_capacity(file.rules.len());
     for (i, raw) in file.rules.into_iter().enumerate() {
-        let index = i + 1;
+        let idx = i + 1;
         let tools = match (raw.tool, raw.tools) {
-            (Some(_), Some(_)) => return invalid(format!("rule {index} specifies both tool and tools; failing closed")),
-            (None, None) => return invalid(format!("rule {index} is missing tool or tools; failing closed")),
+            (Some(_), Some(_)) => return invalid(format!("rule {idx} specifies both tool and tools; failing closed")),
+            (None, None) => return invalid(format!("rule {idx} is missing tool or tools; failing closed")),
             (Some(t), None) => { let t = t.trim().to_string(); if t.is_empty() { continue; } vec![t] }
             (None, Some(ts)) => {
-                let list: Vec<_> = ts.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
-                if list.is_empty() { return invalid(format!("rule {index} has an empty tools list; failing closed")); }
-                list
+                let l: Vec<_> = ts.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                if l.is_empty() { return invalid(format!("rule {idx} has an empty tools list; failing closed")); }
+                l
             }
         };
         let effect = match raw.effect.trim() {
-            "allow" => Effect::Allow,
-            "deny" => Effect::Deny,
-            "ask" => Effect::Ask,
-            other => return invalid(format!("rule {index} has unknown effect {other:?}: expected \"allow\", \"deny\", or \"ask\"; failing closed")),
+            "allow" => Effect::Allow, "deny" => Effect::Deny, "ask" => Effect::Ask,
+            o => return invalid(format!("rule {idx} has unknown effect {o:?}: expected \"allow\", \"deny\", or \"ask\"; failing closed")),
         };
         let (arg_regex, deny_path_regex) = match raw.arg_regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => (None, None),
-            Some(pat) => match Regex::new(pat).and_then(|re| {
-                let deny_path = effect == Effect::Deny
-                    && tools.iter().any(|t| matches!(t.as_str(), "*" | "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob"));
-                let path_re = deny_path.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
-                Ok((Some(re), path_re))
-            }) {
-                Ok(pair) => pair,
-                Err(e) => return invalid(format!("rule {index} has invalid arg_regex ({e}); failing closed")),
-            },
+            Some(pat) => Regex::new(pat).and_then(|re| {
+                let dp = effect == Effect::Deny && tools.iter().any(|t| matches!(t.as_str(), "*" | "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob"));
+                Ok((Some(re), dp.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?))
+            }).map_err(|e| crate::text::one_line(&format!("rule {idx} has invalid arg_regex ({e}); failing closed")))?,
         };
-        rules.push(Rule { effect, tools, arg_regex, deny_path_regex, index, source: path.to_path_buf() });
+        rules.push(Rule { effect, tools, arg_regex, deny_path_regex, index: idx, source: path.to_path_buf() });
     }
     Ok(rules)
 }
@@ -283,17 +307,12 @@ enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), Or
 fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     let resolved = |path: String| match (crate::tools::resolve(root, &path), root.canonicalize()) {
-        (Ok(abs), Ok(root)) if abs.starts_with(&root) => {
-            let rel = abs.strip_prefix(&root).unwrap_or(&abs);
+        (Ok(abs), Ok(r)) if abs.starts_with(&r) => {
+            let rel = abs.strip_prefix(&r).unwrap_or(&abs);
             let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel }.display();
-            let mut out = vec![
-                RuleArgument::RelativePath(rel.to_string()),
-                RuleArgument::AbsolutePath(abs.display().to_string()),
-                RuleArgument::OriginalPath(path),
-            ];
+            let mut out = vec![RuleArgument::RelativePath(rel.to_string()), RuleArgument::AbsolutePath(abs.display().to_string()), RuleArgument::OriginalPath(path)];
             if abs.is_dir() {
-                out.push(RuleArgument::RelativePath(format!("{rel}/")));
-                out.push(RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/'))));
+                out.extend([RuleArgument::RelativePath(format!("{rel}/")), RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/')))]);
             }
             out
         }
@@ -305,8 +324,8 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
         "grep" | "glob" => {
             let (mut out, pat) = (resolved(arg("path")), arg("pattern"));
             if tool == "glob" {
-                let norm = crate::tools::normalize_pattern(&pat);
-                if !norm.is_empty() { out.push(RuleArgument::RelativePath(norm.into())); }
+                let n = crate::tools::normalize_pattern(&pat);
+                if !n.is_empty() { out.push(RuleArgument::RelativePath(n.into())); }
             }
             out.push(RuleArgument::Text(pat));
             out

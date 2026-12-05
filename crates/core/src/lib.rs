@@ -31,6 +31,7 @@ pub mod tools;
 mod transcript;
 pub mod trust;
 pub mod types;
+pub(crate) mod worker;
 
 pub use compaction::{is_compaction_digest, is_obs_prune_stub, refused_for_length};
 

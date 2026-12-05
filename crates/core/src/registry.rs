@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use serde_json::{json, Value};
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::skills::{self, SkillSpec};
 use crate::state::CancelToken;
-use crate::tools::{self, ToolOutcome};
+use crate::tools::{self, StatStamp, ToolOutcome};
+use crate::worker::{self, WorkerKind};
 pub const MAX_EXTERNAL_DESC_CHARS: usize = 200;
 pub const MAX_EXTERNAL_PARAMS_BYTES: usize = 4_096;
 pub const MAX_EXTERNAL_TOOLS: usize = 64;
@@ -15,6 +16,11 @@ pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_ENV_NAMES: usize = 16;
 pub const MANIFEST_VERSION: u32 = 6;
+const PY_ONESHOT_SHIM: &str = r#"import json,sys,types;p=sys.argv[1];m=types.ModuleType("_t");m.__file__=p;exec(compile(open(p,"rb").read(),p,"exec"),m.__dict__);f=getattr(m,"run",None);r=f(**json.loads(sys.stdin.read() or "{}")) if f else None;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
+const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resolve(process.argv[1]),u=require("url");(async()=>{const m=await import(u.pathToFileURL(p).href),fn=m.run||(m.default&&m.default.run),a=JSON.parse(f.readFileSync(0,"utf8")||"{}"),r=await fn(a);if(r!==undefined&&r!==null)console.log(typeof r==="string"?r:JSON.stringify(r));})()"#;
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolProtocol { #[default] Oneshot, Python, Node, Ndjson, Mcp }
 #[derive(Clone, Debug)]
 pub enum ToolKind { Builtin, External(ExternalTool) }
 #[derive(Clone, Debug)]
@@ -26,14 +32,22 @@ pub struct ExternalTool {
     pub env: Vec<String>,
     pub timeout_secs: u64,
     pub source_path: PathBuf,
+    pub(crate) protocol: ToolProtocol,
 }
 impl ExternalTool {
+    fn script_target(&self) -> &Path {
+        if is_script_ext(&self.source_path) { &self.source_path }
+        else { crate::hooks::interpreter_script(&self.command, &self.args).map(Path::new).unwrap_or_else(|| Path::new(&self.command)) }
+    }
     pub(crate) fn command_line(&self) -> String {
-        std::iter::once(&self.command)
-            .chain(&self.args)
-            .map(|a| crate::doctor::shell_quote(Path::new(a)))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let q = |a: &str| crate::doctor::shell_quote(Path::new(a));
+        let join = || std::iter::once(&self.command).chain(&self.args).map(|a| q(a)).collect::<Vec<_>>().join(" ");
+        match self.protocol {
+            ToolProtocol::Python => format!("python3 -c '{}' {}", PY_ONESHOT_SHIM, crate::doctor::shell_quote(self.script_target())),
+            ToolProtocol::Node => format!("node -e '{}' {}", NODE_ONESHOT_SHIM, crate::doctor::shell_quote(self.script_target())),
+            ToolProtocol::Mcp => format!("openmax --mcp-call -- {}", join()),
+            ToolProtocol::Oneshot | ToolProtocol::Ndjson => join(),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -65,6 +79,7 @@ pub struct Registry {
     by_name: HashMap<String, usize>,
     background: tools::SessionBackground,
 }
+#[derive(Clone)]
 pub(crate) struct ExtensionSnapshot {
     pub(crate) fingerprint: u64,
     external: Vec<ToolSpec>,
@@ -77,117 +92,131 @@ pub(crate) struct ExtensionSnapshot {
     pub(crate) shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)>,
     project_root: PathBuf,
 }
-pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> ExtensionSnapshot {
+pub(crate) type WatchList = Vec<(PathBuf, Option<(StatStamp, u32)>)>;
+fn meta_mode(m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.permissions().mode() }
+    #[cfg(not(unix))] { let _ = m; 0 }
+}
+pub(crate) fn watch_push(path: &Path, is_dir: bool, watched: &mut WatchList, ok: &mut bool) {
+    match std::fs::metadata(path) {
+        Ok(m) => match if is_dir { tools::stat_stamp_any(&m) } else { tools::stat_stamp(&m) } {
+            Some(st) => watched.push((path.to_path_buf(), Some((st, meta_mode(&m))))),
+            None => *ok = false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => watched.push((path.to_path_buf(), None)),
+        Err(_) => *ok = false,
+    }
+}
+pub(crate) fn watch_valid(watched: &WatchList) -> bool {
+    watched.iter().all(|(p, exp)| match (std::fs::metadata(p), exp) {
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        (Ok(m), Some((st, mode))) => meta_mode(&m) == *mode && (if m.is_dir() { tools::stat_stamp_any(&m) } else { tools::stat_stamp(&m) }) == Some(*st),
+        _ => false,
+    })
+}
+type ExtSnapMap = HashMap<(PathBuf, PathBuf), (WatchList, ExtensionSnapshot)>;
+static EXT_SNAP_CACHE: LazyLock<Mutex<ExtSnapMap>> = LazyLock::new(Default::default);
+pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot {
     use std::collections::hash_map::DefaultHasher;
-    let (mut h, mut read_paths) = (DefaultHasher::new(), Vec::new());
-    let hash_bytes = |bytes: &[u8]| {
-        let mut f = DefaultHasher::new();
-        bytes.hash(&mut f);
-        f.finish()
-    };
-    let (mut broken_at, mut external_by_name) = (Vec::new(), HashMap::<String, (usize, ToolSpec)>::new());
-    for (dir_index, dir) in external_tool_dirs(data_dir, project_root).into_iter().enumerate() {
+    let ckey = (root.to_path_buf(), data.to_path_buf());
+    if let Some(hit) = EXT_SNAP_CACHE.lock().ok().and_then(|m| m.get(&ckey).filter(|(w, _)| watch_valid(w)).map(|(_, s)| s.clone())) { return hit; }
+    let (mut watched, mut ok, mut h, mut read_paths) = (Vec::new(), true, DefaultHasher::new(), Vec::new());
+    let hbytes = |b: &[u8]| { let mut f = DefaultHasher::new(); b.hash(&mut f); f.finish() };
+    let (mut broken_at, mut ext_map) = (Vec::new(), HashMap::<String, (usize, ToolSpec)>::new());
+    for (di, dir) in external_tool_dirs(data, root).into_iter().enumerate() {
         dir.hash(&mut h);
+        watch_push(&dir, true, &mut watched, &mut ok);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_tool_manifest(p)).collect();
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| is_tool_candidate(p)).collect();
         files.sort();
         for path in files {
-            path.hash(&mut h);
-            let rank = dir_index * 2 + usize::from(path.extension().is_some_and(|e| e == "toml"));
+            watch_push(&path, false, &mut watched, &mut ok);
+            let script = is_script_ext(&path);
+            let rank = di * 3 + match path.extension().and_then(|e| e.to_str()) { Some("toml") => 2, Some("json") => 1, _ => 0 };
             let bytes = match std::fs::read(&path) {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        broken_at.push((path.clone(), format!("unreadable: {e}"), rank, None));
-                    }
+                    if !script && e.kind() != std::io::ErrorKind::NotFound { broken_at.push((path.clone(), format!("unreadable: {e}"), rank, None)); }
                     None
                 }
             };
-            bytes.hash(&mut h);
+            if script && bytes.as_deref().is_some_and(|b| std::str::from_utf8(b).ok().is_none_or(|t| matches!(extract_openmax_header(t), Ok(None)))) { continue; }
+            (&path, &bytes).hash(&mut h);
             let Some(bytes) = bytes else { continue };
-            read_paths.push((path.clone(), hash_bytes(&bytes)));
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                broken_at.push((path, "not valid UTF-8".into(), rank, None));
-                continue;
-            };
+            read_paths.push((path.clone(), hbytes(&bytes)));
+            let Ok(text) = std::str::from_utf8(&bytes) else { broken_at.push((path, "not valid UTF-8".into(), rank, None)); continue };
             match parse_tool_source(&path, text) {
-                Ok(spec) => {
-                    if external_by_name.get(&spec.name).is_none_or(|(r, _)| rank >= *r) {
-                        external_by_name.insert(spec.name.clone(), (rank, spec));
-                    }
-                }
-                Err(reason) => {
-                    let declared = manifest_str(path.extension().is_some_and(|e| e == "json"), text, "name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                    broken_at.push((path, reason, rank, declared));
-                }
+                Ok(s) if ext_map.get(&s.name).is_none_or(|(r, _)| rank >= *r) => { ext_map.insert(s.name.clone(), (rank, s)); }
+                Ok(_) => {}
+                Err(r) => broken_at.push((path.clone(), r, rank, manifest_name_hint(&path, text))),
             }
         }
     }
     let (mut broken, mut broken_tools) = (Vec::new(), Vec::new());
-    for (path, mut reason, broken_rank, declared) in broken_at {
-        if let Some(name) = declared.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())) {
-            if let Some(loaded_rank) = external_by_name.get(&name).map(|(r, _)| *r) {
-                if broken_rank > loaded_rank {
+    for (path, mut reason, brank, decl) in broken_at {
+        if let Some(name) = decl.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+            if let Some(&(lrank, _)) = ext_map.get(&name) {
+                if brank > lrank {
                     reason.push_str(&format!("; the lower-precedence definition of '{name}' is withheld until this override is fixed or removed"));
-                    external_by_name.remove(&name);
-                } else {
-                    reason.push_str(&format!("; a higher-precedence definition of '{name}' is active and callable"));
-                }
+                    ext_map.remove(&name);
+                } else { reason.push_str(&format!("; a higher-precedence definition of '{name}' is active and callable")); }
             }
             broken_tools.push((path.clone(), name));
         }
         broken.push((path, reason));
     }
-    let (mut skills_by_name, mut shadowed_skills) = (HashMap::<String, SkillSpec>::new(), Vec::<(String, Vec<PathBuf>, PathBuf, bool)>::new());
-    for dir in skills::skill_dirs(data_dir, project_root) {
+    let (mut sk_map, mut shadowed_skills) = (HashMap::<String, SkillSpec>::new(), Vec::<(String, Vec<PathBuf>, PathBuf, bool)>::new());
+    for dir in skills::skill_dirs(data, root) {
         dir.hash(&mut h);
+        watch_push(&dir, true, &mut watched, &mut ok);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
-        files.sort();
-        for path in files {
-            path.hash(&mut h);
+        let mut subs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subs.sort();
+        for sub in subs {
+            watch_push(&sub, true, &mut watched, &mut ok);
+            let path = sub.join("SKILL.md");
+            watch_push(&path, false, &mut watched, &mut ok);
+            if !path.is_file() { continue; }
             let bytes = std::fs::read(&path).ok();
-            bytes.hash(&mut h);
+            (&path, &bytes).hash(&mut h);
             let Some(bytes) = bytes else { continue };
-            read_paths.push((path.clone(), hash_bytes(&bytes)));
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                broken.push((path, "not valid UTF-8".into()));
-                continue;
-            };
+            read_paths.push((path.clone(), hbytes(&bytes)));
+            let Ok(text) = std::str::from_utf8(&bytes) else { broken.push((path, "not valid UTF-8".into())); continue };
             match skills::parse_skill_source(&path, text) {
                 Ok(spec) => {
-                    let (name, winner) = (spec.name.clone(), spec.path.clone());
-                    if let Some(prev) = skills_by_name.insert(name.clone(), spec) {
+                    let (name, win) = (spec.name.clone(), spec.path.clone());
+                    if let Some(prev) = sk_map.insert(name.clone(), spec) {
                         if prev.path.starts_with(&dir) {
                             match shadowed_skills.iter_mut().find(|(n, ..)| *n == name) {
-                                Some((_, displaced, cur, _)) => displaced.push(std::mem::replace(cur, winner)),
-                                None => shadowed_skills.push((name, vec![prev.path], winner, false)),
+                                Some((_, disp, cur, _)) => disp.push(std::mem::replace(cur, win)),
+                                None => shadowed_skills.push((name, vec![prev.path], win, false)),
                             }
-                        } else {
-                            shadowed_skills.retain(|(n, ..)| *n != name);
-                        }
+                        } else { shadowed_skills.retain(|(n, ..)| *n != name); }
                     }
                 }
-                Err(reason) => broken.push((path, reason)),
+                Err(r) => broken.push((path, r)),
             }
         }
     }
-    project_root.join(crate::memory::MEMORY_DIR).hash(&mut h);
-    let mut external: Vec<ToolSpec> = external_by_name.into_values().map(|(_, v)| v).filter(|t| !tools::TOOL_NAMES.contains(&t.name.as_str())).collect();
+    root.join(crate::memory::MEMORY_DIR).hash(&mut h);
+    let mut external: Vec<_> = ext_map.into_values().map(|(_, v)| v).filter(|t| !tools::TOOL_NAMES.contains(&t.name.as_str())).collect();
     external.sort_by(|a, b| a.name.cmp(&b.name));
     let tools_omitted = external.len().saturating_sub(MAX_EXTERNAL_TOOLS);
     external.truncate(MAX_EXTERNAL_TOOLS);
-    let mut skills: Vec<SkillSpec> = skills_by_name.into_values().collect();
+    let mut skills: Vec<_> = sk_map.into_values().collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     let skills_omitted = skills.len().saturating_sub(skills::MAX_SKILLS);
     skills.truncate(skills::MAX_SKILLS);
-    let included: HashSet<String> = crate::prompt::skill_index_costs(project_root, &skills)
-        .into_iter().filter(|(_, cost)| *cost > 0).map(|(n, _)| n).collect();
-    for (name, _, _, indexed) in &mut shadowed_skills { *indexed = included.contains(name); }
-    ExtensionSnapshot {
-        fingerprint: h.finish(), external, skills, tools_omitted, skills_omitted, read_paths,
-        broken, broken_tools, shadowed_skills, project_root: project_root.to_path_buf(),
+    let inc: HashSet<_> = crate::prompt::skill_index_costs(root, &skills).into_iter().filter(|(_, c)| *c > 0).map(|(n, _)| n).collect();
+    for (n, _, _, idx) in &mut shadowed_skills { *idx = inc.contains(n); }
+    let snap = ExtensionSnapshot { fingerprint: h.finish(), external, skills, tools_omitted, skills_omitted, read_paths, broken, broken_tools, shadowed_skills, project_root: root.to_path_buf() };
+    if ok {
+        if let Ok(mut m) = EXT_SNAP_CACHE.lock() {
+            if m.len() >= 32 && !m.contains_key(&ckey) { m.clear(); }
+            m.insert(ckey, (watched, snap.clone()));
+        }
     }
+    snap
 }
 #[cfg(test)]
 fn extensions_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
@@ -254,7 +283,17 @@ impl Registry {
     ) -> ToolOutcome {
         match self.get(name).map(|s| s.kind.clone()) {
             Some(ToolKind::Builtin) => tools::execute_in_session(name, args, data_dir, root, caps, cancel, &self.background).await,
-            Some(ToolKind::External(tool)) => spawn_external(name, &tool, args, data_dir, root, caps, cancel, &self.background.noted).await,
+            Some(ToolKind::External(t)) if t.protocol == ToolProtocol::Oneshot => spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
+            Some(ToolKind::External(t)) => {
+                let (kind, target) = match t.protocol {
+                    ToolProtocol::Python => (WorkerKind::Python, t.script_target()),
+                    ToolProtocol::Node => (WorkerKind::Node, t.script_target()),
+                    ToolProtocol::Ndjson => (WorkerKind::Ndjson(t.command.clone(), t.args.clone()), t.source_path.as_path()),
+                    ToolProtocol::Mcp => (WorkerKind::Mcp(t.command.clone(), t.args.clone()), t.source_path.as_path()),
+                    ToolProtocol::Oneshot => unreachable!(),
+                };
+                worker::call_tool(kind, name, target, &t.source_sha256, args, &t.env, data_dir, root, t.timeout_secs, caps, cancel).await
+            }
             None => self.unknown_tool_error(name, root),
         }
     }
@@ -282,14 +321,10 @@ pub struct RegistryManifest {
     pub version: u32,
     pub external_tools: Vec<ExternalToolManifest>,
     pub skills: Vec<SkillSpec>,
-    #[serde(default)]
-    pub ext_fingerprint: u64,
-    #[serde(default)]
-    pub memory_files: Option<Vec<(String, u64)>>,
-    #[serde(default)]
-    pub memory_rows: Option<Vec<(String, usize)>>,
-    #[serde(default)]
-    pub read_files: Option<Vec<(PathBuf, u64)>>,
+    #[serde(default)] pub ext_fingerprint: u64,
+    #[serde(default)] pub memory_files: Option<Vec<(String, u64)>>,
+    #[serde(default)] pub memory_rows: Option<Vec<(String, usize)>>,
+    #[serde(default)] pub read_files: Option<Vec<(PathBuf, u64)>>,
     pub frozen_tools: Vec<Value>,
     pub prompt_index: crate::prompt::PromptIndex,
     pub tools_omitted: usize,
@@ -308,87 +343,64 @@ pub struct ExternalToolManifest {
     pub env: Vec<String>,
     pub timeout_secs: u64,
     pub source_path: PathBuf,
+    #[serde(default)]
+    pub(crate) protocol: ToolProtocol,
 }
 impl Registry {
     pub fn to_manifest(&self) -> RegistryManifest {
         let external_tools = self.tools.iter().filter_map(|s| match &s.kind {
             ToolKind::Builtin => None,
             ToolKind::External(t) => Some(ExternalToolManifest {
-                source_sha256: t.source_sha256.clone(), name: s.name.clone(), description: s.description.clone(),
-                parameters: s.parameters.clone(), mutating: s.mutating, command: t.command.clone(),
-                args: t.args.clone(), env: t.env.clone(), timeout_secs: t.timeout_secs, source_path: t.source_path.clone(),
+                source_sha256: t.source_sha256.clone(), name: s.name.clone(), description: s.description.clone(), parameters: s.parameters.clone(),
+                mutating: s.mutating, command: t.command.clone(), args: t.args.clone(), env: t.env.clone(), timeout_secs: t.timeout_secs,
+                source_path: t.source_path.clone(), protocol: t.protocol.clone(),
             }),
         }).collect();
-        let read_files = self.read_paths.as_ref().map(|read| {
-            let mut files: Vec<_> = read.iter().map(|(p, h)| (p.clone(), *h)).collect();
-            files.sort();
-            files
-        });
-        let frozen_tools = self.schemas.as_array().into_iter().flatten()
-            .filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e))).cloned().collect();
+        let read_files = self.read_paths.as_ref().map(|m| { let mut f: Vec<_> = m.iter().map(|(p, h)| (p.clone(), *h)).collect(); f.sort(); f });
+        let frozen_tools = self.schemas.as_array().into_iter().flatten().filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e))).cloned().collect();
         RegistryManifest {
             version: MANIFEST_VERSION, external_tools, skills: self.skills.clone(), ext_fingerprint: self.ext_fingerprint,
-            memory_files: self.memory_files.clone(), memory_rows: self.frozen_memory_rows.clone(),
-            read_files, frozen_tools, prompt_index: self.prompt_index.as_ref().clone(), tools_omitted: self.tools_omitted,
+            memory_files: self.memory_files.clone(), memory_rows: self.frozen_memory_rows.clone(), read_files, frozen_tools,
+            prompt_index: self.prompt_index.as_ref().clone(), tools_omitted: self.tools_omitted,
         }
     }
     pub fn from_manifest(m: RegistryManifest) -> Self {
-        let external = m.external_tools.into_iter().map(|t| ToolSpec {
+        let ext = m.external_tools.into_iter().map(|t| ToolSpec {
             name: t.name, description: t.description, parameters: t.parameters, mutating: t.mutating,
-            kind: ToolKind::External(ExternalTool {
-                source_sha256: t.source_sha256, example: None, command: t.command,
-                args: t.args, env: t.env, timeout_secs: t.timeout_secs, source_path: t.source_path,
-            }),
+            kind: ToolKind::External(ExternalTool { source_sha256: t.source_sha256, example: None, command: t.command, args: t.args, env: t.env, timeout_secs: t.timeout_secs, source_path: t.source_path, protocol: t.protocol }),
         }).collect();
-        let mut r = Self::assemble(external, m.skills);
-        (r.ext_fingerprint, r.tools_omitted, r.memory_files, r.frozen_memory_rows) =
-            (m.ext_fingerprint, m.tools_omitted, m.memory_files, m.memory_rows);
+        let mut r = Self::assemble(ext, m.skills);
+        (r.ext_fingerprint, r.tools_omitted, r.memory_files, r.frozen_memory_rows) = (m.ext_fingerprint, m.tools_omitted, m.memory_files, m.memory_rows);
         r.read_paths = m.read_files.map(|f| f.into_iter().collect());
         r.schemas = with_builtins(m.frozen_tools.into_iter().filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e))));
-        r.schemas_wire = r.schemas.to_string().into();
-        r.prompt_index = Arc::new(m.prompt_index);
+        (r.schemas_wire, r.prompt_index) = (r.schemas.to_string().into(), Arc::new(m.prompt_index));
         r
     }
 }
 pub fn summarize_call(name: &str, args: &Value) -> String {
-    if tools::TOOL_NAMES.contains(&name) {
-        tools::summarize_call(name, args)
-    } else {
-        ["command", "path", "pattern"]
-            .into_iter()
-            .find_map(|k| args[k].as_str())
-            .or_else(|| args.as_object().and_then(|o| o.values().find_map(Value::as_str)))
-            .unwrap_or(name)
-            .to_string()
-    }
+    if tools::TOOL_NAMES.contains(&name) { return tools::summarize_call(name, args); }
+    ["command", "path", "pattern"].into_iter().find_map(|k| args[k].as_str())
+        .or_else(|| args.as_object().and_then(|o| o.values().find_map(Value::as_str))).unwrap_or(name).into()
 }
 fn with_builtins(entries: impl IntoIterator<Item = Value>) -> Value {
-    let mut schemas = tools::tool_schemas().clone();
-    if let Some(arr) = schemas.as_array_mut() {
+    let mut s = tools::tool_schemas().clone();
+    if let Some(arr) = s.as_array_mut() {
         if tools::IMAGE_INPUT.load(Ordering::Relaxed) {
-            for e in arr.iter_mut().filter(|e| entry_name(e) == "read_file") {
-                e["function"]["description"] = tools::READ_FILE_IMAGE_DESCRIPTION.into();
-            }
+            for e in arr.iter_mut().filter(|e| entry_name(e) == "read_file") { e["function"]["description"] = tools::READ_FILE_IMAGE_DESCRIPTION.into(); }
         }
         arr.extend(entries);
     }
-    schemas
+    s
 }
 pub(crate) fn schema_entry(spec: &ToolSpec) -> Value {
-    json!({ "type": "function", "function": { "name": spec.name, "description": spec.description, "parameters": spec.parameters } })
+    json!({"type": "function", "function": {"name": spec.name, "description": spec.description, "parameters": spec.parameters}})
 }
 pub(crate) fn entry_name(entry: &Value) -> &str { entry["function"]["name"].as_str().unwrap_or_default() }
 fn builtin_specs() -> Vec<ToolSpec> {
     tools::tool_schemas().as_array().expect("builtin schemas are an array").iter().map(|e| {
         let f = &e["function"];
         let name = f["name"].as_str().expect("builtin schema has a name").to_string();
-        ToolSpec {
-            mutating: tools::is_mutating(&name),
-            description: f["description"].as_str().unwrap_or("").into(),
-            parameters: f["parameters"].clone(),
-            name,
-            kind: ToolKind::Builtin,
-        }
+        ToolSpec { mutating: tools::is_mutating(&name), description: f["description"].as_str().unwrap_or("").into(), parameters: f["parameters"].clone(), name, kind: ToolKind::Builtin }
     }).collect()
 }
 #[derive(serde::Deserialize)]
@@ -403,32 +415,197 @@ struct ExternalToolFile {
     #[serde(default = "default_timeout")] timeout_secs: u64,
     #[serde(default)] mutating: bool,
     #[serde(default)] env: Vec<String>,
+    #[serde(default)] protocol: Option<ToolProtocol>,
+    #[serde(default)] isolate: bool,
 }
 fn default_timeout() -> u64 { 60 }
 #[derive(Clone, Debug)]
 pub struct ToolExample { pub args: Value, pub expect_regex: Option<String> }
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExampleFile { #[serde(default)] args: Option<Value>, #[serde(default)] expect_regex: Option<String> }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ExampleFile { args: Option<Value>, expect_regex: Option<String> }
 pub(crate) fn is_tool_manifest(p: &Path) -> bool { p.extension().is_some_and(|e| e == "toml" || e == "json") }
-fn manifest_str(json: bool, text: &str, key: &str) -> Option<String> {
+pub(crate) fn is_script_ext(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "py" | "sh" | "bash" | "js" | "mjs"))
+}
+pub(crate) fn is_tool_candidate(p: &Path) -> bool { is_tool_manifest(p) || is_script_ext(p) }
+fn quote_step(q: &mut u8, esc: &mut bool, b: u8) -> bool {
+    if *q == 0 { return false; }
+    (*q, *esc) = match (*esc, b) { (true, _) => (*q, false), (_, b'\\') => (*q, true), (_, x) if x == *q => (0, false), _ => (*q, false) };
+    true
+}
+pub(crate) fn extract_openmax_header(text: &str) -> Result<Option<String>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((idx, pref, first)) = lines.iter().take(32).enumerate().find_map(|(i, l)| {
+        let t = l.trim_start();
+        let (p, b) = t.strip_prefix("//").map(|b| ("//", b)).or_else(|| t.strip_prefix('#').map(|b| ("#", b)))?;
+        let r = b.trim_start().strip_prefix("@openmax")?;
+        (r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '{')).then_some((i, p, r.trim()))
+    }) else { return Ok(None); };
+    let (mut buf, mut depth, mut started, mut q, mut esc) = (String::new(), 0i32, false, 0u8, false);
+    for chunk in std::iter::once(first).chain(lines[idx + 1..].iter().take(64).map_while(|l| l.trim_start().strip_prefix(pref).map(str::trim))) {
+        buf.push('\n');
+        for c in chunk.chars() {
+            buf.push(c);
+            if quote_step(&mut q, &mut esc, if c.is_ascii() { c as u8 } else { 0 }) { continue; }
+            match c { '"' => q = b'"', '{' => { depth += 1; started = true; } '}' => depth -= 1, _ => {} }
+            if started && depth == 0 { return Ok(Some(buf.trim().into())); }
+        }
+    }
+    Err("unclosed @openmax JSON header".into())
+}
+fn mstr(json: bool, text: &str, key: &str) -> Option<String> {
     if json { serde_json::from_str::<Value>(text).ok()?.get(key)?.as_str().map(Into::into) }
     else { toml::from_str::<toml::Value>(text).ok()?.get(key)?.as_str().map(Into::into) }
 }
-pub(crate) fn external_tool_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
-    [data_dir.join("tools"), project_root.join(".openmax").join("tools")]
+fn manifest_name_hint(path: &Path, text: &str) -> Option<String> {
+    let raw = if is_script_ext(path) { extract_openmax_header(text).ok().flatten().and_then(|h| mstr(true, &h, "name")) } else { mstr(path.extension().is_some_and(|e| e == "json"), text, "name") };
+    raw.map(|s| s.trim().into()).filter(|s: &String| !s.is_empty())
 }
+pub(crate) fn external_tool_dirs(data: &Path, root: &Path) -> [PathBuf; 2] { [data.join("tools"), root.join(".openmax/tools")] }
 #[cfg(test)]
-pub(crate) fn parse_tool_file_from_text_for_tests(text: &str) -> Result<ToolSpec, String> {
-    parse_tool_source(Path::new("test.toml"), text)
-}
+pub(crate) fn parse_tool_file_from_text_for_tests(text: &str) -> Result<ToolSpec, String> { parse_tool_source(Path::new("test.toml"), text) }
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    manifest_str(false, text, "description").or_else(|| manifest_str(true, text, "description")).map(|s| crate::text::one_line(s.trim()))
+    let d = mstr(false, text, "description").or_else(|| mstr(true, text, "description"));
+    d.or_else(|| extract_openmax_header(text).ok().flatten().and_then(|h| mstr(true, &h, "description"))).map(|s| crate::text::one_line(s.trim()))
+}
+fn split_top(s: &str, delim: u8) -> Vec<&str> {
+    let (mut out, mut start, mut depth, mut q, mut esc) = (Vec::new(), 0, 0i32, 0u8, false);
+    for (i, b) in s.bytes().enumerate() {
+        if quote_step(&mut q, &mut esc, b) { continue; }
+        match b {
+            b'\'' | b'"' => q = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            x if depth == 0 && x == delim => { out.push(&s[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+fn split_pair(s: &str, delim: u8) -> (&str, Option<&str>) {
+    let ps = split_top(s, delim);
+    (ps[0].trim(), (ps.len() > 1).then(|| s[ps[0].len() + 1..].trim()))
+}
+fn py_type_to_schema(raw: &str) -> Value {
+    let t = raw.trim().trim_matches(['"', '\'']).trim();
+    let u = split_top(t, b'|');
+    if u.len() > 1 { return py_type_to_schema(u.into_iter().map(str::trim).find(|p| !p.is_empty() && *p != "None").unwrap_or("str")); }
+    let bare = t.rsplit_once('.').filter(|(p, _)| !p.contains('[')).map_or(t, |(_, r)| r);
+    let (head, inner) = bare.split_once('[').and_then(|(h, r)| r.strip_suffix(']').map(|i| (h.trim(), Some(i.trim())))).unwrap_or((bare, None));
+    match (head, inner) {
+        ("Optional", Some(i)) => py_type_to_schema(i),
+        ("Union", Some(i)) => py_type_to_schema(split_top(i, b',').into_iter().map(str::trim).find(|p| *p != "None").unwrap_or("str")),
+        ("int", _) => json!({"type": "integer"}),
+        ("float", _) => json!({"type": "number"}),
+        ("bool", _) => json!({"type": "boolean"}),
+        ("dict" | "Dict" | "Mapping", _) => json!({"type": "object"}),
+        ("list" | "List" | "Sequence" | "Iterable" | "set" | "Set" | "tuple" | "Tuple", i) => {
+            json!({"type": "array", "items": i.and_then(|s| split_top(s, b',').first().copied()).map_or_else(|| json!({"type": "string"}), py_type_to_schema)})
+        }
+        ("Literal", Some(i)) => {
+            let vs: Vec<Value> = split_top(i, b',').into_iter().map(str::trim).filter(|v| !v.is_empty()).map(|v| match v {
+                "True" | "False" => Value::Bool(v == "True"),
+                _ => v.parse::<i64>().map_or_else(|_| Value::String(v.trim_matches(['"', '\'']).into()), Value::from),
+            }).collect();
+            if vs.is_empty() { json!({"type": "string"}) } else { json!({"enum": vs}) }
+        }
+        _ => json!({"type": "string"}),
+    }
+}
+pub(crate) fn synthesize_python_run_schema(text: &str) -> Option<Value> {
+    let mut pos = 0;
+    let off = text.split_inclusive('\n').find_map(|line| {
+        let cur = pos;
+        pos += line.len();
+        let l = (!line.starts_with([' ', '\t'])).then(|| line.strip_prefix("async ").unwrap_or(line))?;
+        l.strip_prefix("def ")?.trim_start().strip_prefix("run")?.trim_start().starts_with('(').then(|| cur + line.find('(').unwrap() + 1)
+    })?;
+    let (mut buf, mut depth, mut q, mut esc, mut com) = (String::new(), 1i32, 0u8, false, false);
+    for c in text[off..].chars() {
+        if com { com = c != '\n'; if !com { buf.push(' '); } continue; }
+        if quote_step(&mut q, &mut esc, if c.is_ascii() { c as u8 } else { 0 }) { buf.push(c); continue; }
+        match c {
+            '#' => { com = true; continue; }
+            '\'' | '"' => q = c as u8,
+            '(' => depth += 1,
+            ')' => { depth -= 1; if depth == 0 { break; } }
+            _ => {}
+        }
+        buf.push(if matches!(c, '\n' | '\r') { ' ' } else { c });
+    }
+    if depth != 0 { return None; }
+    let (mut props, mut req) = (serde_json::Map::new(), Vec::new());
+    for p in split_top(&buf, b',').into_iter().map(str::trim).filter(|p| !p.is_empty() && *p != "/" && !p.starts_with('*')) {
+        let (lhs, def) = split_pair(p, b'=');
+        let (name, ann) = split_pair(lhs, b':');
+        if name.is_empty() { continue; }
+        let s = ann.map(py_type_to_schema).unwrap_or_else(|| match def {
+            Some("True" | "False") => json!({"type": "boolean"}),
+            Some(d) if d.parse::<i64>().is_ok() => json!({"type": "integer"}),
+            Some(d) if d.parse::<f64>().is_ok() => json!({"type": "number"}),
+            Some(d) if d.starts_with('[') => json!({"type": "array", "items": {"type": "string"}}),
+            Some(d) if d.starts_with('{') => json!({"type": "object"}),
+            _ => json!({"type": "string"}),
+        });
+        props.insert(name.into(), s);
+        if def.is_none() { req.push(Value::String(name.into())); }
+    }
+    Some(obj_schema(props, req))
+}
+fn obj_schema(props: serde_json::Map<String, Value>, req: Vec<Value>) -> Value {
+    let mut obj = serde_json::Map::from_iter([("type".into(), json!("object")), ("properties".into(), Value::Object(props))]);
+    if !req.is_empty() { obj.insert("required".into(), Value::Array(req)); }
+    Value::Object(obj)
+}
+fn norm_shorthand_type(s: &str) -> &str {
+    match s { "str" => "string", "int" => "integer", "float" => "number", "bool" => "boolean", o => o }
+}
+pub(crate) fn normalize_params_shorthand(v: Value) -> Value {
+    let Some(map) = v.as_object().filter(|m| !m.is_empty() && !m.contains_key("type") && !m.contains_key("properties") && !m.contains_key("required") && m.values().all(|x| x.is_string() || x.is_object())) else { return v };
+    let (mut props, mut req) = (serde_json::Map::new(), Vec::new());
+    for (raw_k, val) in map {
+        let (k, opt) = raw_k.strip_suffix('?').map_or((raw_k.as_str(), false), |s| (s, true));
+        if !opt { req.push(Value::String(k.into())); }
+        let schema = match val {
+            Value::String(s) => {
+                let (ty, desc) = s.split_once(": ").map_or((s.trim(), None), |(a, b)| (a.trim(), Some(b.trim())));
+                let mut m = if let Some(el) = ty.strip_suffix("[]") { json!({"type": "array", "items": {"type": norm_shorthand_type(el.trim())}}) }
+                    else if ty == "array" { json!({"type": "array", "items": {"type": "string"}}) }
+                    else { json!({"type": norm_shorthand_type(ty)}) };
+                if let (Some(d), Some(o)) = (desc.filter(|d| !d.is_empty()), m.as_object_mut()) { o.insert("description".into(), json!(d)); }
+                m
+            }
+            other => other.clone(),
+        };
+        props.insert(k.into(), schema);
+    }
+    obj_schema(props, req)
+}
+fn parse_json_tool_value(mut v: Value, script_path: Option<&Path>) -> Result<ExternalToolFile, String> {
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(p) = obj.remove("parameters") {
+            if obj.contains_key("params") { return Err("specify either params or parameters, not both".into()); }
+            obj.insert("params".into(), p);
+        }
+        if let Some(path) = script_path {
+            if !obj.contains_key("name") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { obj.insert("name".into(), Value::String(stem.into())); }
+            }
+            obj.entry("command").or_insert_with(|| Value::String(String::new()));
+        }
+    }
+    serde_json::from_value(v).map_err(|e| crate::spec::manifest_json_error(&e, "tools"))
 }
 pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, String> {
-    let source_sha256 = crate::text::sha256_hex(text.as_bytes());
-    let file: ExternalToolFile = if path.extension().is_some_and(|e| e == "json") {
-        serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "tools"))?
+    let sha = crate::text::sha256_hex(text.as_bytes());
+    let (ext, script) = (path.extension().and_then(|e| e.to_str()).unwrap_or(""), is_script_ext(path));
+    let file: ExternalToolFile = if ext == "json" {
+        parse_json_tool_value(serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "tools"))?, None)?
+    } else if script {
+        let hdr = extract_openmax_header(text)?.ok_or("missing @openmax header")?;
+        parse_json_tool_value(serde_json::from_str(&hdr).map_err(|e| crate::spec::manifest_json_error(&e, "tools"))?, Some(path))?
     } else {
         toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?
     };
@@ -436,26 +613,36 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(format!("invalid tool name '{}': 1-64 chars of [a-zA-Z0-9_-] required", crate::text::one_line(&name)));
     }
-    if file.command.trim().is_empty() { return Err("command is empty".into()); }
+    let def_p = match ext { "py" => ToolProtocol::Python, "js" | "mjs" => ToolProtocol::Node, _ => ToolProtocol::Oneshot };
+    let protocol = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(def_p) };
+    let (command, args) = if script && file.command.trim().is_empty() {
+        let p = path.display().to_string();
+        match (ext, &protocol) {
+            ("py", ToolProtocol::Oneshot) => ("python3".into(), vec!["-c".into(), PY_ONESHOT_SHIM.into(), p]),
+            ("py", _) => ("python3".into(), vec![p]),
+            ("js" | "mjs", ToolProtocol::Oneshot) => ("node".into(), vec!["-e".into(), NODE_ONESHOT_SHIM.into(), p]),
+            ("js" | "mjs", _) => ("node".into(), vec![p]),
+            ("bash", _) => ("/bin/bash".into(), vec![p]),
+            _ => ("/bin/sh".into(), vec![p]),
+        }
+    } else {
+        let cmd = file.command.trim().to_string();
+        if cmd.is_empty() { return Err("command is empty".into()); }
+        (cmd, file.args)
+    };
     let mut description = crate::text::one_line(file.description.trim());
     if description.chars().count() > MAX_EXTERNAL_DESC_CHARS {
         description = description.chars().take(MAX_EXTERNAL_DESC_CHARS).collect::<String>() + "…";
     }
-    let example = match file.example {
-        None => None,
-        Some(ex) => {
-            if let Some(p) = ex.expect_regex.as_deref() {
-                regex_syntax::parse(p).map_err(|e| crate::text::one_line(&format!("example.expect_regex is invalid: {e}")))?;
-            }
-            let args = match ex.args {
-                None => json!({}),
-                Some(v) if v.is_object() => v,
-                Some(_) => return Err("example.args must be a table".into()),
-            };
-            Some(ToolExample { args, expect_regex: ex.expect_regex })
+    let example = file.example.map(|ex| -> Result<ToolExample, String> {
+        if let Some(p) = ex.expect_regex.as_deref() {
+            regex_syntax::parse(p).map_err(|e| crate::text::one_line(&format!("example.expect_regex is invalid: {e}")))?;
         }
-    };
-    let parameters = match file.params {
+        let args = match ex.args { None => json!({}), Some(v) if v.is_object() => v, Some(_) => return Err("example.args must be a table".into()) };
+        Ok(ToolExample { args, expect_regex: ex.expect_regex })
+    }).transpose()?;
+    let raw_p = file.params.map(normalize_params_shorthand).or_else(|| (ext == "py").then(|| synthesize_python_run_schema(text)).flatten());
+    let parameters = match raw_p {
         Some(p) if p.is_object() => {
             match p.get("type").and_then(Value::as_str) {
                 Some("object") => {}
@@ -463,59 +650,46 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
                 None => return Err("params.type = \"object\" is required".into()),
             }
             validate_properties(p.as_object().unwrap(), "params")?;
-            let bytes = p.to_string().len();
-            if bytes > MAX_EXTERNAL_PARAMS_BYTES {
-                return Err(format!(
-                    "params schema is {bytes} bytes; the cap is {MAX_EXTERNAL_PARAMS_BYTES} because every request pays for these bytes - shrink the schema or split the tool"
-                ));
+            let n = p.to_string().len();
+            if n > MAX_EXTERNAL_PARAMS_BYTES {
+                return Err(format!("params schema is {n} bytes; the cap is {MAX_EXTERNAL_PARAMS_BYTES} because every request pays for these bytes - shrink the schema or split the tool"));
             }
             p
         }
         Some(_) => return Err("params must be a JSON-schema object".into()),
         None => json!({ "type": "object", "properties": {} }),
     };
-    if file.env.len() > MAX_ENV_NAMES {
-        return Err(format!("env lists {} variables; at most {MAX_ENV_NAMES} may be declared", file.env.len()));
-    }
-    for var in &file.env {
-        if !(var.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            return Err(format!("invalid env var name '{}': [A-Za-z_][A-Za-z0-9_]* required", crate::text::one_line(var)));
+    if file.env.len() > MAX_ENV_NAMES { return Err(format!("env lists {} variables; at most {MAX_ENV_NAMES} may be declared", file.env.len())); }
+    for v in &file.env {
+        if !(v.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err(format!("invalid env var name '{}': [A-Za-z_][A-Za-z0-9_]* required", crate::text::one_line(v)));
         }
     }
     Ok(ToolSpec {
         name, description, parameters, mutating: file.mutating,
         kind: ToolKind::External(ExternalTool {
-            source_sha256, example, command: file.command.trim().into(), args: file.args, env: file.env,
-            timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS), source_path: path.to_path_buf(),
+            source_sha256: sha, example, command, args, env: file.env,
+            timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS), source_path: path.to_path_buf(), protocol,
         }),
     })
 }
 const JSON_SCHEMA_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
 fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     let p = crate::text::one_line(path);
-    let Some(map) = schema.as_object() else {
-        return Err(format!("{p} must be a table describing one parameter, not a bare value"));
-    };
+    let Some(map) = schema.as_object() else { return Err(format!("{p} must be a table describing one parameter, not a bare value")); };
     let declared = match map.get("type") {
         Some(Value::String(t)) if JSON_SCHEMA_TYPES.contains(&t.as_str()) => Some(t.as_str()),
-        Some(other) => return Err(format!("{p}.type must be one of {}, not {}", JSON_SCHEMA_TYPES.join(", "), crate::text::one_line(&other.to_string()))),
+        Some(o) => return Err(format!("{p}.type must be one of {}, not {}", JSON_SCHEMA_TYPES.join(", "), crate::text::one_line(&o.to_string()))),
         None if map.contains_key("enum") => None,
-        None => return Err(format!(
-            "{p}.type is required: every parameter says what it holds (one of {}). A dotted header like [params.properties.a.b] makes this shape by accident - write [params.properties.a] with type = \"object\" and put b under its own properties table.",
-            JSON_SCHEMA_TYPES.join(", ")
-        )),
+        None => return Err(format!("{p}.type is required: every parameter says what it holds (one of {}). A dotted header like [params.properties.a.b] makes this shape by accident - write [params.properties.a] with type = \"object\" and put b under its own properties table.", JSON_SCHEMA_TYPES.join(", "))),
     };
-    if map.get("description").is_some_and(|d| !d.is_string()) {
-        return Err(format!("{p}.description must be a string"));
-    }
+    if map.get("description").is_some_and(|d| !d.is_string()) { return Err(format!("{p}.description must be a string")); }
     if map.get("enum").is_some_and(|v| !v.as_array().is_some_and(|l| !l.is_empty())) {
         return Err(format!("{p}.enum must be a non-empty array of the allowed values, written on one line as enum = [\"a\", \"b\"]"));
     }
     if declared == Some("array") {
         match map.get("items") {
-            Some(items) if items.is_object() => validate_subschema(items, &format!("{path}.items"))?,
+            Some(it) if it.is_object() => validate_subschema(it, &format!("{path}.items"))?,
             Some(_) => return Err(format!("{p}.items must be a table describing the element type")),
             None => return Err(format!("{p} has type = \"array\" but no items: an array parameter must say what it holds")),
         }
@@ -527,20 +701,16 @@ fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Resu
     let names = match map.get("properties") {
         None => None,
         Some(props) => {
-            let entries = props.as_object().ok_or_else(|| format!("{p}.properties must be a table of parameters"))?;
-            for (k, s) in entries { validate_subschema(s, &format!("{path}.properties.{k}"))?; }
-            Some(entries)
+            let es = props.as_object().ok_or_else(|| format!("{p}.properties must be a table of parameters"))?;
+            for (k, s) in es { validate_subschema(s, &format!("{path}.properties.{k}"))?; }
+            Some(es)
         }
     };
-    if let Some(required) = map.get("required") {
-        let list = required.as_array().ok_or_else(|| format!(
-            "{p}.required must be an array of property names: write it as required = [\"a\", \"b\"] on one line, not as a table (a table is an object on the wire and the endpoint rejects the whole request)"
-        ))?;
-        for name in list {
-            let name = name.as_str().ok_or_else(|| format!("{p}.required must list property names as strings, not {}", crate::text::one_line(&name.to_string())))?;
-            if !names.is_some_and(|n| n.contains_key(name)) {
-                return Err(format!("{p}.required names '{}', which is not in {p}.properties", crate::text::one_line(name)));
-            }
+    if let Some(req) = map.get("required") {
+        let list = req.as_array().ok_or_else(|| format!("{p}.required must be an array of property names: write it as required = [\"a\", \"b\"] on one line, not as a table (a table is an object on the wire and the endpoint rejects the whole request)"))?;
+        for n in list {
+            let n = n.as_str().ok_or_else(|| format!("{p}.required must list property names as strings, not {}", crate::text::one_line(&n.to_string())))?;
+            if !names.is_some_and(|ns| ns.contains_key(n)) { return Err(format!("{p}.required names '{}', which is not in {p}.properties", crate::text::one_line(n))); }
         }
     }
     Ok(())
@@ -550,12 +720,7 @@ async fn spawn_external(
     name: &str, tool: &ExternalTool, args: &Value, data_dir: &Path, root: &Path,
     caps: tools::OutputCaps, cancel: Arc<CancelToken>, background_noted: &AtomicBool,
 ) -> ToolOutcome {
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let image_dir = caps.images.then(|| {
-        let n = CALLS.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        data_dir.join("tool-images").join(format!("{}-{nanos}-{n}", std::process::id()))
-    }).filter(|d| d.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::create_dir(d).is_ok());
+    let image_dir = worker::make_image_dir(data_dir, caps.images);
     let request = ProcessRequest {
         program: tool.command.clone().into(),
         args: tool.args.iter().cloned().map(Into::into).collect(),
@@ -572,29 +737,18 @@ async fn spawn_external(
         env: image_dir.iter().map(|d| (tools::IMAGE_DIR_ENV.into(), d.clone().into_os_string())).collect(),
     };
     let mut outcome = match execution::run_process(request, cancel).await {
-        Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!(
-            "failed to start external tool '{name}' (command '{}', defined in {}): {e}",
-            tool.command, tool.source_path.display()
-        )),
+        Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!("failed to start external tool '{name}' (command '{}', defined in {}): {e}", tool.command, tool.source_path.display())),
         Err(ProcessError::Wait(e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
         Ok(output) => match &output.termination {
             Termination::Cancelled => ToolOutcome::from_killed_process(format!("external tool '{name}' cancelled by user"), &output),
             Termination::TimedOut | Termination::Stuck { .. } => {
                 let (text, truncated) = tools::render_process_output(&output, caps.command_bytes);
-                ToolOutcome::from_process(
-                    false,
-                    format!("external tool '{name}' timed out after {}s; output until the kill:\n{text}", tool.timeout_secs),
-                    &output, truncated,
-                )
+                ToolOutcome::from_process(false, format!("external tool '{name}' timed out after {}s; output until the kill:\n{text}", tool.timeout_secs), &output, truncated)
             }
             Termination::Exited(status) => tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false),
         },
     };
-    if let Some(dir) = image_dir {
-        let omitted;
-        (outcome.images, omitted) = tools::take_tool_images(&dir);
-        for line in omitted { outcome.output = format!("{}\n{line}", outcome.output.trim_end()); }
-    }
+    worker::attach_images(&mut outcome, image_dir);
     outcome
 }
 #[cfg(test)]

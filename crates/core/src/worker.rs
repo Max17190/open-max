@@ -1,0 +1,280 @@
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap},
+    env, fs,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{atomic::{AtomicU64, Ordering}, Arc, LazyLock, Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use crate::state::CancelToken;
+use crate::text::{ceil_char_boundary, one_line, sha256_hex};
+use crate::tools::{self, OutputCaps, ToolOutcome};
+const MAX_RESP: usize = 16 * 1024 * 1024;
+const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
+const PY_RUNNER: &str = "import contextlib,io,json,os,sys,traceback,types\npfd=os.dup(1)\nos.dup2(2,1)\nproto=os.fdopen(pfd,'w',encoding='utf-8',buffering=1)\nmods={}\nfor raw in sys.stdin:\n raw=raw.strip()\n if not raw: continue\n out,err=io.StringIO(),io.StringIO()\n try:\n  req=json.loads(raw); p=req['path']; sha=req.get('sha','')\n  if req.get('syntax_only'):\n   with open(p,'rb') as f: compile(f.read(),p,'exec')\n   proto.write('{\"ok\":true,\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\"}\\n'); continue\n  k=(p,sha); mod=mods.get(k)\n  if mod is None:\n   if len(mods)>=128: mods.clear()\n   with open(p,'rb') as f: code_obj=compile(f.read(),p,'exec')\n   mod=types.ModuleType('_omx_'+sha[:16]); mod.__file__=p; exec(code_obj,mod.__dict__); mods[k]=mod\n  ih=req.get('kind')=='hook'; fn=getattr(mod,'check' if ih else 'run',None)\n  if fn is None: raise AttributeError(('check' if ih else 'run')+'() not defined in '+p)\n  img=req.get('image_dir'); prev=os.environ.get('OPENMAX_IMAGE_DIR')\n  if img: os.environ['OPENMAX_IMAGE_DIR']=img\n  else: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n  code=0; res=None\n  try:\n   with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):\n    res=fn(req.get('event')) if ih else fn(**(req.get('args') or {}))\n  except SystemExit as e:\n   c=e.code\n   if c is None: code=0\n   elif isinstance(c,int): code=c\n   else: err.write(str(c)); code=1\n  finally:\n   if prev is None: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n   else: os.environ['OPENMAX_IMAGE_DIR']=prev\n  so,se=out.getvalue(),err.getvalue()\n  if ih:\n   if code==0 and res is not None:\n    if isinstance(res,bool): code=0 if res else 1\n    elif isinstance(res,int): code=res\n    elif isinstance(res,str) and res: code=1; so=(so+('\\n' if so and not so.endswith('\\n') else '')+res)\n  elif res is not None:\n   r=res if isinstance(res,str) else json.dumps(res)\n   so=(so+('\\n' if so and not so.endswith('\\n') else '')+r) if so else r\n  proto.write(json.dumps({'ok':code==0,'exit_code':code,'stdout':so,'stderr':se})+'\\n')\n except Exception:\n  proto.write(json.dumps({'ok':False,'exit_code':1,'stdout':out.getvalue(),'stderr':err.getvalue()+traceback.format_exc()})+'\\n')\n";
+const NODE_RUNNER: &str = "const fs=require('fs'),path=require('path'),rl=require('readline'),url=require('url'),vm=require('vm'),cp=require('child_process');const pfd=Number(process.env.OPENMAX_PROTO_FD||1);delete process.env.OPENMAX_PROTO_FD;const send=o=>{const b=Buffer.from(JSON.stringify(o)+'\\n');for(let i=0;i<b.length;)i+=fs.writeSync(pfd,b,i,b.length-i);};const mods=new Map(),oo=process.stdout.write.bind(process.stdout),oe=process.stderr.write.bind(process.stderr);(async()=>{for await(const raw of rl.createInterface({input:process.stdin,crlfDelay:Infinity})){const l=raw.trim();if(!l)continue;let out='',err='';try{const req=JSON.parse(l),ap=path.resolve(req.path),sha=req.sha||'';if(req.syntax_only){const s=fs.readFileSync(ap,'utf8');try{new vm.Script(s,{filename:ap});}catch(e){const m=String(e&&e.message||e);if(ap.endsWith('.mjs')||m.includes('import')||m.includes('export')){const r=cp.spawnSync(process.execPath,['--check',ap],{encoding:'utf8'});if(r.status!==0)throw new Error((r.stderr||m).trim());}else throw e;}send({ok:true,exit_code:0,stdout:'',stderr:''});continue;}const k=ap+'\\0'+sha;let mod=mods.get(k);if(!mod){if(mods.size>=128)mods.clear();try{delete require.cache[require.resolve(ap)];}catch{}mod=await import(url.pathToFileURL(ap).href+'?v='+sha);mods.set(k,mod);}const ih=req.kind==='hook',fn=mod[ih?'check':'run']||(mod.default&&mod.default[ih?'check':'run']);if(typeof fn!=='function')throw new Error((ih?'check':'run')+'() not defined in '+ap);const prev=process.env.OPENMAX_IMAGE_DIR;if(req.image_dir)process.env.OPENMAX_IMAGE_DIR=req.image_dir;else delete process.env.OPENMAX_IMAGE_DIR;process.stdout.write=c=>{out+=String(c);return true;};process.stderr.write=c=>{err+=String(c);return true;};let res,code=0;try{res=await fn(ih?req.event:(req.args||{}));}finally{process.stdout.write=oo;process.stderr.write=oe;if(prev===undefined)delete process.env.OPENMAX_IMAGE_DIR;else process.env.OPENMAX_IMAGE_DIR=prev;}if(ih){if(res===false)code=1;else if(typeof res==='number')code=res;else if(typeof res==='string'&&res){code=1;out=out?(out.endsWith('\\n')?out+res:out+'\\n'+res):res;}}else if(res!==undefined&&res!==null){const r=typeof res==='string'?res:JSON.stringify(res);out=out?(out.endsWith('\\n')?out+r:out+'\\n'+r):r;}send({ok:code===0,exit_code:code,stdout:out,stderr:err});}catch(e){send({ok:false,exit_code:1,stdout:out,stderr:err+(e&&e.stack?e.stack:String(e))});}}})();";
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WorkerKind { Python, Node, Ndjson(String, Vec<String>), Mcp(String, Vec<String>) }
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PoolKey(WorkerKind, PathBuf, Option<Vec<String>>, u64);
+struct Worker { child: Child, pid: Option<u32>, stdin: ChildStdin, stdout: BufReader<ChildStdout>, next_id: u64 }
+static PGIDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default);
+static POOL: LazyLock<Mutex<HashMap<PoolKey, Vec<Worker>>>> = LazyLock::new(Default::default);
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn kill_pgid(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pg) = libc::pid_t::try_from(pid) { unsafe { libc::kill(-pg, libc::SIGKILL) }; }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+impl Worker {
+    fn kill_now(&mut self) {
+        if let Some(p) = self.pid.take() { kill_pgid(p); lk(&PGIDS).retain(|&x| x != p); }
+        let _ = self.child.start_kill();
+    }
+}
+impl Drop for Worker { fn drop(&mut self) { self.kill_now(); } }
+#[allow(dead_code)]
+pub(crate) fn shutdown_pool() {
+    drop(lk(&POOL).drain().collect::<Vec<_>>());
+    for pid in std::mem::take(&mut *lk(&PGIDS)) { kill_pgid(pid); }
+}
+fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
+fn file_version(path: &Path, cwd: &Path, fallback: &str) -> String {
+    let abs = cwd.join(path);
+    let Ok(m) = fs::metadata(&abs) else { return fallback.into() };
+    tools::stat_stamp(&m).map(|s| format!("s{:x}", hash_val((s.dev, s.ino, s.len, s.mtime, s.ctime)))).or_else(|| fs::read(&abs).ok().map(|b| sha256_hex(&b))).unwrap_or_else(|| fallback.into())
+}
+pub(crate) fn make_image_dir(data: &Path, on: bool) -> Option<PathBuf> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let ns = on.then(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))?;
+    let dir = data.join("tool-images").join(format!("w-{}-{ns}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)));
+    (fs::create_dir_all(dir.parent()?).is_ok() && fs::create_dir(&dir).is_ok()).then_some(dir)
+}
+pub(crate) fn attach_images(out: &mut ToolOutcome, dir: Option<PathBuf>) {
+    let Some(d) = dir else { return };
+    let (imgs, omitted) = tools::take_tool_images(&d);
+    out.images = imgs;
+    for l in omitted { out.output = format!("{}\n{l}", out.output.trim_end()); }
+}
+fn pool_key(kind: WorkerKind, cwd: &Path, allow: Option<Vec<String>>) -> PoolKey {
+    let fp = match &allow {
+        Some(ns) => hash_val(BASE_ENV.iter().copied().chain(ns.iter().map(String::as_str)).map(|n| (n, env::var_os(n))).collect::<Vec<_>>()),
+        None => { let mut vs: Vec<_> = env::vars_os().collect(); vs.sort(); hash_val(vs) }
+    };
+    PoolKey(kind, cwd.to_path_buf(), allow, fp)
+}
+fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
+    let (prog, args): (&str, Vec<&str>) = match &k.0 {
+        WorkerKind::Python => ("python3", vec!["-B", "-u", "-c", PY_RUNNER]),
+        WorkerKind::Node => ("node", vec!["-e", NODE_RUNNER]),
+        WorkerKind::Ndjson(c, a) | WorkerKind::Mcp(c, a) => (c, a.iter().map(String::as_str).collect()),
+    };
+    let mut c = Command::new(prog);
+    c.args(&args).current_dir(&k.1).kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(ns) = &k.2 {
+        c.env_clear();
+        for n in BASE_ENV.iter().copied().chain(ns.iter().map(String::as_str)) { if let Some(v) = env::var_os(n) { c.env(n, v); } }
+    } else { c.env("GIT_TERMINAL_PROMPT", "0"); }
+    c.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
+    for (ek, ev) in [("EMAIL", "openmax@localhost"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")] {
+        if env::var_os(ek).is_none() { c.env(ek, ev); }
+    }
+    if let Ok(exe) = env::current_exe() { c.env("OPENMAX_BIN", exe); }
+    #[cfg(unix)]
+    {
+        let fd3 = matches!(k.0, WorkerKind::Node);
+        if fd3 { c.env("OPENMAX_PROTO_FD", "3"); }
+        unsafe {
+            c.pre_exec(move || {
+                if fd3 && (libc::dup2(1, 3) == -1 || libc::dup2(2, 1) == -1) { return Err(std::io::Error::last_os_error()); }
+                (libc::setsid() != -1).then_some(()).ok_or_else(std::io::Error::last_os_error)
+            });
+        }
+    }
+    let mut child = c.spawn().map_err(|e| format!("failed to start worker '{prog}': {e}"))?;
+    let pid = child.id();
+    if let Some(p) = pid { lk(&PGIDS).push(p); }
+    Ok(Worker {
+        stdin: child.stdin.take().ok_or("worker stdin unavailable")?,
+        stdout: BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?),
+        child, pid, next_id: 1,
+    })
+}
+async fn send_json(w: &mut Worker, v: &Value) -> Result<(), String> {
+    w.stdin.write_all(format!("{v}\n").as_bytes()).await.map_err(|e| format!("worker write: {e}"))?;
+    w.stdin.flush().await.map_err(|e| format!("worker flush: {e}"))
+}
+async fn read_line(r: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    let n = r.take(MAX_RESP as u64 + 1).read_until(b'\n', &mut out).await.map_err(|e| format!("worker read: {e}"))?;
+    if out.len() > MAX_RESP { return Err("worker response exceeded 16 MiB limit".into()); }
+    Ok((n > 0).then_some(out))
+}
+async fn mcp_req(w: &mut Worker, method: &str, params: Value) -> Result<Result<Value, String>, String> {
+    let id = w.next_id;
+    w.next_id += 1;
+    send_json(w, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+    loop {
+        let raw = read_line(&mut w.stdout).await?.ok_or_else(|| format!("MCP exited on {method}"))?;
+        let s = String::from_utf8_lossy(&raw);
+        let t = s.trim();
+        if t.is_empty() { continue; }
+        let msg: Value = serde_json::from_str(t).map_err(|e| format!("MCP invalid JSON: {e}"))?;
+        if msg["jsonrpc"].as_str() != Some("2.0") { return Err("MCP reply not JSON-RPC 2.0".into()); }
+        if let Some(m) = msg["method"].as_str() {
+            if let Some(rid) = msg.get("id") {
+                let rep = if m == "ping" { json!({"jsonrpc": "2.0", "id": rid, "result": {}}) } else { json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": m}}) };
+                send_json(w, &rep).await?;
+            }
+            continue;
+        }
+        if msg.get("id") != Some(&json!(id)) { continue; }
+        if let Some(e) = msg.get("error") { return Ok(Err(format!("MCP {method} error: {} (code {})", one_line(e["message"].as_str().unwrap_or("error")), e["code"]))); }
+        return msg.get("result").cloned().map(Ok).ok_or_else(|| "MCP reply missing result".into());
+    }
+}
+enum Op { Ndjson(Value), Mcp(String, Value) }
+enum Resp { Ndjson(i32, String, String), Mcp(Result<Value, String>) }
+async fn run_guarded(key: PoolKey, timeout: Duration, cancel: &CancelToken, op: Op) -> Result<Resp, (bool, String)> {
+    if cancel.is_cancelled() { return Err((true, "cancelled".into())); }
+    let pooled = lk(&POOL).get_mut(&key).and_then(|v| loop {
+        let mut w = v.pop()?;
+        if matches!(w.child.try_wait(), Ok(None)) { break Some(w); }
+        w.kill_now();
+    });
+    let fm = pooled.is_none() && matches!(key.0, WorkerKind::Mcp(..));
+    let mut w = match pooled { Some(w) => w, None => spawn_worker(&key).map_err(|e| (false, e))? };
+    let work = async {
+        if fm {
+            let p = json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}});
+            let init = mcp_req(&mut w, "initialize", p).await??;
+            let ver = init["protocolVersion"].as_str().ok_or("MCP missing protocolVersion")?;
+            if !MCP_VERS.contains(&ver) { return Err(format!("unsupported MCP protocolVersion '{ver}'")); }
+            send_json(&mut w, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
+        }
+        match op {
+            Op::Mcp(t, a) => Ok(Resp::Mcp(mcp_req(&mut w, "tools/call", json!({"name": t, "arguments": a})).await?)),
+            Op::Ndjson(req) => {
+                send_json(&mut w, &req).await?;
+                let raw = read_line(&mut w.stdout).await?.ok_or("worker exited unexpectedly (EOF)")?;
+                let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("invalid worker JSON: {e}"))?;
+                let mut c = v["exit_code"].as_i64().unwrap_or(0) as i32;
+                if c == 0 && !v["ok"].as_bool().unwrap_or(v.get("error").is_none()) { c = 1; }
+                let f = |ks: &[&str]| ks.iter().find_map(|k| v.get(*k)).filter(|x| !x.is_null()).map_or_else(String::new, |x| x.as_str().map_or_else(|| x.to_string(), str::to_string));
+                Ok(Resp::Ndjson(c, f(&["stdout", "output", "result"]), f(&["stderr", "error"])))
+            }
+        }
+    };
+    let res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err((true, "cancelled".into())),
+        r = tokio::time::timeout(timeout, work) => r.map_or_else(|_| Err((false, format!("timed out after {}s", timeout.as_secs()))), |x| x.map_err(|e| (false, e))),
+    };
+    let Ok(v) = res else { w.kill_now(); return res; };
+    let mut pool = lk(&POOL);
+    if pool.values().map(Vec::len).sum::<usize>() >= 16 {
+        if let Some(xs) = pool.values_mut().find(|xs| !xs.is_empty()) { xs.remove(0); }
+    }
+    let list = pool.entry(key).or_default();
+    if list.len() < 4 { list.push(w); }
+    Ok(v)
+}
+fn render_mcp(res: &Value, img_dir: Option<&Path>) -> Result<(bool, String), String> {
+    let items = match res.get("content") { None => &[][..], Some(Value::Array(xs)) => xs, Some(_) => return Err("MCP content not array".into()) };
+    let mut n = 0usize;
+    let text = if items.is_empty() {
+        res.get("structuredContent").filter(|v| !v.is_null()).map_or_else(String::new, Value::to_string)
+    } else {
+        items.iter().map(|it| match it["type"].as_str().unwrap_or("") {
+            "text" => it["text"].as_str().unwrap_or_default().into(),
+            "image" => {
+                let (d, m) = (it["data"].as_str().unwrap_or("").trim_end(), it["mimeType"].as_str().unwrap_or(""));
+                let mut lbl = String::new();
+                if let (Some(dir), Ok(b)) = (img_dir, base64::engine::general_purpose::STANDARD.decode(d)) {
+                    if tools::image_mime(&b).is_some() && crate::sessions::write_atomic(&dir.join(format!("{n:04}")), &b).is_ok() { (lbl, n) = (format!("{n:04}, "), n + 1); }
+                }
+                let pad = d.bytes().rev().take_while(|&b| b == b'=').count();
+                format!("[image {lbl}{m}, {} bytes]", (d.len() / 4 * 3).saturating_sub(pad))
+            }
+            "resource" => {
+                let u = it["resource"]["uri"].as_str().unwrap_or("");
+                it["resource"]["text"].as_str().map_or_else(|| format!("[resource {u}]"), |t| format!("[resource {u}]\n{t}"))
+            }
+            _ => it.to_string(),
+        }).collect::<Vec<_>>().join("\n")
+    };
+    Ok((res["isError"].as_bool() != Some(true), text))
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn call_tool(
+    kind: WorkerKind, name: &str, script: &Path, sha: &str, args: &Value, env: &[String],
+    data: &Path, cwd: &Path, timeout_secs: u64, caps: OutputCaps, cancel: Arc<CancelToken>,
+) -> ToolOutcome {
+    let img_dir = make_image_dir(data, caps.images);
+    let img_s = img_dir.as_ref().map(|d| d.display().to_string());
+    let op = match &kind {
+        WorkerKind::Mcp(..) => {
+            let mux = args["tool"].is_string() && (args.get("arguments").is_some() || args.as_object().is_some_and(|m| m.len() == 1));
+            Op::Mcp(if mux { args["tool"].as_str().unwrap() } else { name }.into(), if mux { args.get("arguments").cloned().unwrap_or_else(|| json!({})) } else { args.clone() })
+        }
+        WorkerKind::Python | WorkerKind::Node => Op::Ndjson(json!({"kind": "tool", "path": script.display().to_string(), "sha": file_version(script, cwd, sha), "args": args, "image_dir": img_s})),
+        WorkerKind::Ndjson(..) => Op::Ndjson(json!({"tool": name, "args": args, "image_dir": img_s})),
+    };
+    let cap = caps.command_bytes;
+    let mut out = match run_guarded(pool_key(kind, cwd, Some(env.to_vec())), crate::execution::timeout_secs(timeout_secs), &cancel, op).await {
+        Ok(Resp::Mcp(Ok(r))) => render_mcp(&r, img_dir.as_deref()).map_or_else(|e| ToolOutcome::err(format!("external tool '{name}' failed: {e}")), |(ok, raw)| make_outcome(ok, raw, 0, cap)),
+        Ok(Resp::Ndjson(c, so, se)) => make_outcome(c == 0, if so.is_empty() { se } else if se.is_empty() { so } else { format!("{}\n{se}", so.trim_end_matches('\n')) }, c, cap),
+        Ok(Resp::Mcp(Err(e))) | Err((false, e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
+        Err((true, _)) => ToolOutcome::err(format!("external tool '{name}' cancelled by user")),
+    };
+    attach_images(&mut out, img_dir);
+    out
+}
+fn make_outcome(ok: bool, raw: String, code: i32, cap: usize) -> ToolOutcome {
+    let total = raw.len() as u64;
+    let (mut output, process_truncated) = if raw.len() <= cap { (raw, false) } else { (raw[ceil_char_boundary(&raw, raw.len() - cap)..].into(), true) };
+    if code != 0 { output = if output.is_empty() { format!("exit code {code}") } else { format!("exit code {code}\n{output}") }; }
+    ToolOutcome { ok, output, process_bytes: Some(total), process_truncated, ..ToolOutcome::default() }
+}
+pub(crate) async fn call_hook(kind: WorkerKind, path: &Path, sha: &str, payload: &Value, cwd: &Path, timeout: Duration, cancel: &Arc<CancelToken>) -> Result<(i32, String, String), String> {
+    let req = if matches!(kind, WorkerKind::Python | WorkerKind::Node) { json!({"kind": "hook", "path": path.display().to_string(), "sha": file_version(path, cwd, sha), "event": payload}) } else { json!({"hook": true, "event": payload}) };
+    match run_guarded(pool_key(kind, cwd, None), timeout, cancel, Op::Ndjson(req)).await { Ok(Resp::Ndjson(c, o, e)) => Ok((c, o, e)), Ok(_) => unreachable!(), Err((_, e)) => Err(e) }
+}
+#[allow(dead_code)]
+pub(crate) async fn syntax_check(kind: WorkerKind, path: &Path, sha: &str) -> Result<(), String> {
+    let req = json!({"path": path.display().to_string(), "sha": sha, "syntax_only": true});
+    match run_guarded(pool_key(kind, path.parent().unwrap_or_else(|| Path::new(".")), Some(Vec::new())), Duration::from_secs(5), &CancelToken::default(), Op::Ndjson(req)).await {
+        Ok(Resp::Ndjson(0, _, _)) => Ok(()),
+        Ok(Resp::Ndjson(_, _, se)) => Err(one_line(se.trim())),
+        Ok(_) => unreachable!(),
+        Err((_, e)) => Err(e),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn syntax_check_and_shutdown_pool() {
+        let dir = std::env::temp_dir().join(format!("omx-worker-ut-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good_py, bad_py, good_js, bad_js) = (dir.join("ok.py"), dir.join("bad.py"), dir.join("ok.js"), dir.join("bad.js"));
+        std::fs::write(&good_py, "def run(x: int) -> int:\n    return x + 1\n").unwrap();
+        std::fs::write(&bad_py, "def run(:\n    pass\n").unwrap();
+        std::fs::write(&good_js, "module.exports = { run: (a) => a.x };\n").unwrap();
+        std::fs::write(&bad_js, "function ( {\n").unwrap();
+        assert!(syntax_check(WorkerKind::Python, &good_py, "s1").await.is_ok());
+        assert!(syntax_check(WorkerKind::Python, &bad_py, "s2").await.is_err());
+        assert!(syntax_check(WorkerKind::Node, &good_js, "s3").await.is_ok());
+        assert!(syntax_check(WorkerKind::Node, &bad_js, "s4").await.is_err());
+        shutdown_pool();
+        assert!(POOL.lock().unwrap().is_empty() && PGIDS.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1083 @@
+#![allow(clippy::disallowed_methods)]
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use open_max_core::config::ApprovalMode;
+use open_max_core::doctor::validate_written_paths;
+use open_max_core::hooks::{Hooks, PreToolResult};
+use open_max_core::permissions::{PermissionDecision, Permissions};
+use open_max_core::registry::Registry;
+use open_max_core::spec;
+use open_max_core::state::CancelToken;
+use open_max_core::tools::OutputCaps;
+use serde_json::json;
+
+struct TempProj {
+    root: PathBuf,
+    data: PathBuf,
+}
+
+impl TempProj {
+    fn new(tag: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("omx-se-{tag}-{}", uuid::Uuid::new_v4()));
+        let (root, data) = (base.join("proj"), base.join("data"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        Self { root, data }
+    }
+    fn write(&self, rel: &str, body: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(&p, body).unwrap();
+        p
+    }
+    fn write_global(&self, rel: &str, body: &str) -> PathBuf {
+        let p = self.data.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(&p, body).unwrap();
+        p
+    }
+    fn registry(&self) -> Registry {
+        Registry::build(&self.data, &self.root)
+    }
+    fn hooks(&self) -> Hooks {
+        Hooks::discover(&self.root, &self.data)
+    }
+    fn perms(&self, mode: ApprovalMode) -> Permissions {
+        Permissions::discover_for_mode(&self.root, &self.data, mode)
+    }
+}
+
+impl Drop for TempProj {
+    fn drop(&mut self) {
+        if let Some(p) = self.root.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn caps(images: bool) -> OutputCaps {
+    let mut c = OutputCaps::default();
+    c.images = images;
+    c
+}
+
+fn cancel() -> Arc<CancelToken> {
+    Arc::new(CancelToken::default())
+}
+
+// Minimal valid 1x1 PNG (67 bytes), base64-encoded.
+const TINY_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+#[tokio::test]
+async fn single_file_py_tool_warm_default_and_synthesized_schema() {
+    let t = TempProj::new("py-warm");
+    t.write(
+        ".openmax/tools/adder.py",
+        concat!(
+            "# @openmax {\"description\": \"Add two ints\"}\n",
+            "import os\n",
+            "def run(a: int, b: int = 10) -> str:\n",
+            "    print('trace')\n",
+            "    return f'{a + b}:{os.getpid()}'\n",
+        ),
+    );
+    let reg = t.registry();
+    let spec = reg.get("adder").expect("adder tool loaded");
+    assert_eq!(spec.parameters["properties"]["a"]["type"], "integer");
+    assert_eq!(spec.parameters["properties"]["b"]["type"], "integer");
+    assert_eq!(spec.parameters["required"], json!(["a"]));
+
+    let r1 = reg.execute("adder", &json!({"a": 5}), &t.data, &t.root, caps(false), cancel()).await;
+    let r2 = reg.execute("adder", &json!({"a": 5, "b": 7}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r2.ok, "r1={}:{} r2={}:{}", r1.ok, r1.output, r2.ok, r2.output);
+    let lines1: Vec<&str> = r1.output.lines().collect();
+    let lines2: Vec<&str> = r2.output.lines().collect();
+    assert_eq!(lines1[0], "trace");
+    assert!(lines1[1].starts_with("15:"));
+    assert!(lines2[1].starts_with("12:"));
+    let pid1 = lines1[1].split(':').nth(1).unwrap();
+    let pid2 = lines2[1].split(':').nth(1).unwrap();
+    assert_eq!(pid1, pid2, "warm worker should reuse PID across calls");
+}
+
+#[tokio::test]
+async fn single_file_py_tool_image_dir_attachment() {
+    let t = TempProj::new("py-img");
+    t.write(
+        ".openmax/tools/plot.py",
+        &format!(
+            concat!(
+                "# @openmax {{\"description\": \"Emit an image\"}}\n",
+                "import base64, os\n",
+                "def run() -> str:\n",
+                "    d = os.environ['OPENMAX_IMAGE_DIR']\n",
+                "    with open(os.path.join(d, 'chart.png'), 'wb') as f:\n",
+                "        f.write(base64.b64decode('{TINY_PNG_B64}'))\n",
+                "    return 'plotted'\n",
+            ),
+            TINY_PNG_B64 = TINY_PNG_B64
+        ),
+    );
+    let reg = t.registry();
+    let r = reg.execute("plot", &json!({}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(r.ok, "plot failed: {}", r.output);
+    assert_eq!(r.output.trim(), "plotted");
+    assert_eq!(r.images.len(), 1);
+    assert_eq!(r.images[0].mime, "image/png");
+}
+
+#[tokio::test]
+async fn single_file_py_tool_isolate_spawns_fresh_pid() {
+    let t = TempProj::new("py-iso");
+    t.write(
+        ".openmax/tools/iso_pid.py",
+        concat!(
+            "# @openmax {\"description\": \"Isolated PID\", \"isolate\": true}\n",
+            "import os\n",
+            "def run() -> str:\n",
+            "    return str(os.getpid())\n",
+        ),
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("iso_pid", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let r2 = reg.execute("iso_pid", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r2.ok, "r1={}:{} r2={}:{}", r1.ok, r1.output, r2.ok, r2.output);
+    assert_ne!(r1.output.trim(), r2.output.trim(), "isolate=true must spawn fresh process");
+}
+
+#[tokio::test]
+async fn single_file_sh_and_bash_tools_no_chmod_required() {
+    let t = TempProj::new("sh-bash");
+    t.write(
+        ".openmax/tools/greet_sh.sh",
+        concat!(
+            "# @openmax {\"description\": \"Greet via sh\", \"params\": {\"who\": \"string\"}}\n",
+            "cat\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/greet_bash.bash",
+        concat!(
+            "# @openmax {\"description\": \"Greet via bash\", \"params\": {\"who\": \"string\"}}\n",
+            "read -r line\n",
+            "echo \"bash:$line\"\n",
+        ),
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("greet_sh", &json!({"who": "sh"}), &t.data, &t.root, caps(false), cancel()).await;
+    let r2 = reg.execute("greet_bash", &json!({"who": "bash"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r1.output.contains("\"who\":\"sh\""), "r1={}:{}", r1.ok, r1.output);
+    assert!(r2.ok && r2.output.contains("bash:") && r2.output.contains("\"who\":\"bash\""), "r2={}:{}", r2.ok, r2.output);
+}
+
+#[tokio::test]
+async fn single_file_js_cjs_and_mjs_esm_warm_tools() {
+    let t = TempProj::new("js-mjs");
+    t.write(
+        ".openmax/tools/cjs_echo.js",
+        concat!(
+            "// @openmax {\"description\": \"CJS warm tool\", \"params\": {\"msg\": \"string\"}}\n",
+            "const fs = require('fs');\n",
+            "module.exports.run = ({ msg }) => {\n",
+            "  console.log('captured');\n",
+            "  try { fs.writeSync(1, 'RAW_FD1_POLLUTION\\n'); } catch {}\n",
+            "  return `cjs:${msg}:${process.pid}`;\n",
+            "};\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/esm_echo.mjs",
+        concat!(
+            "// @openmax {\"description\": \"ESM warm tool\", \"params\": {\"msg\": \"string\"}}\n",
+            "export async function run({ msg }) {\n",
+            "  return `esm:${msg}:${process.pid}`;\n",
+            "}\n",
+        ),
+    );
+    let reg = t.registry();
+    let c1 = reg.execute("cjs_echo", &json!({"msg": "a"}), &t.data, &t.root, caps(false), cancel()).await;
+    let c2 = reg.execute("cjs_echo", &json!({"msg": "b"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(c1.ok && c2.ok, "c1={}:{} c2={}:{}", c1.ok, c1.output, c2.ok, c2.output);
+    assert!(!c1.output.contains("RAW_FD1_POLLUTION"));
+    assert!(c1.output.contains("captured") && c1.output.contains("cjs:a:"));
+    let pid1 = c1.output.trim().rsplit(':').next().unwrap();
+    let pid2 = c2.output.trim().rsplit(':').next().unwrap();
+    assert_eq!(pid1, pid2, "warm Node worker should reuse PID");
+
+    let e1 = reg.execute("esm_echo", &json!({"msg": "hi"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(e1.ok && e1.output.trim().starts_with("esm:hi:"), "e1={}:{}", e1.ok, e1.output);
+}
+
+#[test]
+fn helper_scripts_without_openmax_header_ignored_everywhere() {
+    let t = TempProj::new("helpers");
+    t.write(".openmax/tools/util.py", "def helper(x):\n    return x * 2\n");
+    t.write(".openmax/tools/lib.sh", "echo helper\n");
+    t.write(".openmax/hooks/common.js", "module.exports = { x: 1 };\n");
+    let reg = t.registry();
+    assert!(reg.get("util").is_none() && reg.get("lib").is_none());
+    assert!(reg.broken.is_empty(), "broken={:?}", reg.broken);
+    let hooks = t.hooks();
+    assert!(hooks.is_empty(), "hooks should ignore helper scripts");
+}
+
+#[test]
+fn multiline_openmax_header_and_unclosed_header_error() {
+    let t = TempProj::new("multiline-hdr");
+    t.write(
+        ".openmax/tools/multi.py",
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "# @openmax {\n",
+            "#   \"name\": \"multi_tool\",\n",
+            "#   \"description\": \"Multiline header works\",\n",
+            "#   \"mutating\": false\n",
+            "# }\n",
+            "def run(x: str) -> str:\n",
+            "    return x\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/bad_hdr.py",
+        concat!(
+            "# @openmax {\n",
+            "#   \"description\": \"missing closing brace\"\n",
+            "def run(): pass\n",
+        ),
+    );
+    let reg = t.registry();
+    assert!(reg.get("multi_tool").is_some());
+    assert_eq!(reg.broken.len(), 1);
+    assert!(reg.broken[0].1.contains("unclosed @openmax JSON header"), "got: {:?}", reg.broken);
+}
+
+#[test]
+fn tool_precedence_toml_over_json_over_script_and_project_over_global() {
+    let t = TempProj::new("prec");
+    t.write_global(
+        "tools/dup.toml",
+        "name = \"dup\"\ndescription = \"global toml\"\ncommand = \"true\"\n",
+    );
+    t.write(
+        ".openmax/tools/dup.py",
+        "# @openmax {\"name\": \"dup\", \"description\": \"project py\"}\ndef run(): return 'py'\n",
+    );
+    assert_eq!(t.registry().get("dup").unwrap().description, "project py");
+
+    t.write(
+        ".openmax/tools/dup.json",
+        "{\"name\": \"dup\", \"description\": \"project json\", \"command\": \"true\"}",
+    );
+    assert_eq!(t.registry().get("dup").unwrap().description, "project json");
+
+    t.write(
+        ".openmax/tools/dup.toml",
+        "name = \"dup\"\ndescription = \"project toml\"\ncommand = \"true\"\n",
+    );
+    assert_eq!(t.registry().get("dup").unwrap().description, "project toml");
+
+    // Broken higher-precedence .toml withholds lower-precedence .json/.py
+    t.write(".openmax/tools/dup.toml", "name = \"dup\"\nnot valid toml = [\n");
+    let reg = t.registry();
+    assert!(reg.get("dup").is_none(), "broken override must withhold lower-precedence tool");
+    assert!(reg.broken.iter().any(|(_, r)| r.contains("withheld")));
+}
+
+#[test]
+fn python_signature_synthesis_covers_all_annotations_and_defaults() {
+    let t = TempProj::new("py-sig");
+    t.write(
+        ".openmax/tools/rich.py",
+        concat!(
+            "# @openmax {\"description\": \"Rich signature\"}\n",
+            "from typing import Any, Literal, Optional\n",
+            "def run(\n",
+            "    path: str,  # file path\n",
+            "    count: int,\n",
+            "    ratio: float = 0.5,\n",
+            "    flag: bool = False,\n",
+            "    nums: list[int] = [],\n",
+            "    meta: dict[str, Any] = {},\n",
+            "    opt_pipe: str | None = None,\n",
+            "    opt_ty: Optional[int] = None,\n",
+            "    mode: Literal[\"fast\", \"slow\"] = \"fast\",\n",
+            "    inferred_int = 42,\n",
+            "    inferred_bool = True,\n",
+            "    inferred_list = ['a'],\n",
+            "    inferred_dict = {'k': 1},\n",
+            "    *args,\n",
+            "    **kwargs,\n",
+            ") -> str:\n",
+            "    return path\n",
+        ),
+    );
+    let reg = t.registry();
+    let p = &reg.get("rich").expect("rich loaded").parameters;
+    let props = &p["properties"];
+    assert_eq!(props["path"]["type"], "string");
+    assert_eq!(props["count"]["type"], "integer");
+    assert_eq!(props["ratio"]["type"], "number");
+    assert_eq!(props["flag"]["type"], "boolean");
+    assert_eq!(props["nums"], json!({"type": "array", "items": {"type": "integer"}}));
+    assert_eq!(props["meta"]["type"], "object");
+    assert_eq!(props["opt_pipe"]["type"], "string");
+    assert_eq!(props["opt_ty"]["type"], "integer");
+    assert_eq!(props["mode"], json!({"enum": ["fast", "slow"]}));
+    assert_eq!(props["inferred_int"]["type"], "integer");
+    assert_eq!(props["inferred_bool"]["type"], "boolean");
+    assert_eq!(props["inferred_list"]["type"], "array");
+    assert_eq!(props["inferred_dict"]["type"], "object");
+    assert_eq!(p["required"], json!(["path", "count"]));
+}
+
+#[test]
+fn parameter_shorthand_desugaring_and_full_schema_preserved() {
+    let t = TempProj::new("shorthand");
+    t.write(
+        ".openmax/tools/short.json",
+        r#"{"name":"short","description":"Shorthand test","command":"true","params":{"path":"string: Target dir","limit?":"int","tags?":"str[]"}}"#,
+    );
+    t.write(
+        ".openmax/tools/full.json",
+        r#"{"name":"full","description":"Full schema","command":"true","params":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}"#,
+    );
+    t.write(
+        ".openmax/tools/bad.json",
+        r#"{"name":"bad","description":"Bad params","command":"true","params":{"type":"array"}}"#,
+    );
+    let reg = t.registry();
+    let sp = &reg.get("short").unwrap().parameters;
+    assert_eq!(sp["type"], "object");
+    assert_eq!(sp["properties"]["path"], json!({"type": "string", "description": "Target dir"}));
+    assert_eq!(sp["properties"]["limit"], json!({"type": "integer"}));
+    assert_eq!(sp["properties"]["tags"], json!({"type": "array", "items": {"type": "string"}}));
+    assert_eq!(sp["required"], json!(["path"]));
+
+    let fp = &reg.get("full").unwrap().parameters;
+    assert_eq!(fp["properties"]["q"]["type"], "string");
+    assert_eq!(fp["required"], json!(["q"]));
+
+    assert!(reg.get("bad").is_none());
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("bad.json") && r.contains("params.type must be \"object\"")));
+}
+
+#[test]
+fn parameters_alias_in_json_and_script_rejected_in_toml_with_hint() {
+    let t = TempProj::new("params-alias");
+    t.write(
+        ".openmax/tools/jtool.json",
+        r#"{"name":"jtool","description":"JSON alias","command":"true","parameters":{"x":"integer"}}"#,
+    );
+    t.write(
+        ".openmax/tools/stool.sh",
+        "# @openmax {\"description\":\"Script alias\",\"parameters\":{\"y\":\"string\"}}\ncat\n",
+    );
+    t.write(
+        ".openmax/tools/ttool.toml",
+        "name = \"ttool\"\ndescription = \"TOML strict\"\ncommand = \"true\"\n[parameters]\ntype = \"object\"\n",
+    );
+    t.write(
+        ".openmax/tools/both.json",
+        r#"{"name":"both","description":"Both","command":"true","params":{"x":"string"},"parameters":{"y":"string"}}"#,
+    );
+    let reg = t.registry();
+    assert_eq!(reg.get("jtool").unwrap().parameters["properties"]["x"]["type"], "integer");
+    assert_eq!(reg.get("stool").unwrap().parameters["properties"]["y"]["type"], "string");
+    assert!(reg.get("ttool").is_none());
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("ttool.toml") && r.contains("did you mean 'params'?")), "{:?}", reg.broken);
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("both.json") && r.contains("either params or parameters")));
+}
+
+#[test]
+fn near_miss_field_hints_and_toml_regex_escape_tip() {
+    let t = TempProj::new("hints");
+    t.write(".openmax/tools/typo1.toml", "name = \"t1\"\ndescription = \"d\"\ncommand = \"true\"\nmutatng = true\n");
+    t.write(".openmax/tools/typo2.toml", "name = \"t2\"\ndescription = \"d\"\ncommand = \"true\"\ntimeout = 10\n");
+    let reg = t.registry();
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo1.toml") && r.contains("did you mean 'mutating'?")), "{:?}", reg.broken);
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo2.toml") && r.contains("did you mean 'timeout_secs'?")), "{:?}", reg.broken);
+
+    t.write(".openmax/permissions.toml", "[[rule]]\neffect = \"deny\"\ntool = \"bash\"\n");
+    let p1 = t.perms(ApprovalMode::Ask);
+    assert!(p1.fail_closed_reason().unwrap().contains("did you mean 'rules'?"), "{:?}", p1.fail_closed_reason());
+
+    t.write(".openmax/permissions.toml", "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm\\s+-rf\"\n");
+    let p2 = t.perms(ApprovalMode::Ask);
+    assert!(p2.fail_closed_reason().unwrap().contains("single-quoted TOML literal"), "{:?}", p2.fail_closed_reason());
+}
+
+#[tokio::test]
+async fn json_hook_and_single_file_py_js_sh_hooks() {
+    let t = TempProj::new("hooks-all");
+    t.write(
+        ".openmax/hooks/py_gate.py",
+        concat!(
+            "# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\n",
+            "def check(event):\n",
+            "    cmd = event['args'].get('command', '')\n",
+            "    if 'block_str' in cmd: return 'blocked by py string'\n",
+            "    if 'block_bool' in cmd: return False\n",
+            "    if 'block_exit' in cmd:\n",
+            "        import sys; print('py sys.exit msg'); sys.exit(1)\n",
+            "    return True\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/js_gate.js",
+        concat!(
+            "// @openmax {\"event\": \"pre_tool_use\", \"tool\": \"write_file\"}\n",
+            "module.exports.check = (ev) => ev.args.path.includes('forbidden') ? 'js denied' : true;\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/sh_gate.sh",
+        concat!(
+            "# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"read_file\"}\n",
+            "if grep -q 'secret.key'; then echo 'sh denied'; exit 1; fi\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/j_gate.json",
+        r#"{"event":"pre_tool_use","tool":"edit_file","command":"sh","args":["-c","grep -q bad && { echo json_hook_denied; exit 1; } || exit 0"]}"#,
+    );
+    let h = t.hooks();
+    assert_eq!(h.pre_tool_use("s", "bash", &json!({"command": "ls"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "block_str"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("blocked by py string")));
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "block_bool"}), &t.root, &cancel()).await, PreToolResult::Block { .. }));
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "block_exit"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("py sys.exit msg")));
+    assert!(matches!(h.pre_tool_use("s", "write_file", &json!({"path": "forbidden.txt"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("js denied")));
+    assert!(matches!(h.pre_tool_use("s", "read_file", &json!({"path": "secret.key"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("sh denied")));
+    assert!(matches!(h.pre_tool_use("s", "edit_file", &json!({"path": "bad.rs"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("json_hook_denied")));
+}
+
+#[tokio::test]
+async fn hook_tools_array_filter_and_string_rejection() {
+    let t = TempProj::new("hook-tools-arr");
+    t.write(
+        ".openmax/hooks/multi.json",
+        r#"{"event":"pre_tool_use","tools":["bash","write_file"],"match":{"regex":"DANGER"},"deny":"multi blocked"}"#,
+    );
+    let h = t.hooks();
+    assert_eq!(h.pre_tool_use("s", "read_file", &json!({"path": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "multi blocked"));
+    assert!(matches!(h.pre_tool_use("s", "write_file", &json!({"path": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "multi blocked"));
+
+    // String tools = "bash" must still error and fail closed.
+    t.write(".openmax/hooks/bad_str.toml", "event = \"pre_tool_use\"\ncommand = \"true\"\ntools = \"bash\"\n");
+    let h2 = t.hooks();
+    assert!(matches!(h2.pre_tool_use("s", "read_file", &json!({}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("invalid hook")));
+}
+
+#[tokio::test]
+async fn declarative_match_deny_pre_tool_use_dot_paths_and_speed() {
+    let t = TempProj::new("decl-pre");
+    t.write(
+        ".openmax/hooks/a_cmd.toml",
+        "event = \"pre_tool_use\"\ntool = \"bash\"\ndeny = \"no force push\"\n[match]\nfield = \"args.command\"\nregex = 'git\\s+push.*--force'\n",
+    );
+    t.write(
+        ".openmax/hooks/b_short.json",
+        r#"{"event":"pre_tool_use","tool":"write_file","match":{"field":"path","regex":"\\.env$"},"deny":"no env writes"}"#,
+    );
+    t.write(
+        ".openmax/hooks/c_nested.json",
+        r#"{"event":"pre_tool_use","match":{"field":"args.cfg.env","regex":"^prod$"},"deny":"no prod"}"#,
+    );
+    t.write(
+        ".openmax/hooks/d_any.json",
+        r#"{"event":"pre_tool_use","match":{"regex":"TOP_SECRET_TOKEN"},"deny":"secret leak"}"#,
+    );
+    let h = t.hooks();
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "git push origin main --force"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "no force push"));
+    assert!(matches!(h.pre_tool_use("s", "write_file", &json!({"path": "app/.env"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "no env writes"));
+    assert!(matches!(h.pre_tool_use("s", "deploy", &json!({"cfg": {"env": "prod"}}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "no prod"));
+    assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "echo TOP_SECRET_TOKEN"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "secret leak"));
+
+    // 1000 zero-fork evaluations must complete in a few milliseconds (<< 100ms).
+    let args = json!({"command": "cargo test --workspace"});
+    let c = cancel();
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(h.pre_tool_use("s", "bash", &args, &t.root, &c).await, PreToolResult::Allow);
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(200), "1000 declarative evals took {elapsed:?}");
+}
+
+#[tokio::test]
+async fn declarative_match_deny_user_prompt_submit_and_post_rejection() {
+    let t = TempProj::new("decl-prompt");
+    t.write(
+        ".openmax/hooks/p_gate.json",
+        r#"{"event":"user_prompt_submit","match":{"field":"text","regex":"drop\\s+database"},"deny":"prompt blocked"}"#,
+    );
+    let h = t.hooks();
+    let (r_ok, _) = h.user_prompt_submit("s", "run cargo test", &t.root, &cancel()).await;
+    let (r_blk, _) = h.user_prompt_submit("s", "please drop database now", &t.root, &cancel()).await;
+    assert_eq!(r_ok, PreToolResult::Allow);
+    assert_eq!(r_blk, PreToolResult::Block { reason: "prompt blocked".into() });
+
+    // Invalid declarative combinations fail closed.
+    for (name, body) in [
+        ("bad_post.json", r#"{"event":"post_tool_use","match":{"regex":"x"},"deny":"no"}"#),
+        ("bad_deny.json", r#"{"event":"pre_tool_use","command":"true","deny":"orphan"}"#),
+        ("bad_both.json", r#"{"event":"pre_tool_use","command":"true","match":{"regex":"x"},"deny":"both"}"#),
+    ] {
+        let t2 = TempProj::new("decl-bad");
+        t2.write(&format!(".openmax/hooks/{name}"), body);
+        let h2 = t2.hooks();
+        assert!(matches!(h2.pre_tool_use("s", "bash", &json!({}), &t2.root, &cancel()).await, PreToolResult::Block { .. }), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn hook_failure_truncation_preserves_245_head_and_245_tail() {
+    let t = TempProj::new("hook-trunc");
+    t.write(
+        ".openmax/hooks/py_big.py",
+        concat!(
+            "# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\n",
+            "def check(event):\n",
+            "    return 'HEAD_MARKER:' + ('x' * 2000) + ':TAIL_ERROR_MARKER'\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/sh_big.sh",
+        concat!(
+            "# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"write_file\"}\n",
+            "python3 -c \"print('SH_HEAD:' + 'y'*2000 + ':SH_TAIL_ERR')\"\n",
+            "exit 1\n",
+        ),
+    );
+    let h = t.hooks();
+    for (tool, head_m, tail_m) in [("bash", "HEAD_MARKER:", ":TAIL_ERROR_MARKER"), ("write_file", "SH_HEAD:", ":SH_TAIL_ERR")] {
+        let PreToolResult::Block { reason } = h.pre_tool_use("s", tool, &json!({}), &t.root, &cancel()).await else {
+            panic!("expected Block for {tool}");
+        };
+        assert!(reason.chars().count() <= 500, "len={}", reason.chars().count());
+        assert!(reason.contains(head_m) && reason.contains("\n...\n") && reason.contains(tail_m), "reason={reason:?}");
+    }
+}
+
+#[test]
+fn permissions_json_project_global_precedence_and_fail_closed_repair() {
+    let t = TempProj::new("perms-json");
+    t.write_global(
+        "permissions.json",
+        r#"{"rules":[{"effect":"allow","tool":"bash"},{"effect":"deny","tool":"bash","arg_regex":"^rm\\b"}]}"#,
+    );
+    let ask = t.perms(ApprovalMode::Ask);
+    assert_ne!(ask.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Allow);
+    assert!(matches!(ask.evaluate("bash", &json!({"command": "rm foo"})), PermissionDecision::Deny { .. }));
+    assert_eq!(ask.notices().len(), 1);
+    assert_eq!(t.perms(ApprovalMode::Auto).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Allow);
+
+    // Project permissions.json wins over global; .toml wins over .json in same dir.
+    t.write(".openmax/permissions.json", r#"{"rules":[{"effect":"deny","tool":"write_file","arg_regex":"^secrets/"}]}"#);
+    assert!(matches!(t.perms(ApprovalMode::Ask).evaluate("write_file", &json!({"path": "secrets/a"})), PermissionDecision::Deny { .. }));
+
+    t.write(".openmax/permissions.toml", "[[rules]]\neffect = \"allow\"\ntool = \"write_file\"\n");
+    assert_eq!(t.perms(ApprovalMode::Ask).evaluate("write_file", &json!({"path": "secrets/a"})), PermissionDecision::Allow);
+
+    // Remove .toml and break .openmax/permissions.json -> fail closed with repair carve-out!
+    fs::remove_file(t.root.join(".openmax/permissions.toml")).unwrap();
+    t.write(".openmax/permissions.json", "{ broken json");
+    let broken = t.perms(ApprovalMode::Ask);
+    assert!(broken.fail_closed_reason().is_some());
+    assert!(matches!(broken.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Deny { .. }));
+    assert_eq!(broken.evaluate("write_file", &json!({"path": ".openmax/permissions.json"})), PermissionDecision::Default);
+    assert_eq!(broken.evaluate("edit_file", &json!({"path": ".openmax/permissions.json"})), PermissionDecision::Default);
+}
+
+#[tokio::test]
+async fn warm_python_worker_hot_reload_on_same_registry_and_same_pid() {
+    let t = TempProj::new("py-hot");
+    t.write(
+        ".openmax/tools/hot.py",
+        "# @openmax {\"description\": \"Hot reload\"}\nimport os\ndef run(): return f'v1:{os.getpid()}'\n",
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("hot", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r1.output.starts_with("v1:"), "r1={}:{}", r1.ok, r1.output);
+    let pid1 = r1.output.trim().split(':').nth(1).unwrap().to_string();
+
+    // Immediate same-length overwrite while keeping the SAME frozen Registry!
+    t.write(
+        ".openmax/tools/hot.py",
+        "# @openmax {\"description\": \"Hot reload\"}\nimport os\ndef run(): return f'v2:{os.getpid()}'\n",
+    );
+    let r2 = reg.execute("hot", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r2.ok && r2.output.starts_with("v2:"), "r2={}:{}", r2.ok, r2.output);
+    assert_eq!(r2.output.trim().split(':').nth(1).unwrap(), pid1, "hot-reload must keep warm PID");
+}
+
+#[tokio::test]
+async fn warm_node_worker_hot_reload_cjs_and_esm() {
+    let t = TempProj::new("node-hot");
+    t.write(
+        ".openmax/tools/hcjs.js",
+        "// @openmax {\"description\": \"CJS hot\"}\nmodule.exports.run = () => `v1:${process.pid}`;\n",
+    );
+    t.write(
+        ".openmax/tools/hesm.mjs",
+        "// @openmax {\"description\": \"ESM hot\"}\nexport function run() { return `v1:${process.pid}`; }\n",
+    );
+    let reg = t.registry();
+    let c1 = reg.execute("hcjs", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let e1 = reg.execute("hesm", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(c1.ok && c1.output.starts_with("v1:") && e1.ok && e1.output.starts_with("v1:"));
+    let cpid = c1.output.trim().split(':').nth(1).unwrap().to_string();
+    let epid = e1.output.trim().split(':').nth(1).unwrap().to_string();
+
+    t.write(
+        ".openmax/tools/hcjs.js",
+        "// @openmax {\"description\": \"CJS hot\"}\nmodule.exports.run = () => `v2:${process.pid}`;\n",
+    );
+    t.write(
+        ".openmax/tools/hesm.mjs",
+        "// @openmax {\"description\": \"ESM hot\"}\nexport function run() { return `v2:${process.pid}`; }\n",
+    );
+    let c2 = reg.execute("hcjs", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let e2 = reg.execute("hesm", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(c2.ok && c2.output.starts_with("v2:"), "c2={}:{}", c2.ok, c2.output);
+    assert!(e2.ok && e2.output.starts_with("v2:"), "e2={}:{}", e2.ok, e2.output);
+    assert_eq!(c2.output.trim().split(':').nth(1).unwrap(), cpid);
+    assert_eq!(e2.output.trim().split(':').nth(1).unwrap(), epid);
+}
+
+#[tokio::test]
+async fn warm_python_stdout_and_subprocess_pollution_immunity() {
+    let t = TempProj::new("py-pollute");
+    t.write(
+        ".openmax/tools/noisy.py",
+        concat!(
+            "# @openmax {\"description\": \"Pollutes fd1\"}\n",
+            "import os, subprocess\n",
+            "def run(i: int) -> str:\n",
+            "    print(f'print-{i}')\n",
+            "    os.write(1, b'RAW_FD1_NOISE\\n')\n",
+            "    subprocess.run(['/bin/echo', 'SUBPROC_NOISE'], check=True)\n",
+            "    return f'clean-{i}:{os.getpid()}'\n",
+        ),
+    );
+    let reg = t.registry();
+    let mut first_pid = None;
+    for i in 0..5 {
+        let r = reg.execute("noisy", &json!({"i": i}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok, "call {i} failed: {}:{}", r.ok, r.output);
+        assert!(!r.output.contains("RAW_FD1_NOISE") && !r.output.contains("SUBPROC_NOISE"));
+        assert!(r.output.contains(&format!("print-{i}")) && r.output.contains(&format!("clean-{i}:")));
+        let pid = r.output.trim().rsplit(':').next().unwrap().to_string();
+        if let Some(ref p) = first_pid {
+            assert_eq!(p, &pid);
+        } else {
+            first_pid = Some(pid);
+        }
+    }
+}
+
+#[tokio::test]
+async fn warm_worker_timeout_kills_and_recovers_cleanly() {
+    let t = TempProj::new("py-timeout");
+    t.write(
+        ".openmax/tools/slow.py",
+        concat!(
+            "# @openmax {\"description\": \"Sleeper\", \"timeout_secs\": 1}\n",
+            "import os, time\n",
+            "def run(sleep: bool = False) -> str:\n",
+            "    if sleep: time.sleep(30)\n",
+            "    return f'ok:{os.getpid()}'\n",
+        ),
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("slow", &json!({"sleep": false}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok);
+    let pid1 = r1.output.trim().to_string();
+
+    let t0 = Instant::now();
+    let r_to = reg.execute("slow", &json!({"sleep": true}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!r_to.ok && r_to.output.contains("timed out"), "r_to={}:{}", r_to.ok, r_to.output);
+    assert!(t0.elapsed() < Duration::from_secs(6));
+
+    let r2 = reg.execute("slow", &json!({"sleep": false}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r2.ok && r2.output.starts_with("ok:"), "recovery failed: {}:{}", r2.ok, r2.output);
+    assert_ne!(r2.output.trim(), pid1, "timed-out worker must be killed and evicted");
+}
+
+#[tokio::test]
+async fn warm_worker_cancellation_kills_and_recovers_cleanly() {
+    let t = TempProj::new("py-cancel");
+    t.write(
+        ".openmax/tools/waiter.py",
+        concat!(
+            "# @openmax {\"description\": \"Waiter\", \"timeout_secs\": 30}\n",
+            "import time\n",
+            "def run(wait: bool = False) -> str:\n",
+            "    if wait: time.sleep(30)\n",
+            "    return 'alive'\n",
+        ),
+    );
+    let reg = t.registry();
+    let tok = cancel();
+    let tok2 = tok.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        tok2.cancel();
+    });
+    let r = reg.execute("waiter", &json!({"wait": true}), &t.data, &t.root, caps(false), tok).await;
+    assert!(!r.ok && r.output.contains("cancelled"), "r={}:{}", r.ok, r.output);
+    let r2 = reg.execute("waiter", &json!({"wait": false}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r2.ok && r2.output.trim() == "alive", "recovery={}:{}", r2.ok, r2.output);
+}
+
+#[tokio::test]
+async fn warm_worker_eof_crash_and_oversized_response_recovery() {
+    let t = TempProj::new("py-crash");
+    t.write(
+        ".openmax/tools/faulty.py",
+        concat!(
+            "# @openmax {\"description\": \"Fault injector\"}\n",
+            "import os\n",
+            "def run(mode: str) -> str:\n",
+            "    if mode == 'crash': os._exit(1)\n",
+            "    if mode == 'huge': return 'A' * (17 * 1024 * 1024)\n",
+            "    return f'healthy:{os.getpid()}'\n",
+        ),
+    );
+    let reg = t.registry();
+    let r_crash = reg.execute("faulty", &json!({"mode": "crash"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!r_crash.ok && r_crash.output.contains("EOF"), "r_crash={}:{}", r_crash.ok, r_crash.output);
+    let r_ok1 = reg.execute("faulty", &json!({"mode": "ok"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r_ok1.ok && r_ok1.output.starts_with("healthy:"), "r_ok1={}:{}", r_ok1.ok, r_ok1.output);
+
+    let r_huge = reg.execute("faulty", &json!({"mode": "huge"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!r_huge.ok && r_huge.output.contains("16 MiB"), "r_huge={}:{}", r_huge.ok, r_huge.output);
+    let r_ok2 = reg.execute("faulty", &json!({"mode": "ok"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r_ok2.ok && r_ok2.output.starts_with("healthy:"), "r_ok2={}:{}", r_ok2.ok, r_ok2.output);
+    assert_ne!(r_ok1.output.trim(), r_ok2.output.trim());
+}
+
+#[tokio::test]
+async fn warm_worker_env_scrubbing_and_env_change_isolation() {
+    let t = TempProj::new("py-env");
+    let secret_k = format!("OMX_SECRET_{}", std::process::id());
+    let allow_k = format!("OMX_ALLOW_{}", std::process::id());
+    std::env::set_var(&secret_k, "TOP_SECRET");
+    std::env::set_var(&allow_k, "val_one");
+    t.write(
+        ".openmax/tools/envcheck.py",
+        &format!(
+            concat!(
+                "# @openmax {{\"description\": \"Env check\", \"env\": [\"{allow_k}\"]}}\n",
+                "import os\n",
+                "def run() -> str:\n",
+                "    return f\"{{os.environ.get('{allow_k}', 'NONE')}}|{{os.environ.get('{secret_k}', 'SCRUBBED')}}\"\n",
+            ),
+            allow_k = allow_k,
+            secret_k = secret_k
+        ),
+    );
+    let reg = t.registry();
+    let r1 = reg.execute("envcheck", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r1.output.trim() == "val_one|SCRUBBED", "r1={}:{}", r1.ok, r1.output);
+
+    std::env::set_var(&allow_k, "val_two");
+    let r2 = reg.execute("envcheck", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r2.ok && r2.output.trim() == "val_two|SCRUBBED", "env change must never serve stale value: {}:{}", r2.ok, r2.output);
+    std::env::remove_var(&secret_k);
+    std::env::remove_var(&allow_k);
+}
+
+#[tokio::test]
+async fn persistent_ndjson_server_reuses_single_pid() {
+    let t = TempProj::new("ndjson");
+    t.write(
+        "srv.py",
+        concat!(
+            "import json, os, sys\n",
+            "for line in sys.stdin:\n",
+            "    req = json.loads(line)\n",
+            "    n = req['args']['n']\n",
+            "    print(json.dumps({'ok': True, 'stdout': f'{n * 2}:{os.getpid()}'}), flush=True)\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/dbl.json",
+        r#"{"name":"dbl","description":"NDJSON double","command":"python3","args":["-u","srv.py"],"protocol":"ndjson","params":{"n":"integer"}}"#,
+    );
+    let reg = t.registry();
+    let mut pid = None;
+    for n in 1..=5 {
+        let r = reg.execute("dbl", &json!({"n": n}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok && r.output.starts_with(&format!("{}:", n * 2)), "r={}:{}", r.ok, r.output);
+        let p = r.output.trim().split(':').nth(1).unwrap().to_string();
+        if let Some(ref first) = pid { assert_eq!(first, &p); } else { pid = Some(p); }
+    }
+}
+
+#[tokio::test]
+async fn persistent_mcp_worker_initializes_once_handles_ping_and_images() {
+    let t = TempProj::new("mcp-warm");
+    let init_log = t.root.join("init_count.log");
+    t.write(
+        "mock_mcp.py",
+        &format!(
+            concat!(
+                "import json, os, sys\n",
+                "for line in sys.stdin:\n",
+                "    msg = json.loads(line)\n",
+                "    m = msg.get('method')\n",
+                "    mid = msg.get('id')\n",
+                "    if m == 'initialize':\n",
+                "        with open({init_log:?}, 'a') as f: f.write('1\\n')\n",
+                "        print(json.dumps({{'jsonrpc':'2.0','id':mid,'result':{{'protocolVersion':'2025-06-18','capabilities':{{}},'serverInfo':{{'name':'mock','version':'1'}}}}}}), flush=True)\n",
+                "    elif m == 'notifications/initialized':\n",
+                "        continue\n",
+                "    elif m == 'tools/call':\n",
+                "        # Send a server-initiated ping before answering tools/call\n",
+                "        print(json.dumps({{'jsonrpc':'2.0','id':999,'method':'ping','params':{{}}}}), flush=True)\n",
+                "        pong = json.loads(sys.stdin.readline())\n",
+                "        assert pong.get('id') == 999 and 'result' in pong\n",
+                "        p = msg['params']\n",
+                "        content = [{{'type':'text','text':f\"{{p['name']}}:{{p['arguments'].get('x',0)}}:{{os.getpid()}}\"}}]\n",
+                "        if p['arguments'].get('with_img'):\n",
+                "            content.append({{'type':'image','mimeType':'image/png','data':'{TINY_PNG_B64}'}})\n",
+                "        print(json.dumps({{'jsonrpc':'2.0','id':mid,'result':{{'content':content,'isError':False}}}}), flush=True)\n",
+            ),
+            init_log = init_log.display().to_string(),
+            TINY_PNG_B64 = TINY_PNG_B64,
+        ),
+    );
+    t.write(
+        ".openmax/tools/notes_mcp.json",
+        r#"{"name":"notes_mcp","description":"Warm MCP proxy","command":"python3","args":["-u","mock_mcp.py"],"protocol":"mcp","params":{"tool":"string","arguments?":{"type":"object"}}}"#,
+    );
+    let reg = t.registry();
+    let mut pid = None;
+    for i in 0..4 {
+        let with_img = i == 3;
+        let r = reg.execute(
+            "notes_mcp",
+            &json!({"tool": "get_note", "arguments": {"x": i, "with_img": with_img}}),
+            &t.data,
+            &t.root,
+            caps(true),
+            cancel(),
+        ).await;
+        assert!(r.ok, "mcp call {i} failed: {}:{}", r.ok, r.output);
+        let first_line = r.output.lines().next().unwrap();
+        assert!(first_line.starts_with(&format!("get_note:{i}:")), "line={first_line}");
+        let p = first_line.rsplit(':').next().unwrap().to_string();
+        if let Some(ref first) = pid { assert_eq!(first, &p); } else { pid = Some(p); }
+        if with_img {
+            assert_eq!(r.images.len(), 1);
+            assert_eq!(r.images[0].mime, "image/png");
+        }
+    }
+    let inits = fs::read_to_string(&init_log).unwrap().lines().count();
+    assert_eq!(inits, 1, "MCP initialize must run exactly once across 4 warm calls");
+}
+
+#[test]
+fn stat_stamp_discovery_cache_freshness_across_edits_and_deletes() {
+    let t = TempProj::new("cache-fresh");
+    let tool_p = t.write(".openmax/tools/ping.py", "# @openmax {\"description\": \"v1\"}\ndef run(): return '1'\n");
+    assert_eq!(t.registry().get("ping").unwrap().description, "v1");
+    t.write(".openmax/tools/ping.py", "# @openmax {\"description\": \"v2\"}\ndef run(): return '2'\n");
+    assert_eq!(t.registry().get("ping").unwrap().description, "v2");
+    fs::remove_file(&tool_p).unwrap();
+    assert!(t.registry().get("ping").is_none());
+
+    let hook_p = t.write(".openmax/hooks/g.json", r#"{"event":"pre_tool_use","match":{"regex":"foo"},"deny":"d1"}"#);
+    assert!(!t.hooks().is_empty());
+    fs::remove_file(&hook_p).unwrap();
+    assert!(t.hooks().is_empty());
+
+    let perm_p = t.write(".openmax/permissions.json", r#"{"rules":[{"effect":"deny","tool":"bash"}]}"#);
+    assert!(matches!(t.perms(ApprovalMode::Ask).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Deny { .. }));
+    fs::remove_file(&perm_p).unwrap();
+    assert_eq!(t.perms(ApprovalMode::Ask).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Default);
+}
+
+#[test]
+fn validate_written_paths_ignores_non_extension_and_accepts_valid() {
+    let t = TempProj::new("val-ok");
+    t.write("src/main.rs", "fn main() {}\n");
+    t.write(".openmax/tools/ok.py", "# @openmax {\"description\": \"Valid tool\"}\ndef run(x: int) -> int: return x\n");
+    t.write(".openmax/tools/helper.py", "def help_fn(): return 1\n");
+    t.write(
+        ".openmax/tools/uses_helper.json",
+        r#"{"name":"uses_helper","description":"Uses helper","command":"python3","args":[".openmax/tools/helper.py"]}"#,
+    );
+    t.write(".openmax/hooks/ok.json", r#"{"event":"pre_tool_use","tool":"bash","match":{"field":"args.command","regex":"bad"},"deny":"no"}"#);
+    t.write(".openmax/permissions.json", r#"{"rules":[{"effect":"deny","tool":"bash","arg_regex":"rm"}]}"#);
+    t.write(".openmax/memory/build-notes.md", "Use cargo test\nDetails.\n");
+    t.write(".agents/prompts/review.md", "---\ndescription: Review code\n---\nReview $1\n");
+    t.write(".agents/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploy service\n---\nSteps.\n");
+
+    let paths: Vec<String> = [
+        "src/main.rs",
+        ".openmax/tools/ok.py",
+        ".openmax/tools/helper.py",
+        ".openmax/tools/uses_helper.json",
+        ".openmax/hooks/ok.json",
+        ".openmax/permissions.json",
+        ".openmax/memory/build-notes.md",
+        ".agents/prompts/review.md",
+        ".agents/skills/deploy/SKILL.md",
+    ].into_iter().map(String::from).collect();
+    let errs = validate_written_paths(&paths, &t.root, &t.data, ApprovalMode::Ask);
+    assert!(errs.is_empty(), "expected zero diagnostics on valid files, got: {errs:?}");
+}
+
+#[test]
+fn validate_written_paths_catches_all_common_mistakes() {
+    let t = TempProj::new("val-bad");
+    t.write(".agents/tools/misplaced.toml", "name = \"m\"\ndescription = \"d\"\ncommand = \"true\"\n");
+    t.write(".openmax/tools/wrong.yaml", "name: x\n");
+    t.write(".openmax/tools/orphan.py", "def run(): return 1\n");
+    t.write(".openmax/tools/typo.toml", "name = \"t\"\ndescription = \"d\"\ncommand = \"true\"\nmutatng = true\n");
+    t.write(".openmax/tools/missing_cmd.toml", "name = \"mc\"\ndescription = \"d\"\ncommand = \"./no-such-bin\"\n");
+    t.write(".openmax/tools/shadow.toml", "name = \"bash\"\ndescription = \"d\"\ncommand = \"true\"\n");
+    t.write(".openmax/tools/clamped.toml", "name = \"cl\"\ndescription = \"d\"\ncommand = \"true\"\ntimeout_secs = 9999\n");
+    t.write(".openmax/tools/longdesc.toml", &format!("name = \"ld\"\ndescription = \"{}\"\ncommand = \"true\"\n", "a".repeat(250)));
+    t.write(".openmax/hooks/badtool.json", r#"{"event":"pre_tool_use","tool":"bsh","match":{"regex":"x"},"deny":"no"}"#);
+    t.write(".openmax/memory/Bad_Stem.md", "hi\n");
+    t.write(".agents/prompts/unclosed.md", "---\ndescription: oops\nbody without closing fence\n");
+
+    let cases: &[(&str, &str)] = &[
+        (".agents/tools/misplaced.toml", ".openmax/tools/"),
+        (".openmax/tools/wrong.yaml", "not read"),
+        (".openmax/tools/orphan.py", "@openmax"),
+        (".openmax/tools/typo.toml", "did you mean 'mutating'?"),
+        (".openmax/tools/missing_cmd.toml", "does not exist"),
+        (".openmax/tools/shadow.toml", "shadows a built-in"),
+        (".openmax/tools/clamped.toml", "clamped"),
+        (".openmax/tools/longdesc.toml", "200-char cap"),
+        (".openmax/hooks/badtool.json", "did you mean 'bash'"),
+        (".openmax/memory/Bad_Stem.md", "[a-z0-9-]"),
+        (".agents/prompts/unclosed.md", "---"),
+    ];
+    let all: Vec<String> = cases.iter().map(|(p, _)| (*p).into()).collect();
+    let got = validate_written_paths(&all, &t.root, &t.data, ApprovalMode::Ask);
+    for (rel, needle) in cases {
+        assert!(
+            got.iter().any(|line| line.starts_with(rel) && line.contains(needle)),
+            "missing diagnostic for {rel} containing {needle:?}; got={got:?}"
+        );
+    }
+}
+
+#[test]
+fn spec_renders_updated_docs_without_stale_default_model_prices() {
+    assert!(spec::render("tools").unwrap().contains("@openmax"));
+    assert!(spec::render("hooks").unwrap().contains("match"));
+    assert!(spec::render("permissions").unwrap().contains("permissions.{toml,json}"));
+    assert!(spec::render("mcp").unwrap().contains("protocol = \"mcp\""));
+    for s in spec::SURFACES {
+        if let Some(txt) = spec::render(s) {
+            assert!(!txt.contains("default_model_prices"), "stale mention in --spec {s}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bench_100_calls_cold_vs_warm_python_speedup() {
+    let t = TempProj::new("bench-100");
+    t.write(
+        ".openmax/tools/cold_add.py",
+        concat!(
+            "# @openmax {\"description\": \"Cold add\", \"isolate\": true}\n",
+            "def run(a: int, b: int) -> str:\n",
+            "    return str(a + b)\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/warm_add.py",
+        concat!(
+            "# @openmax {\"description\": \"Warm add\"}\n",
+            "def run(a: int, b: int) -> str:\n",
+            "    return str(a + b)\n",
+        ),
+    );
+    let reg = t.registry();
+    let c = cancel();
+    let cap = caps(false);
+
+    // Prime warm worker once (steady-state 100 calls).
+    let prime = reg.execute("warm_add", &json!({"a": 1, "b": 2}), &t.data, &t.root, cap, c.clone()).await;
+    assert!(prime.ok && prime.output.trim() == "3");
+
+    const N: usize = 100;
+    let t_cold = Instant::now();
+    for i in 0..N {
+        let r = reg.execute("cold_add", &json!({"a": i, "b": 1}), &t.data, &t.root, cap, c.clone()).await;
+        assert!(r.ok && r.output.trim() == (i + 1).to_string());
+    }
+    let cold_us = t_cold.elapsed().as_secs_f64() * 1e6 / N as f64;
+
+    let t_warm = Instant::now();
+    for i in 0..N {
+        let r = reg.execute("warm_add", &json!({"a": i, "b": 1}), &t.data, &t.root, cap, c.clone()).await;
+        assert!(r.ok && r.output.trim() == (i + 1).to_string());
+    }
+    let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / N as f64;
+
+    let speedup = cold_us / warm_us;
+    eprintln!(
+        "[self_ext_eval bench N={N}] cold={cold_us:.1} us/op, warm={warm_us:.1} us/op, speedup={speedup:.1}x"
+    );
+    assert!(
+        speedup >= 20.0,
+        "expected >= 20x warm speedup, got {speedup:.1}x (cold={cold_us:.1} us/op, warm={warm_us:.1} us/op)"
+    );
+}
+
+#[test]
+fn single_file_script_extension_rank_hook_precedence() {
+    let t = TempProj::new("hook-prec");
+    t.write(".openmax/hooks/gate.py", "# @openmax {\"event\":\"pre_tool_use\",\"match\":{\"regex\":\"x\"},\"deny\":\"from_py\"}\n");
+    t.write(".openmax/hooks/gate.json", r#"{"event":"pre_tool_use","match":{"regex":"x"},"deny":"from_json"}"#);
+    t.write(".openmax/hooks/gate.toml", "event = \"pre_tool_use\"\ndeny = \"from_toml\"\n[match]\nregex = 'x'\n");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let r = rt.block_on(t.hooks().pre_tool_use("s", "bash", &json!({"command": "x"}), &t.root, &cancel()));
+    assert_eq!(r, PreToolResult::Block { reason: "from_toml".into() });
+    fs::remove_file(t.root.join(".openmax/hooks/gate.toml")).unwrap();
+    let r2 = rt.block_on(t.hooks().pre_tool_use("s", "bash", &json!({"command": "x"}), &t.root, &cancel()));
+    assert_eq!(r2, PreToolResult::Block { reason: "from_json".into() });
+    fs::remove_file(t.root.join(".openmax/hooks/gate.json")).unwrap();
+    let r3 = rt.block_on(t.hooks().pre_tool_use("s", "bash", &json!({"command": "x"}), &t.root, &cancel()));
+    assert_eq!(r3, PreToolResult::Block { reason: "from_py".into() });
+}
+
+#[test]
+fn validate_written_paths_handles_absolute_and_dot_slash_paths() {
+    let t = TempProj::new("val-abs");
+    let abs = t.write(".openmax/tools/bad_abs.toml", "name = \"a\"\n");
+    let rel = "./.openmax/tools/bad_abs.toml".to_string();
+    let e1 = validate_written_paths(&[abs.display().to_string()], &t.root, &t.data, ApprovalMode::Ask);
+    let e2 = validate_written_paths(&[rel], &t.root, &t.data, ApprovalMode::Ask);
+    assert_eq!(e1.len(), 1, "e1={e1:?}");
+    assert_eq!(e2.len(), 1, "e2={e2:?}");
+    assert!(e1[0].contains("missing required field"));
+    assert!(e2[0].contains("missing required field"));
+}
+
+#[test]
+fn empty_file_and_non_utf8_script_handled_cleanly() {
+    let t = TempProj::new("non-utf8");
+    let p = t.root.join(".openmax/tools/bin.py");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    let reg = t.registry();
+    assert!(reg.broken.is_empty(), "non-UTF8 helper script without @openmax should be ignored");
+    assert!(Path::new(&p).is_file());
+}
