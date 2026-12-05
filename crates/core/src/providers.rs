@@ -199,6 +199,20 @@ fn remember_ceiling(base_url: &str, model: &str, cap: usize) {
 }
 impl ActiveEndpoint {
     fn headroom(&self) -> usize { (self.context_tokens / 32).clamp(1024, 8192) }
+    pub(crate) fn tariff_cliff_tokens(&self) -> Option<usize> {
+        let lo = self.prices.and_then(|p| p.long_above).filter(|&t| t > 28_000);
+        lo.or_else(|| self.model.to_ascii_lowercase().contains("gpt-6").then_some(272_000))
+    }
+    pub(crate) fn reasoning_step_down_floor(&self) -> usize {
+        if self.context_tokens < 128_000 { return 0; }
+        let m = self.model.to_ascii_lowercase();
+        let m = m.rsplit('/').next().unwrap_or("");
+        const PFX: &str = "gpt-5|gpt-6|glm-5|glm-4.5|glm-z|deepseek-r|deepseek-v3.2|deepseek-v4|claude-opus-4|claude-opus-5|claude-sonnet-4|claude-sonnet-5|claude-haiku-5|claude-fable|claude-mythos|grok-4|grok-3-mini|qwen3|qwq|kimi-k2|gemini-2.5|gemini-3|gemini-4|o1-|o3-|o4-";
+        let r = is_soft_effort(self.reasoning_effort) || self.compat.prefer_reasoning_details
+            || PFX.split('|').any(|p| m.starts_with(p))
+            || matches!(m, "o1" | "o3" | "o4") || m.contains("reasoner") || m.contains("thinking");
+        usize::from(r) * 16_384
+    }
     pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
         let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX)).min(self.reply_ceiling).max(self.max_tokens);
@@ -212,8 +226,9 @@ impl ActiveEndpoint {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
     pub(crate) fn step_down_half(&mut self, limit: usize, bound: &mut usize) -> bool {
-        if limit < 16_384 || limit <= self.reply_reserve { return false; }
-        let half = (limit / 2).max(self.reply_reserve);
+        let floor = self.reply_reserve.max(self.reasoning_step_down_floor());
+        if limit < 16_384 || limit <= floor { return false; }
+        let half = (limit / 2).max(floor);
         (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
         remember_ceiling(&self.base_url, &self.model, half);
         true
@@ -279,7 +294,8 @@ impl CutState {
     pub fn on_refused(&mut self) { (self.raise, self.base_raise) = (0, 0); }
     pub fn step_down(&mut self, endpoint: &mut ActiveEndpoint, prompt: usize, limit: usize, accepted: usize) -> Option<usize> {
         let lower = (self.raise > 1).then(|| endpoint.raised_limit(prompt, self.raise - 1))?;
-        (lower < limit && lower > accepted.max(endpoint.reply_limit(prompt))).then(|| {
+        let lo = accepted.max(endpoint.reply_limit(prompt));
+        (lower < limit && lower > lo && lower >= endpoint.reasoning_step_down_floor()).then(|| {
             self.raise -= 1;
             self.base_raise = self.base_raise.min(self.raise);
             endpoint.reply_ceiling = endpoint.reply_ceiling.min(lower);
@@ -543,12 +559,8 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
     let me = me.as_ref();
     let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
     let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
-    let (mut max_tokens, reply_reserve, mut reply_room, mut reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
-    if let Some(cap) = remembered_ceiling(&base_url, model) {
-        let cap = cap.max(reply_reserve);
-        (max_tokens, reply_room, reply_ceiling) = (max_tokens.min(cap), reply_room.min(cap), reply_ceiling.min(cap));
-    }
-    Ok(ActiveEndpoint {
+    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    let mut ep = ActiveEndpoint {
         wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
         context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
         compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| context_tokens.saturating_mul(4) / 5),
@@ -556,7 +568,12 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
         reasoning_effort: settings.reasoning_effort, compat, idle_timeout_secs, key_hint,
         image_input: settings.image_input.unwrap_or(me.is_some_and(|m| m.image_input)),
         prices: me.and_then(|m| m.prices),
-    })
+    };
+    if let Some(cap) = remembered_ceiling(&ep.base_url, &ep.model) {
+        let cap = cap.max(ep.reply_reserve.max(ep.reasoning_step_down_floor()));
+        (ep.max_tokens, ep.reply_room, ep.reply_ceiling) = (ep.max_tokens.min(cap), ep.reply_room.min(cap), ep.reply_ceiling.min(cap));
+    }
+    Ok(ep)
 }
 pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
@@ -902,5 +919,47 @@ mod tests {
         assert!(validate_reasoning_effort("http://127.0.0.1:8080/v1", WireApi::Anthropic, "m", Some(E::Minimal)).is_err());
         assert!(validate_reasoning_effort("https://api.anthropic.com/v1", WireApi::ChatCompletions, "m", Some(E::Low)).is_err());
         assert_eq!(effort_levels("http://127.0.0.1:8080/v1", WireApi::Responses, "grok-3-mini"), ReasoningEffort::LEVELS);
+    }
+
+    #[test]
+    fn apex_v14b_tariff_cliff_and_reasoning_step_down_floor() {
+        let dir = TempDir::new();
+        let mk = |url: &str, model: &str, ctx: usize, eff: Option<ReasoningEffort>| {
+            resolve(&Settings { base_url: url.into(), model: model.into(), context_tokens: Some(ctx), reasoning_effort: eff, ..Default::default() }, &dir.path().join("none")).unwrap()
+        };
+
+        // 1. tariff_cliff_tokens() auto-detects 272k for gpt-6* even without declared prices; explicit long_above wins.
+        for m in ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "openai/GPT-6-luna"] {
+            let ep = mk("https://api.openai.com/v1", m, 1_000_000, Some(ReasoningEffort::High));
+            assert_eq!(ep.tariff_cliff_tokens(), Some(272_000), "{m}");
+        }
+        let mut custom = mk("https://api.openai.com/v1", "gpt-6-luna", 1_000_000, None);
+        custom.prices = Some(Prices { input: 2.0, cached_input: 0.2, output: 8.0, cache_write: None, long_above: Some(200_000), long_multiplier: Some(2.0) });
+        assert_eq!(custom.tariff_cliff_tokens(), Some(200_000));
+        assert_eq!(mk("https://api.example/v1", "zai-org/GLM-5.3", 200_000, None).tariff_cliff_tokens(), None);
+        assert_eq!(mk("https://api.example/v1", "deepseek-v4.1", 1_000_000, None).tariff_cliff_tokens(), None);
+
+        // 2. Reasoning models with context_tokens >= 128_000 never step down below 16_384 on step_down_half or CutState::step_down.
+        let mut glm = mk("http://v14b-glm-floor.invalid/v1", "zai-org/GLM-5.3", 200_000, Some(ReasoningEffort::High));
+        assert_eq!(glm.reasoning_step_down_floor(), 16_384);
+        let mut bnd = glm.reply_ceiling;
+        assert!(glm.step_down_half(65_536, &mut bnd) && glm.max_tokens == 32_768 && bnd == 32_768);
+        assert!(glm.step_down_half(24_000, &mut bnd) && glm.max_tokens == 16_384 && bnd == 16_384);
+        assert!(!glm.step_down_half(16_384, &mut bnd), "must never step below 16_384 floor");
+        assert_eq!((glm.max_tokens, glm.reply_ceiling, glm.reply_room, bnd), (16_384, 16_384, 16_384, 16_384));
+        let re = mk("http://v14b-glm-floor.invalid/v1", "zai-org/GLM-5.3", 200_000, Some(ReasoningEffort::High));
+        assert_eq!((re.max_tokens, re.reply_ceiling), (16_384, 16_384));
+
+        // Always-on open-weight reasoning model (reasoning_effort == None, >=128k) also keeps >=16_384 floor in CutState::step_down.
+        let mut glm_auto = mk("http://v14b-glm-cut.invalid/v1", "zai-org/GLM-5.3", 128_000, None);
+        glm_auto.reply_ceiling = 65_536;
+        let mut cs = CutState { raise: 3, base_raise: 3, ..Default::default() };
+        assert_eq!(cs.step_down(&mut glm_auto, 1_000, 32_768, 4_096), Some(16_384));
+        assert_eq!(cs.step_down(&mut glm_auto, 1_000, 16_384, 4_096), None, "CutState::step_down must not drop reasoning >=128k route to 8_192");
+        assert!(glm_auto.reply_ceiling >= 16_384);
+
+        // Small context (<128k) or non-reasoning routes keep floor = 0.
+        assert_eq!(mk("http://v14b-sm.invalid/v1", "zai-org/GLM-5.3", 64_000, Some(ReasoningEffort::High)).reasoning_step_down_floor(), 0);
+        assert_eq!(mk("http://v14b-nr.invalid/v1", "llama-3-8b", 200_000, None).reasoning_step_down_floor(), 0);
     }
 }
