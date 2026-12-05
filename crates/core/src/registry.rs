@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{json, Value};
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::skills::{self, SkillSpec};
@@ -21,14 +21,10 @@ const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resol
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolProtocol { #[default] Oneshot, Python, PythonScript, Node, Ndjson, Mcp }
-pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String], allow_path: bool) -> Option<(&'a str, &'a [String])> {
-    let cmd = command.trim();
-    let ok_cmd = if allow_path {
-        Path::new(cmd).file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "python3" | "python"))
-    } else {
-        cmd == "python3"
-    };
-    if !ok_cmd { return None; }
+pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String]) -> Option<(&'a str, &'a [String])> {
+    if !Path::new(command.trim()).file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "python3" | "python")) {
+        return None;
+    }
     let mut i = 0;
     while i < args.len() {
         let a = args[i].trim();
@@ -140,20 +136,28 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
     true
 }
 static WARM_SAFE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (StatStamp, bool)>>> = OnceLock::new();
-pub(crate) fn python_script_is_warm_safe(cwd: &Path, target: &str) -> bool {
+fn python_script_warm_safe_meta(cwd: &Path, target: &str) -> Option<std::fs::Metadata> {
     let (path, cache) = (cwd.join(target), || WARM_SAFE_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()));
-    let Ok(meta) = std::fs::metadata(&path) else { return false };
-    if let Some(cur) = tools::stat_stamp(&meta) { if let Some(&(_, ok)) = cache().get(&path).filter(|&&(st, _)| st == cur) { return ok; } }
-    let (Ok(mut f), mut bytes) = (std::fs::File::open(&path), Vec::new()) else { return false };
+    let meta = std::fs::metadata(&path).ok()?;
+    if let Some(cur) = tools::stat_stamp(&meta) { if let Some(&(_, ok)) = cache().get(&path).filter(|&&(st, _)| st == cur) { return ok.then_some(meta); } }
+    let (Ok(mut f), mut bytes) = (std::fs::File::open(&path), Vec::new()) else { return None };
     let pre = f.metadata().ok().as_ref().and_then(tools::stat_stamp);
-    if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() { return false; }
+    if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() { return None; }
     let safe = std::str::from_utf8(&bytes).is_ok_and(python_src_is_warm_safe);
     let mut g = cache();
     match pre.filter(|s| f.metadata().ok().as_ref().and_then(tools::stat_stamp) == Some(*s)) {
         Some(st) => { if g.len() >= 256 && !g.contains_key(&path) { g.clear(); } g.insert(path, (st, safe)); }
         None => { g.remove(&path); }
     }
-    safe
+    safe.then_some(meta)
+}
+pub(crate) fn resolve_warm_python_script<'a>(
+    cwd: &Path, command: &str, args: &'a [String],
+) -> Option<(WorkerKind, &'a Path, &'a [String], std::fs::Metadata)> {
+    let (p, argv) = python_script_target(command, args)?;
+    let meta = python_script_warm_safe_meta(cwd, p)?;
+    let kind = if command == "python3" { WorkerKind::Python } else { WorkerKind::PythonBin(command.to_string()) };
+    Some((kind, Path::new(p), argv, meta))
 }
 #[derive(Clone, Debug)]
 pub enum ToolKind { Builtin, External(ExternalTool) }
@@ -402,18 +406,32 @@ impl WatchGuard {
         watch_valid(&self.fallback)
     }
 }
-type ExtSnapMap = HashMap<(PathBuf, PathBuf), (WatchGuard, ExtensionSnapshot)>;
-static EXT_SNAP_CACHE: LazyLock<Mutex<ExtSnapMap>> = LazyLock::new(Default::default);
+pub(crate) struct WatchCache<K, V> { map: OnceLock<Mutex<HashMap<K, (WatchGuard, V)>>>, cap: usize }
+impl<K: Eq + Hash, V: Clone> WatchCache<K, V> {
+    pub(crate) const fn new(cap: usize) -> Self { Self { map: OnceLock::new(), cap } }
+    pub(crate) fn get(&self, key: &K) -> Option<V> { self.get_if(key, |_| true) }
+    pub(crate) fn get_if(&self, key: &K, ok: impl FnOnce(&V) -> bool) -> Option<V> {
+        let mut m = self.map.get()?.lock().ok()?;
+        if let Some((g, v)) = m.get(key) {
+            if g.is_clean() && ok(v) { return Some(v.clone()); }
+            m.remove(key);
+        }
+        None
+    }
+    pub(crate) fn insert(&self, key: K, guard: WatchGuard, val: V) {
+        if !guard.is_cacheable() { return; }
+        if let Ok(mut m) = self.map.get_or_init(Default::default).lock() {
+            if m.len() >= self.cap && !m.contains_key(&key) { m.clear(); }
+            m.insert(key, (guard, val));
+        }
+    }
+}
+static EXT_SNAP_CACHE: WatchCache<(PathBuf, PathBuf), ExtensionSnapshot> = WatchCache::new(8);
 pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot {
     use std::collections::hash_map::DefaultHasher;
     let ckey = (root.to_path_buf(), data.to_path_buf());
     let cur_img = tools::IMAGE_INPUT.load(Ordering::Relaxed);
-    if let Ok(mut m) = EXT_SNAP_CACHE.lock() {
-        if m.get(&ckey).is_some_and(|(g, s)| g.is_clean() && s.built.image_input == cur_img) {
-            return m.get(&ckey).unwrap().1.clone();
-        }
-        m.remove(&ckey);
-    }
+    if let Some(snap) = EXT_SNAP_CACHE.get_if(&ckey, |s| s.built.image_input == cur_img) { return snap; }
     let (mut guard, mut h, mut read_paths) = (WatchGuard::new(), DefaultHasher::new(), HashMap::new());
     let hbytes = |b: &[u8]| { let mut f = DefaultHasher::new(); b.hash(&mut f); f.finish() };
     let (mut broken_at, mut ext_map) = (Vec::new(), HashMap::<String, (usize, ToolSpec)>::new());
@@ -527,12 +545,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
         project_root: root.to_path_buf(),
         built,
     };
-    if guard.is_cacheable() {
-        if let Ok(mut m) = EXT_SNAP_CACHE.lock() {
-            if m.len() >= 8 && !m.contains_key(&ckey) { m.clear(); }
-            m.insert(ckey, (guard, snap.clone()));
-        }
-    }
+    EXT_SNAP_CACHE.insert(ckey, guard, snap.clone());
     snap
 }
 #[cfg(test)]
@@ -614,24 +627,18 @@ impl Registry {
             Some(ToolKind::Builtin) => tools::execute_in_session(name, args, data_dir, root, caps, cancel, &self.background).await,
             Some(ToolKind::External(t)) if t.protocol == ToolProtocol::Oneshot => spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
             Some(ToolKind::External(t)) => {
-                let (kind, target, script_argv) = match t.protocol {
-                    ToolProtocol::Python => (WorkerKind::Python, t.script_target(), None),
-                    ToolProtocol::PythonScript => {
-                        let explicit = !matches!(t.command.as_str(), "python3");
-                        match python_script_target(&t.command, &t.args, true) {
-                            Some((p, argv)) if explicit || python_script_is_warm_safe(root, p) => {
-                                let k = if explicit { WorkerKind::PythonBin(t.command.clone()) } else { WorkerKind::Python };
-                                (k, Path::new(p), Some(argv))
-                            }
-                            _ => return spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
-                        }
-                    }
-                    ToolProtocol::Node => (WorkerKind::Node, t.script_target(), None),
-                    ToolProtocol::Ndjson => (WorkerKind::Ndjson(t.command.clone(), t.args.clone()), t.source_path.as_path(), None),
-                    ToolProtocol::Mcp => (WorkerKind::Mcp(t.command.clone(), t.args.clone()), t.source_path.as_path(), None),
+                let (kind, target, script_argv, meta) = match t.protocol {
+                    ToolProtocol::Python => (WorkerKind::Python, t.script_target(), None, None),
+                    ToolProtocol::PythonScript => match resolve_warm_python_script(root, &t.command, &t.args) {
+                        Some((k, p, argv, m)) => (k, p, Some(argv), Some(m)),
+                        None => return spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
+                    },
+                    ToolProtocol::Node => (WorkerKind::Node, t.script_target(), None, None),
+                    ToolProtocol::Ndjson => (WorkerKind::Ndjson(t.command.clone(), t.args.clone()), t.source_path.as_path(), None, None),
+                    ToolProtocol::Mcp => (WorkerKind::Mcp(t.command.clone(), t.args.clone()), t.source_path.as_path(), None, None),
                     ToolProtocol::Oneshot => unreachable!(),
                 };
-                worker::call_tool(kind, name, target, &t.source_sha256, args, &t.env, data_dir, root, t.timeout_secs, caps, cancel, script_argv).await
+                worker::call_tool(kind, name, target, &t.source_sha256, args, &t.env, data_dir, root, t.timeout_secs, caps, cancel, script_argv, meta.as_ref()).await
             }
             None => self.unknown_tool_error(name, root),
         }
@@ -971,7 +978,7 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
         let def_p = match ext {
             "py" => ToolProtocol::Python,
             "js" | "mjs" => ToolProtocol::Node,
-            _ if !script && python_script_target(&cmd, &file.args, false).is_some() => ToolProtocol::PythonScript,
+            _ if !script && python_script_target(&cmd, &file.args).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
         let protocol = if file.isolate {
