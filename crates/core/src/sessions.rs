@@ -47,9 +47,9 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 fn check_transcript(core: &Core, memo: &mut StoreMemo, id: &str, force: bool) -> Result<(), String> {
     let path = session_file(core, id, "messages.json");
     let seen = stamp(&path);
-    if force || seen.is_none() || memo.transcripts.get(id).map(|t| &t.0) != seen.as_ref() {
+    if force || seen.is_none() || memo.transcripts.get(id).map(|t| t.stamp) != seen {
         let clean = validate_messages_locked(&path)?.unwrap_or(false);
-        remember_transcript(memo, id, seen.map(|s| (s, clean, false)));
+        remember_transcript(memo, id, seen.map(|stamp| TranscriptState { stamp, clean, ours: false, file: None }));
     }
     Ok(())
 }
@@ -82,55 +82,62 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
     owners.insert(id.into(), SessionOwner { _file: file, detach: false });
     Ok(())
 }
+struct TranscriptState { stamp: Stamp, clean: bool, ours: bool, file: Option<File> }
 #[derive(Default)]
 pub(crate) struct StoreMemo {
-    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool, bool)>, manifests: HashMap<String, String>,
+    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, TranscriptState>,
+    usage: HashMap<String, (Stamp, File)>, manifests: HashMap<String, Vec<u8>>,
 }
-type EventBuf = (String, Option<Stamp>);
+#[derive(Default)]
+struct EventBuf { lines: String, stamp: Option<Stamp>, file: Option<File> }
 #[derive(Default)]
 pub(crate) struct EventLog { pending: HashMap<String, EventBuf> }
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
-    let Some((lines, w)) = log.pending.get_mut(&envelope.session_id) else { return };
-    push_event(lines, envelope);
-    if lines.len() >= EVENTS_BATCH { write_events(core, &envelope.session_id, lines, w); }
+    let Some(buf) = log.pending.get_mut(&envelope.session_id) else { return };
+    push_event(&mut buf.lines, envelope);
+    if buf.lines.len() >= EVENTS_BATCH { write_events(core, &envelope.session_id, buf); }
 }
 pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) -> Vec<AgentEventEnvelope> {
     let receipts: Vec<_> = events.into_iter().map(|event| AgentEventEnvelope { session_id: id.into(), event }).collect();
-    if let Some((lines, w)) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
-        receipts.iter().for_each(|r| push_event(lines, r));
-        write_events(core, id, lines, w);
+    if let Some(buf) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
+        receipts.iter().for_each(|r| push_event(&mut buf.lines, r));
+        write_events(core, id, buf);
     }
     receipts
 }
 fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
     if let Ok(line) = envelope.to_json_line() { lines.push_str(&line); lines.push('\n'); }
 }
-fn write_events(core: &Core, id: &str, lines: &mut String, w: &mut Option<Stamp>) {
-    if lines.is_empty() { return; }
+fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
+    if buf.lines.is_empty() { return; }
     let path = session_file(core, id, "events.jsonl");
-    let clean = w.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
-    let res = append_records(&path, EVENTS_HEADER, lines.as_bytes(), false, clean)
-        .or_else(|_| if clean { append_records(&path, EVENTS_HEADER, lines.as_bytes(), false, false) } else { Err(String::new()) });
-    lines.clear();
-    *w = res.ok().flatten();
+    if let (Some(f), Some(prev)) = (buf.file.as_mut(), buf.stamp) {
+        if stamp(&path).is_some_and(|s| s == prev && s.2 > 0) && f.write_all(buf.lines.as_bytes()).is_ok() {
+            buf.stamp = f.metadata().ok().as_ref().and_then(stamp_meta);
+            buf.lines.clear();
+            return;
+        }
+        buf.file = None;
+    }
+    let clean = buf.stamp.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
+    let res = append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, clean)
+        .or_else(|_| if clean { append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, false) } else { Err(String::new()) });
+    buf.lines.clear();
+    (buf.stamp, buf.file) = match res { Ok((s, f)) => (s, Some(f)), Err(_) => (None, None) };
 }
 #[inline(always)]
 fn scan_json_str(b: &[u8], mut i: usize) -> Option<usize> {
     let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
-    while i + 8 <= b.len() {
-        let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        let hit = ((x | x.wrapping_sub(0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080)
-            | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
-        if hit == 0 { i += 8; continue; }
-        i += (hit.trailing_zeros() >> 3) as usize;
-        match b[i] {
-            b'"' => return Some(i + 1),
-            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => i += 2,
-            _ => return None,
+    while i < b.len() {
+        while i + 8 <= b.len() {
+            let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let hit = ((x | x.wrapping_sub(0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080)
+                | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
+            if hit == 0 { i += 8; continue; }
+            i += (hit.trailing_zeros() >> 3) as usize;
+            break;
         }
-    }
-    while let Some(&c) = b.get(i) {
-        match c {
+        match *b.get(i)? {
             b'"' => return Some(i + 1),
             b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => i += 2,
             0x20..=0x7F => i += 1,
@@ -139,23 +146,29 @@ fn scan_json_str(b: &[u8], mut i: usize) -> Option<usize> {
     }
     None
 }
-fn fast_json_val(b: &[u8], mut i: usize, depth: u8) -> Option<usize> {
+fn fast_json(b: &[u8], mut i: usize, d: u8) -> Option<usize> {
     match *b.get(i)? {
         b'"' => scan_json_str(b, i + 1),
-        b'{' if depth < 64 => fast_json_obj(b, i, depth + 1),
-        b'[' if depth < 64 => {
+        b'{' | b'[' if d < 64 => {
+            let (obj, close) = (b[i] == b'{', if b[i] == b'{' { b'}' } else { b']' });
             i += 1;
-            if *b.get(i)? == b']' { return Some(i + 1); }
+            if *b.get(i)? == close { return Some(i + 1); }
             loop {
-                i = fast_json_val(b, i, depth + 1)?;
-                match *b.get(i)? { b',' => i += 1, b']' => return Some(i + 1), _ => return None }
+                if obj {
+                    if *b.get(i)? != b'"' { return None; }
+                    i = scan_json_str(b, i + 1)?;
+                    if *b.get(i)? != b':' { return None; }
+                    i += 1;
+                }
+                i = if *b.get(i)? == b'"' { scan_json_str(b, i + 1)? } else { fast_json(b, i, d + 1)? };
+                match *b.get(i)? { b',' => i += 1, c if c == close => return Some(i + 1), _ => return None }
             }
         }
         b't' if b[i..].starts_with(b"true") => Some(i + 4),
         b'f' if b[i..].starts_with(b"false") => Some(i + 5),
         b'n' if b[i..].starts_with(b"null") => Some(i + 4),
         c @ (b'-' | b'0'..=b'9') => {
-            if c == b'-' { i += 1; }
+            i += usize::from(c == b'-');
             let s = i;
             if *b.get(i)? == b'0' { i += 1; if b.get(i).is_some_and(u8::is_ascii_digit) { return None; } }
             else if b[i].is_ascii_digit() { while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; } }
@@ -169,19 +182,6 @@ fn fast_json_val(b: &[u8], mut i: usize, depth: u8) -> Option<usize> {
             (i - s <= 18 && !matches!(b.get(i), Some(b'e' | b'E'))).then_some(i)
         }
         _ => None,
-    }
-}
-fn fast_json_obj(b: &[u8], mut i: usize, depth: u8) -> Option<usize> {
-    if *b.get(i)? != b'{' { return None; }
-    i += 1;
-    if *b.get(i)? == b'}' { return Some(i + 1); }
-    loop {
-        if *b.get(i)? != b'"' { return None; }
-        i = scan_json_str(b, i + 1)?;
-        if *b.get(i)? != b':' { return None; }
-        i += 1;
-        i = if *b.get(i)? == b'"' { scan_json_str(b, i + 1)? } else { fast_json_val(b, i, depth)? };
-        match *b.get(i)? { b',' => i += 1, b'}' => return Some(i + 1), _ => return None }
     }
 }
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
@@ -211,8 +211,10 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
         if let Some(last_nl) = memchr::memrchr(b'\n', chunk) {
             let (end, mut pos) = (last_nl + 1, 0usize);
             while pos < end {
-                if let Some(next) = fast_json_obj(&chunk[..end], pos, 0).filter(|&n| chunk.get(n) == Some(&b'\n')) {
-                    number += 1; pos = next + 1; continue;
+                if chunk.get(pos) == Some(&b'{') {
+                    if let Some(next) = fast_json(&chunk[..end], pos, 0).filter(|&n| chunk.get(n) == Some(&b'\n')) {
+                        number += 1; pos = next + 1; continue;
+                    }
                 }
                 let nl = pos + memchr::memchr(b'\n', &chunk[pos..end]).unwrap();
                 if !slow_ok(&chunk[pos..nl]) {
@@ -245,7 +247,7 @@ fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
     Some((dev, ino, meta.len(), meta.modified().ok()?, changed))
 }
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> { stamp_meta(&fs::metadata(path).ok()?) }
-fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<(Stamp, bool, bool)>) {
+fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<TranscriptState>) {
     match seen { Some(s) => { memo.transcripts.insert(id.into(), s); } None => { memo.transcripts.remove(id); } }
 }
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
@@ -269,8 +271,9 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     flush_manifest(&mut memo, core, id);
     memo.listed.remove(id);
     memo.transcripts.remove(id);
+    memo.usage.remove(id);
     let mut log = core.event_log.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((mut lines, mut w)) = log.pending.remove(id) { write_events(core, id, &mut lines, &mut w); }
+    if let Some(mut buf) = log.pending.remove(id) { write_events(core, id, &mut buf); }
     drop((log, memo));
     owners.remove(id);
 }
@@ -309,10 +312,22 @@ pub struct TokenUsage {
 }
 pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     if !require_owned(core, id) { return; }
-    let memo = core.sessions_lock.lock().unwrap();
+    let mut memo = core.sessions_lock.lock().unwrap();
     if !still_indexed_locked(&memo, core, id) { return; }
-    if let Ok(line) = serde_json::to_string(record) {
-        let _ = OpenOptions::new().create(true).append(true).open(session_file(core, id, "usage.jsonl")).and_then(|mut f| writeln!(f, "{line}"));
+    let Ok(mut buf) = serde_json::to_vec(record) else { return };
+    buf.push(b'\n');
+    let path = session_file(core, id, "usage.jsonl");
+    if let Some((prev, f)) = memo.usage.get_mut(id) {
+        if stamp(&path) == Some(*prev) && f.write_all(&buf).is_ok() {
+            if let Some(s) = f.metadata().ok().as_ref().and_then(stamp_meta) { *prev = s; }
+            return;
+        }
+        memo.usage.remove(id);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        if f.write_all(&buf).is_ok() {
+            if let Some(s) = f.metadata().ok().as_ref().and_then(stamp_meta) { memo.usage.insert(id.into(), (s, f)); }
+        }
     }
 }
 pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
@@ -346,9 +361,9 @@ pub(crate) fn defer_manifest(core: &Core, id: &str, manifest: &crate::registry::
     let Some(json) = manifest_json(core, id, manifest) else { return };
     core.sessions_lock.lock().unwrap().manifests.insert(id.into(), json);
 }
-fn manifest_json(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) -> Option<String> {
+fn manifest_json(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) -> Option<Vec<u8>> {
     if !require_owned(core, id) { return None; }
-    serde_json::to_string_pretty(manifest).ok()
+    serde_json::to_vec_pretty(manifest).ok()
 }
 fn flush_manifest(memo: &mut StoreMemo, core: &Core, id: &str) {
     let Some(json) = memo.manifests.remove(id) else { return };
@@ -396,7 +411,7 @@ fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, Strin
 }
 fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool { matches!(indexed_locked(memo, core, id), Ok(true)) }
 fn save_index(core: &Core, metas: &[SessionMeta]) -> Result<(), String> {
-    write_atomic(&sessions_dir(core).join("index.json"), serde_json::to_string_pretty(metas).map_err(|e| e.to_string())?)
+    write_atomic(&sessions_dir(core).join("index.json"), serde_json::to_vec(metas).map_err(|e| e.to_string())?)
 }
 pub(crate) struct FileLock(File);
 impl FileLock {
@@ -439,10 +454,11 @@ pub(crate) fn commit_compaction(
     let Ok(Some(mut metas)) = read_index(core) else { return Err("compaction requires a readable session index".into()); };
     let pos = metas.iter().position(|m| m.id == id).ok_or("compaction session was deleted")?;
     load_messages_locked(core, id)?;
-    if !archive.is_empty() { append_records(&session_file(core, id, "archive.jsonl"), "", &serialize_jsonl(archive)?, true, false)?; }
+    if !archive.is_empty() { append_records_open(&session_file(core, id, "archive.jsonl"), "", &serialize_jsonl(archive)?, true, false)?; }
     if let Some(record) = record {
-        let line = serde_json::to_string(record).map_err(|e| e.to_string())? + "\n";
-        append_records(&session_file(core, id, "compaction.jsonl"), "", line.as_bytes(), true, false)?;
+        let mut line = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        append_records_open(&session_file(core, id, "compaction.jsonl"), "", &line, true, false)?;
     }
     let before = (metas[pos].resume_points.clone(), metas[pos].turn_ends.clone());
     metas[pos].resume_points = shifted_resume_points(&before.0, before_len, messages.len(), head);
@@ -450,21 +466,20 @@ pub(crate) fn commit_compaction(
     #[cfg(test)]
     if FAIL_COMPACTION_INDEX_WRITE.with(|f| f.replace(false)) { return Err("injected compaction index failure".into()); }
     save_index(core, &metas)?;
+    memo.transcripts.remove(id);
     let msg_path = session_file(core, id, "messages.json");
     #[cfg(test)]
-    let written = if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) {
-        Err("injected compaction transcript failure".into())
-    } else { write_atomic(&msg_path, serialize_jsonl(messages)?) };
+    let pre = if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) { Err("injected compaction transcript failure".into()) } else { Ok(()) };
     #[cfg(not(test))]
-    let written = write_atomic(&msg_path, serialize_jsonl(messages)?);
-    if let Err(error) = written {
+    let pre: Result<(), String> = Ok(());
+    if let Err(error) = pre.and_then(|()| write_atomic(&msg_path, serialize_jsonl(messages)?)) {
         (metas[pos].resume_points, metas[pos].turn_ends) = before;
         return Err(match save_index(core, &metas) {
             Ok(()) => error,
             Err(r) => format!("{error}; the replay boundaries could not be restored either: {r}"),
         });
     }
-    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| (s, !messages.is_empty(), true)));
+    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| TranscriptState { stamp: s, clean: !messages.is_empty(), ours: true, file: None }));
     Ok(())
 }
 fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
@@ -541,23 +556,23 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
-    let cap: usize = messages.iter().map(|m| {
-        64 + m.role.len()
-            + m.content.as_ref().map_or(0, String::len)
-            + m.reasoning.as_ref().map_or(0, String::len)
-            + m.reasoning_content.as_ref().map_or(0, String::len)
-            + m.reasoning_details.as_ref().map_or(0, |r| r.get().len())
-            + m.tool_calls.as_ref().map_or(0, |tc| tc.iter().map(|c| 64 + c.id.len() + c.function.name.len() + c.function.arguments.len()).sum())
-    }).sum();
-    let mut out = Vec::with_capacity(cap);
+    let mut out = Vec::with_capacity(messages.len() * 256);
     for msg in messages {
         serde_json::to_writer(&mut out, msg).map_err(|e| e.to_string())?;
         out.push(b'\n');
     }
     Ok(out)
 }
-fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<Option<Stamp>, String> {
-    (|| -> io::Result<Option<Stamp>> {
+fn write_append_rollback(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result<Option<Stamp>> {
+    if let Err(e) = file.write_all(bytes) {
+        #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
+        let _ = file.set_len(keep);
+        return Err(e);
+    }
+    Ok(stamp_meta(&file.metadata()?))
+}
+fn append_records_open(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(Option<Stamp>, File), String> {
+    (|| -> io::Result<(Option<Stamp>, File)> {
         let mut file = OpenOptions::new().create(!clean).append(true).read(true).open(path)?;
         let len = file.metadata()?.len();
         let (mut keep, mut need_nl) = (len, false);
@@ -587,22 +602,14 @@ fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean:
             }
         }
         let prefix = if keep == 0 { opening.as_bytes() } else { b"" };
-        let res = if !need_nl && prefix.is_empty() {
-            file.write_all(text)
+        let st = if !need_nl && prefix.is_empty() {
+            write_append_rollback(&mut file, keep, text)?
         } else {
-            let mut buf = Vec::with_capacity(usize::from(need_nl) + prefix.len() + text.len());
-            if need_nl { buf.push(b'\n'); }
-            buf.extend_from_slice(prefix);
-            buf.extend_from_slice(text);
-            file.write_all(&buf)
+            let buf: Vec<u8> = need_nl.then_some(&b"\n"[..]).into_iter().chain([prefix, text]).flatten().copied().collect();
+            write_append_rollback(&mut file, keep, &buf)?
         };
-        if let Err(e) = res {
-            #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
-            let _ = file.set_len(keep);
-            return Err(e);
-        }
         if ordered { sync(&file, path)?; sync_dir(parent_dir(path))?; }
-        Ok(stamp_meta(&file.metadata()?))
+        Ok((st, file))
     })().map_err(|e| e.to_string())
 }
 fn is_torn(line: &[u8]) -> bool {
@@ -652,15 +659,15 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
             .ok_or_else(|| format!("no turn {n} to rewind to; the session has {}", ends.len()))?,
     };
     if cut == 0 { return Err(format!("nothing to fork: session {parent_id} has no message yet")); }
-    let read = |ext| {
+    let mut copy = Vec::new();
+    for ext in ["manifest.json", "compaction.jsonl"] {
         let p = session_file(core, parent_id, ext);
         match fs::read(&p) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{} is unreadable: {e}", p.display())),
+            Ok(b) => copy.push((ext, b)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} is unreadable: {e}", p.display())),
         }
-    };
-    let (manifest, compactions) = (read("manifest.json")?, read("compaction.jsonl")?);
+    }
     let (at, now) = (cut as u64, unix_now());
     let child = SessionMeta {
         id: uuid::Uuid::new_v4().to_string(), project: parent.project.clone(), title: parent.title.clone(),
@@ -670,8 +677,7 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
         turn_ends: Some(ends.into_iter().filter(|&e| e <= cut).map(|e| e as u64).collect()),
     };
     write_atomic(&session_file(core, &child.id, "messages.json"), serialize_jsonl(&messages[..cut])?)?;
-    if let Some(b) = manifest { write_atomic(&session_file(core, &child.id, "manifest.json"), b)?; }
-    if let Some(b) = compactions { write_atomic(&session_file(core, &child.id, "compaction.jsonl"), b)?; }
+    for (ext, b) in copy { write_atomic(&session_file(core, &child.id, ext), b)?; }
     metas.push(child.clone());
     save_index(core, &metas)?;
     Ok(child)
@@ -737,6 +743,7 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     save_index(core, &metas)?;
     memo.manifests.remove(id);
     memo.listed.remove(id);
+    memo.usage.remove(id);
     remember_transcript(&mut memo, id, None);
     memo.removed.insert(id.into());
     core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.remove(id);
@@ -795,57 +802,24 @@ fn read_transcript_bytes(path: &Path) -> Result<Option<(Vec<u8>, usize)>, String
     std::str::from_utf8(&bytes[..end]).map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
     Ok(Some((bytes, end)))
 }
-fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
-    let path = session_file(core, id, "messages.json");
-    let Some((bytes, end)) = read_transcript_bytes(&path)? else { return Ok(None) };
-    let text = std::str::from_utf8(&bytes[..end]).unwrap();
-    let mut parsed = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() { continue; }
-        parsed.push(serde_json::from_str(line).map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?);
-    }
-    if parsed.is_empty() { return Err(format!("transcript {} holds no complete record; original file preserved", path.display())); }
-    Ok(Some((parsed, bytes.ends_with(b"\n"))))
-}
-#[derive(Default)]
-struct StrCheck;
-impl<'de> serde::Deserialize<'de> for StrCheck {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = StrCheck;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a string") }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<StrCheck, E> { Ok(StrCheck) }
-        }
-        d.deserialize_str(V)
-    }
-}
-#[derive(Deserialize)]
-struct MsgCheckFn { #[serde(rename = "name")] _n: StrCheck, #[serde(rename = "arguments")] _a: StrCheck }
-#[derive(Deserialize)]
-struct MsgCheckCall { #[serde(rename = "id")] _i: StrCheck, #[serde(default, rename = "type")] _t: StrCheck, #[serde(rename = "function")] _f: MsgCheckFn, #[serde(default, rename = "extra_content")] _e: Option<serde::de::IgnoredAny> }
-#[derive(Deserialize)]
-struct MsgCheckImg { #[serde(rename = "mime")] _m: StrCheck, #[serde(rename = "data")] _d: StrCheck, #[serde(default, rename = "width")] _w: u32, #[serde(default, rename = "height")] _h: u32, #[serde(default, rename = "label")] _l: Option<StrCheck> }
-#[derive(Deserialize)]
-struct MsgCheck {
-    #[serde(rename = "role")] _r: StrCheck, #[serde(default, rename = "content")] _c: Option<StrCheck>,
-    #[serde(default, rename = "tool_calls")] _tc: Option<Vec<MsgCheckCall>>, #[serde(default, rename = "tool_call_id")] _id: Option<StrCheck>,
-    #[serde(default, rename = "reasoning_content")] _rc: Option<StrCheck>, #[serde(default, rename = "reasoning")] _rs: Option<StrCheck>,
-    #[serde(default, rename = "reasoning_details")] _rd: Option<serde::de::IgnoredAny>, #[serde(default, rename = "reasoning_origin")] _ro: Option<StrCheck>,
-    #[serde(default, rename = "effort")] _ef: Option<StrCheck>, #[serde(default, rename = "harness_note")] _hn: bool,
-    #[serde(default, rename = "archived_tool_output")] _ao: Option<StrCheck>, #[serde(default, rename = "images")] _im: Option<Vec<MsgCheckImg>>,
-}
-fn validate_messages_locked(path: &Path) -> Result<Option<bool>, String> {
+fn scan_transcript(path: &Path, keep: bool) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
     let Some((bytes, end)) = read_transcript_bytes(path)? else { return Ok(None) };
-    let text = std::str::from_utf8(&bytes[..end]).unwrap();
-    let mut any = false;
-    for (i, line) in text.lines().enumerate() {
+    let (mut parsed, mut any) = (Vec::new(), false);
+    for (i, line) in std::str::from_utf8(&bytes[..end]).unwrap().lines().enumerate() {
         if line.trim().is_empty() { continue; }
-        serde_json::from_str::<MsgCheck>(line).map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?;
+        let msg: ChatMessage = serde_json::from_str(line)
+            .map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?;
+        if keep { parsed.push(msg); }
         any = true;
     }
     if !any { return Err(format!("transcript {} holds no complete record; original file preserved", path.display())); }
-    Ok(Some(bytes.ends_with(b"\n")))
+    Ok(Some((parsed, bytes.ends_with(b"\n"))))
+}
+fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
+    scan_transcript(&session_file(core, id, "messages.json"), true)
+}
+fn validate_messages_locked(path: &Path) -> Result<Option<bool>, String> {
+    Ok(scan_transcript(path, false)?.map(|(_, nl)| nl))
 }
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
     let mut run = || -> Result<(), String> {
@@ -865,25 +839,30 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
             Err(_) => (true, None),
         };
         let clean = cur_st.and_then(|s| {
-            let &(t, ok, ours) = memo.transcripts.get(id)?;
+            let t = memo.transcripts.get(id)?;
             let aged = cfg!(unix) && s.4.0 < (unix_now() as i64).saturating_sub(1);
-            (t == s && (aged || (ours && !needs_rewrite))).then_some(ok)
+            (t.stamp == s && (aged || (t.ours && !needs_rewrite))).then_some(t.clean)
         });
-        let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
-        if need_check && exists && validate_messages_locked(&path)?.is_some() && !needs_rewrite {
+        if (if needs_rewrite { clean.is_none() } else { *persisted == 0 }) && exists && validate_messages_locked(&path)?.is_some() && !needs_rewrite {
             return Err("an existing transcript must be loaded before appending".into());
         }
         let (known, wrote) = (whole || clean.is_some(), payload.is_some());
+        let cached = memo.transcripts.get_mut(id).and_then(|t| t.file.take()).filter(|_| !whole && clean == Some(true));
         let res = match payload {
-            Some(bytes) if whole => write_atomic(&path, bytes).map(|()| stamp(&path)),
-            Some(bytes) => append_records(&path, "", &bytes, false, clean == Some(true)).or_else(|a| {
-                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b)).map(|()| stamp(&path))
+            Some(bytes) if whole => write_atomic(&path, bytes).map(|()| (stamp(&path), None)),
+            Some(bytes) => match cached {
+                Some(mut f) => write_append_rollback(&mut f, cur_st.map_or(0, |s| s.2), &bytes).map(|st| (st, Some(f))).map_err(|e| e.to_string()),
+                None => append_records_open(&path, "", &bytes, false, clean == Some(true)).map(|(st, f)| (st, Some(f))),
+            }.or_else(|a| {
+                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b)).map(|()| (stamp(&path), None))
                     .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
             }),
-            None => Ok(None),
+            None => Ok((None, None)),
         };
-        let Ok(st) = res else { memo.transcripts.remove(id); return res.map(|_| ()); };
-        if wrote { remember_transcript(&mut memo, id, st.filter(|_| known).map(|s| (s, !messages.is_empty(), true))); }
+        let Ok((st, file)) = res else { memo.transcripts.remove(id); return res.map(|_| ()); };
+        if wrote {
+            remember_transcript(&mut memo, id, st.filter(|_| known).map(|s| TranscriptState { stamp: s, clean: !messages.is_empty(), ours: true, file }));
+        }
         *persisted = messages.len();
         Ok(())
     };
@@ -926,17 +905,14 @@ pub fn record_extension_usage(data_dir: &Path, project_root: &Path, delta: &Usag
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let lock = open_lock_file(&dir.join("ledger.lock")).map_err(|e| format!("cannot open usage lock: {e}"))?;
     let _lock = FileLock::wait(lock).map_err(|e| format!("cannot lock usage: {e}"))?;
-    let mut file = load_extension_usage(data_dir, project_root).unwrap_or_default();
-    let ts = unix_now();
+    let (ts, mut file) = (unix_now(), load_extension_usage(data_dir, project_root).unwrap_or_default());
     file.version = 1;
-    let mut bump = |map: &mut BTreeMap<String, UsageEntry>, name: &str, ok: bool| {
-        let e = map.entry(name.into()).or_default();
+    for (is_tool, name, ok) in delta.tools.iter().map(|(n, ok)| (true, n, *ok)).chain(delta.skills.iter().map(|n| (false, n, true))) {
+        let e = if is_tool { &mut file.tools } else { &mut file.skills }.entry(name.clone()).or_default();
         (e.calls, e.ok, e.err, e.last_used) = (e.calls + 1, e.ok + u64::from(ok), e.err + u64::from(!ok), ts);
         file.total_calls += 1;
-    };
-    for (name, ok) in &delta.tools { bump(&mut file.tools, name, *ok); }
-    for name in &delta.skills { bump(&mut file.skills, name, true); }
-    write_atomic(&dir.join("usage.json"), serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?)
+    }
+    write_atomic(&dir.join("usage.json"), serde_json::to_vec(&file).map_err(|e| e.to_string())?)
 }
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
@@ -1027,7 +1003,7 @@ fn events_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "event
 fn archive_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "archive.jsonl") }
 #[cfg(test)]
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
-    append_records(path, "", text.as_bytes(), ordered, false).map(|_| ())
+    append_records_open(path, "", text.as_bytes(), ordered, false).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1426,5 +1402,51 @@ mod tests {
         hist.push(ChatMessage::user("after-torn"));
         assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
         assert_eq!(load_messages(&env.core, &fast).unwrap().unwrap().len(), hist.len());
+    }
+
+    #[test]
+    fn persistent_handles_compact_index_usage_and_compaction_consistency() {
+        let env = TestEnv::new("persist-handles");
+        let id = env.session("/proj/hft");
+
+        // Compact JSON for index.json (no pretty newlines/indentation) while remaining valid JSON.
+        let idx_raw = fs::read_to_string(index_path(&env.core)).unwrap();
+        assert!(!idx_raw.contains("\n  "), "index.json should use compact JSON: {idx_raw}");
+        assert_eq!(list(&env.core, "/proj/hft").unwrap().len(), 1);
+
+        // Turn 1 (atomic whole write), Turn 2 (opens persistent transcript handle), Turns 3-6 (reuses open handle).
+        let mut msgs = vec![ChatMessage::user("t0")];
+        let mut persisted = 0;
+        assert!(save_messages(&env.core, &id, &msgs, &mut persisted, false));
+        for i in 1..=5 {
+            msgs.push(ChatMessage::assistant(Some(format!("reply {i}")), None));
+            assert!(save_messages(&env.core, &id, &msgs, &mut persisted, false));
+            assert!(env.core.sessions_lock.lock().unwrap().transcripts.get(&id).is_some_and(|t| t.file.is_some()));
+            assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), msgs.len());
+        }
+
+        // Persistent usage.jsonl handle writes immediately readable records.
+        for i in 1..=4u64 {
+            append_usage(&env.core, &id, &TokenUsage { ts: i, prompt_tokens: 100 * i, completion_tokens: 10 * i, cached_tokens: Some(50 * i), cache_write_tokens: None });
+            assert!(env.core.sessions_lock.lock().unwrap().usage.contains_key(&id));
+        }
+        let loaded_usage = load_usage(&env.core, &id);
+        assert_eq!(loaded_usage.len(), 4);
+        assert_eq!(cache_hit_totals(&loaded_usage), Some((500, 1000)));
+
+        // commit_compaction drops stale transcript handle and subsequent appends reopen cleanly.
+        let compact_msgs = vec![ChatMessage::user("summary"), ChatMessage::assistant(Some("ok".into()), None)];
+        commit_compaction(&env.core, &id, &compact_msgs, &msgs[..2], None, msgs.len(), 1).unwrap();
+        assert!(env.core.sessions_lock.lock().unwrap().transcripts.get(&id).is_some_and(|t| t.file.is_none()));
+        let mut msgs2 = compact_msgs;
+        let mut persisted2 = msgs2.len();
+        msgs2.push(ChatMessage::user("post-compact"));
+        assert!(save_messages(&env.core, &id, &msgs2, &mut persisted2, false));
+        assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), 3);
+
+        // detach releases all cached file handles cleanly.
+        detach(&env.core, &id).unwrap();
+        let memo = env.core.sessions_lock.lock().unwrap();
+        assert!(!memo.transcripts.contains_key(&id) && !memo.usage.contains_key(&id));
     }
 }

@@ -39,23 +39,36 @@ impl Image {
 pub struct TokCache {
     details: AtomicU64,
     repeat: AtomicU64,
+    wire_tag: AtomicU64,
+    wire_fp: AtomicU64,
 }
 impl Clone for TokCache { fn clone(&self) -> Self { Self::default() } }
 
+#[inline]
+fn mix(h: u64, v: u64) -> u64 { (h ^ v).rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9) }
+#[inline]
+fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
+    h = mix(h, b.len() as u64);
+    let (chunks, rem) = b.as_chunks::<8>();
+    for c in chunks { h = mix(h, u64::from_le_bytes(*c)); }
+    if !rem.is_empty() { h = mix(h, rem.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x))); }
+    h
+}
+#[inline]
+fn hash_opt(h: u64, s: Option<&str>, f: fn(u64, &[u8]) -> u64) -> u64 {
+    match s { Some(v) => f(mix(h, 1), v.as_bytes()), None => mix(h, 0) }
+}
 fn sample_bytes_hash(b: &[u8]) -> u64 {
     let n = b.len();
     let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
     if n == 0 { return h; }
-    let step = (n / 16).max(1);
-    let mut i = 0usize;
-    while i < n {
-        let end = (i + 8).min(n);
-        let mut w = 0u64;
-        for &byte in &b[i..end] { w = (w << 8) | u64::from(byte); }
-        h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        i = if i < 64 && step > 8 { i + 8 } else { i + step };
+    if n <= 256 { return hash_bytes(h, b); }
+    let (step, mut i) = ((n / 16).max(1), 0usize);
+    while i + 8 <= n {
+        h = (h ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        i += if i < 64 && step > 8 { 8 } else { step };
     }
-    h ^ u64::from(b[n - 1])
+    h ^ u64::from_le_bytes(b[n - 8..].try_into().unwrap())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -148,85 +161,81 @@ impl ChatMessage {
         v
     }
     pub(crate) fn image_tokens(&self) -> usize { self.images.iter().flatten().map(Image::tokens).sum() }
+    fn wire_hash(&self, f: fn(u64, &[u8]) -> u64) -> u64 {
+        let mut h = f(0x517c_c1b7_2722_0a95, self.role.as_bytes());
+        for s in [
+            self.content.as_deref(),
+            self.tool_call_id.as_deref(),
+            self.reasoning_origin.as_deref(),
+            self.reasoning_content.as_deref(),
+            self.reasoning.as_deref(),
+            self.reasoning_details.as_deref().map(RawValue::get),
+        ] {
+            h = hash_opt(h, s, f);
+        }
+        if let Some(cs) = self.tool_calls.as_deref() {
+            h = mix(h, cs.len() as u64 + 1);
+            for c in cs {
+                for s in [&c.id, &c.kind, &c.function.name, &c.function.arguments] { h = f(h, s.as_bytes()); }
+                h = hash_opt(h, c.extra_content.as_deref().map(RawValue::get), f);
+            }
+        } else { h = mix(h, 0); }
+        if let Some(imgs) = self.images.as_deref() {
+            h = mix(h, imgs.len() as u64 + 1);
+            for i in imgs {
+                h = mix(f(f(h, i.mime.as_bytes()), i.data.as_bytes()), (u64::from(i.width) << 32) | u64::from(i.height));
+                h = hash_opt(h, i.label.as_deref(), f);
+            }
+        } else { h = mix(h, 0); }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        (h ^ (h >> 31)) | 1
+    }
+    pub(crate) fn wire_fp(&self) -> u64 {
+        let tag = self.wire_hash(|h, b| mix(h, sample_bytes_hash(b)));
+        if self.tok_cache.wire_tag.load(Ordering::Acquire) == tag {
+            let fp = self.tok_cache.wire_fp.load(Ordering::Relaxed);
+            if fp != 0 { return fp; }
+        }
+        let fp = self.wire_hash(hash_bytes);
+        self.tok_cache.wire_fp.store(fp, Ordering::Relaxed);
+        self.tok_cache.wire_tag.store(tag, Ordering::Release);
+        fp
+    }
 }
 
-// Single-pass JSON byte scanner: detects embedded visible items and discounts base64 `encrypted_content` by 4/5.
+// Zero-copy JSON pass: detects embedded visible items and discounts base64 `encrypted_content` by 4/5.
 fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
-    const B64: [u8; 256] = {
-        let (mut t, mut i) = ([0; 256], 0);
-        while i < 256 {
-            t[i] = matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' | b'-' | b'_') as u8;
-            i += 1;
-        }
-        t
+    use std::borrow::Cow;
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow, rename = "type", default)] kind: Option<Cow<'a, str>>,
+        #[serde(borrow, default)] encrypted_content: Option<Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct Obj<'a> {
+        #[serde(borrow, default)] content: Option<Vec<Item<'a>>>,
+        #[serde(borrow, default)] encrypted_content: Option<Cow<'a, str>>,
+    }
+    let b64 = |s: &str| usize::from(!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))) * (s.len() * 4 / 5);
+    let is_vis = |k: Option<&str>| matches!(k, Some("message" | "function_call" | "text" | "tool_use"));
+    let scan = |xs: &[Item<'_>]| (xs.iter().any(|x| is_vis(x.kind.as_deref())), xs.iter().filter_map(|x| x.encrypted_content.as_deref()).map(b64).sum());
+    let s = raw.get();
+    let res = match s.trim_start().as_bytes().first() {
+        Some(b'[') => serde_json::from_str::<Vec<Item<'_>>>(s).ok().map(|xs| scan(&xs)),
+        Some(b'{') => serde_json::from_str::<Obj<'_>>(s).ok().map(|o| o.content.as_deref().map_or_else(|| (false, o.encrypted_content.as_deref().map_or(0, b64)), scan)),
+        _ => return (false, s.len()),
     };
-    fn b64_disc(s: &str) -> usize {
-        let (chunks, rem) = s.as_bytes().as_chunks::<8>();
-        let ok = !s.is_empty()
-            && chunks.iter().all(|c| c.iter().fold(1u8, |a, &b| a & B64[b as usize]) != 0)
-            && rem.iter().all(|&b| B64[b as usize] != 0);
-        usize::from(ok) * (s.len() * 4 / 5)
-    }
-    fn fallback(s: &str) -> (bool, usize) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, s.len()) };
+    let (vis, disc) = res.unwrap_or_else(|| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, 0) };
         let arr = v.as_array().or_else(|| v["content"].as_array());
-        let vis = arr.is_some_and(|a| a.iter().any(|x| matches!(x["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))));
-        let disc: usize = arr.map_or_else(
-            || v["encrypted_content"].as_str().map_or(0, b64_disc),
-            |a| a.iter().filter_map(|x| x["encrypted_content"].as_str()).map(b64_disc).sum(),
-        );
-        (vis, s.len().saturating_sub(disc))
-    }
-    let (s, b) = (raw.get(), raw.get().as_bytes());
-    let mut i = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
-    let Some(&first @ (b'{' | b'[')) = b.get(i) else { return (false, s.len()) };
-    let (root_obj, item_depth) = (first == b'{', 2 + usize::from(first == b'{'));
-    let (mut d, mut in_c, mut has_c, mut k, mut vis, mut rd, mut ad) = (0usize, false, false, 0u8, false, 0usize, 0usize);
-    while i < b.len() {
-        let c = b[i];
-        i += 1;
-        match c {
-            b'{' | b'[' => {
-                if d == 1 && k == 3 && c == b'[' { (in_c, has_c) = (true, true); }
-                (d, k) = (d + 1, 0);
-            }
-            b'}' | b']' => {
-                if d == 2 && in_c && c == b']' { in_c = false; }
-                (d, k) = (d.saturating_sub(1), 0);
-            }
-            b'"' => {
-                let (st, mut p) = (i, i);
-                let q = loop {
-                    let Some(rel) = s[p..].find('"') else { return (false, s.len()) };
-                    let (q, mut j) = (p + rel, p + rel);
-                    while j > st && b[j - 1] == b'\\' { j -= 1; }
-                    if (q - j) & 1 == 0 { break q; }
-                    p = q + 1;
-                };
-                let (val, mut after) = (&s[st..q], q + 1);
-                while after < b.len() && b[after].is_ascii_whitespace() { after += 1; }
-                if b.get(after) == Some(&b':') {
-                    if val.contains('\\') { return fallback(s); }
-                    let (r, it) = (d == 1 && root_obj, d == item_depth && (in_c || !root_obj));
-                    k = match val { "content" if r => 3, "encrypted_content" if r || it => 2, "type" if it => 1, _ => 0 };
-                    i = after + 1;
-                } else {
-                    if k == 1 {
-                        if val.contains('\\') { return fallback(s); }
-                        vis |= matches!(val, "message" | "function_call" | "text" | "tool_use");
-                    } else if k == 2 {
-                        let disc = b64_disc(val);
-                        if disc == 0 && val.contains('\\') { return fallback(s); }
-                        if d == 1 { rd = disc; } else { ad += disc; }
-                    }
-                    (k, i) = (0, after);
-                }
-            }
-            x if x.is_ascii_whitespace() => {}
-            _ => k = 0,
-        }
-    }
-    (vis, s.len().saturating_sub(if !root_obj || has_c { ad } else { rd }))
+        let vis = arr.is_some_and(|a| a.iter().any(|x| is_vis(x["type"].as_str())));
+        let disc = arr.map_or_else(|| v["encrypted_content"].as_str().map_or(0, b64), |a| a.iter().filter_map(|x| x["encrypted_content"].as_str()).map(b64).sum());
+        (vis, disc)
+    });
+    (vis, s.len().saturating_sub(disc))
 }
 
 pub fn estimate_tokens(chars: usize) -> usize { chars / 4 }
