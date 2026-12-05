@@ -1655,6 +1655,9 @@ impl<'a> ClosingCheck<'a> {
         }
         self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
+        if !self.st.daemons.is_empty() && split_shell_segments(&cmd).iter().any(|(s, _)| matches!(seg_cmd_slice(&shell_words(clean_seg(s))).0, "kill" | "pkill" | "killall")) {
+            self.st.daemons.retain(|d| proc_watch::alive_start(d.0) == Some(d.1));
+        }
         self.add_daemons(detached_from_output(output), &cmd);
         if let Some(b) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) { self.add_daemons(proc_watch::new_daemons(b, &self.root_canon), &cmd); }
         let (mut chg, mut del, mut del_tr, mut post_ws) = (Vec::new(), false, false, None);
@@ -1815,7 +1818,8 @@ impl<'a> ClosingCheck<'a> {
             let c = crate::text::one_line(s.failed_test_cmds.first().map_or("", |e| e.2.as_str()));
             Some(format!("[harness: earlier failing test suite (`{}`) has not been re-run to green yet; run the full failing test command before finishing.]", crate::compaction::take_note_bytes(&c, 120)))
         } else if pre && r >= 3 && !s.asked[1] {
-            let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1)).then(|| format!("{} (pid {})", d.2, d.0));
+            let live_names: HashSet<&str> = s.daemons.iter().filter(|d| proc_watch::alive_start(d.0) == Some(d.1)).map(|d| d.2.as_str()).collect();
+            let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1) && !live_names.contains(d.2.as_str())).then(|| format!("{} (pid {})", d.2, d.0));
             let ds: Vec<_> = s.daemons.iter().filter_map(dead).collect();
             (!ds.is_empty()).then(|| { s.asked[1] = true; format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", ds.join(", ")) })
         } else { None };
