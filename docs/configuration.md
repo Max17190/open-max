@@ -81,6 +81,7 @@ Saved per canonical root in `~/.openmax/trust.json` (fallback: `settings.json` `
 | `readonly` | Blocks mutating calls and any call requiring confirmation. |
 
 - Change mode via `/permissions auto|ask|readonly` (`/approvals`), approval card **Auto for project**, or `openmax --permissions <mode>` (human-gated like `--trust-project`).
+- The approval card shows the call it asks about: a command with its own lines, an edit or a write as the lines it removes (`-`) and adds (`+`) under the files it changes and any command it runs after, and any other call as its arguments by name. A call longer than the card says how many rows are left out, and **Ctrl+O** puts the whole call in the transcript, which scrolls under the card. The card allows a call only once everything that says what runs has been shown: a long file's content may be cut, a long command may not.
 - Running sessions re-read `trust.json` before each tool call and adopt **stricter** changes live (never looser from disk); if mode changes during `pre_tool_use`, the call is refused without replaying hooks. Policy state rides a one-line `[execution policy: <mode>; ...]` note in history.
 
 ## Multiple providers

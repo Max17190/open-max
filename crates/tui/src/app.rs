@@ -34,6 +34,7 @@ use crate::ui::tool_card::{self, DiffText};
 use crate::ui::transcript::{wrap_lines, FileChange, RowRef, Term, Transcript};
 use crate::ui::{context, extensions, markdown, model_picker, setup_panel, usage};
 
+mod approval_call;
 mod approval_keys;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -338,6 +339,10 @@ struct TurnAux {
     pending_submit: Option<String>,
     reply_wait: Option<Instant>,
     last_tool_output: Option<String>,
+    /// The call that started last and has not ended, by its id, with its tool and arguments: an approval card may follow it.
+    last_started: Option<(String, String, serde_json::Value)>,
+    /// The call the approval card asks about.
+    approval_call: approval_call::Call,
     last_assistant_response: Option<String>,
     approval_hits: [Option<Rect>; 3],
     starting: Option<Starting>,
@@ -1254,6 +1259,14 @@ impl App {
         self.chrome.quit_armed = false;
 
         match (ctrl, key.code) {
+            // The whole of a call too long for its card goes to the transcript, where it scrolls.
+            (true, KeyCode::Char('o')) if self.pending_approval.is_some() && self.aux.approval_call.has_more() => {
+                let lines = self.aux.approval_call.show_whole();
+                self.transcript.push(lines);
+                self.transcript.show_latest_from_start();
+                self.dirty.mark_chat();
+                self.dirty.mark_chrome();
+            }
             (true, KeyCode::Char('o')) => {
                 if self.mode == Mode::Chat
                     && self.pending_approval.is_none()
@@ -1607,6 +1620,10 @@ impl App {
         };
         if answer.affirmative() && !self.approval_grant_fully_shown {
             self.note("enlarge the terminal to read the full credential grant before approving");
+            return;
+        }
+        if answer.affirmative() && !self.aux.approval_call.read {
+            self.note("the card does not show all of what this call runs: ctrl+o shows it, then approve");
             return;
         }
         match answer {
@@ -3140,13 +3157,14 @@ impl App {
                 self.refresh_project_root();
                 let summary = registry::summarize_call(&name, &args);
                 self.aux.tool_meta.insert(
-                    call_id,
+                    call_id.clone(),
                     ToolMeta {
                         name: name.clone(),
                         summary: summary.clone(),
                         started: Instant::now(),
                     },
                 );
+                self.aux.last_started = Some((call_id, name.clone(), args));
                 self.aux.running_tool = Some((name, summary));
                 (self.aux.tool_progress, self.aux.reply_wait) = (None, None);
                 self.dirty.mark_tail();
@@ -3184,6 +3202,9 @@ impl App {
                 output,
                 ..
             } => {
+                if self.aux.last_started.as_ref().is_some_and(|(started, ..)| *started == call_id) {
+                    self.aux.last_started = None;
+                }
                 let meta = self
                     .aux
                     .tool_meta
@@ -3217,6 +3238,9 @@ impl App {
             } => {
                 // Fail closed until draw proves the full credential grant fits.
                 self.approval_grant_fully_shown = env.is_empty();
+                // The card follows the start of the call it asks about. Its arguments are used only if they give this request's summary and detail.
+                let started = self.aux.last_started.as_ref().filter(|(_, started, _)| *started == name).map(|(_, _, args)| args);
+                self.aux.approval_call = approval_call::Call::of(&name, &summary, &detail, started);
                 self.pending_approval = Some((approval_id, name, summary, detail, env));
                 self.approval_keys.show(approval_keys::Step::Choose);
                 self.set_presence(Presence::NeedsApproval);
@@ -3233,6 +3257,7 @@ impl App {
                     .is_some_and(|(id, ..)| id == &approval_id)
                 {
                     self.pending_approval = None;
+                    self.aux.approval_call = approval_call::Call::default();
                     self.set_presence(Presence::Working);
                     self.dirty.mark_chrome();
                     match outcome.as_str() {
@@ -3545,7 +3570,10 @@ impl App {
 
         let inner_w = area.width.saturating_sub(2);
         let desired_input_h = match self.pending_approval.as_ref() {
-            Some((_, _, _, _, env)) => (approval_card_height(env, inner_w) + 2).max(5),
+            Some((_, _, _, _, env)) => {
+                let granted = approval_env_wrap(env, inner_w as usize).len();
+                (self.aux.approval_call.height(granted, inner_w, area.height) + 2).max(5)
+            }
             None => self.composer.height(inner_w).saturating_add(2).max(3),
         };
         let desired_queue_h = (self.queued.len() as u16).min(3);
@@ -3660,6 +3688,10 @@ impl App {
             }
             // Compact card cannot lay out a wrapped grant; refuse y/a if any env is granted.
             self.approval_grant_fully_shown = env_empty;
+            // It shows a call that is one line its first row has room for, and no other whole.
+            let room = (area.width as usize).saturating_sub(tool_card::human_name(name).chars().count() + 2);
+            let whole = self.aux.approval_call.is_line(summary) && text::width(summary) <= room;
+            self.aux.approval_call.drew(whole, !whole);
             return;
         }
         let block = Block::default()
@@ -3669,7 +3701,8 @@ impl App {
             .title(Span::styled(" Approval ", theme::WARN_BOLD));
         let inner = block.inner(area);
         block.render(area, frame.buffer_mut());
-        let mut lines = approval_card_lines(step, name, summary, detail, env, inner.width);
+        let granted = approval_env_wrap(env, inner.width as usize).into_iter().map(|row| Line::from(Span::styled(row, theme::WARN_BOLD))).collect();
+        let (mut lines, all_runs, cut) = self.aux.approval_call.lines(step, name, granted, inner.width, frame.area().height);
         if lines.len() > inner.height as usize {
             lines.remove(lines.len() - 2);
         }
@@ -3682,8 +3715,9 @@ impl App {
         } else {
             [None; 3]
         };
-        // Refuse affirmative approval when a clamped card hides part of an env grant.
+        // Refuse affirmative approval when a clamped card hides part of an env grant, or part of the call.
         self.approval_grant_fully_shown = env_empty || fully_shown;
+        self.aux.approval_call.drew(all_runs && fully_shown, cut || !fully_shown);
     }
 
     fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
@@ -4666,39 +4700,6 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn approval_card_height(env: &[String], inner_width: u16) -> u16 {
-    4 + approval_env_wrap(env, inner_width as usize).len() as u16
-}
-
-fn approval_card_lines(
-    step: approval_keys::Step,
-    name: &str,
-    summary: &str,
-    detail: &str,
-    env: &[String],
-    width: u16,
-) -> Vec<Line<'static>> {
-    let width = width as usize;
-    let body = if detail.is_empty() { summary } else { detail };
-    let mut lines = vec![Line::from(vec![
-        Span::styled(tool_card::human_name(name), theme::WARN_BOLD),
-        Span::raw("  "),
-        Span::styled(
-            clip(summary, width.saturating_sub(name.len() + 2)),
-            Style::default(),
-        ),
-    ])];
-    lines.extend(
-        approval_env_wrap(env, width)
-            .into_iter()
-            .map(|l| Line::from(Span::styled(l, theme::WARN_BOLD))),
-    );
-    lines.push(Line::from(Span::styled(clip(body, width), DIM)));
-    lines.push(approval_keys::hint_line(step, width));
-    lines.push(approval_keys::choice_line(step));
-    lines
-}
-
 fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }
@@ -5083,6 +5084,7 @@ mod tests {
         assert_eq!(Core::new(dir.clone()).unwrap().0.approval_mode(&app.project), ApprovalMode::Readonly);
         app.core.set_project_approval_mode(&app.project, ApprovalMode::Ask).unwrap();
         app.pending_approval = Some(("id".into(), "bash".into(), "s".into(), "d".into(), vec![]));
+        render_app(&mut app, 60, 20);
         let steps = [
             (approval_keys::Step::Choose, 'a'),
             (approval_keys::Step::ConfirmAuto, 'a'),
