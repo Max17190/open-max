@@ -269,8 +269,61 @@ impl ToolRoundCtx<'_, '_> {
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
-    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, o, ran_info): Ready, st: &mut RoundState) {
+    async fn validate_written_extensions(&self, args: &Value, o: &mut ToolOutcome) {
+        let targets = tools::edit_target_paths(args);
+        let ext_targets: Vec<(String, PathBuf)> = targets.iter().filter_map(|raw| {
+            let p = Path::new(raw);
+            let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
+            let rel = rel.strip_prefix("./").unwrap_or(&rel);
+            (rel.starts_with(".openmax/") || rel.starts_with(".agents/")).then(|| (rel.to_string(), self.root.join(rel)))
+        }).collect();
+        if ext_targets.is_empty() { return; }
+        let mut notes = crate::doctor::validate_written_paths(&targets, self.root, &self.core.data_dir, *self.mode);
+        for (rel, abs) in &ext_targets {
+            if notes.iter().any(|m| m.starts_with(&format!("{rel}:"))) { continue; }
+            if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) || !abs.is_file() { continue; }
+            let kind = match abs.extension().and_then(|e| e.to_str()) {
+                Some("py") => Some(crate::worker::WorkerKind::Python),
+                Some("js" | "mjs") => Some(crate::worker::WorkerKind::Node),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                let sha = std::fs::read(abs).map(|b| crate::text::sha256_hex(&b)).unwrap_or_default();
+                if let Err(e) = crate::worker::syntax_check(k, abs, &sha).await {
+                    notes.push(format!("{rel}: syntax error: {e}"));
+                }
+            }
+        }
+        if notes.is_empty() && *self.mode == ApprovalMode::Auto {
+            let fresh = Registry::build(&self.core.data_dir, self.root);
+            let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+            for spec in &fresh.tools {
+                let crate::registry::ToolKind::External(ext) = &spec.kind else { continue };
+                let Some(ex) = &ext.example else { continue };
+                if spec.mutating { continue; }
+                let src = ext.source_path.canonicalize().unwrap_or_else(|_| ext.source_path.clone());
+                if !written_set.contains(&src) { continue; }
+                match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, self.caps, self.cancel.clone())).await {
+                    Err(_) => notes.push(format!("{}: [example] check timed out (>2s)", spec.name)),
+                    Ok(res) if !res.ok => notes.push(format!("{}: [example] check failed: {}", spec.name, crate::text::one_line(&res.output))),
+                    Ok(res) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&res.output))) => {
+                        notes.push(format!("{}: [example] output did not match expect_regex", spec.name));
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        if !notes.is_empty() {
+            o.output.push_str("\n[ext check: ");
+            o.output.push_str(&notes.join("; "));
+            o.output.push(']');
+        }
+    }
+    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState) {
         let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
+        if ran_info.is_some() && o.ok && matches!(n, "write_file" | "edit_file") {
+            self.validate_written_extensions(&args, &mut o).await;
+        }
         if ran_info.is_some() && !self.hooks.is_empty() {
             let fs = tools::post_tool_use_checked(self.hooks, self.sid, n, &args, self.root, &o, self.cancel).await;
             self.cl.invalidate_ws_cache();

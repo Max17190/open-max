@@ -1309,9 +1309,13 @@ pub(crate) async fn execute_in_session(
     let mutating = is_mutating(name);
     let verify = matches!(name, "write_file" | "edit_file").then(|| verify_command(args).map(str::to_string)).flatten();
     let touches_perms = verify.is_some() && {
+        let rc = root.canonicalize().ok();
+        let dc = data_dir.canonicalize().ok();
         let targets = [
-            root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml")),
-            data_dir.canonicalize().ok().map(|d| d.join("permissions.toml")),
+            rc.as_ref().map(|r| r.join(".openmax/permissions.toml")),
+            rc.as_ref().map(|r| r.join(".openmax/permissions.json")),
+            dc.as_ref().map(|d| d.join("permissions.toml")),
+            dc.as_ref().map(|d| d.join("permissions.json")),
         ];
         edit_target_paths(args).into_iter().any(|rel| {
             resolve_write_path(root, &rel, false, caps.allow_outside_root).is_ok_and(|p| {
