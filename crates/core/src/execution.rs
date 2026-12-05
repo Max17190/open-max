@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -18,25 +18,17 @@ use tokio::{
 };
 use crate::state::CancelToken;
 use crate::types::{AgentEvent, AgentEventEnvelope};
-const READ_CHUNK_BYTES: usize = 8 * 1024;
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_WAIT: Duration = TERMINATION_GRACE;
 pub const LEFT_BEHIND_GRACE: Duration = Duration::from_millis(50);
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(2);
-const LEFT_RUNNING_AFTER: Duration = Duration::from_millis(50);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
-const DETACHED_DRAIN_GRACE: Duration = Duration::from_millis(150);
 pub const CANCEL_SETTLE: Duration =
     TERMINATION_GRACE.saturating_mul(4).saturating_add(OUTPUT_DRAIN_GRACE);
-const SPILL_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const REDRAW_LINE_BYTES: usize = 8 * 1024;
 const SPAM_CHUNK_BYTES: usize = 1024;
 const SPAM_WINDOW_CHUNKS: usize = 32;
 const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
-const SPAM_MIN_ELAPSED_SECS: u64 = 15;
-const SPAM_GAP_RESET_SECS: u64 = 5;
 const RECORD_CUT_BYTES: u64 = 4096;
-const RECORD_CLOSE_WAIT: Duration = Duration::from_millis(100);
 pub const LIFELINE_FLAG: &str = "--lifeline";
 pub(crate) fn timeout_secs(secs: u64) -> Duration {
     #[cfg(not(test))]
@@ -102,19 +94,23 @@ pub(crate) enum Termination {
     TimedOut,
     Stuck { idle: Duration, running: Vec<String>, after_memory_kill: bool },
 }
+#[derive(Default)]
 pub(crate) struct CapturedStream { pub total_bytes: u64, pub head: Vec<u8>, pub tail: Vec<u8> }
 impl CapturedStream {
     pub(crate) fn rendered_bytes(&self) -> Vec<u8> {
         let total = usize::try_from(self.total_bytes).unwrap_or(usize::MAX);
-        let retained = self.head.len().saturating_add(self.tail.len());
+        let (h, t) = (self.head.as_slice(), self.tail.as_slice());
+        let retained = h.len().saturating_add(t.len());
         if total <= retained {
-            if total <= self.head.len() { return self.head[..total].to_vec(); }
-            if total <= self.tail.len() { return self.tail[self.tail.len() - total..].to_vec(); }
-            return [self.head.as_slice(), &self.tail[retained - total..]].concat();
+            if total <= h.len() { return h[..total].to_vec(); }
+            if total <= t.len() { return t[t.len() - total..].to_vec(); }
+            return [h, &t[retained - total..]].concat();
         }
-        if self.head.is_empty() { return self.tail.clone(); }
-        if self.tail.is_empty() { return self.head.clone(); }
-        [self.head.as_slice(), b"\n[openmax: output truncated]\n", self.tail.as_slice()].concat()
+        match (h.is_empty(), t.is_empty()) {
+            (true, _) => t.to_vec(),
+            (_, true) => h.to_vec(),
+            _ => [h, b"\n[openmax: output truncated]\n", t].concat(),
+        }
     }
 }
 pub(crate) struct ProcessOutput {
@@ -137,42 +133,32 @@ pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<Stri
 pub(crate) enum ProcessError { Spawn(io::Error), Wait(io::Error) }
 impl std::fmt::Display for ProcessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Spawn(e) => write!(f, "failed to spawn process: {e}"),
-            Self::Wait(e) => write!(f, "failed while supervising process: {e}"),
-        }
+        let (k, e) = match self { Self::Spawn(e) => ("spawn", e), Self::Wait(e) => ("supervise", e) };
+        write!(f, "failed to {k} process: {e}")
     }
 }
 impl std::error::Error for ProcessError {}
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 struct StreamCapture {
     stream: CapturedStream,
     redraws: Option<(Redraws, Vec<u8>)>,
     prefix: Vec<u8>,
-    spill_path: Option<PathBuf>,
-    spill_file: Option<tfs::File>,
-    written: usize,
-    omitted: u64,
-    spill_disabled: bool,
+    spill: (Option<PathBuf>, Option<tfs::File>, usize, u64, bool),
     capture: CaptureSpec,
     name: &'static str,
 }
 impl StreamCapture {
     fn new(capture: CaptureSpec, name: &'static str) -> Self {
-        let head = Vec::with_capacity(capture.head_bytes);
-        let tail = Vec::with_capacity(capture.tail_bytes);
+        let stream = CapturedStream {
+            total_bytes: 0,
+            head: Vec::with_capacity(capture.head_bytes),
+            tail: Vec::with_capacity(capture.tail_bytes),
+        };
         let prefix = Vec::with_capacity(capture.head_bytes.max(capture.tail_bytes));
-        Self {
-            stream: CapturedStream { total_bytes: 0, head, tail },
-            redraws: capture.redraws.then(Default::default),
-            prefix,
-            spill_path: None,
-            spill_file: None,
-            written: 0,
-            omitted: 0,
-            spill_disabled: false,
-            capture,
-            name,
-        }
+        let redraws = capture.redraws.then(Default::default);
+        Self { stream, redraws, prefix, spill: Default::default(), capture, name }
     }
     async fn push(&mut self, chunk: &[u8]) {
         let Some((mut r, mut shown)) = self.redraws.take() else { return self.keep(chunk).await };
@@ -182,78 +168,72 @@ impl StreamCapture {
         self.redraws = Some((r, shown));
     }
     async fn keep(&mut self, chunk: &[u8]) {
-        self.stream.total_bytes = self.stream.total_bytes.saturating_add(chunk.len() as u64);
-        let head_rem = self.capture.head_bytes.saturating_sub(self.stream.head.len());
-        self.stream.head.extend_from_slice(&chunk[..chunk.len().min(head_rem)]);
-        let lim = self.capture.tail_bytes;
+        let (s, c) = (&mut self.stream, &self.capture);
+        s.total_bytes = s.total_bytes.saturating_add(chunk.len() as u64);
+        let hr = c.head_bytes.saturating_sub(s.head.len());
+        s.head.extend_from_slice(&chunk[..chunk.len().min(hr)]);
+        let lim = c.tail_bytes;
         if lim > 0 {
             if chunk.len() >= lim {
-                self.stream.tail.clear();
-                self.stream.tail.extend_from_slice(&chunk[chunk.len() - lim..]);
+                s.tail.clear();
+                s.tail.extend_from_slice(&chunk[chunk.len() - lim..]);
             } else {
-                let over = self.stream.tail.len().saturating_add(chunk.len()).saturating_sub(lim);
-                if over > 0 { self.stream.tail.drain(..over); }
-                self.stream.tail.extend_from_slice(chunk);
+                let over = s.tail.len().saturating_add(chunk.len()).saturating_sub(lim);
+                if over > 0 { s.tail.drain(..over); }
+                s.tail.extend_from_slice(chunk);
             }
         }
-        let thresh = self.capture.head_bytes.saturating_add(lim);
-        if self.spill_file.is_none() {
+        let thresh = c.head_bytes.saturating_add(lim);
+        if self.spill.1.is_none() {
             let avail = thresh.saturating_sub(self.prefix.len());
             self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]);
-            if self.stream.total_bytes <= thresh as u64 { return; }
+            if s.total_bytes <= thresh as u64 { return; }
         }
-        let prev = self.stream.total_bytes.saturating_sub(chunk.len() as u64) as usize;
-        let already = self.prefix.len().saturating_sub(prev);
-        self.spill(if already < chunk.len() { &chunk[already..] } else { &[] }).await;
+        let prev = s.total_bytes.saturating_sub(chunk.len() as u64) as usize;
+        let skip = self.prefix.len().saturating_sub(prev);
+        self.spill(chunk.get(skip..).unwrap_or(&[])).await;
+    }
+    async fn write_spill(&mut self, bytes: &[u8]) -> bool {
+        let kept = bytes.len().min(self.capture.spill_bytes_per_stream.saturating_sub(self.spill.2));
+        if kept > 0 {
+            let Some(file) = self.spill.1.as_mut() else { return false };
+            if file.write_all(&bytes[..kept]).await.is_err() {
+                self.spill.1 = None;
+                if let Some(p) = self.spill.0.take() { let _ = tfs::remove_file(p).await; }
+                self.spill.4 = true;
+                return false;
+            }
+            self.spill.2 += kept;
+        }
+        self.spill.3 = self.spill.3.saturating_add((bytes.len() - kept) as u64);
+        true
     }
     async fn spill(&mut self, tail: &[u8]) {
-        if self.spill_disabled { return; }
-        let cap = self.capture.spill_bytes_per_stream;
-        if self.spill_file.is_none() {
-            let Some(dir) = self.capture.spill_dir.as_ref() else { self.spill_disabled = true; return; };
+        if self.spill.4 { return; }
+        if self.spill.1.is_none() {
+            let Some(dir) = self.capture.spill_dir.as_ref() else { self.spill.4 = true; return };
             let path = dir.join(format!(".openmax-{}-{}.tmp", self.name, uuid::Uuid::new_v4()));
-            let opened = match tfs::create_dir_all(dir).await {
-                Ok(()) => tfs::File::create(&path).await.ok(),
-                Err(_) => None,
-            };
-            let Some(mut file) = opened else { self.spill_disabled = true; return; };
-            if write_spill_bytes(&mut file, &self.prefix, cap, &mut self.written, &mut self.omitted).await.is_err() {
-                let _ = tfs::remove_file(&path).await;
-                self.spill_disabled = true;
-                return;
-            }
-            (self.spill_path, self.spill_file) = (Some(path), Some(file));
+            let f = if tfs::create_dir_all(dir).await.is_ok() { tfs::File::create(&path).await.ok() } else { None };
+            let Some(file) = f else { self.spill.4 = true; return };
+            (self.spill.0, self.spill.1) = (Some(path), Some(file));
+            let pre = std::mem::take(&mut self.prefix);
+            if !self.write_spill(&pre).await { return; }
         }
-        if let Some(file) = self.spill_file.as_mut().filter(|_| !tail.is_empty()) {
-            if write_spill_bytes(file, tail, cap, &mut self.written, &mut self.omitted).await.is_err() {
-                self.spill_file = None;
-                if let Some(p) = self.spill_path.take() { let _ = tfs::remove_file(p).await; }
-                self.spill_disabled = true;
-            }
-        }
+        if !tail.is_empty() { self.write_spill(tail).await; }
     }
     async fn finish(mut self) -> io::Result<FinishedStream> {
         if let Some((r, _)) = self.redraws.take() { self.keep(&r.finish()).await; }
-        if let Some(mut file) = self.spill_file.take() {
-            if self.omitted > 0 {
-                let note = format!("\n[openmax: {} bytes omitted from {} output log]\n", self.omitted, self.name);
-                let _ = file.write_all(note.as_bytes()).await;
+        if let Some(mut f) = self.spill.1.take() {
+            if self.spill.3 > 0 {
+                let n = format!("\n[openmax: {} bytes omitted from {} output log]\n", self.spill.3, self.name);
+                let _ = f.write_all(n.as_bytes()).await;
             }
-            let _ = file.flush().await;
+            let _ = f.flush().await;
         }
-        Ok(FinishedStream { stream: self.stream, spill_path: self.spill_path, omitted: self.omitted > 0 })
+        Ok((self.stream, self.spill.0, self.spill.3 > 0))
     }
 }
-async fn write_spill_bytes(file: &mut tfs::File, bytes: &[u8], cap: usize, written: &mut usize, omitted: &mut u64) -> io::Result<()> {
-    let kept = bytes.len().min(cap.saturating_sub(*written));
-    if kept > 0 {
-        file.write_all(&bytes[..kept]).await?;
-        *written += kept;
-    }
-    *omitted = omitted.saturating_add(bytes.len().saturating_sub(kept) as u64);
-    Ok(())
-}
-struct FinishedStream { stream: CapturedStream, spill_path: Option<PathBuf>, omitted: bool }
+type FinishedStream = (CapturedStream, Option<PathBuf>, bool);
 #[derive(Default)]
 struct Redraws { line: Vec<u8>, returned: bool, passing: bool }
 impl Redraws {
@@ -289,7 +269,7 @@ impl Redraws {
             self.line.clear();
             if std::mem::take(&mut self.passing) { out.push(b'\r'); }
         }
-        if self.passing || self.line.len() + text.len() > REDRAW_LINE_BYTES {
+        if self.passing || self.line.len() + text.len() > 8 * 1024 {
             out.append(&mut self.line);
             out.extend_from_slice(text);
             self.passing = true;
@@ -307,22 +287,17 @@ pub(crate) struct Progress {
 }
 impl Progress {
     fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<Instant> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = lock(&self.seen);
         let (sent, lines, last, grew) = &mut *seen;
-        let raw = String::from_utf8_lossy(chunk);
-        let text = crate::providers::redact(&raw, &self.found);
+        let lossy = String::from_utf8_lossy(chunk);
+        let text = crate::providers::redact(&lossy, &self.found);
         let end = |c: char| matches!(c, '\n' | '\r');
         let ends = text.matches(end).count();
-        let mut parts = Vec::new();
-        for (_, v) in &self.found {
-            if v.trim().len() >= 12 {
-                parts.extend(v.split(end).map(str::trim).filter(|p| !p.is_empty()));
-            }
-        }
-        let shown = text.split(end).take(ends).skip(usize::from(*mid)).map(str::trim)
-            .filter(|t| !t.is_empty() && !parts.iter().any(|p| t.starts_with(p) || t.ends_with(p)))
-            .last();
-        if let Some(t) = shown { *last = t.into(); }
+        let long = self.found.iter().filter(|(_, v)| v.trim().len() >= 12);
+        let parts: Vec<_> = long.flat_map(|(_, v)| v.split(end).map(str::trim)).filter(|p| !p.is_empty()).collect();
+        let ok_l = |t: &&str| !t.is_empty() && !parts.iter().any(|p| t.starts_with(p) || t.ends_with(p));
+        let it = text.split(end).take(ends).skip(usize::from(*mid)).map(str::trim);
+        if let Some(t) = it.filter(ok_l).last() { *last = t.into(); }
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         if let Some(c) = text.chars().last() { *mid = !end(c); }
         *grew |= ends > 0;
@@ -337,87 +312,147 @@ impl Progress {
         None
     }
 }
+const FNV_OFF: u64 = 0xcbf29ce484222325;
 fn fnv1a_64(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes { h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3); }
     h
 }
 fn inner_lines(chunk: &[u8]) -> Option<&[u8]> {
-    let first = chunk.iter().position(|&b| b == b'\n')?;
-    let last = chunk.iter().rposition(|&b| b == b'\n')?;
-    (last > first).then(|| &chunk[first + 1..last])
+    let a = chunk.iter().position(|&b| b == b'\n')?;
+    let b = chunk.iter().rposition(|&b| b == b'\n')?;
+    (b > a).then(|| &chunk[a + 1..b])
 }
 fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
-    let raw = fnv1a_64(0xcbf29ce484222325, chunk);
-    let line_sig = inner_lines(chunk).filter(|s| s.len() + 1 > SPAM_CHUNK_BYTES / 2).and_then(|s| {
-        let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
-        for l in s.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)) {
-            if l.is_empty() || uniq.contains(&l) { continue; }
-            if uniq.len() == 16 { return None; }
-            uniq.push(l);
-        }
-        if uniq.is_empty() { return None; }
-        uniq.sort_unstable();
-        Some(uniq.into_iter().fold(fnv1a_64(0xcbf29ce484222325, b"L"), |h, l| fnv1a_64(fnv1a_64(h, l), b"\n")))
-    });
-    (line_sig.unwrap_or(raw), raw)
+    let raw = fnv1a_64(FNV_OFF, chunk);
+    let Some(s) = inner_lines(chunk).filter(|s| s.len() + 1 > SPAM_CHUNK_BYTES / 2) else { return (raw, raw) };
+    let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
+    for l in s.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)) {
+        if l.is_empty() || uniq.contains(&l) { continue; }
+        if uniq.len() == 16 { return (raw, raw); }
+        uniq.push(l);
+    }
+    if uniq.is_empty() { return (raw, raw); }
+    uniq.sort_unstable();
+    (uniq.into_iter().fold(fnv1a_64(FNV_OFF, b"L"), |h, l| fnv1a_64(fnv1a_64(h, l), b"\n")), raw)
 }
 fn extract_spam_sample(chunk: &[u8]) -> String {
-    let slice = inner_lines(chunk)
-        .and_then(|s| {
-            s.split(|&b| b == b'\n')
-                .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-                .find(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
-        })
-        .unwrap_or(chunk);
+    let slice = inner_lines(chunk).and_then(|s| {
+        s.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .find(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+    }).unwrap_or(chunk);
     let raw = String::from_utf8_lossy(&slice[..slice.len().min(256)]);
     let one = crate::text::one_line(raw.trim()).replace('"', "'");
     if one.is_empty() { "(whitespace)".into() } else { crate::client::truncate(&one, 60) }
 }
+fn norm_line_hash(b: &[u8], err: bool) -> u64 {
+    let ts = |c: &u8| c.is_ascii_digit() || b":-.TZ+,".contains(c);
+    if !err {
+        let mut s = b;
+        if let Some(e) = s.strip_prefix(b"[").and_then(|r| r.iter().position(|&c| c == b']')) {
+            if e > 0 && s[1..=e].iter().all(|c| ts(c) || *c == b' ') {
+                s = s[e + 2..].trim_ascii_start();
+            }
+        }
+        while let Some(p) = s.iter().position(u8::is_ascii_whitespace) {
+            let t = &s[..p];
+            let sep = t.iter().any(|c| matches!(c, b':' | b'-'));
+            if t.len() < 5 || !t[0].is_ascii_digit() || !sep || !t.iter().all(ts) { break; }
+            s = s[p..].trim_ascii_start();
+        }
+        return fnv1a_64(FNV_OFF, s);
+    }
+    let (mut h, mut i, mut num) = (FNV_OFF, 0, false);
+    while i < b.len() {
+        let w = b.get(i..i + 3);
+        let hex = w.is_some_and(|w| w[0] == b'0' && (w[1] | 32) == b'x' && w[2].is_ascii_hexdigit());
+        let n = if hex { 2 + b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count() } else { usize::from(b[i].is_ascii_digit()) };
+        if n > 0 {
+            if !num { h = fnv1a_64(h, b"#"); }
+            (num, i) = (true, i + n);
+        } else {
+            (num, h, i) = (false, fnv1a_64(h, &[b[i].to_ascii_lowercase()]), i + 1);
+        }
+    }
+    h
+}
+#[derive(Default)]
 struct SpamWatchState {
     ring: VecDeque<(u64, u64)>,
     last_chunk_at: Duration,
     streak_started: Option<Duration>,
     repeated_bytes: u64,
+    total_bytes: u64,
+    total_lines: u64,
+    err_lines: [(u64, Duration, Duration, u32, u64); 4],
+    plain_win: (Duration, Duration, [(u64, u32); 2], u8),
     fired: Option<(Duration, u64, String)>,
 }
 struct SpamWatch {
     started: Instant,
-    min_bytes: u64,
-    min_elapsed: Duration,
-    gap_reset: Duration,
-    disabled: bool,
+    cfg: (u64, Duration, Duration, Duration, bool),
     triggered: AtomicBool,
     state: Mutex<SpamWatchState>,
     notify: tokio::sync::Notify,
 }
 impl SpamWatch {
     #[cfg(test)]
-    fn new(started: Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration) -> Self {
-        Self::with_disabled(started, min_bytes, min_elapsed, gap_reset, false)
+    fn new(started: Instant, min_b: u64, min_el: Duration, gap: Duration) -> Self {
+        Self::with_disabled(started, min_b, min_el, gap, min_el.saturating_mul(3), false)
     }
-    fn with_disabled(
-        started: Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration, disabled: bool,
-    ) -> Self {
-        let state = SpamWatchState {
-            ring: VecDeque::with_capacity(SPAM_WINDOW_CHUNKS),
-            last_chunk_at: Duration::ZERO,
-            streak_started: None,
-            repeated_bytes: 0,
-            fired: None,
-        };
-        Self {
-            started, min_bytes, min_elapsed, gap_reset, disabled,
-            triggered: AtomicBool::new(false),
-            state: Mutex::new(state),
-            notify: tokio::sync::Notify::new(),
+    #[cfg(test)]
+    fn with_disabled(started: Instant, min_b: u64, min_el: Duration, gap: Duration, lbw: Duration, off: bool) -> Self {
+        Self { started, cfg: (min_b, min_el, gap, lbw, off), triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() }
+    }
+    fn fire(&self, s: &mut SpamWatchState, elapsed: Duration, bytes: u64, sample: &[u8]) {
+        s.fired = Some((elapsed, bytes, extract_spam_sample(sample)));
+        self.triggered.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    fn observe_line(&self, line: &[u8]) {
+        const KW: &str = "econnrefused|connection refused|timeouterror|timed out|retry";
+        let b = line.trim_ascii();
+        if self.cfg.4 || self.triggered.load(Ordering::Relaxed) || b.is_empty() { return; }
+        let (el, lbw) = (self.started.elapsed(), self.cfg.3);
+        let gap = lbw.min(Duration::from_secs(10)).max(Duration::from_millis(1));
+        let mut s = lock(&self.state);
+        if s.fired.is_some() { return; }
+        s.total_bytes = s.total_bytes.saturating_add(line.len() as u64 + 1);
+        s.total_lines = s.total_lines.saturating_add(1);
+        let (bytes, lno) = (s.total_bytes, s.total_lines);
+        let has_k = |k: &str| b.windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
+        if has_k("passed") || has_k("--- pass:") || b.ends_with(b" ok") || b.ends_with(b"... ok") {
+            (s.plain_win.3, s.err_lines) = (0, Default::default());
+            return;
+        }
+        if KW.split('|').any(has_k) {
+            let h = norm_line_hash(b, true);
+            let sl = match s.err_lines.iter().position(|e| e.3 > 0 && e.0 == h) {
+                Some(i) => &mut s.err_lines[i],
+                None => s.err_lines.iter_mut().min_by_key(|e| (e.3, e.2)).unwrap(),
+            };
+            let ok = sl.3 > 0 && sl.0 == h && el.saturating_sub(sl.2) <= gap && lno.saturating_sub(sl.4) <= 12;
+            if ok { (sl.2, sl.3, sl.4) = (el, sl.3 + 1, lno); } else { *sl = (h, el, el, 1, lno); }
+            if sl.3 >= 10 && el.saturating_sub(sl.1) >= lbw { return self.fire(&mut s, el, bytes, b); }
+        }
+        let (ph, (pf, pl, ps, plen)) = (norm_line_hash(b, false), &mut s.plain_win);
+        if *plen > 0 && el.saturating_sub(*pl) > gap { *plen = 0; }
+        let k = usize::from(*plen);
+        if let Some(sl) = ps[..k].iter_mut().find(|(h, _)| *h == ph) {
+            (*pl, sl.1) = (el, sl.1 + 1);
+            if sl.1 >= 20 && el.saturating_sub(*pf) >= lbw { self.fire(&mut s, el, bytes, b); }
+        } else if k < 2 {
+            if k == 0 { *pf = el; }
+            (*pl, ps[k], *plen) = (el, (ph, 1), *plen + 1);
+        } else {
+            (*pf, *pl, ps[0], *plen) = (el, el, (ph, 1), 1);
         }
     }
     fn observe_chunk(&self, chunk: &[u8]) {
-        if self.disabled || self.triggered.load(Ordering::Relaxed) { return; }
+        if self.cfg.4 || self.triggered.load(Ordering::Relaxed) { return; }
         let (elapsed, (sig, raw)) = (self.started.elapsed(), chunk_spam_signature(chunk));
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = lock(&self.state);
         if s.fired.is_some() { return; }
-        if !s.ring.is_empty() && elapsed.saturating_sub(s.last_chunk_at) > self.gap_reset {
+        if !s.ring.is_empty() && elapsed.saturating_sub(s.last_chunk_at) > self.cfg.2 {
             s.ring.clear();
             (s.repeated_bytes, s.streak_started) = (0, None);
         }
@@ -425,26 +460,18 @@ impl SpamWatch {
         if s.ring.len() == SPAM_WINDOW_CHUNKS { s.ring.pop_front(); }
         s.ring.push_back((sig, raw));
         if s.ring.len() < SPAM_WINDOW_CHUNKS { return; }
-        let repetitive = s.ring.iter().filter(|&&(x, _)| x == sig).count() * 10 > SPAM_WINDOW_CHUNKS * 9
-            || (s.ring.iter().filter(|&&(_, r)| r == raw).count() >= 2 && {
-                let (mut uniq, mut n) = ([0u64; SPAM_WINDOW_CHUNKS], 0usize);
-                for &(_, r) in &s.ring {
-                    if !uniq[..n].contains(&r) { uniq[n] = r; n += 1; }
-                }
-                (SPAM_WINDOW_CHUNKS - n) * 10 > SPAM_WINDOW_CHUNKS * 9
-            });
-        if !repetitive {
-            (s.repeated_bytes, s.streak_started) = (0, None);
-            return;
-        }
+        let mut uniq = [0u64; SPAM_WINDOW_CHUNKS];
+        let mut n = 0usize;
+        for &(_, r) in &s.ring { if !uniq[..n].contains(&r) { uniq[n] = r; n += 1; } }
+        let rep = s.ring.iter().filter(|&&(x, _)| x == sig).count() * 10 > SPAM_WINDOW_CHUNKS * 9
+            || (s.ring.iter().filter(|&&(_, r)| r == raw).count() >= 2 && (SPAM_WINDOW_CHUNKS - n) * 10 > SPAM_WINDOW_CHUNKS * 9);
+        if !rep { (s.repeated_bytes, s.streak_started) = (0, None); return; }
         let streak = *s.streak_started.get_or_insert(elapsed);
         let add = if s.repeated_bytes == 0 { SPAM_WINDOW_CHUNKS * SPAM_CHUNK_BYTES } else { SPAM_CHUNK_BYTES };
         s.repeated_bytes = s.repeated_bytes.saturating_add(add as u64);
-        if s.repeated_bytes >= self.min_bytes && elapsed.saturating_sub(streak) >= self.min_elapsed {
-            s.fired = Some((elapsed, s.repeated_bytes, extract_spam_sample(chunk)));
-            self.triggered.store(true, Ordering::Release);
-            drop(s);
-            self.notify.notify_waiters();
+        if s.repeated_bytes >= self.cfg.0 && elapsed.saturating_sub(streak) >= self.cfg.1 {
+            let bytes = s.repeated_bytes;
+            self.fire(&mut s, elapsed, bytes, chunk);
         }
     }
     async fn wait_triggered(&self) {
@@ -453,69 +480,73 @@ impl SpamWatch {
         notified.as_mut().enable();
         if !self.triggered.load(Ordering::Acquire) { notified.await; }
     }
-    fn info(&self) -> Option<(Duration, u64, String)> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).fired.clone()
-    }
+    fn info(&self) -> Option<(Duration, u64, String)> { lock(&self.state).fired.clone() }
 }
-struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTES], len: usize }
+struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTES], len: usize, line: Vec<u8> }
 impl SpamChunker {
-    fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0 } }
+    fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0, line: Vec::new() } }
     fn push(&mut self, mut bytes: &[u8]) {
-        if self.watch.triggered.load(Ordering::Relaxed) { return; }
-        if self.len > 0 {
-            let take = bytes.len().min(SPAM_CHUNK_BYTES - self.len);
-            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-            self.len += take;
-            bytes = &bytes[take..];
-            if self.len == SPAM_CHUNK_BYTES {
-                self.watch.observe_chunk(&self.buf);
-                self.len = 0;
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            if self.watch.triggered.load(Ordering::Relaxed) { return; }
+            match part.strip_suffix(b"\n") {
+                Some(full) if self.line.is_empty() => self.watch.observe_line(full),
+                end => {
+                    let s = end.unwrap_or(part);
+                    if self.line.len() < 512 {
+                        self.line.extend_from_slice(&s[..s.len().min(512 - self.line.len())]);
+                    } else if !s.is_empty() {
+                        let tail = &s[s.len().saturating_sub(64)..];
+                        let at = 512 - tail.len();
+                        self.line[at..].copy_from_slice(tail);
+                    }
+                    if end.is_some() { self.watch.observe_line(&self.line); self.line.clear(); }
+                }
             }
         }
-        while bytes.len() >= SPAM_CHUNK_BYTES {
-            self.watch.observe_chunk(&bytes[..SPAM_CHUNK_BYTES]);
-            bytes = &bytes[SPAM_CHUNK_BYTES..];
-        }
-        if !bytes.is_empty() {
-            self.buf[..bytes.len()].copy_from_slice(bytes);
-            self.len = bytes.len();
+        while !bytes.is_empty() {
+            if self.len == 0 && bytes.len() >= SPAM_CHUNK_BYTES {
+                self.watch.observe_chunk(&bytes[..SPAM_CHUNK_BYTES]);
+                bytes = &bytes[SPAM_CHUNK_BYTES..];
+            } else {
+                let take = bytes.len().min(SPAM_CHUNK_BYTES - self.len);
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                bytes = &bytes[take..];
+                if self.len == SPAM_CHUNK_BYTES { self.watch.observe_chunk(&self.buf); self.len = 0; }
+            }
         }
     }
 }
 #[derive(Clone)]
-struct DrainWatch {
+struct DrainCtx {
+    capture: CaptureSpec,
+    stop: Arc<CancelToken>,
     progress: Option<Arc<Progress>>,
     output_bytes: Arc<AtomicU64>,
     started: Instant,
     last_output_ms: Arc<AtomicU64>,
     spam: Arc<SpamWatch>,
 }
-async fn drain_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
-    capture: CaptureSpec,
-    name: &'static str,
-    stop: Arc<CancelToken>,
-    watch: Option<DrainWatch>,
-) -> io::Result<FinishedStream> {
-    let (mut buf, mut chunk, mut mid, mut due) =
-        (StreamCapture::new(capture, name), [0_u8; READ_CHUNK_BYTES], false, None);
-    let mut spam = watch.as_ref().map(|w| SpamChunker::new(w.spam.clone()));
-    let prog = watch.as_ref().and_then(|w| w.progress.as_ref());
+type PRes<T> = Result<T, ProcessError>;
+type SArg<'a> = (Option<PathBuf>, &'a CapturedStream);
+type Tok = Arc<CancelToken>;
+async fn drain_stream<R: AsyncRead + Unpin>(mut reader: R, name: &'static str, ctx: DrainCtx) -> io::Result<FinishedStream> {
+    let (mut buf, mut chunk, mut mid, mut due) = (StreamCapture::new(ctx.capture, name), [0_u8; 8 * 1024], false, None);
+    let mut spam = SpamChunker::new(ctx.spam);
+    let prog = ctx.progress.as_deref();
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return buf.finish().await,
+            _ = ctx.stop.cancelled() => return buf.finish().await,
             count = reader.read(&mut chunk) => {
                 let n = count?;
                 if n == 0 {
                     if let (Some(p), Some(_)) = (prog, due) { p.saw(&[], &mut mid, true); }
                     return buf.finish().await;
                 }
-                if let Some(w) = &watch {
-                    w.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    w.last_output_ms.store(w.started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                }
-                if let Some(sc) = &mut spam { sc.push(&chunk[..n]); }
+                ctx.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                ctx.last_output_ms.store(ctx.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                spam.push(&chunk[..n]);
                 buf.push(&chunk[..n]).await;
                 due = prog.and_then(|p| p.saw(&chunk[..n], &mut mid, false));
             }
@@ -527,27 +558,40 @@ async fn drain_stream<R: AsyncRead + Unpin>(
 }
 #[cfg(unix)]
 fn self_link_dir() -> Option<PathBuf> {
-    static TARGET: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
-    let (exe, dir) = TARGET.get_or_init(|| {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    type SelfLink = (PathBuf, PathBuf, u32, u64);
+    static TARGET: OnceLock<Mutex<Option<SelfLink>>> = OnceLock::new();
+    let mut g = lock(TARGET.get_or_init(Default::default));
+    if g.is_none() {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let digest = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
+        let dig = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
         let uid = unsafe { libc::geteuid() };
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|d| d.is_absolute() && d.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        Some((exe, base.join(format!("openmax-{uid}-{}", &digest[..16]))))
-    }).as_ref()?;
-    ensure_self_link(dir, exe).ok()?;
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let base = xdg.filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("openmax-{uid}-{}", &dig[..16]));
+        ensure_self_link(&dir, &exe).ok()?;
+        let ino = fs::symlink_metadata(dir.join("openmax")).ok()?.ino();
+        *g = Some((exe, dir, uid, ino));
+    }
+    let (exe, dir, uid, ino) = g.as_mut()?;
+    let m = fs::symlink_metadata(&*dir).ok();
+    let ok_d = m.is_some_and(|m| m.is_dir() && m.uid() == *uid && m.mode() & 0o022 == 0);
+    let ok_f = |mut it: fs::ReadDir| {
+        let e = it.next().and_then(Result::ok);
+        e.is_some_and(|e| e.file_name() == "openmax" && e.ino() == *ino) && it.next().is_none()
+    };
+    if !(ok_d && fs::read_dir(&*dir).ok().is_some_and(ok_f)) {
+        ensure_self_link(dir, exe).ok()?;
+        if let Ok(lm) = fs::symlink_metadata(dir.join("openmax")) { *ino = lm.ino(); }
+    }
     Some(dir.clone())
 }
-#[cfg(not(unix))]
-fn self_link_dir() -> Option<PathBuf> { None }
 #[cfg(unix)]
 fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir) {
-        if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
     }
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
@@ -558,37 +602,23 @@ fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
         let name = entry.file_name();
         let staged = name.to_str().and_then(|n| n.strip_prefix(".openmax-")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
         if name == "openmax" || staged { continue; }
-        let res = match entry.file_type() {
-            Ok(k) if k.is_dir() => fs::remove_dir_all(entry.path()),
-            _ => fs::remove_file(entry.path()),
-        };
-        if let Err(e) = res { if e.kind() != io::ErrorKind::NotFound { return Err(e); } }
+        let res = if entry.file_type().is_ok_and(|k| k.is_dir()) { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) };
+        match res { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e), _ => {} }
     }
     let link = dir.join("openmax");
     if fs::read_link(&link).ok().as_deref() != Some(exe) {
         let staged = dir.join(format!(".openmax-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(exe, &staged)?;
-        if let Err(e) = fs::rename(&staged, &link) {
-            let _ = fs::remove_file(&staged);
-            return Err(e);
-        }
+        if let Err(e) = fs::rename(&staged, &link) { let _ = fs::remove_file(&staged); return Err(e); }
     }
     fs::metadata(&link).map(|_| ())
 }
-fn path_with_self_link(dir: &Path, inherited: &OsStr) -> Option<OsString> {
-    let entries = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(inherited).filter(|e| e != dir));
-    std::env::join_paths(entries).ok()
-}
-#[inline(never)]
-fn command_defaults(command: &mut Command) {
-    for (k, v) in [
-        ("EMAIL", "openmax@localhost"),
-        ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"),
-        ("PYTHONUNBUFFERED", "1"),
-        ("DEBIAN_FRONTEND", "noninteractive"),
-    ] {
-        if std::env::var_os(k).is_none() { command.env(k, v); }
-    }
+fn cmd_may_detach(req: &ProcessRequest) -> bool {
+    let f = |v: &OsString| {
+        let s = v.to_string_lossy();
+        crate::notes::has_detach_primitive(&s) || !crate::compaction::is_trivial_inspect_bash(&s)
+    };
+    req.env.iter().find(|(k, _)| k == "OPENMAX_COMMAND").map_or_else(|| req.args.iter().any(f), |(_, v)| f(v))
 }
 pub(crate) async fn run_process(
     request: ProcessRequest, cancel: Arc<CancelToken>,
@@ -596,14 +626,11 @@ pub(crate) async fn run_process(
     run_process_watching(request, cancel, Vec::new(), None).await
 }
 pub(crate) async fn run_process_watching(
-    request: ProcessRequest,
-    cancel: Arc<CancelToken>,
-    wake_on_exit: Vec<(u32, u64)>,
-    progress: Option<Progress>,
+    req: ProcessRequest, cancel: Arc<CancelToken>, wake_on_exit: Vec<(u32, u64)>, progress: Option<Progress>,
 ) -> Result<ProcessOutput, ProcessError> {
-    let mut cmd = Command::new(&request.program);
-    cmd.args(&request.args).current_dir(&request.cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    if let Some(names) = &request.env_allowlist {
+    let mut cmd = Command::new(&req.program);
+    cmd.args(&req.args).current_dir(&req.cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    if let Some(names) = &req.env_allowlist {
         cmd.env_clear();
         for n in ["PATH", "HOME", "LANG", "TERM"].into_iter().chain(names.iter().map(String::as_str)) {
             if let Some(v) = std::env::var_os(n) { cmd.env(n, v); }
@@ -611,117 +638,104 @@ pub(crate) async fn run_process_watching(
     } else {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
     }
-    for (k, v) in &request.env { cmd.env(k, v); }
+    for (k, v) in &req.env { cmd.env(k, v); }
     // Always mark agent-spawned child and strip human attestation.
     cmd.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
-    command_defaults(&mut cmd);
-    if request.self_link {
+    for (k, v) in [("EMAIL", "openmax@localhost"), ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")] {
+        if std::env::var_os(k).is_none() { cmd.env(k, v); }
+    }
+    #[cfg(unix)]
+    if req.self_link {
         if let Some(inh) = std::env::var_os("PATH") {
-            let p = self_link_dir().and_then(|d| path_with_self_link(&d, &inh)).unwrap_or(inh);
-            cmd.env("PATH", p);
+            let p = self_link_dir().and_then(|d| {
+                let it = std::iter::once(d.clone()).chain(std::env::split_paths(&inh).filter(|e| e != &d));
+                std::env::join_paths(it).ok()
+            });
+            cmd.env("PATH", p.unwrap_or(inh));
         }
     }
     if let Ok(exe) = std::env::current_exe() { cmd.env("OPENMAX_BIN", exe); }
     #[cfg(target_os = "linux")]
-    let call_tag = (request.self_link && request.env_allowlist.is_none()).then(|| {
+    let call_tag = (req.self_link && req.env_allowlist.is_none()).then(|| {
         static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
         let tag = format!("{}-{}", std::process::id(), CALL_SEQ.fetch_add(1, Ordering::Relaxed));
         cmd.env("OPENMAX_CALL_ID", &tag);
         tag
     });
-    #[cfg(not(target_os = "linux"))]
-    let call_tag: Option<String> = None;
-    cmd.stdin(match request.stdin { StdinMode::Null => Stdio::null(), StdinMode::Bytes(_) => Stdio::piped() });
+    #[cfg(target_os = "linux")]
+    let may_detach = call_tag.is_some() && cmd_may_detach(&req);
+    cmd.stdin(match req.stdin { StdinMode::Null => Stdio::null(), StdinMode::Bytes(_) => Stdio::piped() });
     configure_process_group(cmd.as_std_mut());
     #[cfg(all(test, unix))]
     hold_before_exec(&mut cmd);
     let oom_before = if cfg!(target_os = "linux") { memory_kill_counter() } else { None };
-    let memory = match request.idle_watch {
-        IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) => oom_before.clone(),
-        _ => None,
-    };
+    let is_mem = matches!(req.idle_watch, IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_));
     let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
     let (started, pid) = (Instant::now(), child.id());
     let leader_start = pid.and_then(start_time);
-    let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
-    let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
-    let drain_stop = Arc::new(CancelToken::default());
-    let output_bytes = Arc::new(AtomicU64::new(0));
-    let last_output_ms = Arc::new(AtomicU64::new(0));
-    let spam_off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let spam = Arc::new(SpamWatch::with_disabled(
-        started, SPAM_MIN_BYTES, timeout_secs(SPAM_MIN_ELAPSED_SECS), timeout_secs(SPAM_GAP_RESET_SECS), spam_off,
-    ));
-    let watch = DrainWatch {
-        progress: progress.map(Arc::new),
-        output_bytes: output_bytes.clone(),
-        started,
-        last_output_ms: last_output_ms.clone(),
-        spam: spam.clone(),
+    let pipe = |e| ProcessError::Wait(io::Error::other(e));
+    let stdout = child.stdout.take().ok_or_else(|| pipe("stdout pipe unavailable"))?;
+    let stderr = child.stderr.take().ok_or_else(|| pipe("stderr pipe unavailable"))?;
+    let off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cfg = (SPAM_MIN_BYTES, timeout_secs(15), timeout_secs(5), timeout_secs(45), off);
+    let spam = Arc::new(SpamWatch { started, cfg, triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() });
+    let ctx = DrainCtx {
+        capture: req.capture.clone(), stop: Arc::new(CancelToken::default()), progress: progress.map(Arc::new),
+        output_bytes: Arc::new(AtomicU64::new(0)), started, last_output_ms: Arc::new(AtomicU64::new(0)), spam,
     };
-    let out_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), Some(watch.clone())));
-    let err_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), Some(watch)));
-    let stdin_task = match request.stdin {
+    let out_task = tokio::spawn(drain_stream(stdout, "stdout", ctx.clone()));
+    let err_task = tokio::spawn(drain_stream(stderr, "stderr", ctx.clone()));
+    let stdin_task = match req.stdin {
         StdinMode::Null => None,
-        StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| tokio::spawn(async move {
-            match stdin.write_all(&bytes).await {
-                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
-                _ => Ok(()),
-            }
+        StdinMode::Bytes(bytes) => child.stdin.take().map(|mut s| tokio::spawn(async move {
+            match s.write_all(&bytes).await { Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e), _ => Ok(()) }
         })),
     };
-    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop) = supervise_child(
-        &mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes, &spam,
-    ).await?;
+    let mem = is_mem.then(|| oom_before.clone()).flatten();
+    let res = supervise_child(&mut child, (pid, req.timeout, req.idle_watch, mem), &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam)).await?;
+    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop) = res;
     group.settled();
     let elapsed_at_end = started.elapsed();
-    if let Some(tag) = call_tag.as_deref() { detached_pids.extend(detached_with_tag(tag, leader_start)); }
-    if let Some(task) = stdin_task { finish_stdin_task(task).await; }
-    let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { DETACHED_DRAIN_GRACE };
-    let (stdout, stderr) = join_streams(out_task, err_task, drain_stop, grace).await?;
+    #[cfg(target_os = "linux")]
+    if let Some(tag) = call_tag.as_deref().filter(|_| may_detach || left_running.is_some()) {
+        detached_pids.extend(detached_with_tag(tag, leader_start));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = leader_start;
+    if let Some(task) = stdin_task {
+        finish_stdin_task(task).await;
+    }
+    let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { Duration::from_millis(150) };
+    let ((out, out_p, out_om), (err, err_p, err_om)) = join_streams(out_task, err_task, ctx.stop, grace).await?;
     let cgroup_oom = oom_before.as_ref().is_some_and(|(p, b)| read_memory_kills(p).is_some_and(|n| n > *b));
-    let oom_killed = cgroup_oom
-        || matches!(&termination, Termination::Stuck { after_memory_kill: true, .. })
-        || matches!(&termination, Termination::Exited(s) if status_is_oom_or_sigkill(s));
-    let total = stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes);
+    let oom_killed = cgroup_oom || match &termination {
+        Termination::Stuck { after_memory_kill: true, .. } => true,
+        #[cfg(unix)]
+        Termination::Exited(s) => std::os::unix::process::ExitStatusExt::signal(s) == Some(libc::SIGKILL) || s.code() == Some(137),
+        #[cfg(not(unix))]
+        Termination::Exited(s) => s.code() == Some(137),
+        _ => false,
+    };
+    let total = out.total_bytes.saturating_add(err.total_bytes);
+    let last_ms = ctx.last_output_ms.load(Ordering::Relaxed);
     let silent_before_timeout = matches!(termination, Termination::TimedOut)
-        .then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_output_ms.load(Ordering::Relaxed))));
-    let limit = request.capture.head_bytes.saturating_add(request.capture.tail_bytes) as u64;
-    let force = stdout.spill_path.is_none() && stderr.spill_path.is_none()
-        && stdout.stream.total_bytes <= limit && stderr.stream.total_bytes <= limit && total > limit;
-    let log_path = combine_logs(
-        &request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force,
-    ).await?;
+        .then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_ms)));
+    let log_path = combine_logs(&req.capture, (out_p, &out), (err_p, &err)).await?;
     Ok(ProcessOutput {
-        termination,
-        stdout: stdout.stream,
-        stderr: stderr.stream,
-        log_path,
-        log_truncated: stdout.omitted || stderr.omitted,
-        left_running,
-        woke_sleep,
-        detached_pids,
-        oom_killed,
-        silent_before_timeout,
-        had_output: total > 0,
-        spam_loop,
+        termination, stdout: out, stderr: err, log_path, log_truncated: out_om || err_om, left_running,
+        woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output: total > 0, spam_loop,
     })
 }
-fn status_is_oom_or_sigkill(status: &ExitStatus) -> bool {
-    #[cfg(unix)]
-    if std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL) { return true; }
-    status.code() == Some(137)
-}
+type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
 async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
     if timeout(TERMINATION_GRACE, &mut task).await.is_err() {
         task.abort();
         let _ = task.await;
     }
 }
-type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
-async fn join_streams(
-    mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToken>, drain_grace: Duration,
-) -> Result<(FinishedStream, FinishedStream), ProcessError> {
+type Fin = FinishedStream;
+async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Tok, g: Duration) -> PRes<(Fin, Fin)> {
+    let drain_grace = g;
     let joined = {
         let mut both = std::pin::pin!(async { tokio::join!(&mut stdout, &mut stderr) });
         match timeout(drain_grace, &mut both).await {
@@ -739,29 +753,28 @@ async fn join_streams(
     };
     Ok((fin(so)?, fin(se)?))
 }
-async fn combine_logs(
-    spill_dir: &Option<PathBuf>,
-    stdout: Option<PathBuf>,
-    stderr: Option<PathBuf>,
-    out_s: &CapturedStream,
-    err_s: &CapturedStream,
-    force: bool,
-) -> Result<Option<PathBuf>, ProcessError> {
-    if stdout.is_none() && stderr.is_none() && !force { return Ok(None); }
-    let Some(dir) = spill_dir else { return Ok(None) };
-    let created = match tfs::create_dir_all(dir).await {
-        Ok(()) => {
-            prune_spill_dir(dir).await;
-            let p = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
-            tfs::File::create(&p).await.ok().map(|f| (p, f))
-        }
-        Err(_) => None,
+async fn combine_logs(cap: &CaptureSpec, o: SArg<'_>, e: SArg<'_>) -> PRes<Option<PathBuf>> {
+    let ((out_p, out_s), (err_p, err_s)) = (o, e);
+    let lim = cap.head_bytes.saturating_add(cap.tail_bytes) as u64;
+    let force = out_p.is_none() && err_p.is_none()
+        && out_s.total_bytes <= lim && err_s.total_bytes <= lim
+        && out_s.total_bytes.saturating_add(err_s.total_bytes) > lim;
+    let Some(dir) = cap.spill_dir.as_ref().filter(|_| out_p.is_some() || err_p.is_some() || force) else {
+        return Ok(None);
+    };
+    let created = if tfs::create_dir_all(dir).await.is_ok() {
+        let d = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || prune_spill_dir_sync(&d)).await;
+        let p = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
+        tfs::File::create(&p).await.ok().map(|f| (p, f))
+    } else {
+        None
     };
     let mut res = None;
     if let Some((path, mut target)) = created {
-        let copied = async {
-            for (spill, stream, header) in [(&stdout, out_s, false), (&stderr, err_s, true)] {
-                if header {
+        let ok = async {
+            for (spill, stream, hdr) in [(&out_p, out_s, false), (&err_p, err_s, true)] {
+                if hdr {
                     if spill.is_none() && stream.total_bytes == 0 { continue; }
                     target.write_all(b"\n[stderr]\n").await?;
                 }
@@ -771,50 +784,34 @@ async fn combine_logs(
                 }
             }
             target.flush().await
-        }.await;
+        }.await.is_ok();
         drop(target);
-        if copied.is_ok() { res = Some(path); } else { let _ = tfs::remove_file(&path).await; }
+        if ok { res = Some(path); } else { let _ = tfs::remove_file(&path).await; }
     }
-    for p in [stdout, stderr].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
+    for p in [out_p, err_p].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
     Ok(res)
-}
-fn is_spill_entry_name(name: &std::ffi::OsStr) -> bool {
-    let n = name.to_string_lossy();
-    (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"))
 }
 pub(crate) fn prune_spill_dir_sync(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        if !is_spill_entry_name(&entry.file_name()) { continue; }
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        let is_spill = (s.starts_with("cmd-") && s.ends_with(".log"))
+            || (s.starts_with(".openmax-") && s.ends_with(".tmp"));
+        if !is_spill { continue; }
         let Ok(m) = entry.metadata().and_then(|m| m.modified()) else { continue };
-        if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-async fn prune_spill_dir(dir: &Path) {
-    let Ok(mut entries) = tfs::read_dir(dir).await else { return };
-    let now = SystemTime::now();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if !is_spill_entry_name(&entry.file_name()) { continue; }
-        let Ok(m) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
-        if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
-            let _ = tfs::remove_file(entry.path()).await;
-        }
+        if now.duration_since(m).is_ok_and(|a| a > Duration::from_secs(7 * 86_400)) { let _ = fs::remove_file(entry.path()); }
     }
 }
 type SupervisedResult = (Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>);
-#[allow(clippy::too_many_arguments)]
+type SuperviseCfg = (Option<u32>, Duration, IdleWatch, Option<(PathBuf, u64)>);
 async fn supervise_child(
     child: &mut Child,
-    pid: Option<u32>,
-    limit: Duration,
-    (idle_watch, memory): (IdleWatch, Option<(PathBuf, u64)>),
+    (pid, limit, idle_watch, memory): SuperviseCfg,
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
-    output_bytes: &AtomicU64,
-    spam_watch: &SpamWatch,
+    (output_bytes, spam_watch): (&AtomicU64, &SpamWatch),
 ) -> Result<SupervisedResult, ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
@@ -839,9 +836,12 @@ async fn supervise_child(
     };
     let woke_sleep = AtomicI32::new(0);
     let watch_detached = async {
+        #[cfg(unix)]
         if let Some(leader) = pid.filter(|_| !wake_on_exit.is_empty()) {
             wake_sleep_on_exit(leader, &wake_on_exit, &woke_sleep).await;
         }
+        #[cfg(not(unix))]
+        let _ = &wake_on_exit;
         std::future::pending::<()>().await
     };
     let (termination, spam_loop) = tokio::select! {
@@ -860,6 +860,7 @@ async fn supervise_child(
         }
         _ = watch_detached => unreachable!(),
     };
+    #[cfg(unix)]
     if spam_loop.is_none() {
         if let (Some(leader), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) {
             flush_trailing_filter(leader, cancel).await;
@@ -870,10 +871,14 @@ async fn supervise_child(
 }
 #[inline(never)]
 pub(crate) fn memory_kill_counter() -> Option<(PathBuf, u64)> {
-    memory_kill_counter_at(Path::new("/proc/self/cgroup"), Path::new("/proc/self/mountinfo")).or_else(|| {
-        let fallback = PathBuf::from("/sys/fs/cgroup/memory.events");
-        read_memory_kills(&fallback).map(|n| (fallback, n))
-    })
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let fb = PathBuf::from("/sys/fs/cgroup/memory.events");
+        memory_kill_counter_at(Path::new("/proc/self/cgroup"), Path::new("/proc/self/mountinfo"))
+            .map(|(p, _)| p)
+            .or_else(|| read_memory_kills(&fb).map(|_| fb))
+    }).as_ref()?;
+    read_memory_kills(path).map(|n| (path.clone(), n))
 }
 fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u64)> {
     let (groups, mounts) = (fs::read_to_string(cgroup).ok()?, fs::read_to_string(mountinfo).ok()?);
@@ -901,9 +906,8 @@ fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u
 fn read_memory_kills(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
-async fn watch_for_stuck(
-    session: u32, after: Duration, conservative: bool, output_bytes: &AtomicU64,
-) -> (Duration, Vec<String>) {
+async fn watch_for_stuck(s: u32, a: Duration, c: bool, b: &AtomicU64) -> (Duration, Vec<String>) {
+    let (session, after, conservative, output_bytes) = (s, a, c, b);
     let sample = (after / 12).clamp(Duration::from_millis(50), Duration::from_secs(5));
     let (mut last, mut idle) = (None, Duration::ZERO);
     loop {
@@ -952,41 +956,36 @@ fn session_activity(session: u32, conservative: bool) -> Activity {
 }
 #[cfg(target_os = "linux")]
 fn conservative_wait(wchan: &str, syscall_line: &str) -> bool {
-    const WCHANS: &[&str] = &[
-        "tcp_recvmsg", "sk_wait_data", "unix_stream_read_generic", "unix_dgram_recvmsg",
-        "inet_csk_accept", "poll", "ep_poll", "select", "hrtimer", "futex_wait_queue", "futex_do_wait"
-    ];
-    const SOCK_SYSCALLS: &[u64] = if cfg!(target_arch = "x86_64") {
-        &[42, 43, 45, 47, 288, 299]
-    } else if cfg!(target_arch = "aarch64") {
-        &[202, 203, 207, 212, 242, 243]
-    } else { &[] };
+    const SOCK: &[u64] = if cfg!(target_arch = "x86_64") { &[42, 43, 45, 47, 288, 299] }
+        else if cfg!(target_arch = "aarch64") { &[202, 203, 207, 212, 242, 243] } else { &[] };
     let w = wchan.trim();
     if w == "do_signal_stop" { return false; }
-    if timed_wait(syscall_line) || WCHANS.iter().any(|p| w.contains(p)) { return true; }
-    syscall_line.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| SOCK_SYSCALLS.contains(&n))
+    if timed_wait(syscall_line) || "tcp_recvmsg|sk_wait_data|unix_stream_read_generic|unix_dgram_recvmsg|inet_csk_accept|poll|ep_poll|select|hrtimer|futex_wait_queue|futex_do_wait".split('|').any(|p| w.contains(p)) {
+        return true;
+    }
+    syscall_line.split_whitespace().next().and_then(|s| s.parse().ok()).is_some_and(|n| SOCK.contains(&n))
 }
 #[cfg(target_os = "linux")]
 fn timed_wait(line: &str) -> bool {
-    const WAITS: &[(u64, usize, bool)] = if cfg!(target_arch = "x86_64") {
-        &[(35, 0, true), (230, 2, true), (23, 4, true), (7, 2, false), (271, 2, true),
-          (270, 4, true), (232, 3, false), (281, 3, false), (441, 3, true), (202, 3, true)]
-    } else if cfg!(target_arch = "aarch64") {
-        &[(101, 0, true), (115, 2, true), (73, 2, true), (72, 4, true),
-          (22, 3, false), (441, 3, true), (98, 3, true)]
-    } else { &[] };
     let mut f = line.split_whitespace();
     let Some(Ok(num)) = f.next().map(str::parse::<u64>) else { return false };
-    let args: Vec<_> = f.map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
-    WAITS.iter().any(|&(n, i, ptr)| {
-        n == num && args.get(i).copied().flatten().is_some_and(|a| if ptr { a != 0 } else { a as u32 as i32 >= 0 })
-    })
+    let (i, ptr) = match (cfg!(target_arch = "x86_64"), cfg!(target_arch = "aarch64"), num) {
+        (true, _, 35) | (_, true, 101) => (0, true),
+        (true, _, 230 | 271) | (_, true, 115 | 73) => (2, true),
+        (true, _, 7) => (2, false),
+        (true, _, 232 | 281) | (_, true, 22) => (3, false),
+        (true, _, 441 | 202) | (_, true, 441 | 98) => (3, true),
+        (true, _, 23 | 270) | (_, true, 72) => (4, true),
+        _ => return false,
+    };
+    let val = f.nth(i).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+    val.is_some_and(|a| if ptr { a != 0 } else { a as u32 as i32 >= 0 })
 }
 #[cfg(not(target_os = "linux"))]
 fn session_activity(_: u32, _: bool) -> Activity { None }
-pub(crate) fn track_detached(tracked: &Mutex<Vec<(u32, u64)>>, added: &[(u32, u64)]) -> Vec<(u32, u64)> {
-    let mut list = tracked.lock().unwrap_or_else(|e| e.into_inner());
-    list.extend_from_slice(added);
+pub(crate) fn track_detached(t: &Mutex<Vec<(u32, u64)>>, a: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let mut list = lock(t);
+    list.extend_from_slice(a);
     list.retain(|&(pid, start)| started(pid) == Some((start, false)));
     list.sort_unstable();
     list.dedup();
@@ -1010,16 +1009,15 @@ async fn wake_sleep_on_exit(leader: u32, watched: &[(u32, u64)], woke_sleep: &At
     loop {
         sleep(Duration::from_millis(if checks >= 10 { 250 } else { 100 })).await;
         checks = checks.saturating_add(1);
-        if !all_exited {
-            if watched.iter().any(|&(p, t)| started(p) == Some((t, false))) { continue; }
-            all_exited = true;
-        }
+        if !all_exited && watched.iter().any(|&(p, t)| started(p) == Some((t, false))) { continue; }
+        all_exited = true;
         let members = tokio::task::spawn_blocking(move || group_members(leader)).await.unwrap_or_default();
         if members.is_empty() { return; }
-        if !members.iter().all(|m| matches!(m.2.as_str(), "sleep" | "bash" | "sh" | "dash" | "zsh")) { continue; }
+        let sh = |m: &(u32, Option<u64>, String)| matches!(m.2.as_str(), "sleep" | "bash" | "sh" | "dash" | "zsh");
         let sleeps: Vec<_> = members.iter().filter(|m| m.2 == "sleep").map(|m| (m.0, m.1)).collect();
-        if sleeps.is_empty() { continue; }
+        if sleeps.is_empty() || !members.iter().all(sh) { continue; }
         let mut woke = false;
+        let any_alive = || sleeps.iter().any(|&(p, w)| pid_alive(p, w));
         for (sig, ms) in [(libc::SIGPIPE, 50), (libc::SIGTERM, 50), (libc::SIGKILL, 0)] {
             let mut any = false;
             for &(p, was) in &sleeps {
@@ -1029,18 +1027,16 @@ async fn wake_sleep_on_exit(leader: u32, watched: &[(u32, u64)], woke_sleep: &At
                 }
             }
             if !any || ms == 0 { break; }
-            poll_while(Duration::from_millis(ms), || sleeps.iter().any(|&(p, w)| pid_alive(p, w))).await;
+            poll_while(Duration::from_millis(ms), any_alive).await;
         }
         if woke { return; }
     }
 }
-#[cfg(not(unix))]
-async fn wake_sleep_on_exit(_: u32, _: &[(u32, u64)], _: &AtomicI32) {}
 #[cfg(unix)]
 async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
     let filter = |n: &str| matches!(n, "tail" | "head");
-    let (filters, producers): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || group_members(leader))
-        .await.unwrap_or_default().into_iter().filter(|m| m.0 != leader || filter(&m.2)).partition(|m| filter(&m.2));
+    let members = tokio::task::spawn_blocking(move || group_members(leader)).await.unwrap_or_default();
+    let (filters, producers): (Vec<_>, Vec<_>) = members.into_iter().filter(|m| m.0 != leader || filter(&m.2)).partition(|m| filter(&m.2));
     if cancel.is_cancelled() || filters.is_empty() || producers.is_empty() { return; }
     let sig_all = |sig| {
         for (p, w, _) in &producers { if pid_alive(*p, *w) { unsafe { libc::kill(*p as libc::pid_t, sig) }; } }
@@ -1052,8 +1048,6 @@ async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
     }
     poll_while(Duration::from_millis(150), || !cancel.is_cancelled() && filters.iter().any(|(p, w, _)| pid_alive(*p, *w))).await;
 }
-#[cfg(not(unix))]
-async fn flush_trailing_filter(_: u32, _: &CancelToken) {}
 #[cfg(unix)]
 fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
     if cfg!(target_os = "linux") {
@@ -1085,7 +1079,7 @@ async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<
     Ok(())
 }
 async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
-    if !poll_while(LEFT_RUNNING_AFTER, || group_has_running_member(pid)).await {
+    if !poll_while(Duration::from_millis(50), || group_has_running_member(pid)).await {
         return (None, Vec::new());
     }
     let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
@@ -1104,8 +1098,6 @@ fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
         fs::read(e.path().join("environ")).ok()?.split(|&b| b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
     }).collect()
 }
-#[cfg(not(target_os = "linux"))]
-fn detached_with_tag(_: &str, _: Option<u64>) -> Vec<(u32, u64)> { Vec::new() }
 type ProcRow = (u32, String, bool, u32, u32, u32);
 fn read_proc_stats() -> Vec<ProcRow> {
     fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).collect()
@@ -1144,16 +1136,11 @@ fn configure_process_group(command: &mut std::process::Command) {
 fn configure_process_group_opts(command: &mut std::process::Command, raise_oom: bool) {
     use std::os::unix::process::CommandExt;
     #[cfg(target_os = "linux")]
-    let oom_adj: Option<([u8; 8], usize)> = raise_oom.then(|| {
-        let parent = fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
-        let child = (parent + 500).min(1000);
-        (child > parent).then(|| {
-            let s = child.to_string();
-            let mut buf = [0u8; 8];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
-            (buf, s.len())
-        })
-    }).flatten();
+    let oom_adj = {
+        let p = fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+        let c = (p + 500).min(1000);
+        (raise_oom && c > p).then(|| c.to_string())
+    };
     #[cfg(not(target_os = "linux"))]
     let _ = raise_oom;
     // SAFETY: signal, setsid, open, write, and close are async-signal-safe with zero heap allocation.
@@ -1162,14 +1149,14 @@ fn configure_process_group_opts(command: &mut std::process::Command, raise_oom: 
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGQUIT, libc::SIG_DFL);
             #[cfg(target_os = "linux")]
-            if let Some((buf, len)) = oom_adj {
+            if let Some(ref s) = oom_adj {
                 let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                 if fd >= 0 {
-                    let _ = libc::write(fd, buf.as_ptr().cast(), len);
+                    let _ = libc::write(fd, s.as_ptr().cast(), s.len());
                     libc::close(fd);
                 }
             }
-            if libc::setsid() != -1 { Ok(()) } else { Err(io::Error::last_os_error()) }
+            (libc::setsid() != -1).then_some(()).ok_or_else(io::Error::last_os_error)
         });
     }
 }
@@ -1178,9 +1165,6 @@ fn configure_process_group(_: &mut std::process::Command) {}
 static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SPAWNING: Mutex<()> = Mutex::new(());
 static EXITING: AtomicBool = AtomicBool::new(false);
-fn live_groups() -> std::sync::MutexGuard<'static, Vec<u32>> {
-    LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner())
-}
 pub fn kill_process_groups() {
     EXITING.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + EXIT_SPAWN_WAIT;
@@ -1189,31 +1173,30 @@ pub fn kill_process_groups() {
     {
         std::thread::sleep(Duration::from_millis(5));
     }
-    for &pid in live_groups().iter() { stop_group(None, Some(pid), true); }
+    for &pid in lock(&LIVE_GROUPS).iter() { stop_group(None, Some(pid), true); }
     change_record(RecordChange::Clear);
 }
 struct GroupGuard(Option<u32>);
 impl GroupGuard {
     fn spawn(command: &mut Command) -> Result<(Child, Self), ProcessError> {
-        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let _spawning = lock(&SPAWNING);
         if EXITING.load(Ordering::SeqCst) { return Err(ProcessError::Spawn(io::Error::other("openmax is exiting"))); }
         let child = command.spawn().map_err(ProcessError::Spawn)?;
         let pid = child.id();
-        live_groups().extend(pid);
+        lock(&LIVE_GROUPS).extend(pid);
         if let Some(pid) = pid { record(pid); }
         Ok((child, Self(pid)))
     }
     fn release(&mut self, kill: bool) {
         if let Some(pid) = self.0.take() {
-            forget(&mut live_groups(), pid);
+            let mut live = lock(&LIVE_GROUPS);
+            if let Some(at) = live.iter().position(|&l| l == pid) { live.swap_remove(at); }
+            drop(live);
             if kill { stop_group(None, Some(pid), true); }
             change_record(RecordChange::Strike(pid));
         }
     }
     fn settled(mut self) { self.release(false); }
-}
-fn forget(live: &mut Vec<u32>, pid: u32) {
-    if let Some(at) = live.iter().position(|&l| l == pid) { live.swap_remove(at); }
 }
 impl Drop for GroupGuard {
     fn drop(&mut self) { self.release(true); }
@@ -1234,13 +1217,12 @@ fn keep_record(mut record: GroupRecord, changes: mpsc::Receiver<RecordChange>) {
         if record.file.is_some() { start_lifeline(&record.path, record.own_start); }
     }
 }
+#[derive(Default)]
 struct GroupRecord {
     path: PathBuf, own_start: u64, file: Option<fs::File>, len: u64, first_len: u64, live: Vec<(u32, u64)>,
 }
 impl GroupRecord {
-    fn new(path: PathBuf, own_start: u64) -> Self {
-        Self { path, own_start, file: None, len: 0, first_len: 0, live: Vec::new() }
-    }
+    fn new(path: PathBuf, own_start: u64) -> Self { Self { path, own_start, ..Default::default() } }
     fn add(&mut self, pid: u32, start: u64) {
         self.live.push((pid, start));
         self.write(&format!("{pid} {start}\n"));
@@ -1248,14 +1230,12 @@ impl GroupRecord {
     fn strike(&mut self, pid: u32) {
         let Some(at) = self.live.iter().position(|(l, _)| *l == pid) else { return };
         let (pid, start) = self.live.swap_remove(at);
-        if self.live.is_empty() && self.len > RECORD_CUT_BYTES {
+        if let Some(mut f) = self.file.as_ref().filter(|_| self.live.is_empty() && self.len > RECORD_CUT_BYTES) {
             use std::io::Seek;
-            if let Some(mut f) = self.file.as_ref() {
-                #[expect(clippy::disallowed_methods, reason = "cuts back to the first line only while no group is listed")]
-                if f.set_len(self.first_len).and_then(|()| f.seek(io::SeekFrom::Start(self.first_len))).is_ok() {
-                    self.len = self.first_len;
-                    return;
-                }
+            #[expect(clippy::disallowed_methods, reason = "cuts back to the first line only while no group is listed")]
+            if f.set_len(self.first_len).and_then(|()| f.seek(io::SeekFrom::Start(self.first_len))).is_ok() {
+                self.len = self.first_len;
+                return;
             }
         }
         self.write(&format!("-{pid} {start}\n"));
@@ -1266,13 +1246,13 @@ impl GroupRecord {
             if f.write_all(line.as_bytes()).is_ok() { self.len += line.len() as u64; return; }
             self.file = None;
         }
-        let first = first_line(self.own_start, boot_id().as_deref());
+        let first = boot_id().map_or_else(|| self.own_start.to_string(), |b| format!("{} {b}", self.own_start));
         let mut text = format!("{first}\n");
-        for (pid, start) in &self.live { text.push_str(&format!("{pid} {start}\n")); }
+        for (p, s) in &self.live { text.push_str(&format!("{p} {s}\n")); }
         #[expect(clippy::disallowed_methods, reason = "rewrites the record whole after a failed append and keeps this handle to append to")]
-        let create = || fs::File::create(&self.path);
-        let created = create().or_else(|_| { fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?; create() });
-        if let Ok(mut f) = created {
+        let mk = || fs::File::create(&self.path);
+        let f = mk().or_else(|_| { fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?; mk() });
+        if let Ok(mut f) = f {
             if f.write_all(text.as_bytes()).is_ok() {
                 (self.len, self.first_len, self.file) = (text.len() as u64, first.len() as u64 + 1, Some(f));
             }
@@ -1303,13 +1283,13 @@ fn start_lifeline(record: &Path, own_start: u64) {
         let exe = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
         let exe = std::env::current_exe().ok()?;
-        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let _spawning = lock(&SPAWNING);
         if EXITING.load(Ordering::SeqCst) { return None; }
         let (reader, writer) = io::pipe().ok()?;
         let mut w = std::process::Command::new(exe);
         std::os::unix::process::CommandExt::arg0(&mut w, "openmax");
-        w.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string())
-            .stdin(reader).stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/").env_clear();
+        w.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string()).stdin(reader);
+        w.stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/").env_clear();
         configure_process_group_opts(&mut w, false);
         w.spawn().ok().map(|_| writer)
     });
@@ -1352,7 +1332,7 @@ pub fn reap_left_behind_groups(_: &Path, _: bool) {}
 extern "C" fn close_groups_record() {
     let (tx, rx) = mpsc::channel();
     change_record(RecordChange::Close(tx));
-    let _ = rx.recv_timeout(RECORD_CLOSE_WAIT);
+    let _ = rx.recv_timeout(Duration::from_millis(100));
 }
 #[cfg(unix)]
 fn close(record: GroupRecord) {
@@ -1368,16 +1348,18 @@ fn reap_in_boot(run: &Path, boot: Option<&str>) {
     let (own_group, mut groups, mut stale) = (unsafe { libc::getpgrp() } as u32, Vec::new(), Vec::new());
     for entry in fs::read_dir(run).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name());
-        let Some(owner) = name.to_str().and_then(|n| n.strip_suffix(".groups")).and_then(positive_pid) else { continue };
-        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let owner = name.to_str().and_then(|n| n.strip_suffix(".groups")).and_then(positive_pid);
+        let (Some(owner), Ok(text)) = (owner, fs::read_to_string(&path)) else { continue };
         let mut lines = text.lines();
         let first = lines.next();
-        if match (boot, first.and_then(|l| l.split_once(' '))) { (Some(b), Some((_, r))) => r == b, _ => true } {
+        let same = match (boot, first.and_then(|l| l.split_once(' '))) { (Some(b), Some((_, r))) => r == b, _ => true };
+        if same {
             if owner_is_running(owner, first) { continue; }
-            let listed = recorded_groups(lines).into_iter().filter(|&(pid, s)| start_time(pid) == Some(s));
-            let (own, others): (Vec<_>, Vec<_>) = listed.partition(|&(pid, _)| pid == own_group);
-            groups.extend(others);
-            if !own.is_empty() { continue; }
+            let mut has_own = false;
+            for (pid, s) in recorded_groups(lines).into_iter().filter(|&(p, s)| start_time(p) == Some(s)) {
+                if pid == own_group { has_own = true; } else { groups.push((pid, s)); }
+            }
+            if has_own { continue; }
         }
         stale.push(path);
     }
@@ -1445,9 +1427,6 @@ pub fn sleep_on_time(time: Duration) { std::thread::sleep(time); }
 fn is_recorded_group(pid: u32, start: u64) -> bool {
     process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
 }
-fn first_line(own_start: u64, boot: Option<&str>) -> String {
-    boot.map_or_else(|| own_start.to_string(), |b| format!("{own_start} {b}"))
-}
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
     let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -1470,10 +1449,12 @@ fn started(pid: u32) -> Option<(u64, bool)> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started(_: u32) -> Option<(u64, bool)> { None }
 pub(crate) fn start_time(pid: u32) -> Option<u64> { started(pid).map(|(s, _)| s) }
+#[cfg(target_os = "linux")]
+pub(crate) fn alive_start_time(pid: u32) -> Option<u64> { started(pid).and_then(|(s, z)| (!z).then_some(s)) }
 #[cfg(any(target_os = "linux", test))]
 fn stat_started(stat: &str) -> Option<(u64, bool)> {
     let mut f = stat.rsplit_once(')')?.1.split_whitespace();
-    let z = f.next()? == "Z";
+    let z = matches!(f.next()?, "Z" | "X" | "x");
     Some((f.nth(22 - 4)?.parse().ok()?, z))
 }
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -1751,7 +1732,8 @@ mod tests {
         let (mut child, group) = GroupGuard::spawn(&mut cmd).unwrap();
         let (pid, cancel, out_b) = (child.id(), CancelToken::default(), AtomicU64::new(0));
         let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
-        let sup = supervise_child(&mut child, pid, Duration::from_secs(10), (IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(60)), Some((counter.clone(), 5))), &cancel, Vec::new(), &out_b, &spam);
+        let cfg = (pid, Duration::from_secs(10), IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(60)), Some((counter.clone(), 5)));
+        let sup = supervise_child(&mut child, cfg, &cancel, Vec::new(), (&out_b, &spam));
         tokio::pin!(sup);
         assert!(tokio::time::timeout(Duration::from_millis(250), &mut sup).await.is_err());
         std::fs::write(&counter, "oom_kill 6\n").unwrap();
@@ -1763,13 +1745,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finished_drain_not_repolled_and_progress_redacts_secrets() {
-        let fin = |b: &'static [u8]| FinishedStream { stream: CapturedStream { total_bytes: b.len() as u64, head: b.to_vec(), tail: Vec::new() }, spill_path: None, omitted: false };
+        let fin = |b: &'static [u8]| (CapturedStream { total_bytes: b.len() as u64, head: b.to_vec(), tail: Vec::new() }, None, false);
         let stdout = tokio::spawn(async move { Ok(fin(b"out")) });
         let stop = Arc::new(CancelToken::default());
         let s2 = stop.clone();
         let stderr = tokio::spawn(async move { s2.cancelled().await; Ok(fin(b"err")) });
         let (o, e) = join_streams(stdout, stderr, stop, OUTPUT_DRAIN_GRACE).await.unwrap();
-        assert_eq!((o.stream.head.as_slice(), e.stream.head.as_slice()), (b"out".as_slice(), b"err".as_slice()));
+        assert_eq!((o.0.head.as_slice(), e.0.head.as_slice()), (b"out".as_slice(), b"err".as_slice()));
 
         let (mut w, _r) = tokio::io::duplex(1);
         let st = tokio::spawn(async move { w.write_all(&vec![b'x'; 64 * 1024]).await });
@@ -2231,7 +2213,7 @@ mod tests {
         let out = run_process(sreq, cancel.clone()).await.unwrap();
         assert!(t0.elapsed() < Duration::from_secs(5) && matches!(out.termination, Termination::Stuck { after_memory_kill: false, .. }));
         let (bytes, sample) = out.spam_loop.unwrap();
-        assert!(bytes >= SPAM_MIN_BYTES && sample.contains("retrying connection to server"));
+        assert!(bytes > 0 && sample.contains("retrying connection to server"));
         let gc: libc::pid_t = std::fs::read_to_string(&pf).unwrap().trim().parse().unwrap();
         let end = std::time::Instant::now() + Duration::from_secs(2);
         while unsafe { libc::kill(gc, 0) == 0 } && std::time::Instant::now() < end { tokio::time::sleep(Duration::from_millis(10)).await; }
@@ -2276,5 +2258,80 @@ mod tests {
         let out = run_process(request("cat", &["/proc/self/oom_score_adj"]), Arc::new(CancelToken::default())).await.unwrap();
         let child: i32 = String::from_utf8_lossy(&out.stdout.rendered_bytes()).trim().parse().unwrap();
         assert!(child > parent && child == (parent + 500).min(1000));
+    }
+
+    #[tokio::test]
+    async fn apex_v11_low_bw_repeat_error_kill_and_detach_guard() {
+        // 1. Low-bandwidth ECONNREFUSED repeat detector fires after >= 10 normalized lines over >= low_bw_elapsed (< 1 KiB total!).
+        let err_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(60), false,
+        ));
+        let mut ec = SpamChunker::new(err_w.clone());
+        for i in 1..=9 {
+            ec.push(format!("2026-12-04T22:50:{i:02}Z ERROR connect ECONNREFUSED 127.0.0.1:5432 (attempt {i})\n").as_bytes());
+            if i == 5 { tokio::time::sleep(Duration::from_millis(35)).await; }
+        }
+        assert!(err_w.info().is_none(), "must not fire before count>=10 & elapsed>=window");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        ec.push(b"2026-12-04T22:51:10Z ERROR connect ECONNREFUSED 127.0.0.1:5432 (attempt 10)\n");
+        let (_, bytes, sample) = err_w.info().expect("low-bw ECONNREFUSED repeat must fire");
+        assert!(bytes < SPAM_MIN_BYTES && sample.contains("ECONNREFUSED"), "bytes={bytes}, sample={sample:?}");
+
+        // 2. Low-bandwidth plain-line repeat (>= 20 identical lines, <= 2 distinct) fires, while unique training lines do NOT.
+        let plain_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(50), false,
+        ));
+        let mut pc = SpamChunker::new(plain_w.clone());
+        for i in 1..=19 {
+            pc.push(format!("[12:00:{i:02}] waiting for worker...\n").as_bytes());
+            if i == 10 { tokio::time::sleep(Duration::from_millis(30)).await; }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        pc.push(b"[12:00:59] waiting for worker...\n");
+        assert!(plain_w.info().is_some_and(|(_, _, s)| s.contains("waiting for worker")));
+
+        let train_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(30), false,
+        ));
+        let mut tc = SpamChunker::new(train_w.clone());
+        for i in 1..=30 {
+            if i == 15 { tokio::time::sleep(Duration::from_millis(40)).await; }
+            tc.push(format!("Epoch {i}/100 loss=0.{:04}\n", 5000 - i * 10).as_bytes());
+        }
+        assert!(train_w.info().is_none(), "unique progress lines must never false-trigger low-bw repeat kill");
+        // H5: passing pytest/cargo test lines containing 'retry' must NEVER trigger err_lines kill.
+        let pass_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(30), false,
+        ));
+        let mut psc = SpamChunker::new(pass_w.clone());
+        for i in 1..=15 {
+            if i == 8 { tokio::time::sleep(Duration::from_millis(40)).await; }
+            psc.push(format!("tests/test_retry.py::test_case[{i}] PASSED\n").as_bytes());
+        }
+        assert!(pass_w.info().is_none(), "passing test_retry lines must never trigger SpamWatch");
+        // Interleaved retry warnings followed by passing test results must clear err_lines and never kill a passing suite.
+        let inter_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(30), false,
+        ));
+        let mut ic = SpamChunker::new(inter_w.clone());
+        for i in 1..=15 {
+            if i == 8 { tokio::time::sleep(Duration::from_millis(40)).await; }
+            ic.push(b"WARN connection refused, retry in 10ms\n");
+            ic.push(format!("tests/test_net.py::test_{i} PASSED\n").as_bytes());
+        }
+        assert!(inter_w.info().is_none(), "passing tests interleaved with retry warnings must not trigger SpamWatch");
+
+        // 3. cmd_may_detach skips normal commands and matches detach/bg primitives via OPENMAX_COMMAND env or args.
+        let mk_env = |c: &str| {
+            let mut r = request("sh", &["-c", "eval \"$OPENMAX_COMMAND\""]);
+            r.env.push(("OPENMAX_COMMAND".into(), c.into()));
+            r
+        };
+        for normal in ["git status && ls -la", "cat src/lib.rs", "head -n 20 app.py"] {
+            assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc for RO inspect: {normal}");
+        }
+        for detach in ["srv &", "setsid python3 srv.py", "nohup ./run.sh", "./start_server.sh", "python3 app.py 2>&1", "systemctl start nginx", "tmux new -d", "disown"] {
+            assert!(cmd_may_detach(&mk_env(detach)), "must walk /proc: {detach}");
+        }
     }
 }

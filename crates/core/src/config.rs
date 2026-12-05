@@ -1,77 +1,37 @@
 use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ApprovalMode {
-    Auto,
-    Ask,
-    Readonly,
-}
-
+pub enum ApprovalMode { Auto, Ask, Readonly }
 impl ApprovalMode {
     pub fn as_str(self) -> &'static str {
-        match self {
-            ApprovalMode::Auto => "auto",
-            ApprovalMode::Ask => "ask",
-            ApprovalMode::Readonly => "readonly",
-        }
+        match self { Self::Auto => "auto", Self::Ask => "ask", Self::Readonly => "readonly" }
     }
-
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim() {
-            "auto" => Some(ApprovalMode::Auto),
-            "ask" => Some(ApprovalMode::Ask),
-            "readonly" => Some(ApprovalMode::Readonly),
-            _ => None,
-        }
+        match s.trim() { "auto" => Some(Self::Auto), "ask" => Some(Self::Ask), "readonly" => Some(Self::Readonly), _ => None }
     }
-
-    // Explicit rather than derived from discriminant order so reordering cannot loosen gates.
     pub fn stricter(self, other: Self) -> Self {
         match (self, other) {
-            (ApprovalMode::Readonly, _) | (_, ApprovalMode::Readonly) => ApprovalMode::Readonly,
-            (ApprovalMode::Ask, _) | (_, ApprovalMode::Ask) => ApprovalMode::Ask,
-            _ => ApprovalMode::Auto,
+            (Self::Readonly, _) | (_, Self::Readonly) => Self::Readonly,
+            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
+            _ => Self::Auto,
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-
+pub enum ReasoningEffort { None, Minimal, Low, Medium, High, XHigh, Max }
 impl ReasoningEffort {
-    pub const LEVELS: [&'static str; 8] =
-        ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
+    pub const LEVELS: [&'static str; 8] = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
     pub fn parse(value: &str) -> Result<Option<Self>, String> {
-        if value == "default" {
-            return Ok(None);
-        }
-        serde_json::from_value(serde_json::Value::String(value.into())).map(Some).map_err(|_| {
-            format!("invalid reasoning effort {value:?}; choose {}", Self::LEVELS.join(", "))
-        })
+        if value == "default" { return Ok(None); }
+        serde_json::from_value(serde_json::Value::String(value.into())).map(Some)
+            .map_err(|_| format!("invalid reasoning effort {value:?}; choose {}", Self::LEVELS.join(", ")))
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
+            Self::None => "none", Self::Minimal => "minimal", Self::Low => "low",
+            Self::Medium => "medium", Self::High => "high", Self::XHigh => "xhigh", Self::Max => "max",
         }
     }
 }
@@ -124,7 +84,7 @@ fn default_max_agent_iterations() -> usize {
 }
 
 fn default_max_parallel_tools() -> usize {
-    4
+    12
 }
 
 impl Default for Settings {
@@ -436,7 +396,7 @@ mod tests {
     fn load_validation_omitted_defaults_and_atomic_save() {
         let dir = temp_dir("load");
         let missing = load(&dir).unwrap();
-        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (300, 4));
+        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (300, 12));
         let bytes = save_bytes(&dir, &Settings { model: "one".into(), ..Settings::default() }).unwrap();
         let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         for key in ["temperature", "request_budget", "compaction_tokens", "compaction_keep_tokens", "compaction_max_resets"] {

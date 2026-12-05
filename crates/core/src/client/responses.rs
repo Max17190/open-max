@@ -1,4 +1,24 @@
 use super::*;
+fn parse_tools(tools: &str) -> Result<Arc<Vec<Value>>, String> {
+    static CACHE: ToolCache<Vec<Value>> = std::sync::OnceLock::new();
+    cached_tools(&CACHE, tools, |raw| {
+        let mut functions = Vec::new();
+        for schema in serde_json::from_str::<Vec<Value>>(raw).map_err(|_| "invalid frozen tools")? {
+            let mut f = schema["function"].as_object().ok_or("invalid function schema")?.clone();
+            f.insert("type".into(), json!("function"));
+            let (p, req) = (&f["parameters"], f["parameters"]["required"].as_array());
+            let strict = p["properties"].as_object().is_some_and(|props| {
+                props.iter().all(|(name, prop)| {
+                    req.is_some_and(|r| r.iter().any(|x| x == name))
+                        && matches!(prop["type"].as_str(), Some("string" | "number" | "integer" | "boolean"))
+                })
+            }) && p.get("additionalProperties").is_none_or(|v| v == false);
+            if !strict { f.insert("strict".into(), json!(false)); }
+            functions.push(Value::Object(f));
+        }
+        Ok(functions)
+    })
+}
 pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
     let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
     let mut input = Vec::new();
@@ -16,11 +36,24 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
                 }
                 if items.iter().all(|it| it["type"] == "reasoning") {
                     input.extend(items);
-                } else if visible_matches(&items, m) {
-                    input.extend(items);
-                    replayed = true;
                 } else {
-                    input.extend(items.into_iter().filter(|it| it["type"] == "reasoning"));
+                    let (mut t, mut cs, mut ok) = (String::new(), Vec::new(), true);
+                    for it in &items {
+                        match it["type"].as_str() {
+                            Some("message") => match it["content"].as_array().filter(|_| it["role"] == "assistant") {
+                                Some(ps) => t.push_str(&message_text(ps).0),
+                                None => { ok = false; break; }
+                            },
+                            Some("function_call") => cs.push(it),
+                            Some("reasoning") => {}
+                            _ => { ok = false; break; }
+                        }
+                    }
+                    let exp = m.tool_calls.as_deref().unwrap_or(&[]);
+                    let vis = ok && t == m.content.as_deref().unwrap_or("") && cs.len() == exp.len()
+                        && cs.iter().zip(exp).all(|(it, c)| it["call_id"] == c.id && it["name"] == c.function.name && it["arguments"] == c.function.arguments);
+                    if vis { input.extend(items); replayed = true; }
+                    else { input.extend(items.into_iter().filter(|it| it["type"] == "reasoning")); }
                 }
             }
         }
@@ -39,28 +72,17 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
             }
         }
     }
-    let mut functions = Vec::new();
-    for schema in serde_json::from_str::<Vec<Value>>(tools).map_err(|_| "invalid frozen tools")? {
-        let mut f = schema["function"].as_object().ok_or("invalid function schema")?.clone();
-        f.insert("type".into(), json!("function"));
-        let (p, req) = (&f["parameters"], f["parameters"]["required"].as_array());
-        let strict = p["properties"].as_object().is_some_and(|props| {
-            props.iter().all(|(name, prop)| {
-                req.is_some_and(|r| r.iter().any(|x| x == name))
-                    && matches!(prop["type"].as_str(), Some("string" | "number" | "integer" | "boolean"))
-            })
-        }) && p.get("additionalProperties").is_none_or(|v| v == false);
-        if !strict { f.insert("strict".into(), json!(false)); }
-        functions.push(Value::Object(f));
-    }
+    let functions = parse_tools(tools)?;
     let openai = client.chatgpt.is_some()
         || providers::url_host(&client.base_url).is_some_and(|h| h == "api.openai.com" || providers::is_loopback_host(&h, false));
-    if !functions.is_empty() && openai && !providers::TOOLS_FIELD.iter().any(|(h, p)| providers::serves(&client.base_url, &client.model, h, p)) {
+    let in_item = !functions.is_empty() && openai
+        && !providers::TOOLS_FIELD.iter().any(|(h, p)| providers::serves(&client.base_url, &client.model, h, p));
+    if in_item {
         let at = usize::from(input.first().is_some_and(|it| it["role"] == "developer"));
-        input.insert(at, json!({"type":"additional_tools","role":"developer","tools":std::mem::take(&mut functions)}));
+        input.insert(at, json!({"type":"additional_tools","role":"developer","tools":&*functions}));
     }
     let mut body = json!({"model":client.model,"input":input,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
-    if !functions.is_empty() { body["tools"] = json!(functions); }
+    if !functions.is_empty() && !in_item { body["tools"] = json!(&*functions); }
     if let Some(e) = effort { body["reasoning"] = json!({"effort": e}); }
     if providers::route_supports_text_verbosity(&client.model) { body["text"] = json!({"verbosity": "low"}); }
     if let Some(key) = &client.cache_key { body["prompt_cache_key"] = json!(key); }
@@ -102,12 +124,6 @@ pub(super) fn http_failure(raw: &str, request_id: Option<&str>) -> String {
     append_request_id(&mut msg, request_id);
     msg
 }
-fn replay_message(item: &Value) -> Value {
-    let mut out = json!({"type":"message","role":item["role"].as_str().unwrap_or("assistant"),"content":item["content"]});
-    if let Some(p) = item.get("phase").filter(|v| !v.is_null()) { out["phase"] = p.clone(); }
-    if let Some(s) = item.get("status").filter(|v| v.as_str() == Some("completed")) { out["status"] = s.clone(); }
-    out
-}
 fn message_text(parts: &[Value]) -> (String, bool) {
     let (mut text, mut refused) = (String::new(), false);
     for p in parts {
@@ -116,26 +132,6 @@ fn message_text(parts: &[Value]) -> (String, bool) {
         text.push_str(p[key].as_str().unwrap_or_default());
     }
     (text, refused)
-}
-fn visible_matches(items: &[Value], message: &ChatMessage) -> bool {
-    let (mut text, mut calls) = (String::new(), Vec::new());
-    for item in items {
-        match item["type"].as_str() {
-            Some("message") => {
-                let Some(parts) = item["content"].as_array().filter(|_| item["role"] == "assistant") else { return false };
-                text.push_str(&message_text(parts).0);
-            }
-            Some("function_call") => calls.push(item),
-            Some("reasoning") => {}
-            _ => return false,
-        }
-    }
-    let expected = message.tool_calls.as_deref().unwrap_or(&[]);
-    text == message.content.as_deref().unwrap_or("")
-        && calls.len() == expected.len()
-        && calls.iter().zip(expected).all(|(it, c)| {
-            it["call_id"] == c.id && it["name"] == c.function.name && it["arguments"] == c.function.arguments
-        })
 }
 fn parse_items(output: &[Value], strict: bool, result: &mut CompletionResult) -> Result<(Vec<Value>, bool), String> {
     let (mut replay, mut ids) = (Vec::new(), std::collections::HashSet::new());
@@ -155,7 +151,10 @@ fn parse_items(output: &[Value], strict: bool, result: &mut CompletionResult) ->
                     has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
                     interleaved |= stage >= 1;
                     stage = 1;
-                    replay.push(replay_message(item));
+                    let mut out = json!({"type":"message","role":item["role"].as_str().unwrap_or("assistant"),"content":item["content"]});
+                    if let Some(p) = item.get("phase").filter(|v| !v.is_null()) { out["phase"] = p.clone(); }
+                    if let Some(s) = item.get("status").filter(|v| v.as_str() == Some("completed")) { out["status"] = s.clone(); }
+                    replay.push(out);
                 }
             }
             Some("reasoning") if strict || done(item) => {
@@ -215,13 +214,14 @@ pub(super) async fn read(
     partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
     let mut result = CompletionResult { finish_reason: TRUNCATED.into(), ..Default::default() };
-    let request_id = header_str(&resp, "x-request-id").map(str::to_string);
-    let failed = |value: &Value| {
-        let mut f = failure(value);
-        append_request_id(&mut f.message, request_id.as_deref());
+    let req_id = header_str(&resp, "x-request-id").map(str::to_string);
+    let failed = |v: &Value| {
+        let mut f = failure(v);
+        append_request_id(&mut f.message, req_id.as_deref());
         Some(Unfinished::Failed(f))
     };
-    let (mut stream, mut events, mut output, mut received) = (resp.bytes_stream(), SseEvents::default(), std::collections::BTreeMap::new(), 0);
+    let mut stream = resp.bytes_stream();
+    let (mut events, mut output, mut received) = (SseEvents::default(), std::collections::BTreeMap::new(), 0);
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Responses stream ended before response.completed").await {
             SseFeed::Fed => {}
@@ -230,59 +230,52 @@ pub(super) async fn read(
             SseFeed::Ended(u) => return (result, Some(u)),
         }
         while let Some(data) = events.next_event() {
-            let Ok(mut event) = serde_json::from_slice::<Value>(data) else {
+            let Ok(mut ev) = serde_json::from_slice::<Value>(data) else {
                 return (result, Some(Unfinished::Interrupted("invalid Responses event".into())));
             };
-            match event["type"].as_str() {
+            match ev["type"].as_str() {
                 Some("response.output_text.delta" | "response.refusal.delta") => {
-                    if let Some(t) = event["delta"].as_str() {
-                        result.content.push_str(t);
-                        on_delta(StreamDelta::Content(t.into()));
-                    }
+                    if let Some(t) = ev["delta"].as_str() { result.content.push_str(t); on_delta(StreamDelta::Content(t.into())); }
                 }
                 Some("response.reasoning_summary_text.delta") => {
-                    if let Some(t) = event["delta"].as_str() {
-                        *partial |= !t.is_empty();
-                        on_delta(StreamDelta::Reasoning(t.into()));
-                    }
+                    if let Some(t) = ev["delta"].as_str() { *partial |= !t.is_empty(); on_delta(StreamDelta::Reasoning(t.into())); }
                 }
                 Some("response.function_call_arguments.delta" | "response.reasoning_text.delta") => {
-                    *partial |= event["delta"].as_str().is_some_and(|s| !s.is_empty());
+                    *partial |= ev["delta"].as_str().is_some_and(|s| !s.is_empty());
                 }
                 Some("response.output_item.done") => {
-                    let Some(idx) = event["output_index"].as_u64() else {
+                    let Some(idx) = ev["output_index"].as_u64() else {
                         return (result, failed(&json!({"message":"Responses output item lacks an index"})));
                     };
                     *partial = true;
-                    if output.insert(idx, event["item"].take()).is_some() {
+                    if output.insert(idx, ev["item"].take()).is_some() {
                         return (result, failed(&json!({"message":"Responses returned a duplicate output index"})));
                     }
                 }
                 Some("response.completed") => {
-                    let mut response = event["response"].take();
-                    if response["output"].as_array().is_none_or(Vec::is_empty) && !output.is_empty() {
+                    let mut r = ev["response"].take();
+                    if r["output"].as_array().is_none_or(Vec::is_empty) && !output.is_empty() {
                         if output.keys().enumerate().any(|(e, a)| e as u64 != *a) {
                             return (result, failed(&json!({"message":"Responses completed with missing output items"})));
                         }
-                        response["output"] = Value::Array(output.into_values().collect());
+                        r["output"] = Value::Array(output.into_values().collect());
                     }
                     drain(stream);
-                    return match complete(&response) {
+                    return match complete(&r) {
                         Ok(done) => {
-                            if result.content.is_empty() && !done.content.is_empty() {
-                                on_delta(StreamDelta::Content(done.content.clone()));
-                            }
+                            if result.content.is_empty() && !done.content.is_empty() { on_delta(StreamDelta::Content(done.content.clone())); }
                             (done, None)
                         }
                         Err(msg) => (result, fatal(msg)),
                     };
                 }
-                Some("response.failed") => return (result, failed(&event["response"]["error"])),
-                Some("error") => return (result, failed(event.get("error").filter(|v| v.is_object()).unwrap_or(&event))),
-                Some("response.incomplete") if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => {
-                    let items = if event["response"]["output"].as_array().is_none_or(Vec::is_empty) { output.into_values().collect() } else { event["response"]["output"].take() };
+                Some("response.failed") => return (result, failed(&ev["response"]["error"])),
+                Some("error") => return (result, failed(ev.get("error").filter(|v| v.is_object()).unwrap_or(&ev))),
+                Some("response.incomplete") if ev["response"]["incomplete_details"]["reason"] == "max_output_tokens" => {
+                    let out = &mut ev["response"]["output"];
+                    let items = if out.as_array().is_none_or(Vec::is_empty) { output.into_values().collect() } else { out.take() };
                     drain(stream);
-                    return (cut(items, result.content, &event["response"]["usage"]), None);
+                    return (cut(items, result.content, &ev["response"]["usage"]), None);
                 }
                 Some("response.incomplete") => return (result, None),
                 _ => {}
@@ -399,13 +392,13 @@ mod tests {
             (base.replace("\"input_tokens\":12", "\"input_tokens\":1\ndata: 2"), false),
         ] {
             let (client, _, job) = endpoint(vec![(200, body)]).await;
-            let resp = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
+            let resp = reqwest::Client::new().post(format!("{}/responses", client.base_url)).body("{}").send().await.unwrap();
             let (res, unf) = read(resp, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
             assert_eq!((unf.is_none(), res.tool_calls.len()), (valid, usize::from(valid)));
             job.await.unwrap();
         }
         let (client, _, job) = endpoint(vec![(200, sse(json!({"type":"response.incomplete"})))]).await;
-        let resp = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
+        let resp = reqwest::Client::new().post(format!("{}/responses", client.base_url)).body("{}").send().await.unwrap();
         let (res, unf) = read(resp, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
         assert!(unf.is_none() && res.finish_reason == TRUNCATED);
         job.await.unwrap();

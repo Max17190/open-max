@@ -2,17 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-
 use tokio::sync::{mpsc, oneshot};
-
 use crate::config::{ApprovalMode, ReasoningEffort, RunOnly, Settings};
 use crate::registry::Registry;
 use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 #[derive(Default, Clone)]
 pub struct SessionData {
     pub messages: Vec<ChatMessage>,
@@ -28,39 +22,34 @@ pub struct SessionData {
     pub prompt_ratio: Option<(String, f64)>,
     pub image_bytes: Option<usize>,
 }
-
+tokio::task_local! { pub(crate) static CALL_ID: String; }
 #[derive(Default)]
 pub struct CancelToken {
     flag: AtomicBool,
     notify: tokio::sync::Notify,
-    pub(crate) progress: Mutex<Option<crate::execution::Progress>>,
+    pub(crate) progress: Mutex<HashMap<String, crate::execution::Progress>>,
 }
-
 impl CancelToken {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+    pub fn is_cancelled(&self) -> bool { self.flag.load(Ordering::Acquire) }
+    pub(crate) fn take_progress(&self) -> Option<crate::execution::Progress> {
+        let mut m = self.progress.lock().unwrap();
+        let id = CALL_ID.try_with(Clone::clone).ok().or_else(|| m.keys().next().cloned())?;
+        m.remove(&id)
     }
-
     pub async fn cancelled(&self) {
         loop {
-            if self.is_cancelled() {
-                return;
-            }
+            if self.is_cancelled() { return; }
             let mut notified = std::pin::pin!(self.notify.notified());
             notified.as_mut().enable();
-            if self.is_cancelled() {
-                return;
-            }
+            if self.is_cancelled() { return; }
             notified.await;
         }
     }
 }
-
 pub struct Core {
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
@@ -73,20 +62,17 @@ pub struct Core {
     pub(crate) sessions_lock: Mutex<crate::sessions::StoreMemo>,
     pub(crate) session_owners: Mutex<HashMap<String, crate::sessions::SessionOwner>>,
     pub(crate) message_restorations: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    // Lock order: settings -> run_only -> settings_disk_fingerprint (leaf-only).
     settings_disk_fingerprint: Mutex<SettingsFingerprint>,
     run_only: Mutex<Option<RunOnly>>,
     pub(crate) event_log: Mutex<crate::sessions::EventLog>,
     pub(crate) tool_starts: Mutex<HashMap<(String, String), std::time::Instant>>,
     events: mpsc::UnboundedSender<AgentEventEnvelope>,
 }
-
 #[derive(Default)]
 struct ProjectModes {
     live: BTreeMap<PathBuf, ApprovalMode>,
     stamp: Option<crate::sessions::Stamp>,
 }
-
 fn tightened(
     live: &BTreeMap<PathBuf, ApprovalMode>,
     saved: &BTreeMap<PathBuf, ApprovalMode>,
@@ -98,21 +84,14 @@ fn tightened(
         .map(|root| (root.clone(), governing(live, root).stricter(governing(saved, root))))
         .collect()
 }
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SettingsFingerprint {
-    Missing,
-    Unreadable,
-    Bytes(u64),
-}
-
+enum SettingsFingerprint { Missing, Unreadable, Bytes(u64) }
 fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
 }
-
 fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
     match std::fs::read(crate::config::settings_path(data_dir)) {
         Ok(bytes) => SettingsFingerprint::Bytes(hash_bytes(&bytes)),
@@ -120,29 +99,24 @@ fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
         Err(_) => SettingsFingerprint::Unreadable,
     }
 }
-
 pub fn canonical_root(project_root: &Path) -> PathBuf {
     std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
 }
-
 impl Core {
     // Never call while holding `self.settings`.
     pub fn approval_mode(&self, project_root: &Path) -> ApprovalMode {
         self.approval_mode_canonical(&canonical_root(project_root))
     }
-
     pub fn approval_mode_canonical(&self, canonical_root: &Path) -> ApprovalMode {
         crate::trust::nearest_approval_mode(&lock(&self.project_approval_modes).live, canonical_root)
             .unwrap_or_else(|| lock(&self.settings).approval_mode)
     }
-
     pub fn set_project_approval_mode(&self, project_root: &Path, mode: ApprovalMode) -> Result<(), String> {
         let mut modes = lock(&self.project_approval_modes);
         let (canonical, _) = crate::trust::set_approval_mode(&self.data_dir, project_root, mode)?;
         modes.live.insert(canonical, mode);
         Ok(())
     }
-
     pub fn hold_approval_mode(&self, project_root: &Path, mode: ApprovalMode) {
         let canonical = canonical_root(project_root);
         let default = lock(&self.settings).approval_mode;
@@ -150,7 +124,6 @@ impl Core {
         let now = crate::trust::nearest_approval_mode(&modes.live, &canonical).unwrap_or(default);
         modes.live.insert(canonical, now.stricter(mode));
     }
-
     pub fn refresh_saved_approval_modes(&self) {
         let default = lock(&self.settings).approval_mode;
         let mut modes = lock(&self.project_approval_modes);
@@ -164,7 +137,6 @@ impl Core {
         }
         modes.stamp = seen;
     }
-
     pub fn new(
         data_dir: PathBuf,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEventEnvelope>), String> {
@@ -175,7 +147,6 @@ impl Core {
         let modes = crate::trust::approval_modes(&data_dir)?;
         Ok((Self::with(data_dir, settings, ProjectModes { live: modes, stamp }, tx), rx))
     }
-
     fn with(
         data_dir: PathBuf,
         settings: Settings,
@@ -201,7 +172,6 @@ impl Core {
             events,
         })
     }
-
     pub fn read_only(
         data_dir: PathBuf,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<AgentEventEnvelope>, Option<String>) {
@@ -213,11 +183,9 @@ impl Core {
         };
         (Self::with(data_dir, settings, Default::default(), tx), rx, unreadable)
     }
-
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         self.save_selected_settings(settings, false).map(|_| ())
     }
-
     pub fn set_reasoning_effort(&self, effort: Option<ReasoningEffort>, save: bool) -> Result<bool, String> {
         let mut live = lock(&self.settings);
         let mut next = live.clone();
@@ -236,14 +204,12 @@ impl Core {
         *live = next;
         Ok(persisted)
     }
-
     pub fn reset_session_effort(&self) {
         let mut live = lock(&self.settings);
         if let Some(held) = lock(&self.run_only).as_mut() {
             held.reset_session_effort(&mut live);
         }
     }
-
     fn save_selected_settings(&self, settings: &Settings, effort_selected: bool) -> Result<bool, String> {
         let mut run_only = lock(&self.run_only);
         let held = run_only
@@ -260,7 +226,6 @@ impl Core {
         }
         Ok(persisted)
     }
-
     pub fn apply_key_flags(&self, flags: &crate::config::KeyFlags) -> Result<crate::config::Applied, String> {
         let mut live = lock(&self.settings);
         let mut file = live.clone();
@@ -279,11 +244,9 @@ impl Core {
         *live = run;
         Ok(applied)
     }
-
     pub fn run_only(&self, key: &str) -> bool {
         lock(&self.run_only).as_ref().is_some_and(|r| r.keys.contains(&key))
     }
-
     pub fn settings_disk_changed(&self) -> Option<Result<(), String>> {
         let current = settings_file_fingerprint(&self.data_dir);
         let mut seen = lock(&self.settings_disk_fingerprint);
@@ -294,48 +257,38 @@ impl Core {
         drop(seen);
         Some(crate::config::load(&self.data_dir).map(|_| ()))
     }
-
     pub fn send_agent(&self, session_id: &str, mut event: AgentEvent) {
         if let AgentEvent::ToolStart { call_id, name, .. } = &event {
-            let key = (name == "bash").then(|| self.settings.lock().unwrap().api_key.clone());
-            let progress = key.map(|key| crate::execution::Progress {
-                events: self.events.clone(),
-                ids: (session_id.into(), call_id.clone()),
-                found: crate::providers::credentials(key.as_deref(), &self.data_dir),
-                seen: Mutex::default(),
-            });
-            if let Some(token) = self.cancel_flags.lock().unwrap().get(session_id) {
-                *token.progress.lock().unwrap() = progress;
+            if name == "bash" {
+                let key = self.settings.lock().unwrap().api_key.clone();
+                let found = crate::providers::credentials(key.as_deref(), &self.data_dir);
+                let p = crate::execution::Progress { events: self.events.clone(), ids: (session_id.into(), call_id.clone()), found, seen: Mutex::default() };
+                if let Some(t) = self.cancel_flags.lock().unwrap().get(session_id) { t.progress.lock().unwrap().insert(call_id.clone(), p); }
             }
             lock(&self.tool_starts).insert((session_id.into(), call_id.clone()), std::time::Instant::now());
         }
         if let AgentEvent::ToolEnd { call_id, duration_ms, .. } = &mut event {
-            *duration_ms = lock(&self.tool_starts)
-                .remove(&(session_id.into(), call_id.clone()))
-                .map(|at| at.elapsed().as_millis() as u64);
+            if let Some(t) = self.cancel_flags.lock().unwrap().get(session_id) { t.progress.lock().unwrap().remove(call_id); }
+            *duration_ms = lock(&self.tool_starts).remove(&(session_id.into(), call_id.clone())).map(|at| at.elapsed().as_millis() as u64);
         }
         let envelope = AgentEventEnvelope { session_id: session_id.to_string(), event };
         let mut log = lock(&self.event_log);
         crate::sessions::record_event(&mut log, self, &envelope);
         let _ = self.events.send(envelope);
     }
-
     pub(crate) fn send_recorded(&self, receipt: AgentEventEnvelope) {
         let _ = self.events.send(receipt);
     }
-
     pub fn respond_approval(&self, approval_id: &str, approved: bool) {
         if let Some(tx) = self.approvals.lock().unwrap().remove(approval_id) {
             let _ = tx.send(approved);
         }
     }
-
     pub fn cancel(&self, session_id: &str) {
         if let Some(token) = self.cancel_flags.lock().unwrap().get(session_id) {
             token.cancel();
         }
     }
-
     pub fn steer(&self, session_id: &str, text: String) -> Result<(), String> {
         let mut steers = self.steers.lock().unwrap();
         let queue = steers
@@ -350,14 +303,11 @@ impl Core {
         queue.push(text);
         Ok(())
     }
-
     pub fn is_running(&self, session_id: &str) -> bool {
         self.running.lock().unwrap().contains(session_id)
     }
 }
-
 pub const MAX_WAITING_STEER_BYTES: usize = 8 * 1024 * 1024;
-
 pub fn default_data_dir() -> Result<PathBuf, &'static str> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -366,12 +316,10 @@ pub fn default_data_dir() -> Result<PathBuf, &'static str> {
         .map(|home| home.join(".openmax"))
         .ok_or("no home directory found; set HOME to your home directory")
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{ApprovalMode, KeyFlags};
-
     fn launched(json: &str, flags: KeyFlags) -> (Arc<Core>, PathBuf) {
         let data = std::env::temp_dir().join(format!("omx-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();

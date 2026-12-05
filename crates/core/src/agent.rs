@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 use serde_json::Value;
-use tokio::sync::oneshot;
-use crate::batch::{batchable_call, execute_readonly_batch, parallel_tool_limit, partition_concurrent_runs, ReadonlyBatchCtx};
+pub use crate::batch::APPROVAL_TIMEOUT_MESSAGE;
+use crate::batch::{ToolRoundCtx, USER_CANCELLED};
 use crate::client::{ChatClient, TRUNCATED};
 use crate::compaction::{
     compact_messages, cut_target, drop_images, over_budget_error_context, refusal_ratio,
@@ -15,61 +14,28 @@ use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult, TurnEndAttempt};
 use crate::notes::{
     self, append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check,
-    narrate_approval_policy, narrate_permissions_reload, novel_policy_notices,
-    report_hook_failures, report_schemas_over_budget, save_note, settings_drift_note, store_note,
-    ChangeWatch, ClosingCheck, CutKind, NOTICE_JOINER, POLICY_NOTE_PREFIX,
+    narrate_approval_policy, novel_policy_notices, report_hook_failures,
+    report_schemas_over_budget, save_note, settings_drift_note, store_note, ChangeWatch,
+    ClosingCheck, CutKind, NOTICE_JOINER, POLICY_NOTE_PREFIX,
 };
-use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+use crate::permissions::{Permissions, TurnPermissions};
 pub use crate::refreeze::reload_session;
 use crate::refreeze::{refreeze_between_iterations, refreeze_if_extensions_changed, refresh_note_after_memory_write};
 use crate::registry::Registry;
 use crate::sessions;
 use crate::state::{CancelToken, Core};
 use crate::stream::{spawn_stale_flusher, TokenBatcher};
-use crate::tools::{self, ToolOutcome};
+use crate::tools;
 use crate::transcript::{complete_pending_tool_replies, ensure_session_hydrated, hydrate_for_turn, save_messages, take_messages, Deferred, MessageGuard};
 use crate::types::{AgentEvent, ChatMessage};
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
-pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
 const MAX_CUT_CONTINUATIONS: usize = 4;
 const MAX_THOUGHT_LOOP_STALLS: usize = 2;
-pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no response. Stop and summarize what you were about to do.";
-const USER_CANCELLED: &str = "The user cancelled this turn.";
-const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to proceed instead of retrying.";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApprovalOutcome { Approved, Declined, Cancelled, TimedOut }
-fn tool_message_content(ok: bool, output: &str) -> String {
-    let defused = crate::prompt::defuse_note_header(output);
-    if ok || output == APPROVAL_TIMEOUT_MESSAGE { defused.into_owned() } else { format!("Error: {defused}") }
-}
-pub(crate) fn end_call(core: &Core, sid: &str, call_id: &str, outcome: &ToolOutcome, messages: &mut Vec<ChatMessage>) {
-    let key = core.settings.lock().unwrap_or_else(|e| e.into_inner()).api_key.clone();
-    let found = crate::providers::credentials(key.as_deref(), &core.data_dir);
-    if let Some(d) = &outcome.diff {
-        core.send_agent(sid, AgentEvent::Diff {
-            call_id: call_id.into(), path: d.path.clone(),
-            diff: crate::providers::redact(&d.diff, &found).into_owned(), added: d.added, removed: d.removed,
-        });
-    }
-    let output = crate::providers::redact(&outcome.output, &found);
-    core.send_agent(sid, AgentEvent::ToolEnd { call_id: call_id.into(), ok: outcome.ok, output: output.to_string(), duration_ms: None });
-    let mut msg = ChatMessage::tool(call_id, tool_message_content(outcome.ok, &output));
-    msg.images = (!outcome.images.is_empty()).then(|| outcome.images.clone());
-    messages.push(msg);
-}
-fn end_cancelled(core: &Core, sid: &str, call_id: &str, messages: &mut Vec<ChatMessage>) {
-    core.send_agent(sid, AgentEvent::ToolEnd { call_id: call_id.into(), ok: false, output: USER_CANCELLED.into(), duration_ms: None });
-    messages.push(ChatMessage::tool(call_id, USER_CANCELLED));
-}
 #[derive(Default)]
 pub(crate) struct TurnUsage {
     usage: sessions::UsageDelta,
     memory: Vec<(String, String)>,
 }
-pub(crate) fn count_usage(
-    usage: &std::sync::Mutex<TurnUsage>, registry: &Registry, root: &Path, name: &str, args: &Value, ok: bool,
-) {
-    let mut delta = usage.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn count_usage(delta: &mut TurnUsage, registry: &Registry, root: &Path, name: &str, args: &Value, ok: bool) {
     if registry.get(name).is_some_and(|s| matches!(s.kind, crate::registry::ToolKind::External(_))) {
         delta.usage.tools.push((name.to_string(), ok));
         return;
@@ -102,8 +68,7 @@ pub fn start_turn(core: Arc<Core>, sid: String, root: PathBuf, user_text: String
     let cancelled = claim_session(&core, &sid, &root, "starting a turn", true)?;
     let settings = core.settings.lock().unwrap().clone();
     let (c, id) = (core.clone(), sid.clone());
-    let turn = async move { run_loop(&c, &id, &root, user_text, settings, cancelled).await };
-    spawn_guarded_turn(core, sid, turn);
+    spawn_guarded_turn(core, sid, async move { run_loop(&c, &id, &root, user_text, settings, cancelled).await });
     Ok(())
 }
 fn spawn_guarded_turn(core: Arc<Core>, sid: String, turn: impl std::future::Future<Output = String> + Send + 'static) {
@@ -113,20 +78,26 @@ fn spawn_guarded_turn(core: Arc<Core>, sid: String, turn: impl std::future::Futu
     });
 }
 fn spawn_session_work<T: Send + 'static>(
-    core: Arc<Core>,
-    sid: String,
-    subject: &'static str,
+    core: Arc<Core>, sid: String, subject: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
     receipts: impl FnOnce(&Core, &str, Result<T, String>) -> Vec<AgentEvent> + Send + 'static,
 ) {
     tokio::spawn(async move {
-        let res = tokio::spawn(work).await.map_err(|j| format!("{subject} ended unexpectedly: {}", join_failure(j, subject.trim_start_matches("the "))));
+        let res = tokio::spawn(work).await.map_err(|j| {
+            let what = subject.trim_start_matches("the ");
+            let why = if j.is_cancelled() { format!("the {what} task was dropped") } else {
+                let p = j.into_panic();
+                if let Some(s) = p.downcast_ref::<&'static str>() { (*s).into() }
+                else { p.downcast::<String>().map_or_else(|_| "panic".into(), |s| *s) }
+            };
+            format!("{subject} ended unexpectedly: {why}")
+        });
         finish_session_work(&core, &sid, receipts(&core, &sid, res)).await;
     });
 }
 async fn finish_session_work(core: &Core, id: &str, events: Vec<AgentEvent>) {
-    let restoration = core.message_restorations.lock().unwrap().remove(id);
-    if let Some(r) = restoration { let _ = r.await; }
+    let restore = core.message_restorations.lock().unwrap().remove(id);
+    if let Some(r) = restore { let _ = r.await; }
     let mut state = core.sessions.lock().await;
     let mut running = core.running.lock().unwrap();
     core.cancel_flags.lock().unwrap().remove(id);
@@ -158,48 +129,41 @@ async fn accept_steers(
     for text in accepted { core.send_agent(sid, AgentEvent::SteerAccepted { text }); }
     true
 }
-fn join_failure(join: tokio::task::JoinError, what: &str) -> String {
-    if join.is_cancelled() { return format!("the {what} task was dropped"); }
-    let payload = join.into_panic();
-    if let Some(s) = payload.downcast_ref::<&'static str>() { return (*s).into(); }
-    payload.downcast::<String>().map_or_else(|_| "panic".into(), |s| *s)
-}
-struct CompactReceipt { tokens_before: usize, tokens_after: usize, compacted_messages: usize, context_tokens: usize }
 pub fn compact_session(core: &Arc<Core>, sid: &str, root: &Path) -> Result<(), String> {
     let cancelled = claim_session(core, sid, root, "compacting", false)?;
     let (c, id, r) = (core.clone(), sid.to_string(), root.to_path_buf());
     let work = async move { run_compact(&c, &id, &r, &cancelled).await };
     spawn_session_work(core.clone(), sid.to_string(), "compaction", work, |_, _, res| match res.and_then(std::convert::identity) {
-        Ok(r) => vec![
-            AgentEvent::Budget { used_tokens: r.tokens_after, context_tokens: r.context_tokens },
-            AgentEvent::Compacted { tokens_before: r.tokens_before, tokens_after: r.tokens_after, compacted_messages: r.compacted_messages },
+        Ok((tokens_before, tokens_after, compacted_messages, context_tokens)) => vec![
+            AgentEvent::Budget { used_tokens: tokens_after, context_tokens },
+            AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages },
         ],
         Err(message) => vec![AgentEvent::Error { message }],
     });
     Ok(())
 }
-async fn run_compact(core: &Arc<Core>, sid: &str, root: &Path, cancelled: &Arc<CancelToken>) -> Result<CompactReceipt, String> {
+async fn run_compact(core: &Arc<Core>, sid: &str, root: &Path, cancelled: &Arc<CancelToken>) -> Result<(usize, usize, usize, usize), String> {
     ensure_session_hydrated(core, sid, root).await?;
     let settings = core.settings.lock().unwrap().clone();
     let ep = crate::providers::resolve(&settings, &core.data_dir).map_err(|e| e.to_string())?;
     let client = ChatClient::from_endpoint(&ep).for_conversation(&sessions::conversation_root(core, sid));
     let origin = client.origin();
     let (ratio_origin, estimate) = client.message_estimator(&origin);
-    let (messages, registry, take_seq, prompt_ratio) = {
+    let (messages, registry, take_seq, ratio) = {
         let mut map = core.sessions.lock().await;
-        let data = map.get_mut(sid).ok_or_else(|| "session state is unavailable; try /new".to_string())?;
+        let data = map.get_mut(sid).ok_or("session state is unavailable; try /new")?;
         if data.messages.is_empty() { return Err("a turn is in flight; run /compact after it finishes".into()); }
-        let ratio = route_ratio(data.prompt_ratio.as_ref(), &ratio_origin);
+        let r = route_ratio(data.prompt_ratio.as_ref(), &ratio_origin);
         let (reg, (msgs, seq)) = (data.registry.clone(), take_messages(data));
-        (msgs, reg, seq, ratio)
+        (msgs, reg, seq, r)
     };
     let mut guard = MessageGuard::new(core.clone(), sid, messages, take_seq);
-    let schemas_wire = registry.schemas_wire_for(ep.image_input);
-    let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
+    let wire = registry.schemas_wire_for(ep.image_input);
+    let (st, factor) = (request_overhead(&wire), token_factor(ratio));
     let budget = to_estimate(ep.context_tokens.saturating_sub(ep.reply_reserve + 1024), factor);
-    let trig = requested_trigger(ep.compaction_tokens, prompt_ratio, budget);
+    let trig = requested_trigger(ep.compaction_tokens, ratio, budget);
     let trig = if schemas_exceed_budget(trig, st) { budget } else { trig };
-    let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
+    let keep = requested_keep(settings.compaction_keep_tokens, ratio);
     let before = st + guard.messages().iter().map(&estimate).sum::<usize>();
     if schemas_exceed_budget(trig, st) {
         guard.commit().await;
@@ -208,15 +172,13 @@ async fn run_compact(core: &Arc<Core>, sid: &str, root: &Path, cancelled: &Arc<C
     let cut = before > cut_target(trig, keep, st, guard.messages(), &estimate);
     let compacted = if cut {
         let hooks = Hooks::discover_for_mode(root, &core.data_dir, core.approval_mode(root));
-        let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled, schemas: &schemas_wire, factor, keep, waited: false };
+        let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled, schemas: &wire, factor, keep, waited: false };
         compact_messages(&ctx, guard.messages(), trig, budget, st, true, &mut RequestSpend::new(settings.max_agent_tokens)).await
-    } else {
-        Ok(0)
-    };
+    } else { Ok(0) };
     let after = st + guard.messages().iter().map(&estimate).sum::<usize>();
     if cut && compacted.is_ok() { sessions::touch(core, sid); }
     guard.commit().await;
-    Ok(CompactReceipt { tokens_before: to_real(before, factor), tokens_after: to_real(after, factor), compacted_messages: compacted?, context_tokens: ep.context_tokens })
+    Ok((to_real(before, factor), to_real(after, factor), compacted?, ep.context_tokens))
 }
 #[cfg(test)]
 async fn refresh_approval_policy(
@@ -285,15 +247,14 @@ async fn run_loop(
     let policy = Permissions::discover_for_mode(root, &core.data_dir, core.approval_mode_canonical(&canon));
     let mut notices: Vec<String> = policy.notices().to_vec();
     let mut perms = TurnPermissions::new(policy);
-    notices.extend(hooks.notices().iter().map(|f| format!("hook {}", hook_clause(f, " did not load"))));
-    notices.extend(unchecked.iter().map(|f| format!("hook {}", hook_clause(f, ""))));
+    let hk = |f: &crate::hooks::HookFailure, s: &str| format!("hook {}", hook_clause(f, s));
+    notices.extend(hooks.notices().iter().map(|f| hk(f, " did not load")));
+    notices.extend(unchecked.iter().map(|f| hk(f, "")));
     let unv = " cannot start, so no turn's end is verified until it is repaired";
-    notices.extend(hooks.completion_gates_that_cannot_start(root).iter().map(|f| format!("hook {}", hook_clause(f, unv))));
+    notices.extend(hooks.completion_gates_that_cannot_start(root).iter().map(|f| hk(f, unv)));
     notices.extend(hooks.fail_closed_reason().map(|r| format!("no turn's end is verified until this is repaired: {r}")));
     let novel = novel_policy_notices(core, sid, notices).await;
-    if !novel.is_empty() {
-        insert_startup_note(core, sid, guard.messages(), format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER)));
-    }
+    if !novel.is_empty() { insert_startup_note(core, sid, guard.messages(), format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER))); }
     let mut changes = ChangeWatch::new(core, root);
     if let Some(n) = settings_drift_note(core) { insert_startup_note(core, sid, guard.messages(), n); }
     let mut ep = match crate::providers::resolve(&settings, &core.data_dir) {
@@ -315,7 +276,7 @@ async fn run_loop(
     let caps = tools::OutputCaps { images: ep.image_input, ..tools::OutputCaps::from_settings(&settings, Some(ep.context_tokens)) };
     if first_turn { report_hook_failures(core, sid, hooks.session_start(sid, root, &cancelled).await); }
     let (mut stop_reason, mut spend, mut honored, mut turn_end_fired) = (String::from("max_iterations"), RequestSpend::for_settings(&settings), Vec::<String>::new(), false);
-    let turn_usage = std::sync::Mutex::new(TurnUsage::default());
+    let mut turn_usage = TurnUsage::default();
     let (context_tokens, origin) = (ep.context_tokens, client.origin());
     let (ratio_origin, estimate) = client.message_estimator(&origin);
     let mut prompt_ratio = route_ratio(core.sessions.lock().await.get(sid).and_then(|d| d.prompt_ratio.as_ref()), &ratio_origin);
@@ -336,18 +297,16 @@ async fn run_loop(
         narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
         notes::say_owed_budget_mark(core, sid, guard.messages(), req_budget, iter, &mut budget_noted, settings.request_budget.is_none()).await;
         crate::compaction::bound_session_images(core, sid, guard.messages(), settings.image_bytes).await;
+        let msgs = guard.messages();
         let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
         let window_budget = context_tokens.saturating_sub(ep.reply_reserve + 1024);
         let budget = to_estimate(window_budget, factor);
-        if schemas_outgrow_budget(budget, st) {
-            report_schemas_over_budget(core, sid, guard.messages(), to_real(st, factor), window_budget).await;
-        }
+        if schemas_outgrow_budget(budget, st) { report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await; }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
-        let (dropped, used) = match epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), guard.messages(), &mut spend, &mut read_cache).await {
-            Ok(pair) => pair,
-            Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; }
-        };
+        epoch.spec_audited = closing.is_spec_audited();
+        let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
+        let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
         if dropped > 0 { cut_gc_start = None; }
         let used_real = to_real(used, factor);
         if !spend.admits(used_real) { stop_reason = "budget_exhausted".into(); break 'turns; }
@@ -401,21 +360,22 @@ async fn run_loop(
                 r
             }
             Err(mut message) => {
-                let status = message.strip_prefix("backend returned ").and_then(|m| m.get(..3)?.parse::<u16>().ok());
+                let m = guard.messages();
+                let status = message.strip_prefix("backend returned ").and_then(|s| s.get(..3)?.parse::<u16>().ok());
                 let length = crate::compaction::refused_for_length(&message);
-                let lone = !length && batcher.lock().unwrap().thought_refused && guard.messages().iter_mut()
-                    .filter(|m| crate::client::blank_on_wire(m, false) && m.reasoning_origin.as_deref() == Some(origin.as_str()))
-                    .filter_map(|m| m.reasoning_origin.take()).count() > 0;
+                let lone = !length && batcher.lock().unwrap().thought_refused && m.iter_mut()
+                    .filter(|x| crate::client::blank_on_wire(x, false) && x.reasoning_origin.as_deref() == Some(origin.as_str()))
+                    .filter_map(|x| x.reasoning_origin.take()).count() > 0;
                 let try_reserve = ep.chatgpt.is_none() && limit > ep.reply_reserve && iter + 1 < max_iterations;
                 let handle_413 = status == Some(413) && !(length && try_reserve);
-                if handle_413 { crate::compaction::learn_image_bytes(core, sid, guard.messages()).await; }
-                let size = handle_413.then(|| size_steps.next(guard.messages(), &message)).flatten();
+                if handle_413 { crate::compaction::learn_image_bytes(core, sid, m).await; }
+                let size = handle_413.then(|| size_steps.next(m, &message)).flatten();
                 let images = image_refusal.is_none() && !length && status != Some(413)
                     && status.is_some_and(|c| (400..500).contains(&c) && !matches!(c, 401 | 403 | 408 | 429))
-                    && drop_images(guard.messages(), &message, false);
+                    && drop_images(m, &message, false);
                 if lone || images || size.is_some() {
                     if images { (at_reserve, reserve_refusal, no_room) = (false, None, false); }
-                    if lone || images || size.as_ref().is_some_and(|(_, ch)| *ch) { save_messages(core, sid, guard.messages(), true).await; }
+                    if lone || images || size.as_ref().is_some_and(|(_, ch)| *ch) { save_messages(core, sid, m, true).await; }
                     if images {
                         send(AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
                         image_refusal = Some(message.clone());
@@ -472,15 +432,16 @@ async fn run_loop(
         let kept = !thought_loop && (cut_thought || !content.trim().is_empty());
         let mut gc_rewrote = false;
         let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
+        let m = guard.messages();
         if finished_ok && !capped && (!tool_calls.is_empty() || !content.trim().is_empty()) {
             if let Some(start) = cut_gc_start.take() {
-                let end = guard.messages().len();
-                let anth = ep.wire_api == crate::providers::WireApi::Anthropic;
-                let sig = result.reasoning_details.is_some() || guard.messages()[start..end].iter().any(|m| m.reasoning_details.is_some());
-                if !(anth && sig) { gc_rewrote = notes::gc_recovered_cut_turns(guard.messages(), start, end); }
+                let end = m.len();
+                let sig = ep.wire_api == crate::providers::WireApi::Anthropic
+                    && (result.reasoning_details.is_some() || m[start..end].iter().any(|x| x.reasoning_details.is_some()));
+                if !sig { gc_rewrote = notes::gc_recovered_cut_turns(m, start, end); }
             }
         } else if finished_ok && capped {
-            if !result.calls_complete && !tool_calls.is_empty() { cut_gc_start.get_or_insert(guard.messages().len()); } else { cut_gc_start = None; }
+            cut_gc_start = (!result.calls_complete && !tool_calls.is_empty()).then(|| cut_gc_start.unwrap_or(m.len()));
         }
         if kept || !tool_calls.is_empty() {
             let mut recorded = tool_calls.clone();
@@ -492,8 +453,8 @@ async fn run_loop(
             if reply.reasoning_content.is_some() || reply.reasoning.is_some() || reply.reasoning_details.is_some() || tool_calls.iter().any(|c| c.extra_content.is_some()) {
                 reply.reasoning_origin = Some(client.origin());
             }
-            guard.messages().push(reply);
-            save_messages(core, sid, guard.messages(), gc_rewrote).await;
+            m.push(reply);
+            save_messages(core, sid, m, gc_rewrote).await;
         }
         if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
         if result.finish_reason == TRUNCATED {
@@ -527,15 +488,16 @@ async fn run_loop(
             cs.stalled = prev + usize::from(capped && spent && call_room.is_none() && !result.calls_complete);
         }
         if tool_calls.is_empty() {
+            let m = guard.messages();
             let mut written_call = (!capped && matches!(result.finish_reason.as_str(), "stop" | "tool_calls"))
                 .then(|| notes::written_call_recovery(&content, registry.tool_schemas_json())).flatten();
             text_calls = written_call.as_ref().map_or(0, |_| text_calls + 1);
             if let Some(n) = written_call.take_if(|_| text_calls <= 2 && iter + 1 < max_iterations) {
-                save_note(core, sid, guard.messages(), n).await;
+                save_note(core, sid, m, n).await;
                 continue 'turns;
             }
-            if thought_loop && notes::drop_trailing_cut_thoughts(guard.messages()) { save_messages(core, sid, guard.messages(), true).await; }
-            let next = to_real(st + guard.messages().iter().map(&estimate).sum::<usize>(), factor);
+            if thought_loop && notes::drop_trailing_cut_thoughts(m) { save_messages(core, sid, m, true).await; }
+            let next = to_real(st + m.iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, no_room, cut_thought);
             let max_stalls = if thought_loop && ep.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
@@ -545,14 +507,14 @@ async fn run_loop(
                 let ask = room.into_iter().chain(up.map(|_| ep.raised_limit(next, cs.raise))).max();
                 let rep_th = capped && kind == CutKind::Thought && closing.note_thought_cut(iter) && closing.st.executed_rounds > 0;
                 let n = notes::continuation_note(capped, &mut asked, limit, kind, ask, kept, thought_loop, rep_th);
-                save_note(core, sid, guard.messages(), n).await;
+                save_note(core, sid, m, n).await;
                 continue 'turns;
             }
             if silent && !capped { send_err(result.empty_reply_error()); stop_reason = "empty".into(); break 'turns; }
-            if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await { continue 'turns; }
+            if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, m).await { continue 'turns; }
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             if !capped && !silent && spend.admits_output() && written_call.is_none()
-                && maybe_closing_check(&mut closing, core, sid, guard.messages(), (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
+                && maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
             {
                 continue 'turns;
             }
@@ -562,13 +524,13 @@ async fn run_loop(
             report_hook_failures(core, sid, outcome.failures);
             let refused = outcome.refusal.is_some();
             if let Some(refusal) = outcome.refusal.filter(|r| r.continuations_left > 0) {
-                guard.messages().push(ChatMessage::note(refusal.reason.clone()));
-                if save_messages(core, sid, guard.messages(), false).await {
+                m.push(ChatMessage::note(refusal.reason.clone()));
+                if save_messages(core, sid, m, false).await {
                     send(AgentEvent::TurnRefused { hook: refusal.hook.clone(), reason: refusal.reason, continuation: honored.len(), continuations_left: refusal.continuations_left });
                     honored.push(refusal.hook);
                     continue 'turns;
                 }
-                guard.messages().pop();
+                m.pop();
                 let tail = hooks.fail_closed_reason().map(|r| format!("; this end is not verified: {r}")).unwrap_or_default();
                 send(AgentEvent::HookFailed {
                     hook: refusal.hook, event: "turn_end".into(),
@@ -582,131 +544,20 @@ async fn run_loop(
             break 'turns;
         }
         text_calls = 0;
-        let (mut ext_touched, mut batch_executed, mut batch_failed, mut edit_failed) = (false, false, false, false);
-        let mem_seen = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory.len();
-        let is_cut = |c: &crate::types::ToolCall| capped && !result.calls_complete && tool_calls.last().is_some_and(|l| std::ptr::eq(c, l));
-        let batch_mode = core.approval_mode_canonical(&canon);
-        let segments = partition_concurrent_runs(&tool_calls, |c| !is_cut(c) && batchable_call(c, &registry, &perms));
-        'calls: for seg in segments {
-            refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
-            if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
-            if seg.concurrent && mode == batch_mode {
-                let mut bctx = ReadonlyBatchCtx {
-                    core, session_id: sid, registry: &registry, project_root: root, canonical_root: &canon,
-                    caps, cancelled: cancelled.clone(), hooks: &mut hooks, permissions: &mut perms,
-                    policy_mode: &mut mode, parallelism: parallel_tool_limit(settings.max_parallel_tools),
-                    usage: &turn_usage, executed: &mut batch_executed, failed: &mut batch_failed, read_cache: &mut read_cache,
-                };
-                if execute_readonly_batch(&mut bctx, &tool_calls[seg.start..seg.end], guard.messages()).await {
-                    stop_reason = "cancelled".into();
-                    break 'turns;
-                }
-                continue 'calls;
-            }
-            for call in &tool_calls[seg.start..seg.end] {
-                refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
-                if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
-                let name = call.function.name.as_str();
-                let skip_bash = name == "bash" && edit_failed;
-                let mut finish = |o: &ToolOutcome, m: &mut Vec<ChatMessage>| {
-                    end_call(core, sid, &call.id, o, m);
-                    edit_failed |= matches!(name, "write_file" | "edit_file") && !o.ok;
-                };
-                if name.is_empty() {
-                    send(AgentEvent::ToolStart { call_id: call.id.clone(), name: String::new(), args: Value::Null });
-                    finish(&ToolOutcome::err("tool call has an empty function name; use a known tool name from the schema"), guard.messages());
-                    continue;
-                }
-                let parsed = if is_cut(call) { Err(None) } else { serde_json::from_str::<Value>(&call.function.arguments).map_err(Some) };
-                let args: Value = match parsed {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let sent = notes::malformed_args_snippet(&call.function.arguments, e.as_ref());
-                        let cause = e.map_or_else(|| notes::cut_off_call_error(limit, call_room), |e| format!("invalid JSON in tool arguments: {e}. The call did not run."));
-                        send(AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: Value::Null });
-                        finish(&ToolOutcome::err(format!("{cause} Arguments sent: {sent}")), guard.messages());
-                        continue;
-                    }
-                };
-                send(AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: args.clone() });
-                if let Some(msg) = skip_bash.then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| closing.bash_loop_block(name, &args)) {
-                    finish(&ToolOutcome::err(msg), guard.messages());
-                    continue;
-                }
-                let pre_mode = mode;
-                let mut pre = tools::pre_tool_use_checked(&hooks, sid, name, &args, root, &cancelled).await;
-                refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
-                if pre_mode != mode && !matches!(pre, PreToolResult::Cancelled) {
-                    pre = PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() };
-                }
-                match pre {
-                    PreToolResult::Block { reason } => { finish(&ToolOutcome::err(reason), guard.messages()); continue; }
-                    PreToolResult::Cancelled => { end_cancelled(core, sid, &call.id, guard.messages()); stop_reason = "cancelled".into(); break 'turns; }
-                    PreToolResult::Allow => {}
-                }
-                let perm = tools::evaluate_permissions(&perms, name, &args);
-                if let PermissionDecision::Deny { reason } = &perm { finish(&ToolOutcome::err(reason.clone()), guard.messages()); continue; }
-                let am = core.approval_mode_canonical(&canon);
-                let (force_allow, force_ask) = (matches!(perm, PermissionDecision::Allow), matches!(perm, PermissionDecision::Ask));
-                let refused = if am == ApprovalMode::Readonly && registry.is_mutating(name) {
-                    Some(("This session is read-only; mutating tools are disabled. Explain what you would do instead.", false))
-                } else if am == ApprovalMode::Readonly && force_ask {
-                    Some(("This session is read-only; calls requiring approval are disabled.", false))
-                } else if am == ApprovalMode::Ask && !force_allow && (force_ask || registry.is_mutating(name)) {
-                    let env = match registry.get(name).map(|s| &s.kind) {
-                        Some(crate::registry::ToolKind::External(ext)) => ext.env.clone(),
-                        _ => Vec::new(),
-                    };
-                    let ans = request_approval(core, sid, name, &args, env, &cancelled).await;
-                    core.refresh_saved_approval_modes();
-                    match ans {
-                        ApprovalOutcome::Approved if core.approval_mode_canonical(&canon) == ApprovalMode::Readonly => Some(("This session is now read-only; the pending action was not executed.", false)),
-                        ApprovalOutcome::Approved => None,
-                        ApprovalOutcome::Declined => Some((DECLINED_MESSAGE, false)),
-                        ApprovalOutcome::TimedOut => Some((APPROVAL_TIMEOUT_MESSAGE, false)),
-                        ApprovalOutcome::Cancelled => Some((USER_CANCELLED, true)),
-                    }
-                } else {
-                    None
-                };
-                if let Some((_, true)) = refused {
-                    end_cancelled(core, sid, &call.id, guard.messages());
-                    stop_reason = "cancelled".into();
-                    break 'turns;
-                }
-                let (mut outcome, executed, pre_bash, bash_elapsed) = match refused {
-                    Some((msg, _)) => (ToolOutcome::err(msg), false, None, Duration::ZERO),
-                    None => {
-                        let pre_bash = closing.before_bash(name, &args);
-                        let t0 = std::time::Instant::now();
-                        let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
-                        (out, true, pre_bash, t0.elapsed())
-                    }
-                };
-                if executed {
-                    read_cache.observe(name, &args, &mut outcome, registry.is_mutating(name));
-                    let fs = tools::post_tool_use_checked(&hooks, sid, name, &args, root, &outcome, &cancelled).await;
-                    report_hook_failures(core, sid, fs);
-                }
-                finish(&outcome, guard.messages());
-                let mutated = closing.record(name, &args, executed, outcome.ok, &outcome.output, pre_bash);
-                if executed {
-                    if name == "bash" && !mutated { closing.observe_bash_time(bash_elapsed, &outcome.output); }
-                    count_usage(&turn_usage, &registry, root, name, &args, outcome.ok);
-                    ran |= edited && tools::ran_shell_command(name, &args);
-                    edited |= mutated;
-                    if registry.is_mutating(name) {
-                        ext_touched = true;
-                        let cur = Permissions::discover_for_mode(root, &core.data_dir, core.approval_mode_canonical(&canon));
-                        let (inert, fc) = (cur.notices().to_vec(), cur.fail_closed_reason().map(str::to_string));
-                        perms.reload(cur);
-                        narrate_permissions_reload(core, sid, root, &perms, fc, inert, guard.messages()).await;
-                        changes.after_mutation(core, sid, root, &canon, guard.messages());
-                    }
-                }
-            }
-        }
-        if closing.end_round(batch_executed) {
+        let mem_seen = turn_usage.memory.len();
+        let mut creds = crate::providers::credentials(core.settings.lock().unwrap().api_key.as_deref(), &core.data_dir);
+        let Some((ed, rn, ext_touched)) = ToolRoundCtx {
+            core, sid, reg: &registry, root, canon: &canon, caps, cancel: &cancelled,
+            hooks: &mut hooks, perms: &mut perms, mode: &mut mode, par: settings.max_parallel_tools,
+            usage: &mut turn_usage, rc: &mut read_cache, cl: &mut closing, chg: &mut changes,
+            creds: &mut creds, cut: (capped && !result.calls_complete).then_some((limit, call_room)),
+            msgs: guard.messages(),
+        }.execute(&tool_calls, edited, ran).await else {
+            stop_reason = "cancelled".into();
+            break 'turns;
+        };
+        (edited, ran) = (ed, rn);
+        if closing.end_round(false) {
             closing.observe_round(&tool_calls);
             if let Some(hint) = closing.take_loop_hint() { append_and_emit_note(core, sid, guard.messages(), &hint); }
             epoch.observe_round(guard.messages(), factor, &estimate);
@@ -716,8 +567,9 @@ async fn run_loop(
             append_and_emit_note(core, sid, guard.messages(), &text);
         }
         let refrozen = ext_touched && refreeze_between_iterations(core, sid, root, &mut registry, &mut note, guard.messages()).await;
-        let mem_written = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory[mem_seen..].iter().any(|(_, k)| k == "write");
-        if !refrozen && mem_written { refresh_note_after_memory_write(core, sid, root, &registry, &mut note).await; }
+        if !refrozen && turn_usage.memory[mem_seen..].iter().any(|(_, k)| k == "write") {
+            refresh_note_after_memory_write(core, sid, root, &registry, &mut note).await;
+        }
         narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
         store_note(guard.messages(), note.as_deref());
         save_messages(core, sid, guard.messages(), false).await;
@@ -739,55 +591,14 @@ async fn run_loop(
     if save_messages(core, sid, guard.messages(), rewrite).await { sessions::end_turn(core, sid, guard.messages()); }
     else { sessions::touch(core, sid); }
     guard.commit().await;
-    {
-        let delta = std::mem::take(&mut *turn_usage.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = sessions::record_extension_usage(&core.data_dir, root, &delta.usage);
-        crate::memory::record_accesses(root, &delta.memory);
-    }
+    let _ = sessions::record_extension_usage(&core.data_dir, root, &turn_usage.usage);
+    crate::memory::record_accesses(root, &turn_usage.memory);
     if !turn_end_fired { end_turn_hooks(core, sid, &hooks, root, &stop_reason, &honored).await; }
     stop_reason
 }
 async fn end_turn_hooks(core: &Arc<Core>, sid: &str, hooks: &Hooks, root: &Path, stop_reason: &str, refused: &[String]) {
     let attempt = TurnEndAttempt { refused, blockable: false };
     report_hook_failures(core, sid, hooks.turn_end(sid, root, stop_reason, attempt, None).await.failures);
-}
-async fn request_approval(
-    core: &Arc<Core>, sid: &str, name: &str, args: &Value, env: Vec<String>, cancelled: &Arc<CancelToken>,
-) -> ApprovalOutcome {
-    let approval_id = uuid::Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel::<bool>();
-    core.approvals.lock().unwrap().insert(approval_id.clone(), tx);
-    core.send_agent(sid, AgentEvent::ApprovalRequest {
-        approval_id: approval_id.clone(), name: name.into(), summary: crate::registry::summarize_call(name, args),
-        detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
-    });
-    let outcome = tokio::select! {
-        r = rx => if matches!(r, Ok(true)) { ApprovalOutcome::Approved } else { ApprovalOutcome::Declined },
-        _ = cancelled.cancelled() => ApprovalOutcome::Cancelled,
-        _ = tokio::time::sleep(APPROVAL_TIMEOUT) => ApprovalOutcome::TimedOut,
-    };
-    core.approvals.lock().unwrap().remove(&approval_id);
-    let label = match outcome {
-        ApprovalOutcome::Approved => "approved",
-        ApprovalOutcome::Declined => "declined",
-        ApprovalOutcome::TimedOut => "timed_out",
-        ApprovalOutcome::Cancelled => "cancelled",
-    };
-    core.send_agent(sid, AgentEvent::ApprovalSettled { approval_id, outcome: label.into() });
-    outcome
-}
-fn approval_detail(args: &Value) -> String {
-    if let Some(obj) = args.as_object() {
-        let parts: Vec<String> = tools::APPROVAL_DETAIL_KEYS.iter().filter_map(|&k| {
-            let v = obj.get(k)?;
-            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            let clipped: String = s.replace(['\n', '\r'], " ").chars().take(120).collect();
-            (!clipped.is_empty()).then(|| format!("{k}={clipped}"))
-        }).collect();
-        if !parts.is_empty() { return parts.join(" · "); }
-    }
-    let raw = args.to_string();
-    if matches!(raw.as_str(), "null" | "{}") { String::new() } else { raw.chars().take(160).collect() }
 }
 #[cfg(test)]
 #[path = "reply_limit_tests.rs"]
@@ -796,7 +607,9 @@ mod reply_limit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch::collect_bounded;
+    use crate::batch::{classify_call, collect_bounded, parallel_tool_limit, schedule_waves};
+    use crate::permissions::PermissionDecision;
+    use std::time::Duration;
     use crate::client::StreamDelta;
     use crate::compaction::DIGEST_PREFIX;
     use crate::notes::{canonical_notice, policy_notice_hash, rehydrate_policy_notices};
@@ -1129,7 +942,7 @@ mod tests {
             assert_eq!(sessions::meta(&core, &id).unwrap().resume_points, vec![10]);
             assert!(sessions::load_archive(&core, &id).is_empty());
             let retried = run_compact(&core, &id, &project, &Arc::new(CancelToken::default())).await.unwrap();
-            assert!(retried.compacted_messages > 0 && !sessions::load_archive(&core, &id).is_empty());
+            assert!(retried.2 > 0 && !sessions::load_archive(&core, &id).is_empty());
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -1244,7 +1057,9 @@ mod tests {
         ).unwrap();
         let reg = Registry::build(&project.join("data"), &project);
         let perms = TurnPermissions::new(Permissions::default());
-        let calls = vec![
+        let closing = ClosingCheck::new(&project);
+        let (canon_root, canon_data) = (crate::state::canonical_root(&project), crate::state::canonical_root(&project.join("data")));
+        let calls = [
             tc("1", "read_file", r#"{"path":"a"}"#),
             tc("2", "peek", r#"{"key":"b"}"#),
             tc("3", "write_file", r#"{"path":"c","content":"x"}"#),
@@ -1254,9 +1069,10 @@ mod tests {
             tc("7", "nope", "{}"),
             tc("8", "list_dir", r#"{"path":"."}"#),
         ];
-        let segs = partition_concurrent_runs(&calls, |c| batchable_call(c, &reg, &perms));
-        let summary: Vec<(usize, usize, bool)> = segs.iter().map(|s| (s.start, s.end, s.concurrent)).collect();
-        assert_eq!(summary, [(0, 2, true), (2, 3, false), (3, 5, true), (5, 6, false), (6, 7, false), (7, 8, false)]);
+        let keys: Vec<_> = calls.iter().map(|c| {
+            classify_call(c, false, ApprovalMode::Auto, &reg, &perms, &closing, &project, &canon_root, &canon_data)
+        }).collect();
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0], vec![1], vec![2], vec![3, 4], vec![5], vec![6], vec![7]]);
         assert_eq!([0, 1, 4, 33, usize::MAX].map(parallel_tool_limit), [1, 1, 4, 32, 32]);
 
         let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1464,24 +1280,21 @@ mod tests {
             std::fs::write(sd.join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\nbody\n")).unwrap();
         }
         let reg = Registry::build(&core.data_dir, &project);
-        let usage = StdMutex::new(TurnUsage::default());
-        count_usage(&usage, &reg, &project, "read_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), true);
-        count_usage(&usage, &reg, &project, "edit_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), true);
-        count_usage(&usage, &reg, &project, "write_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), false);
-        count_usage(&usage, &reg, &project, "read_file", &serde_json::json!({"path": "src/main.rs"}), true);
+        let mut usage = TurnUsage::default();
+        count_usage(&mut usage, &reg, &project, "read_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), true);
+        count_usage(&mut usage, &reg, &project, "edit_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), true);
+        count_usage(&mut usage, &reg, &project, "write_file", &serde_json::json!({"path": ".openmax/memory/p.md"}), false);
+        count_usage(&mut usage, &reg, &project, "read_file", &serde_json::json!({"path": "src/main.rs"}), true);
         count_usage(
-            &usage,
+            &mut usage,
             &reg,
             &project,
             "read_file",
             &serde_json::json!({"files": [".agents/skills/alpha/SKILL.md", {"path": ".agents/skills/beta/SKILL.md"}, {"file": ".openmax/memory/q.md"}]}),
             true,
         );
-        {
-            let u = usage.lock().unwrap();
-            assert_eq!(u.usage.skills, vec!["alpha", "beta"]);
-            assert_eq!(u.memory, vec![("p".into(), "read".into()), ("p".into(), "write".into()), ("q".into(), "read".into())]);
-        }
+        assert_eq!(usage.usage.skills, vec!["alpha", "beta"]);
+        assert_eq!(usage.memory, vec![("p".into(), "read".into()), ("p".into(), "write".into()), ("q".into(), "read".into())]);
 
         // accept_steers delivers queued steer.
         core.steers.lock().unwrap().insert(id1.clone(), vec!["save report".into()]);

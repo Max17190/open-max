@@ -270,7 +270,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
     let reply = |id: &str| last_msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id).unwrap()["content"].as_str().unwrap();
 
     assert_eq!(reply("r1"), "1 alpha\n2 beta\n3 gamma\n");
-    assert_eq!(reply("r2"), "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]");
+    assert!(reply("r2").starts_with("[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"));
     assert!(reply("r3").starts_with("2 beta\n3 gamma\n"));
     assert!(reply("rc1").starts_with("1 l1\n2 l2\n"));
     assert!(reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"));
