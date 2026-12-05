@@ -1,20 +1,19 @@
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{future::Future, sync::Arc};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use crate::agent::{count_usage, refresh_approval_policy_canonical, TurnUsage};
-use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
-use crate::notes::{self, has_tok, narrate_permissions_reload, report_hook_failures, shell_words, BashSnapshot, ChangeWatch, ClosingCheck};
+use crate::notes::{self, has_tok, narrate_permissions_reload, report_hook_failures};
+use crate::notes::{shell_words, BashSnapshot, ChangeWatch, ClosingCheck};
 use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 use crate::registry::{self, Registry};
 use crate::state::{CancelToken, Core, CALL_ID};
-use crate::text::one_line;
 use crate::tools::{self, ToolOutcome};
 use crate::types::{AgentEvent, ChatMessage, ToolCall};
+use crate::{config::ApprovalMode, text::one_line};
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
 pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no response. Stop and summarize what you were about to do.";
@@ -23,9 +22,9 @@ const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to p
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResourceKey { Free, ReadBash, ReadCheckBash, TestBash, ReadPaths(Vec<PathBuf>), WritePaths(Vec<PathBuf>), Barrier }
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize { configured.clamp(1, 32) }
-pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usize) -> Vec<F::Output> {
-    let it = futures.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) });
-    let mut done: Vec<_> = futures_util::stream::iter(it).buffer_unordered(parallel_tool_limit(parallelism)).collect().await;
+pub(crate) async fn collect_bounded<F: Future>(futs: Vec<F>, par: usize) -> Vec<F::Output> {
+    let it = futs.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) });
+    let mut done: Vec<_> = futures_util::stream::iter(it).buffer_unordered(parallel_tool_limit(par)).collect().await;
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, o)| o).collect()
 }
@@ -200,26 +199,38 @@ pub(crate) fn schedule_waves(keys: &[ResourceKey], hoist: bool) -> Vec<Vec<usize
     for (i, &w) in w_of.iter().enumerate() { waves[w].push(i); }
     waves.into_iter().filter(|w| !w.is_empty()).collect()
 }
-fn clean_write_paths(name: &str, args: &Value, root: &Path, c_root: &Path, c_data: &Path) -> Option<Vec<PathBuf>> {
-    if !is_file_write(name) || tools::verify_command(args).is_some() { return None; }
-    let raw = tools::edit_target_paths(args);
-    let ps: Vec<_> = raw.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect::<Option<_>>()?;
+type Roots<'a> = (&'a Path, &'a Path, &'a Path);
+fn clean_write_paths(n: &str, a: &Value, (r, cr, cd): Roots<'_>, av: bool) -> Option<Vec<PathBuf>> {
+    if !is_file_write(n) || (!av && tools::verify_command(a).is_some()) { return None; }
+    let raw = tools::edit_target_paths(a);
+    let ps: Vec<_> = raw.iter().map(|p| tools::resolve_read_path(r, p).ok()).collect::<Option<_>>()?;
     let bad = |(r, c): (&String, &PathBuf)| {
         #[cfg(unix)] let lnk = std::fs::metadata(c).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
         #[cfg(not(unix))] let lnk = false;
-        lnk || r.contains(".openmax") || c.starts_with(c_data) || c.strip_prefix(c_root).is_ok_and(|x| x.starts_with(".openmax"))
+        lnk || r.contains(".openmax") || c.starts_with(cd) || c.strip_prefix(cr).is_ok_and(|x| x.starts_with(".openmax"))
     };
     (!ps.is_empty() && !raw.iter().zip(&ps).any(bad)).then_some(ps)
 }
+fn repair_call(call: &ToolCall, cut: bool, reg: &Registry) -> Option<(String, Value)> {
+    let mut args = (!cut).then(|| serde_json::from_str::<Value>(&call.function.arguments).ok()).flatten()?;
+    let fixed = tools::repair_tool_call(&call.function.name, &mut args);
+    Some((if reg.get(&call.function.name).is_some() { call.function.name.clone() } else { fixed.into_owned() }, args))
+}
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_call(
     call: &ToolCall, cut: bool, mode: ApprovalMode, reg: &Registry, perms: &TurnPermissions,
     cl: &ClosingCheck<'_>, root: &Path, c_root: &Path, c_data: &Path,
 ) -> ResourceKey {
+    classify_call_inner(call, (cut, false, mode), (reg, perms, cl), (root, c_root, c_data))
+}
+type ClsEnv<'a> = (&'a Registry, &'a TurnPermissions, &'a ClosingCheck<'a>);
+fn classify_call_inner(c: &ToolCall, f: (bool, bool, ApprovalMode), e: ClsEnv<'_>, rs: Roots<'_>) -> ResourceKey {
     use ResourceKey::*;
-    let n = call.function.name.as_str();
-    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return Barrier };
-    if cut || n.is_empty() || reg.get(n).is_none() { return Barrier; }
+    let ((cut, split_v, mode), (reg, perms, cl)) = (f, e);
+    let Some((name, args)) = repair_call(c, cut, reg) else { return Barrier };
+    let n = name.as_str();
+    if n.is_empty() || reg.get(n).is_none() { return Barrier; }
     let perm = tools::evaluate_permissions(perms, n, &args);
     if matches!(perm, PermissionDecision::Deny { .. }) || (matches!(perm, PermissionDecision::Ask) && mode != ApprovalMode::Auto) { return Barrier; }
     let ok_m = mode == ApprovalMode::Auto || (mode != ApprovalMode::Readonly && matches!(perm, PermissionDecision::Allow));
@@ -227,9 +238,9 @@ pub(crate) fn classify_call(
         "list_dir" | "glob" | "grep" => Free,
         "read_file" => {
             let r = tools::read_target_paths(&args);
-            if r.is_empty() { Free } else { r.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect::<Option<_>>().map_or(Free, ReadPaths) }
+            if r.is_empty() { Free } else { r.iter().map(|p| tools::resolve_read_path(rs.0, p).ok()).collect::<Option<_>>().map_or(Free, ReadPaths) }
         }
-        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, root, c_root, c_data).map_or(Barrier, WritePaths),
+        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, rs, split_v).map_or(Barrier, WritePaths),
         "bash" if ok_m && args["commands"].is_null() && cl.bash_loop_block(n, &args).is_none() => args["command"].as_str().and_then(classify_parallel_bash).unwrap_or(Barrier),
         _ if !reg.is_mutating(n) && (ok_m || mode == ApprovalMode::Readonly) => ReadBash,
         _ => Barrier,
@@ -267,6 +278,7 @@ pub(crate) struct ToolRoundCtx<'a, 'b> {
     pub(crate) cut: Option<(usize, Option<usize>)>,
     pub(crate) msgs: &'a mut Vec<ChatMessage>,
 }
+type WaveOut = (ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
 type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
 #[derive(Default)]
 struct RoundState {
@@ -309,10 +321,10 @@ async fn syntax_check_script(abs: &Path) -> Result<(), String> {
         _ => Ok(()),
     }
 }
-fn manifest_target_info(rel: &str, abs: &Path, fresh: &Registry, hooks: &Hooks) -> Option<(String, bool)> {
-    if !rel.starts_with(".openmax/tools/") { return hooks.find_by_path(abs).and_then(|h| h.script().map(|s| (s.into(), h.command == s && h.command.contains('/')))); }
+fn manifest_target_info(rel: &str, abs: &Path, reg: &Registry, hk: &Hooks) -> Option<(String, bool)> {
+    if !rel.starts_with(".openmax/tools/") { return hk.find_by_path(abs).and_then(|h| h.script().map(|s| (s.into(), h.command == s && h.command.contains('/')))); }
     let c = crate::state::canonical_root(abs);
-    fresh.tools.iter().find_map(|s| match &s.kind {
+    reg.tools.iter().find_map(|s| match &s.kind {
         registry::ToolKind::External(e) if crate::state::canonical_root(&e.source_path) == c => {
             let ts = e.script_target().to_string_lossy().into_owned();
             (ts.contains('/') || crate::hooks::interpreter_script(&e.command, &e.args).is_some()).then(|| (ts.clone(), e.command == ts && e.command.contains('/')))
@@ -342,7 +354,8 @@ impl ToolRoundCtx<'_, '_> {
         self.msgs.push(m);
     }
     fn classify(&self, calls: &[ToolCall], i: usize, c_data: &Path) -> ResourceKey {
-        classify_call(&calls[i], self.cut.is_some() && i + 1 == calls.len(), *self.mode, self.reg, self.perms, self.cl, self.root, self.canon, c_data)
+        let cut = self.cut.is_some() && i + 1 == calls.len();
+        classify_call_inner(&calls[i], (cut, calls.len() >= 2, *self.mode), (self.reg, self.perms, self.cl), (self.root, self.canon, c_data))
     }
     async fn refresh(&mut self, st: &mut RoundState) {
         let prev = *self.mode;
@@ -359,21 +372,23 @@ impl ToolRoundCtx<'_, '_> {
         st.reload = false;
         st.epoch += 1;
     }
-    async fn pre_gate(&mut self, name: &str, args: &Value, st: &mut RoundState) -> (PreToolResult, bool) {
+    async fn pre_gate(&mut self, n: &str, a: &Value, st: &mut RoundState) -> (PreToolResult, bool) {
         if self.hooks.is_empty() { return (PreToolResult::Allow, false); }
         let prev = *self.mode;
-        let pre = tools::pre_tool_use_checked(self.hooks, self.sid, name, args, self.root, self.cancel).await;
+        let pre = tools::pre_tool_use_checked(self.hooks, self.sid, n, a, self.root, self.cancel).await;
         self.cl.invalidate_ws_cache();
         self.refresh(st).await;
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
-    async fn validate_written_extensions(&self, targets: &[(String, bool, bool)], o: &mut ToolOutcome) {
-        let (data, root, live_mode) = (&self.core.data_dir, self.root, self.core.approval_mode_canonical(self.canon));
-        let raw: Vec<String> = targets.iter().map(|(r, ..)| r.clone()).collect();
-        let mut notes = crate::doctor::validate_written_paths(&raw, root, data, live_mode);
-        let (fresh, fhooks, mut calm) = (Registry::build(data, root), Hooks::discover_for_mode(root, data, live_mode), Vec::new());
-        for (rel, checked, _) in targets {
+    async fn validate_written_extensions(&self, tgts: &[(String, bool, bool)], o: &mut ToolOutcome) {
+        let (data, root) = (&self.core.data_dir, self.root);
+        let lm = self.core.approval_mode_canonical(self.canon);
+        let raw: Vec<String> = tgts.iter().map(|(r, ..)| r.clone()).collect();
+        let mut notes = crate::doctor::validate_written_paths(&raw, root, data, lm);
+        let (fresh, mut calm) = (Registry::build(data, root), Vec::new());
+        let fhooks = Hooks::discover_for_mode(root, data, lm);
+        for (rel, checked, _) in tgts {
             if !crate::doctor::is_ext_rel(rel) { continue; }
             let (abs, pfx) = (root.join(rel), format!("{rel}:"));
             if registry::is_tool_manifest(&abs) {
@@ -395,24 +410,25 @@ impl ToolRoundCtx<'_, '_> {
                 if let Err(e) = syntax_check_script(&abs).await { notes.push(format!("{rel}: syntax error: {e}")); }
             }
         }
-        let ok_run = notes.is_empty() && calm.is_empty() && !targets.iter().any(|x| x.2)
-            && live_mode == ApprovalMode::Auto && *self.mode == ApprovalMode::Auto
+        let ok_run = notes.is_empty() && calm.is_empty() && !tgts.iter().any(|x| x.2)
+            && lm == ApprovalMode::Auto && *self.mode == ApprovalMode::Auto
             && self.hooks.fail_closed_reason().is_none() && fhooks.fail_closed_reason().is_none();
         if ok_run {
-            let fperms = Permissions::discover_for_mode(root, data, live_mode);
+            let fperms = Permissions::discover_for_mode(root, data, lm);
             let both_ok = |n: &str, a: &Value, strict: bool| {
                 [tools::evaluate_permissions(self.perms, n, a), fperms.evaluate(n, a)]
                     .into_iter().all(|d| matches!(d, PermissionDecision::Allow) || (!strict && matches!(d, PermissionDecision::Default)))
             };
             if both_ok("bash", &json!({"command": ""}), false) {
-                for (rel, ..) in targets.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
+                for (rel, ..) in tgts.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
                     let Some(hk) = fhooks.find_by_path(&root.join(rel)) else { continue };
                     let cmd = std::iter::once(hk.command.as_str()).chain(hk.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-                    if !both_ok("bash", &json!({"command": cmd}), false) { continue; }
-                    if let Some(err) = crate::hooks::dry_run_hook(hk, root, self.cancel).await { notes.push(format!("{rel}: {err}")); }
+                    if both_ok("bash", &json!({"command": cmd}), false) {
+                        if let Some(err) = crate::hooks::dry_run_hook(hk, root, self.cancel).await { notes.push(format!("{rel}: {err}")); }
+                    }
                 }
             }
-            let wset: std::collections::HashSet<PathBuf> = targets.iter().map(|(r, ..)| crate::state::canonical_root(&root.join(r))).collect();
+            let wset: std::collections::HashSet<_> = tgts.iter().map(|(r, ..)| crate::state::canonical_root(&root.join(r))).collect();
             let ex_caps = tools::OutputCaps { images: false, ..self.caps };
             for spec in &fresh.tools {
                 let registry::ToolKind::External(ext) = &spec.kind else { continue };
@@ -433,19 +449,19 @@ impl ToolRoundCtx<'_, '_> {
                 if let Some(m) = err { notes.push(format!("{n}: [example] {m}")); }
             }
         }
-        let card = if notes.is_empty() { None } else {
-            targets.iter().find(|(r, ..)| notes.iter().any(|m| m.starts_with(&format!("{r}:")))).or_else(|| targets.first()).and_then(|(r, ..)| ext_fix_card(r))
-        };
+        let card = (!notes.is_empty()).then(|| {
+            tgts.iter().find(|(r, ..)| notes.iter().any(|m| m.starts_with(&format!("{r}:")))).or_else(|| tgts.first()).and_then(|(r, ..)| ext_fix_card(r))
+        }).flatten();
         notes.extend(calm);
         if !notes.is_empty() {
             let tail = card.map_or(String::new(), |c| format!("\nCanonical example:\n{c}"));
             o.output.push_str(&format!("\n[ext check: {}{tail}]", notes.join("; ")));
         }
     }
-    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState, has_later_write: bool) {
+    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran): Ready, st: &mut RoundState, later: bool) {
         let n = call.function.name.as_str();
         let is_mut = self.reg.is_mutating(n);
-        if ran_info.is_some() && o.ok && is_file_write(n) {
+        if ran.is_some() && o.ok && is_file_write(n) {
             let checked = tools::verify_command(&args).is_none();
             let has_diag = o.output.contains("\n[diag:");
             for raw in tools::edit_target_paths(&args) {
@@ -454,18 +470,18 @@ impl ToolRoundCtx<'_, '_> {
                 else { st.pending_ext_targets.push((rel, checked, has_diag)); }
             }
         }
-        if !st.pending_ext_targets.is_empty() && !has_later_write {
+        if !st.pending_ext_targets.is_empty() && !later {
             let targets = std::mem::take(&mut st.pending_ext_targets);
             self.validate_written_extensions(&targets, &mut o).await;
         }
-        if ran_info.is_some() && !self.hooks.is_empty() {
+        if ran.is_some() && !self.hooks.is_empty() {
             let fs = tools::post_tool_use_checked(self.hooks, self.sid, n, &args, self.root, &o, self.cancel).await;
             self.cl.invalidate_ws_cache();
             report_hook_failures(self.core, self.sid, fs);
         }
         self.end(&call.id, &o);
         st.ef |= is_file_write(n) && !o.ok;
-        let Some((pre, dt)) = ran_info else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
+        let Some((pre, dt)) = ran else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
         let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
         if mutated && st.wave_last_ran == Some(idx) { self.cl.mark_par_wave_dirty(); }
         if n == "bash" && !mutated { self.cl.observe_bash_time(dt, if o.ok { "" } else { &o.output }); }
@@ -473,12 +489,12 @@ impl ToolRoundCtx<'_, '_> {
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
         st.edited |= mutated;
         if is_mut && (!matches!(st.keys[idx], ResourceKey::ReadBash) || mutated) {
-            let clean_w = clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_some();
-            let agents_w = tools::edit_target_paths(&args).iter().any(|p| p.contains(".agents") || p.ends_with("AGENTS.md"));
-            if !(is_file_write(n) && clean_w && !agents_w) {
+            let cw = clean_write_paths(n, &args, (self.root, self.canon, &st.c_data), false).is_some();
+            let aw = tools::edit_target_paths(&args).iter().any(|p| p.contains(".agents") || p.ends_with("AGENTS.md"));
+            if !(is_file_write(n) && cw && !aw) {
                 st.ext = true;
                 let defer = matches!(st.keys[idx], ResourceKey::ReadCheckBash | ResourceKey::TestBash) && st.wave_last_ran.is_some_and(|l| idx != l);
-                if !defer && !clean_w { self.reload_policy(st).await; }
+                if !defer && !cw { self.reload_policy(st).await; }
             } else { st.reload = true; }
         }
     }
@@ -497,10 +513,10 @@ impl ToolRoundCtx<'_, '_> {
             st.next += 1;
         }
     }
-    async fn check_approval(&mut self, n: &str, args: &Value, perm: &PermissionDecision, batch: bool) -> Option<(&'static str, bool)> {
+    async fn check_approval(&mut self, n: &str, a: &Value, p: &PermissionDecision, b: bool) -> Option<(&'static str, bool)> {
         let am = self.core.approval_mode_canonical(self.canon);
-        let (ask, is_mut) = (matches!(perm, PermissionDecision::Ask), self.reg.is_mutating(n));
-        match (batch, am, perm, is_mut) {
+        let (ask, is_mut) = (matches!(p, PermissionDecision::Ask), self.reg.is_mutating(n));
+        match (b, am, p, is_mut) {
             (_, ApprovalMode::Readonly, _, true) => return Some(("This session is read-only; mutating tools are disabled. Explain what you would do instead.", false)),
             (_, ApprovalMode::Readonly, PermissionDecision::Ask, false) => return Some(("This session is read-only; calls requiring approval are disabled.", false)),
             (true, m, PermissionDecision::Ask, _) if m != ApprovalMode::Auto => return Some(("permission rule requires approval; re-run outside a concurrent batch", false)),
@@ -510,12 +526,11 @@ impl ToolRoundCtx<'_, '_> {
             _ => return None,
         }
         let env = match self.reg.get(n).map(|s| &s.kind) { Some(registry::ToolKind::External(e)) => e.env.clone(), _ => Vec::new() };
-        let id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel::<bool>();
+        let (id, (tx, rx)) = (uuid::Uuid::new_v4().to_string(), oneshot::channel::<bool>());
         crate::lock(&self.core.approvals).insert(id.clone(), tx);
         self.send(AgentEvent::ApprovalRequest {
-            approval_id: id.clone(), name: n.into(), summary: registry::summarize_call(n, args),
-            detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
+            approval_id: id.clone(), name: n.into(), summary: registry::summarize_call(n, a),
+            detail: approval_detail(a), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
         });
         let (lbl, out) = tokio::select! {
             r = rx => if matches!(r, Ok(true)) { ("approved", None) } else { ("declined", Some((DECLINED_MESSAGE, false))) },
@@ -530,11 +545,47 @@ impl ToolRoundCtx<'_, '_> {
             Some(("This session is now read-only; the pending action was not executed.", false))
         } else { out }
     }
-    async fn run_group(&mut self, calls: &[ToolCall], group: &[usize], st: &mut RoundState) -> bool {
-        let batch = group.len() >= 2;
-        let (mut parsed, mut blocked) = (Vec::with_capacity(group.len()), Vec::with_capacity(group.len()));
+    async fn run_split_verifies(&mut self, (calls, grp, rem): (&[ToolCall], &[usize], &[usize]), (parsed, sv): (&[Value], &[Option<String>]), outs: &mut [WaveOut], ef: bool) {
+        for pos in 0..grp.len() {
+            let Some(vc) = sv[pos].as_deref().filter(|_| outs[pos].0.ok) else { continue };
+            let mut defer = (pos + 1..grp.len()).any(|q| sv[q].as_deref() == Some(vc) && outs[q].0.ok);
+            for &r in rem {
+                if defer { break; }
+                let rn = calls[r].function.name.as_str();
+                if is_file_write(rn) {
+                    if serde_json::from_str::<Value>(&calls[r].function.arguments).ok().as_ref().and_then(tools::verify_command) == Some(vc) { defer = true; }
+                } else if !matches!(rn, "read_file" | "glob" | "grep" | "list_dir") { break; }
+            }
+            let o = &mut outs[pos].0;
+            if let Some(msg) = match (defer, ef, self.cancel.is_cancelled()) {
+                (true, _, _) => Some("\n[verify deduplicated; runs once on final edit]"),
+                (_, true, _) => Some("\n[verify skipped: another edit in this batch failed]"),
+                (_, _, true) => Some("\n[verify cancelled]"),
+                _ => None,
+            } { o.output.push_str(msg); continue; }
+            let mut va = json!({"command": vc});
+            if let Some(t) = (0..=pos).filter(|&q| sv[q].as_deref() == Some(vc)).filter_map(|q| parsed[q]["timeout_secs"].as_u64()).max() { va["timeout_secs"] = t.into(); }
+            let vc_caps = tools::OutputCaps { explicit_output_bytes: Some(self.caps.verify_output_bytes()), ..self.caps };
+            let (id, d) = (calls[grp[pos]].id.clone(), &self.core.data_dir);
+            let sub = CALL_ID.scope(id, self.reg.execute("bash", &va, d, self.root, vc_caps, self.cancel.clone())).await;
+            let (h, b) = if sub.ok { ("exit 0", sub.output.as_str()) } else { sub.output.split_once('\n').unwrap_or((&sub.output, "")) };
+            let lbl = h.strip_prefix("exit code ").map_or_else(|| h.to_string(), |x| format!("exit {x}"));
+            let ok = sub.ok;
+            (o.process_bytes, o.process_truncated) = (sub.process_bytes, sub.process_truncated);
+            o.output.push_str(&format!("\n[verify {lbl}]\n{b}"));
+            o.shell_sub_outcomes.push((vc.into(), sub));
+            o.read_snapshots.retain(|s| tools::file_matches_stamp(&s.path, s.stamp));
+            if !ok && self.hooks.is_empty() && !self.cancel.is_cancelled() {
+                self.rc.append_bash_error_context(o, d, self.caps.large_window, Some(self.perms), self.cancel).await;
+            }
+        }
+    }
+    async fn run_group(&mut self, calls: &[ToolCall], grp: &[usize], rem: &[usize], st: &mut RoundState) -> bool {
+        let batch = grp.len() >= 2;
+        let mut parsed = Vec::with_capacity(grp.len());
+        let mut blocked = Vec::with_capacity(grp.len());
         let err_slot = |m: &str| Some((Value::Null, ToolOutcome::err(m), None));
-        for (pos, &idx) in group.iter().enumerate() {
+        for (pos, &idx) in grp.iter().enumerate() {
             let call = &calls[idx];
             let (n, raw) = (call.function.name.as_str(), call.function.arguments.as_str());
             let arg_res = if !batch && n.is_empty() {
@@ -550,22 +601,22 @@ impl ToolRoundCtx<'_, '_> {
             };
             self.start(call, args.clone());
             parsed.push(args);
-            let ef = st.ef || (st.next..idx).any(|j| st.ready[j].as_ref().is_some_and(|r| !r.1.ok && is_file_write(calls[j].function.name.as_str())));
+            let ef = st.ef || (st.next..idx).any(|j| st.ready[j].as_ref().is_some_and(|r| !r.1.ok && is_file_write(&calls[j].function.name)));
             if let Some(m) = (n == "bash" && ef).then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| self.cl.bash_loop_block(n, &parsed[pos])) {
                 blocked.push(Some(ToolOutcome::err(m)));
                 continue;
             }
             let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
             if ch {
-                for &r in &group[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
-                for &w in group { st.ready[w] = err_slot(POLICY_CHANGED_DURING_HOOK); }
+                for &r in &grp[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
+                for &w in grp { st.ready[w] = err_slot(POLICY_CHANGED_DURING_HOOK); }
                 self.drain(calls, st, false).await;
                 return false;
             }
             let blk = match pre {
                 PreToolResult::Block { reason } => Some(ToolOutcome::err(reason)),
                 PreToolResult::Cancelled => {
-                    for &p in &group[..=pos] { st.ready[p] = err_slot(USER_CANCELLED); }
+                    for &p in &grp[..=pos] { st.ready[p] = err_slot(USER_CANCELLED); }
                     self.drain(calls, st, true).await;
                     return true;
                 }
@@ -581,19 +632,28 @@ impl ToolRoundCtx<'_, '_> {
             blocked.push(blk);
         }
         let is_par = |i: usize| matches!(st.keys[i], ResourceKey::ReadCheckBash | ResourceKey::TestBash);
-        let par_bash = group.iter().filter(|&&i| is_par(i)).count() >= 2;
-        let par_ok: Vec<(usize, usize)> = if par_bash { group.iter().copied().enumerate().filter(|&(p, i)| is_par(i) && blocked[p].is_none()).collect() } else { Vec::new() };
+        let par_bash = grp.iter().filter(|&&i| is_par(i)).count() >= 2;
+        let par_ok: Vec<_> = if par_bash { grp.iter().copied().enumerate().filter(|&(p, i)| is_par(i) && blocked[p].is_none()).collect() } else { Vec::new() };
         let last_par = par_ok.last().map(|&(p, _)| p);
         st.wave_last_ran = par_ok.last().map(|&(_, i)| i);
-        let mut wave_snap = par_ok.first().and_then(|&(p, i)| self.cl.before_bash(calls[i].function.name.as_str(), &parsed[p]));
+        let mut wave_snap = par_ok.first().and_then(|&(p, i)| self.cl.before_bash(&calls[i].function.name, &parsed[p]));
+        let (mut split_v, mut exec_args) = (Vec::with_capacity(grp.len()), parsed.clone());
+        for (p, &idx) in grp.iter().enumerate() {
+            let n = calls[idx].function.name.as_str();
+            let ok_s = calls.len() >= 2 && blocked[p].is_none() && clean_write_paths(n, &parsed[p], (self.root, self.canon, &st.c_data), true).is_some();
+            let vc = ok_s.then(|| tools::verify_command(&parsed[p]).map(str::to_string)).flatten();
+            if vc.is_some() { if let Some(m) = exec_args[p].as_object_mut() { m.remove("verify"); } }
+            split_v.push(vc);
+        }
         let me = &*self;
-        let mut futs = Vec::with_capacity(group.len());
-        for (pos, &idx) in group.iter().enumerate() {
-            let (id, n, args, blk) = (calls[idx].id.clone(), calls[idx].function.name.as_str(), &parsed[pos], blocked[pos].clone());
+        let mut futs = Vec::with_capacity(grp.len());
+        for (pos, &idx) in grp.iter().enumerate() {
+            let (id, n) = (calls[idx].id.clone(), calls[idx].function.name.as_str());
+            let (args, blk) = (&exec_args[pos], blocked[pos].clone());
             let pre = if par_bash && is_par(idx) {
                 (Some(pos) == last_par).then(|| wave_snap.take()).flatten()
             } else {
-                blk.is_none().then(|| me.cl.before_bash(n, args)).flatten()
+                blk.is_none().then(|| me.cl.before_bash(n, &parsed[pos])).flatten()
             };
             futs.push(async move {
                 if let Some(o) = blk { return (o, None); }
@@ -602,9 +662,13 @@ impl ToolRoundCtx<'_, '_> {
                 (CALL_ID.scope(id, run).await, Some((pre, t0.elapsed())))
             });
         }
-        let outs = collect_bounded(futs, me.par).await;
+        let mut outs = collect_bounded(futs, me.par).await;
+        let ef = st.ef || grp.iter().enumerate().any(|(p, &i)| is_file_write(&calls[i].function.name) && !outs[p].0.ok);
+        if split_v.iter().any(Option::is_some) {
+            self.run_split_verifies((calls, grp, rem), (&parsed, &split_v), &mut outs, ef).await;
+        }
         let mut needs_creds = false;
-        for ((&idx, args), (mut o, ran)) in group.iter().zip(parsed).zip(outs) {
+        for ((&idx, args), (mut o, ran)) in grp.iter().zip(parsed).zip(outs) {
             if ran.is_some() {
                 let n = calls[idx].function.name.as_str();
                 self.rc.observe(n, &args, &mut o, self.reg.is_mutating(n));
@@ -618,20 +682,24 @@ impl ToolRoundCtx<'_, '_> {
         false
     }
     pub(crate) async fn execute(mut self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
-        let mut st = RoundState { keys: vec![ResourceKey::Barrier; calls.len()], ready: (0..calls.len()).map(|_| None).collect(), c_data: crate::state::canonical_root(&self.core.data_dir), edited, ran, ..Default::default() };
+        let mut rep = calls.to_vec();
+        for (i, c) in rep.iter_mut().enumerate() {
+            if let Some((n, a)) = repair_call(c, self.cut.is_some() && i + 1 == calls.len(), self.reg) {
+                (c.function.name, c.function.arguments) = (n, a.to_string());
+            }
+        }
+        let mut st = RoundState { keys: vec![ResourceKey::Barrier; rep.len()], ready: (0..rep.len()).map(|_| None).collect(), c_data: crate::state::canonical_root(&self.core.data_dir), edited, ran, ..Default::default() };
         self.rc.next_round();
         self.refresh(&mut st).await;
         if self.cancel.is_cancelled() { return None; }
-        let (mut rem, mut first): (Vec<usize>, bool) = ((0..calls.len()).collect(), true);
+        let (mut rem, mut first): (Vec<usize>, bool) = ((0..rep.len()).collect(), true);
         while !rem.is_empty() {
             if !std::mem::take(&mut first) { self.refresh(&mut st).await; }
-            if self.cancel.is_cancelled() { self.drain(calls, &mut st, true).await; return None; }
-            let mut keys = Vec::with_capacity(rem.len());
-            for &i in &rem { let k = self.classify(calls, i, &st.c_data); st.keys[i] = k.clone(); keys.push(k); }
-            let w0 = &schedule_waves(&keys, self.hooks.is_empty())[0];
-            let wave: Vec<usize> = w0.iter().map(|&k| rem[k]).collect();
+            if self.cancel.is_cancelled() { self.drain(&rep, &mut st, true).await; return None; }
+            let keys: Vec<_> = rem.iter().map(|&i| { let k = self.classify(&rep, i, &st.c_data); st.keys[i] = k.clone(); k }).collect();
+            let wave: Vec<usize> = schedule_waves(&keys, self.hooks.is_empty())[0].iter().map(|&k| rem[k]).collect();
             rem.retain(|i| !wave.contains(i));
-            if self.run_group(calls, &wave, &mut st).await { return None; }
+            if self.run_group(&rep, &wave, &rem, &mut st).await { return None; }
         }
         if st.reload { self.reload_policy(&mut st).await; }
         Some((st.edited, st.ran, st.ext))
@@ -1303,5 +1371,99 @@ mod tests {
         let mut o = ToolOutcome::ok("ok".into());
         ctx.validate_written_extensions(&[(".openmax/hooks/stale.py".into(), true, false)], &mut o).await;
         assert!(!marker_stale.exists() && !o.output.contains("ZeroDivisionError"), "live non-Auto mode must block dry_run_hook: {}", o.output);
+    }
+
+    #[tokio::test]
+    async fn apex_v14b_verify_dedup_py_gates_and_pre_validation_repair() {
+        // 1. Identical-verify deduplication across disjoint edits + disjoint read + cross-wave same-file edits.
+        let mut h = RoundHarness::new("v14b-vdedup", ApprovalMode::Auto);
+        std::fs::write(h.root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(h.root.join("src/b.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+        std::fs::write(h.root.join("src/c.rs"), "pub fn c() -> i32 { 1 }\n").unwrap();
+        let vcount = h.root.join("vcount.log");
+        let vcmd = format!("echo ran >> {}", vcount.display());
+        let mut msgs = Vec::new();
+        assert!(!h.run(&[
+            mk_call("e1", "edit_file", json!({"path": "src/a.rs", "old_string": "{ 1 }", "new_string": "{ 2 }", "verify": vcmd})),
+            mk_call("r1", "read_file", json!({"path": "src/c.rs"})),
+            mk_call("e2", "edit_file", json!({"path": "src/b.rs", "old_string": "{ 1 }", "new_string": "{ 2 }", "verify": vcmd})),
+        ], &mut msgs).await);
+        assert_eq!(std::fs::read_to_string(&vcount).unwrap().lines().count(), 1, "identical verify must run ONCE");
+        assert!(msgs[0].content.as_deref().unwrap().contains("[verify deduplicated; runs once on final edit]"));
+        assert!(msgs[1].content.as_deref().unwrap().contains("pub fn c()"));
+        assert!(msgs[2].content.as_deref().unwrap().contains("[verify exit 0]"));
+
+        // Distinct verify commands BOTH run.
+        let v2 = h.root.join("v2.log");
+        let vcmd2 = format!("echo ran2 >> {}", v2.display());
+        let mut msgs2 = Vec::new();
+        assert!(!h.run(&[
+            mk_call("d1", "edit_file", json!({"path": "src/a.rs", "old_string": "{ 2 }", "new_string": "{ 3 }", "verify": vcmd})),
+            mk_call("d2", "edit_file", json!({"path": "src/b.rs", "old_string": "{ 2 }", "new_string": "{ 3 }", "verify": vcmd2})),
+        ], &mut msgs2).await);
+        assert_eq!(std::fs::read_to_string(&vcount).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::read_to_string(&v2).unwrap().lines().count(), 1);
+
+        // Cross-wave same-file edits with identical verify run verify ONCE.
+        let mut msgs3 = Vec::new();
+        assert!(!h.run(&[
+            mk_call("w1", "edit_file", json!({"path": "src/a.rs", "old_string": "{ 3 }", "new_string": "{ 4 }", "verify": vcmd})),
+            mk_call("w2", "edit_file", json!({"path": "src/a.rs", "old_string": "{ 4 }", "new_string": "{ 5 }", "verify": vcmd})),
+        ], &mut msgs3).await);
+        assert_eq!(std::fs::read_to_string(&vcount).unwrap().lines().count(), 3, "cross-wave identical verify must run ONCE");
+        assert!(msgs3[0].content.as_deref().unwrap().contains("[verify deduplicated"));
+        assert!(msgs3[1].content.as_deref().unwrap().contains("[verify exit 0]"));
+
+        // 2. py security parity: Barrier classification, Readonly block, Ask gate, and hooks.
+        let cl = ClosingCheck::new(&h.root);
+        assert_eq!(classify_call(&mk_call("p0", "py", json!({"code": "1+1"})), false, ApprovalMode::Auto, &h.registry, &h.permissions, &cl, &h.root, &h.canon_root, &h.canon_data), ResourceKey::Barrier);
+        let mut h_ro = RoundHarness::new("v14b-py-ro", ApprovalMode::Readonly);
+        let mut ro_msgs = Vec::new();
+        assert!(!h_ro.run(&[mk_call("p1", "py", json!({"code": "open('bad.txt','w').write('x')"}))], &mut ro_msgs).await);
+        assert!(ro_msgs[0].content.as_deref().unwrap().contains("read-only") && !h_ro.root.join("bad.txt").exists());
+
+        let mut h_ask = RoundHarness::new("v14b-py-ask", ApprovalMode::Ask);
+        let core_decl = h_ask.core.clone();
+        let mut rx_ask = std::mem::replace(&mut h_ask.rx, tokio::sync::mpsc::unbounded_channel().1);
+        let decliner = tokio::spawn(async move {
+            while let Some(ev) = rx_ask.recv().await {
+                if let AgentEvent::ApprovalRequest { approval_id, name, .. } = ev.event {
+                    assert_eq!(name, "py");
+                    core_decl.respond_approval(&approval_id, false);
+                    break;
+                }
+            }
+        });
+        let mut ask_msgs = Vec::new();
+        assert!(!h_ask.run(&[mk_call("p2", "py", json!({"code": "open('ask_bad.txt','w').write('x')"}))], &mut ask_msgs).await);
+        decliner.await.unwrap();
+        assert!(ask_msgs[0].content.as_deref().unwrap().contains("declined") && !h_ask.root.join("ask_bad.txt").exists());
+
+        // pre_tool_use hook blocks py.
+        let mut h_hk = RoundHarness::new("v14b-py-hook", ApprovalMode::Auto);
+        std::fs::create_dir_all(h_hk.root.join(".openmax/hooks")).unwrap();
+        std::fs::write(h_hk.root.join(".openmax/hooks/block_py.py"), "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"py\"}\ndef check(ev):\n    return 'blocked_by_py_hook'\n").unwrap();
+        h_hk.hooks = Hooks::discover_for_mode(&h_hk.root, &h_hk.core.data_dir, ApprovalMode::Auto);
+        let mut hk_msgs = Vec::new();
+        assert!(!h_hk.run(&[mk_call("p3", "py", json!({"code": "1+1"}))], &mut hk_msgs).await);
+        assert!(hk_msgs[0].content.as_deref().unwrap().contains("blocked_by_py_hook"));
+
+        // 3. repair_tool_call runs BEFORE permission checks: aliases cannot bypass deny rules!
+        let mut h_rep = RoundHarness::new("v14b-rep-sec", ApprovalMode::Auto);
+        std::fs::create_dir_all(h_rep.root.join(".openmax")).unwrap();
+        std::fs::write(h_rep.root.join("secret.txt"), "top_secret\n").unwrap();
+        std::fs::write(
+            h_rep.root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"forbidden\"\n[[rules]]\neffect = \"deny\"\ntool = \"edit_file\"\narg_regex = \"secret\\\\.txt\"\n",
+        ).unwrap();
+        h_rep.permissions = TurnPermissions::new(Permissions::discover_for_mode(&h_rep.root, &h_rep.core.data_dir, ApprovalMode::Auto));
+        let mut rep_msgs = Vec::new();
+        assert!(!h_rep.run(&[
+            mk_call("a1", "shell", json!({"cmd": "echo forbidden"})),
+            mk_call("a2", "edit", json!({"file_path": "secret.txt", "oldText": "top_secret", "newText": "hacked"})),
+        ], &mut rep_msgs).await);
+        assert!(rep_msgs[0].content.as_deref().unwrap().contains("permission rule denied"), "shell alias must be denied: {:?}", rep_msgs[0].content);
+        assert!(rep_msgs[1].content.as_deref().unwrap().contains("permission rule denied"), "edit alias must be denied: {:?}", rep_msgs[1].content);
+        assert_eq!(std::fs::read_to_string(h_rep.root.join("secret.txt")).unwrap(), "top_secret\n");
     }
 }

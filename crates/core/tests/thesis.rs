@@ -1584,7 +1584,7 @@ fn a_hundred_extensions_load_in_under_10_ms() {
 
     // What one load registers: every extension, live, as its file says.
     let ((registry, prompt, hooks, permissions, templates), _, _) = load();
-    assert_eq!(registry.tools.len(), 7 + 40, "every tool manifest registers: {:?}", registry.broken);
+    assert_eq!(registry.tools.len(), open_max_core::tools::TOOL_NAMES.len() + 40, "every tool manifest registers: {:?}", registry.broken);
     assert_eq!((registry.tools_omitted, registry.skills_omitted), (0, 0), "no extension is past a cap");
     assert_eq!(registry.skills.len(), 30, "every skill registers: {:?}", registry.broken);
     assert!(registry.broken.is_empty(), "every extension file loads: {:?}", registry.broken);
