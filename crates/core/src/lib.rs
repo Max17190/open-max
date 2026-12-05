@@ -11,6 +11,7 @@ mod compaction;
 pub mod config;
 pub mod doctor;
 pub mod execution;
+mod falsifier;
 pub mod hooks;
 pub mod memory;
 mod notes;
