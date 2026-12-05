@@ -1031,7 +1031,9 @@ fn parse_colon_frame(tok: &str) -> Option<(&str, usize)> {
     if t.len() < 3 || t.contains("://") { return None; }
     for (i, _) in t.match_indices(':') {
         let (p, rest) = (&t[..i], &t[i + 1..]);
-        if p.is_empty() || p.starts_with('-') || p.bytes().all(|b| b.is_ascii_digit()) || (p.contains(':') && !(cfg!(windows) && p.len() == 2 && p.as_bytes()[1] == b':')) { continue; }
+        if p.is_empty() || p.starts_with('-') || p.bytes().all(|b| b.is_ascii_digit())
+            || (p.contains(':') && !(cfg!(windows) && p.as_bytes().get(1) == Some(&b':') && p.as_bytes()[0].is_ascii_alphabetic() && !p[2..].contains(':')))
+        { continue; }
         let d = rest.bytes().take_while(u8::is_ascii_digit).count();
         let tail = &rest[d..];
         let col_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(|c| {
@@ -1219,8 +1221,16 @@ impl ReadCache {
         Some((stamps, ToolOutcome::ok(parts.join("\n"))))
     }
     pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> { self.lookup_stamped_all(name, args).map(|(_, o)| o) }
+    #[cfg(test)]
     pub(crate) async fn run(
         &self, registry: &Registry, name: &str, args: &Value, core: &Core, caps: OutputCaps, cancel: &Arc<CancelToken>,
+    ) -> ToolOutcome {
+        self.run_checked(registry, name, args, core, caps, cancel, None, false).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_checked(
+        &self, registry: &Registry, name: &str, args: &Value, core: &Core, caps: OutputCaps,
+        cancel: &Arc<CancelToken>, perms: Option<&TurnPermissions>, skip_err_ctx: bool,
     ) -> ToolOutcome {
         if let Some(cached) = self.lookup(name, args) { return cached; }
         let caps = OutputCaps { allow_outside_root: core.approval_mode_canonical(&self.root_canon) == ApprovalMode::Auto, ..caps };
@@ -1235,65 +1245,86 @@ impl ReadCache {
             }
         }
         let mut out = registry.execute(name, args, &core.data_dir, &self.root, caps, cancel.clone()).await;
-        if name == "bash" && !out.ok && !cancel.is_cancelled() { self.append_bash_error_context(&mut out); }
+        if name == "bash" && !out.ok && !skip_err_ctx && !cancel.is_cancelled() {
+            self.append_bash_error_context(&mut out, perms, cancel).await;
+        }
         out
     }
-    fn append_bash_error_context(&self, out: &mut ToolOutcome) {
+    async fn append_bash_error_context(&self, out: &mut ToolOutcome, perms: Option<&TurnPermissions>, cancel: &Arc<CancelToken>) {
         let py = out.output.lines().rev().filter_map(|l| {
             let (p, r) = l.split_once("File \"")?.1.split_once("\", line ")?;
             r[..r.bytes().take_while(u8::is_ascii_digit).count()].parse().ok().filter(|&n| n >= 1).map(|n| (p, n))
         });
         let colon = out.output.lines().flat_map(|l| l.split_whitespace().filter_map(parse_colon_frame));
-        let (mut appended, mut seen, mut emitted, mut probes) = (String::new(), HashSet::new(), Vec::<(PathBuf, usize, usize)>::new(), 0usize);
+        let (mut cands, mut seen) = (Vec::new(), HashSet::new());
         for (raw, line) in py.chain(colon) {
-            if emitted.len() >= BASH_ERR_CTX_MAX_FRAMES || appended.len() >= BASH_ERR_CTX_MAX_BYTES || probes >= 32 { break; }
-            if !seen.insert((raw, line)) { continue; }
-            probes += 1;
-            let Ok(canon) = resolve_with_canon(&self.root, &self.root_canon, raw) else { continue };
-            if canon == self.root_canon || emitted.iter().any(|(p, a, b)| p == &canon && *a <= line && line <= *b) { continue; }
-            let s0 = line.saturating_sub(BASH_ERR_CTX_RADIUS).max(1);
-            if self.entries.get(&canon).is_some_and(|e| {
-                let e0 = (line + BASH_ERR_CTX_RADIUS).min(e.total_lines);
-                e.in_context && !self.stub_bypassed(e) && e.total_lines >= line
-                    && e.covered_range(s0, e0, e0 - s0 + 1).is_some()
-                    && e.sha256.is_some_and(|x| file_matches_stamp(&canon, x))
-            }) { continue; }
-            let Some((text, st)) = read_small_utf8_text(&canon).filter(|(t, _)| !t.is_empty()) else { continue };
-            let (file_bytes, stamp) = (text.len(), sha256_bytes(text.as_bytes()));
-            cache_stat(&canon, st, stamp);
-            let (lines, total) = CachedLines::from_owned(text, false);
-            if total < line || lines.is_empty() { continue; }
-            let (end, hdr) = ((line + BASH_ERR_CTX_RADIUS).min(total), format!("\n[error context: {}:{line}]\n", rel_display(&self.root_canon, &canon)));
-            let (mut lo, mut hi, mut block) = (s0, 0usize, String::new());
-            for from in [s0, line] {
-                block.clear(); block.push_str(&hdr); (lo, hi) = (from, 0);
-                for ln in from..=end {
-                    let (prev, s) = (block.len(), lines.get(ln - 1));
-                    push_numbered_line(&mut block, ln, " ", s, s.len(), MAX_LINE_CHARS);
-                    if appended.len() + block.len() > BASH_ERR_CTX_MAX_BYTES { block.truncate(prev); break; }
-                    hi = ln;
-                }
-                if hi >= line { break; }
-            }
-            if hi < line { continue; }
-            appended.push_str(&block);
-            emitted.push((canon.clone(), lo, hi));
-            out.read_snapshots.push(ReadSnapshot::ranged(canon, stamp, lines.into_cached(), vec![(lo, hi)], total, file_bytes, false));
+            if cands.len() >= 32 { break; }
+            if seen.insert((raw, line)) { cands.push((raw.to_string(), line)); }
         }
+        if cands.is_empty() { return; }
+        let (root, root_canon, perms, cancel) = (self.root.clone(), self.root_canon.clone(), perms.cloned(), cancel.clone());
+        let fresh: HashMap<_, _> = self.entries.iter()
+            .filter(|(_, e)| e.in_context && !self.stub_bypassed(e))
+            .filter_map(|(p, e)| e.sha256.map(|s| (p.clone(), (s, e.total_lines, e.shown_line_intervals.clone()))))
+            .collect();
+        let Ok((appended, snaps)) = tokio::task::spawn_blocking(move || {
+            let allow_p = |p: &str| perms.as_ref().is_none_or(|pm| {
+                matches!(evaluate_permissions(pm, "read_file", &json!({"path": p})), PermissionDecision::Allow | PermissionDecision::Default)
+            });
+            let (mut appended, mut emitted, mut snaps) = (String::new(), Vec::<(PathBuf, usize, usize)>::new(), Vec::new());
+            for (raw, line) in cands {
+                if cancel.is_cancelled() || emitted.len() >= BASH_ERR_CTX_MAX_FRAMES || appended.len() >= BASH_ERR_CTX_MAX_BYTES { break; }
+                if !allow_p(&raw) { continue; }
+                let Ok(canon) = resolve_with_canon(&root, &root_canon, &raw) else { continue };
+                if canon == root_canon || emitted.iter().any(|(p, a, b)| p == &canon && *a <= line && line <= *b) { continue; }
+                let rel = rel_display(&root_canon, &canon);
+                if !allow_p(&rel) { continue; }
+                let s0 = line.saturating_sub(BASH_ERR_CTX_RADIUS).max(1);
+                if fresh.get(&canon).is_some_and(|(sha, total, spans)| {
+                    *total >= line && covering_interval(spans, s0, line.saturating_add(BASH_ERR_CTX_RADIUS).min(*total)).is_some()
+                        && file_matches_stamp(&canon, *sha)
+                }) { continue; }
+                let Some((text, st)) = read_small_utf8_text(&canon).filter(|(t, _)| !t.is_empty()) else { continue };
+                let (file_bytes, stamp) = (text.len(), sha256_bytes(text.as_bytes()));
+                cache_stat(&canon, st, stamp);
+                let (lines, total) = CachedLines::from_owned(text, false);
+                if total < line || lines.is_empty() { continue; }
+                let (end, hdr) = (line.saturating_add(BASH_ERR_CTX_RADIUS).min(total), format!("\n[error context: {rel}:{line}]\n"));
+                let (mut lo, mut hi, mut block) = (s0, 0usize, String::new());
+                for from in [s0, line] {
+                    block.clear(); block.push_str(&hdr); (lo, hi) = (from, 0);
+                    for ln in from..=end {
+                        let (prev, s) = (block.len(), lines.get(ln - 1));
+                        push_numbered_line(&mut block, ln, " ", s, s.len(), MAX_LINE_CHARS);
+                        if appended.len() + block.len() > BASH_ERR_CTX_MAX_BYTES { block.truncate(prev); break; }
+                        hi = ln;
+                    }
+                    if hi >= line { break; }
+                }
+                if hi < line { continue; }
+                appended.push_str(&block);
+                emitted.push((canon.clone(), lo, hi));
+                snaps.push(ReadSnapshot::ranged(canon, stamp, lines.into_cached(), vec![(lo, hi)], total, file_bytes, false));
+            }
+            (appended, snaps)
+        }).await else { return };
         out.output.push_str(&appended);
+        out.read_snapshots.extend(snaps);
     }
     fn apply_read_snapshot(&mut self, snap: ReadSnapshot, keep_bases: bool) {
         let (seq, round, canon, stamp) = (self.bump_seq(), self.round, snap.path, snap.stamp);
         let (s0, e0) = snap.shown_spans.first().copied().unwrap_or((1, 0));
         let limit = snap.req_window.map_or(self.default_read_lines, |(_, l)| l);
         let e = self.entries.entry(canon.clone()).or_default();
-        if e.sha256 != Some(stamp) {
-            let bases = if keep_bases && snap.total_lines > 0 { e.take_bases(e.in_context) } else { Default::default() };
+        let stale = e.in_context && round.saturating_sub(e.last_shown_round) >= READ_CACHE_STALE_ROUNDS;
+        if e.sha256 != Some(stamp) || stale {
+            let bases = if keep_bases && snap.total_lines > 0 && !stale { e.take_bases(e.in_context) } else { Default::default() };
             *e = CachedFile { sha256: Some(stamp), in_context: true, edited: e.edited, last_access_seq: seq, last_shown_round: round, last_stubbed_round: None, total_lines: snap.total_lines, reached_eof: snap.reached_eof, outlined_head_end: if snap.outlined_full { e0 } else { 0 }, post_edit_bases: bases, ..Default::default() };
             e.set_lines(snap.lines);
             e.update_has_outline(snap.outlined_full, snap.total_lines, snap.file_bytes, self.outline_lines, self.outline_bytes);
         } else {
-            (e.in_context, e.last_access_seq, e.last_shown_round, e.last_stubbed_round) = (true, seq, round, None);
+            (e.in_context, e.last_access_seq) = (true, seq);
+            if keep_bases || e.shown_line_intervals.is_empty() { (e.last_shown_round, e.last_stubbed_round) = (round, None); }
             if keep_bases { e.from_edit = false; }
             if e.lines.is_empty() && !snap.lines.is_empty() { e.set_lines(snap.lines); }
             (e.total_lines, e.reached_eof) = (e.total_lines.max(snap.total_lines), e.reached_eof || snap.reached_eof);
@@ -8247,7 +8278,7 @@ mod tests {
             out_file.display()
         );
         let mut fake_fail = ToolOutcome::err(err_msg);
-        rc.append_bash_error_context(&mut fake_fail);
+        rc.append_bash_error_context(&mut fake_fail, None, &cancel).await;
         assert!(fake_fail.output.contains("[error context: src/foo.rs:42]"), "{}", fake_fail.output);
         assert!(fake_fail.output.contains("42 fn a_42()"), "{}", fake_fail.output);
         assert!(fake_fail.output.contains("[error context: src/bar.rs:15]"), "{}", fake_fail.output);
@@ -8263,7 +8294,7 @@ mod tests {
         std::fs::write(root.join("wide_err.rs"), &wide_src).unwrap();
         let base_err = "error at wide_err.rs:15:1\nerror at src/baz.rs:20:1\n";
         let mut cap_out = ToolOutcome::err(base_err);
-        rc.append_bash_error_context(&mut cap_out);
+        rc.append_bash_error_context(&mut cap_out, None, &cancel).await;
         let appended_len = cap_out.output.len() - base_err.len();
         assert!(appended_len > 0 && appended_len <= BASH_ERR_CTX_MAX_BYTES, "appended_len={appended_len}");
         assert!(cap_out.output.contains("15 let wide_15"), "failing line must be shown: {}", cap_out.output);
@@ -8355,6 +8386,30 @@ mod tests {
         let sh2 = bash_shell();
         assert_eq!(sh1, sh2);
         assert!(Path::new(sh1).exists());
+
+        // 6. Blind Challenger C1 (permissions deny/ask & skip_err_ctx), H1 (usize::MAX overflow), H2 (stale interval non-resurrection).
+        std::fs::write(root.join("secret.py"), "API_SECRET = 'top-secret-12345'\n").unwrap();
+        std::fs::create_dir_all(root.join(".openmax")).unwrap();
+        std::fs::write(root.join(".openmax/permissions.toml"), "[[rules]]\neffect = \"deny\"\ntools = [\"read_file\"]\narg_regex = \"secret[.]py\"\n").unwrap();
+        let perms = TurnPermissions::new(crate::permissions::Permissions::discover(&root, &data));
+        let leak_cmd = json!({"command": "printf 'secret.py:1:1: err\\n'; exit 1"});
+        let denied_out = rc.run_checked(&reg, "bash", &leak_cmd, &core, caps, &cancel, Some(&perms), false).await;
+        assert!(!denied_out.output.contains("top-secret-12345"), "C1: denied file must never leak in bash error context: {}", denied_out.output);
+        let hooked_out = rc.run_checked(&reg, "bash", &json!({"command": "printf 'boom.py:26:1: err\\n'; exit 1"}), &core, caps, &cancel, None, true).await;
+        assert!(!hooked_out.output.contains("[error context:"), "C1: active hooks must skip bash error context");
+        let ovf_cmd = json!({"command": format!("printf 'boom.py:{}:1: err\\n'; exit 1", usize::MAX)});
+        let ovf_out = rc.run_checked(&reg, "bash", &ovf_cmd, &core, caps, &cancel, None, false).await;
+        assert!(!ovf_out.ok && !ovf_out.output.contains("[error context:"), "H1: usize::MAX line must not panic or inject");
+
+        let h2_src: String = (1..=200).map(|i| format!("line_{i:03}_padding_body_for_h2_stale_test\n")).collect();
+        std::fs::write(root.join("h2.py"), &h2_src).unwrap();
+        let mut h2rc = ReadCache::new(&root);
+        let mut h2_full = read_file(&root, &json!({"path": "h2.py"}));
+        h2rc.observe("read_file", &json!({"path": "h2.py"}), &mut h2_full, false);
+        for _ in 0..16 { h2rc.next_round(); }
+        let mut h2_part = read_file(&root, &json!({"path": "h2.py", "offset": 1, "limit": 20}));
+        h2rc.observe("read_file", &json!({"path": "h2.py", "offset": 1, "limit": 20}), &mut h2_part, false);
+        assert!(h2rc.lookup("read_file", &json!({"path": "h2.py", "offset": 51, "limit": 100})).is_none(), "H2: stale lines 51-150 must not be resurrected by partial read");
 
         let _ = std::fs::remove_dir_all(outside);
         let _ = std::fs::remove_dir_all(data);

@@ -544,13 +544,14 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
                 Err(_) => return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display())),
             }
         }
-        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv, meta.as_ref()).await {
-            Ok((0, _, _)) => HookRun::Allow,
-            Ok((c, so, se)) => block_reason(hook, c, &so, &se),
-            Err(_) if cancel.is_cancelled() => HookRun::Cancelled,
-            Err(e) if e.starts_with("failed to start ") => HookRun::Unstarted(e),
-            Err(e) => HookRun::Block(format!("hook '{}' {e}", hook.source_path.display())),
-        };
+        match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv, meta.as_ref()).await {
+            Ok((0, _, _)) => return HookRun::Allow,
+            Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
+            Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
+            Err(e) if hook.protocol == ToolProtocol::PythonScript && (e.contains("worker exited unexpectedly") || e.contains("invalid worker JSON")) => {}
+            Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
+            Err(e) => return HookRun::Block(format!("hook '{}' {e}", hook.source_path.display())),
+        }
     }
     if let Some(s) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
         return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{s}' does not exist", hook.command, hook.source_path.display()));

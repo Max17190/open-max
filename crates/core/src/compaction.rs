@@ -1529,23 +1529,28 @@ pub(crate) async fn bound_session_images(core: &Core, sid: &str, ms: &mut [Msg],
     let Some(data) = ss.get_mut(sid) else { return };
     let lim = cap.unwrap_or(IMAGE_BYTES);
     let b = data.image_bytes.map_or(lim, |x| x.min(lim));
-    let (at, mut left, mut n, mut by_b) = (after_last_assistant(ms), image_bytes(ms), 0, false);
+    let (at, mut left, mut n, mut by_b, mut by_c) = (after_last_assistant(ms), image_bytes(ms), 0, false, false);
     let mut cnt: usize = ms.iter().filter_map(|m| m.images.as_ref().map(Vec::len)).sum();
     let why = |u| format!("a request carries at most {u}, the oldest going first; read the file again to see it");
     let (wb, wc) = (why(format!("{b} bytes of images")), why(format!("{MAX_SESSION_IMAGES} images")));
     for m in ms[..at].iter_mut().filter(|m| m.role == "tool") {
         let k = m.images.as_ref().map_or(0, Vec::len);
         let over_b = left > b || (by_b && left > b / 2);
+        let over_c = cnt > MAX_SESSION_IMAGES || (by_c && cnt > MAX_SESSION_IMAGES / 2);
         if k == 0 { continue; }
-        if !over_b && cnt <= MAX_SESSION_IMAGES { break; }
+        if !over_b && !over_c { break; }
         left -= image_bytes(std::slice::from_ref(m));
-        (cnt, n, by_b) = (cnt - k, n + k, by_b | over_b);
+        (cnt, n, by_b, by_c) = (cnt - k, n + k, by_b | over_b, by_c | over_c);
         images_as_lines(m, if over_b { &wb } else { &wc });
     }
     if n > 0 {
         data.persisted_count = sessions::PERSISTED_STALE;
         drop(ss);
-        let u = if by_b { format!("{b} bytes") } else { format!("{MAX_SESSION_IMAGES} images") };
+        let u = match (by_b, by_c) {
+            (true, true) => format!("{b} bytes and {MAX_SESSION_IMAGES} images"),
+            (true, false) => format!("{b} bytes"),
+            _ => format!("{MAX_SESSION_IMAGES} images"),
+        };
         let text = format!("{n} older images are now lines: the images a request carries passed {u}");
         let ev = AgentEvent::HarnessNote { call_id: String::new(), text };
         core.send_agent(sid, ev);
@@ -2493,23 +2498,30 @@ pub(crate) mod tests {
         bound_session_images(&core, &sid, &mut ms, None).await;
 
         let active_images: usize = ms.iter().map(|m| m.images.as_ref().map_or(0, Vec::len)).sum();
-        assert!(active_images <= MAX_SESSION_IMAGES, "expected <= {MAX_SESSION_IMAGES}, got {active_images}");
-        assert_eq!(active_images, 8, "evicting 2 oldest turns (4 images) brings 12 -> 8");
-        // Oldest 2 turns (p0, p1) evicted to lines; turns p2..p4 + latest preserved!
-        for evicted in ["p0", "p1"] {
+        assert!(active_images <= MAX_SESSION_IMAGES / 2, "expected 50% hysteresis <= {}, got {active_images}", MAX_SESSION_IMAGES / 2);
+        assert_eq!(active_images, 4, "50% hysteresis evicts 4 oldest turns (8 images) bringing 12 -> 4");
+        // Oldest 4 turns (p0..p3) evicted to lines; turns p4 + latest preserved!
+        for evicted in ["p0", "p1", "p2", "p3"] {
             let m = ms.iter().find(|m| m.tool_call_id.as_deref() == Some(evicted)).unwrap();
             assert!(m.images.is_none(), "{evicted} should have been evicted");
             let body = m.content.as_deref().unwrap();
             assert!(body.contains("a request carries at most 8 images"), "{body}");
         }
-        for kept in ["p2", "p3", "p4", "latest"] {
+        for kept in ["p4", "latest"] {
             let m = ms.iter().find(|m| m.tool_call_id.as_deref() == Some(kept)).unwrap();
             assert_eq!(m.images.as_ref().map(Vec::len), Some(2), "{kept} images must remain intact");
         }
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(
             e.event,
-            AgentEvent::HarnessNote { text, .. } if text.contains("4 older images are now lines") && text.contains("8 images")
+            AgentEvent::HarnessNote { text, .. } if text.contains("8 older images are now lines") && text.contains("8 images")
         )));
+        // Hysteresis preserves prefix stability: adding 2 images on the next turn (4 -> 6 <= 8) evicts ZERO images!
+        let mut next_turn = tool_exchange("next1", "read_file", r#"{"path":"next1.png"}"#, "next");
+        next_turn[1].images = Some(vec![mk_img(12), mk_img(13)]);
+        ms.extend(next_turn);
+        bound_session_images(&core, &sid, &mut ms, None).await;
+        assert_eq!(ms.iter().map(|m| m.images.as_ref().map_or(0, Vec::len)).sum::<usize>(), 6);
+        assert!(ms.iter().find(|m| m.tool_call_id.as_deref() == Some("p4")).unwrap().images.is_some());
 
         // Even if the newest turn alone carries >8 images, ms[at..] is NEVER evicted!
         let mut big_latest = vec![ChatMessage::system("sys"), ChatMessage::user("many")];

@@ -757,7 +757,7 @@ pub(crate) async fn run_process_watching(
     let oom_before = if cfg!(target_os = "linux") && matches!(req.idle_watch, IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_)) {
         memory_kill_counter()
     } else { None };
-    let forks_before = req.self_link.then(proc_forks_count).flatten();
+    let forks_before = proc_forks_count();
     let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
     let (started, pid) = (Instant::now(), child.id());
     #[cfg(target_os = "linux")]

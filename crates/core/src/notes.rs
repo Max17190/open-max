@@ -314,6 +314,9 @@ fn is_compiled_binary(p: &Path) -> bool {
     fs::File::open(p).ok().and_then(|mut f| f.read_exact(&mut b).ok()).is_some()
         && (b == *b"\x7fELF" || matches!(b, [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xca, 0xfe, 0xba, 0xbe]))
 }
+fn is_build_artifact_path(p: &Path) -> bool {
+    has_ext(p, "o|a|so|dylib|dll") || is_compiled_binary(p)
+}
 fn is_artifact_path(p: &Path) -> bool {
     const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|gcov|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -606,7 +609,8 @@ fn file_redir_state(s: &str) -> (bool, bool) {
             (0 | b'"', b'\\') => i += 1,
             (0, b'\'' | b'"') => q = b[i],
             (0, b'>') => {
-                let raw = s[i + 1..].trim_start_matches(['>', ' ', '\t']);
+                let after = s[i + 1..].strip_prefix('|').or_else(|| s[i + 1..].strip_prefix('>')).unwrap_or(&s[i + 1..]);
+                let raw = after.trim_start_matches([' ', '\t']);
                 let r = raw.trim_start_matches(['\'', '"']);
                 let fd = ["&1", "&2", "&-"].iter().any(|p| r.starts_with(p)) && end(r.as_bytes().get(2));
                 if !fd && !(r.starts_with("/dev/null") && end(r.as_bytes().get(9))) {
@@ -625,10 +629,12 @@ fn file_redir_state(s: &str) -> (bool, bool) {
 }
 pub(crate) fn has_file_redir(s: &str) -> bool { file_redir_state(s).0 }
 fn is_art_redir_v(t: &str) -> bool {
-    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree";
+    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf";
     let ws = shell_words(clean_seg(t));
+    let (w, a) = seg_cmd_slice(&ws);
     !t.contains("<<") && !is_pure_file_write_cmd(t) && !is_bash_file_edit(t)
-        && !is_recall_only_cmd(t) && !has_tok(RO, seg_cmd_slice(&ws).0) && file_redir_state(t).1
+        && !is_recall_only_cmd(t) && !has_tok(RO, w) && !a.iter().any(|&x| matches!(x, "-V" | "--version" | "--help" | "-h"))
+        && file_redir_state(t).1
 }
 fn strip_spill_log_paths(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains("; bounded output log saved to ") { return std::borrow::Cow::Borrowed(s); }
@@ -1707,8 +1713,10 @@ impl<'a> ClosingCheck<'a> {
         let pure_wr = is_pure_file_write_cmd(&cmd) || (changed && segs.iter().all(pa_seg));
         let (trv, rec) = (triv(&cmd), is_recall_only_cmd(&cmd));
         let all_art = chg.iter().all(|(p, _)| is_artifact_path(p) && !self.st.tool_edited.contains(p));
-        let pure_redir = (has_file_redir(&cmd) || cmd.contains("<<")) && !segs.iter().any(|(s, _)| is_art_redir_v(s.trim()));
-        let art = clean_pass && !del && !chg.is_empty() && all_art && !trv && !pure_wr && !rec && !(was_dirty && pure_redir);
+        let build_only = was_dirty && (chg.iter().any(|(p, _)| is_build_artifact_path(p))
+            || segs.iter().all(|(s, _)| { let w = cmd_head(clean_seg(s)).0; w.is_empty() || has_tok("gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as|cd|export|set|mkdir", w) }));
+        let pure_redir = cmd.contains("<<") || segs.iter().any(|(s, _)| has_file_redir(s) && !is_art_redir_v(s.trim()));
+        let art = clean_pass && !del && !chg.is_empty() && all_art && !build_only && !trv && !pure_wr && !rec && !(was_dirty && pure_redir);
         let already_asked = self.st.unverified_asked_cycle == Some(self.st.edit_cycle);
         let verify_art_only = already_asked && !trv && !pure_wr && !rec && !del_tr && !chg.is_empty()
             && chg.iter().all(|(p, _)| is_verify_artifact_path(p) && !self.st.tool_edited.contains(p));
@@ -3428,6 +3436,22 @@ mod tests {
         rec_bash(&mut cc_c, "python3 solution.py", true, "100\n", || {});
         assert_eq!(cc_c.st.clean_verify_digests.len(), 1);
         assert_eq!(cc_c.note_if_due_with_env(6, 20, false, None), None, "1 clean verify must suppress SPEC_AUDIT_NOTE");
+
+        // H6: compile-only command producing ELF/.o must stay dirty; `gcc && ./app` verifies; `echo > a && python3 -V > b` stays dirty.
+        let main_c = dir.join("main.c");
+        fs::write(&main_c, "int main(){return 0;}\n").unwrap();
+        let mut cc_h6 = ClosingCheck::new(&dir);
+        cc_h6.st.executed_rounds = 6;
+        rec_edit(&mut cc_h6, "write_file", "main.c", None, "ok");
+        rec_bash(&mut cc_h6, "gcc main.c -o app", true, "", || { fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x00").unwrap(); });
+        assert!(cc_h6.is_dirty(), "H6: compile-only gcc emitting ELF binary must stay dirty");
+        rec_bash(&mut cc_h6, "echo fake > out.txt && python3 -V > ver.txt", true, "", || {
+            fs::write(dir.join("out.txt"), "fake\n").unwrap();
+            fs::write(dir.join("ver.txt"), "Python 3\n").unwrap();
+        });
+        assert!(cc_h6.is_dirty(), "H6: pure redirect segment chained with artifact redirect must stay dirty");
+        rec_bash(&mut cc_h6, "gcc main.c -o app && ./app", true, "ok\n", || { fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x01").unwrap(); });
+        assert!(!cc_h6.is_dirty(), "H6: compile && run must mark verified");
 
         let (paths, staged) = parse_porcelain_z("M  staged.rs\0?? new.txt\0R  new_name.rs\0old_name.rs\0", &dir);
         assert!(staged && paths == vec![dir.join("staged.rs"), dir.join("new.txt"), dir.join("new_name.rs")]);

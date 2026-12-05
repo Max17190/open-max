@@ -638,7 +638,11 @@ impl Registry {
                     ToolProtocol::Mcp => (WorkerKind::Mcp(t.command.clone(), t.args.clone()), t.source_path.as_path(), None, None),
                     ToolProtocol::Oneshot => unreachable!(),
                 };
-                worker::call_tool(kind, name, target, &t.source_sha256, args, &t.env, data_dir, root, t.timeout_secs, caps, cancel, script_argv, meta.as_ref()).await
+                let res = worker::call_tool(kind, name, target, &t.source_sha256, args, &t.env, data_dir, root, t.timeout_secs, caps, cancel.clone(), script_argv, meta.as_ref()).await;
+                if t.protocol == ToolProtocol::PythonScript && !res.ok && (res.output.contains("worker exited unexpectedly") || res.output.contains("invalid worker JSON")) {
+                    return spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await;
+                }
+                res
             }
             None => self.unknown_tool_error(name, root),
         }

@@ -291,7 +291,7 @@ struct RoundState {
     edited: bool,
     ran: bool,
     ext: bool,
-    pending_ext_targets: Vec<(String, bool)>,
+    pending_ext_targets: Vec<(String, bool, bool)>,
     wave_last_ran: Option<usize>,
 }
 impl ToolRoundCtx<'_, '_> {
@@ -343,17 +343,16 @@ impl ToolRoundCtx<'_, '_> {
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
-    async fn validate_written_extensions(&self, targets: &[(String, bool)], o: &mut ToolOutcome) {
-        let ext_targets: Vec<(String, PathBuf, bool)> = targets.iter().filter_map(|(raw, checked)| {
-            let p = Path::new(raw);
-            let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
-            let rel = rel.strip_prefix("./").unwrap_or(&rel);
-            (rel.starts_with(".openmax/") || rel.starts_with(".agents/")).then(|| (rel.to_string(), self.root.join(rel), *checked))
-        }).collect();
+    async fn validate_written_extensions(&self, targets: &[(String, bool, bool)], o: &mut ToolOutcome) {
+        let ext_targets: Vec<(String, PathBuf, bool, bool)> = targets.iter()
+            .filter(|(rel, _, _)| rel.starts_with(".openmax/") || rel.starts_with(".agents/"))
+            .map(|(rel, checked, has_diag)| (rel.clone(), self.root.join(rel), *checked, *has_diag))
+            .collect();
         if ext_targets.is_empty() { return; }
-        let raw_paths: Vec<String> = targets.iter().map(|(r, _)| r.clone()).collect();
+        let raw_paths: Vec<String> = targets.iter().map(|(r, _, _)| r.clone()).collect();
         let mut notes = crate::doctor::validate_written_paths(&raw_paths, self.root, &self.core.data_dir, *self.mode);
-        for (rel, abs, checked) in &ext_targets {
+        let any_diag = ext_targets.iter().any(|(_, _, _, d)| *d);
+        for (rel, abs, checked, _) in &ext_targets {
             if *checked || notes.iter().any(|m| m.starts_with(&format!("{rel}:"))) { continue; }
             if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) || !abs.is_file() { continue; }
             let kind = match abs.extension().and_then(|e| e.to_str()) {
@@ -362,18 +361,17 @@ impl ToolRoundCtx<'_, '_> {
                 _ => None,
             };
             if let Some(k) = kind {
-                let sha = std::fs::read(abs).map(|b| crate::text::sha256_hex(&b)).unwrap_or_default();
-                if let Err(e) = crate::worker::syntax_check(k, abs, &sha).await {
+                if let Err(e) = crate::worker::syntax_check(k, abs, "").await {
                     notes.push(format!("{rel}: syntax error: {e}"));
                 }
             }
         }
-        if notes.is_empty() && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
+        if notes.is_empty() && !any_diag && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
             let fresh = Registry::build(&self.core.data_dir, self.root);
             let fresh_perms = crate::permissions::Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             let fresh_hooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             if fresh_hooks.fail_closed_reason().is_none() {
-                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a, _)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a, _, _)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
                 let mut ex_caps = self.caps;
                 ex_caps.images = false;
                 for spec in &fresh.tools {
@@ -411,14 +409,14 @@ impl ToolRoundCtx<'_, '_> {
     async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState, has_later_write: bool) {
         let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
         if ran_info.is_some() && o.ok && matches!(n, "write_file" | "edit_file") {
-            let checked = tools::verify_command(&args).is_none();
+            let (checked, has_diag) = (tools::verify_command(&args).is_none(), o.output.contains("\n[diag:"));
             for raw in tools::edit_target_paths(&args) {
                 let p = Path::new(&raw);
                 let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
                 let rel = rel.strip_prefix("./").unwrap_or(&rel);
                 if rel.starts_with(".openmax/") || rel.starts_with(".agents/") {
-                    if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, _)| r == &raw) { e.1 = checked; }
-                    else { st.pending_ext_targets.push((raw, checked)); }
+                    if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, _, _)| r == rel) { (e.1, e.2) = (checked, has_diag); }
+                    else { st.pending_ext_targets.push((rel.to_string(), checked, has_diag)); }
                 }
             }
         }
@@ -576,7 +574,7 @@ impl ToolRoundCtx<'_, '_> {
             async move {
                 if let Some(o) = blk { return (o, None); }
                 let t0 = Instant::now();
-                let out = crate::state::CALL_ID.scope(id, me.rc.run(me.reg, n, args, me.core, me.caps, me.cancel)).await;
+                let out = crate::state::CALL_ID.scope(id, me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty())).await;
                 (out, Some((pre, t0.elapsed())))
             }
         }).collect();
@@ -1057,7 +1055,7 @@ mod tests {
             rc: &mut h.read_cache, cl: &mut closing2, chg: &mut h.changes, creds: &mut creds, cut: None, msgs: &mut dummy_msgs,
         };
         let mut o = ToolOutcome::ok("ok".into());
-        ctx.validate_written_extensions(&[(".openmax/tools/bad.py".into(), false)], &mut o).await;
+        ctx.validate_written_extensions(&[(".openmax/tools/bad.py".into(), false, false)], &mut o).await;
         assert!(o.output.contains("[ext check:") && o.output.contains("syntax error:"), "unchecked path must still run syntax_check: {}", o.output);
     }
 }

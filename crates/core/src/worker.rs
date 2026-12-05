@@ -210,15 +210,8 @@ fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut
 fn file_version(path: &Path, cwd: &Path, fallback: &str, meta: Option<&fs::Metadata>) -> String {
     let abs = || if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) };
     let owned = if meta.is_none() { fs::metadata(abs().as_ref()).ok() } else { None };
-    let Some(m) = meta.or(owned.as_ref()) else { return fallback.into() };
-    #[cfg(unix)]
-    if m.file_type().is_file() {
-        use std::os::unix::fs::MetadataExt;
-        let (mt, mn, ct, cn) = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-        let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        if mn != 0 || cn != 0 || (mt < now().saturating_sub(1) && ct < now().saturating_sub(1)) {
-            return format!("s{:x}", hash_val((m.dev(), m.ino(), m.len(), (mt, mn), (ct, cn))));
-        }
+    if let Some(st) = meta.or(owned.as_ref()).and_then(tools::stat_stamp) {
+        return format!("s{:x}", hash_val((st.dev, st.ino, st.len, st.mtime, st.ctime)));
     }
     fs::read(abs().as_ref()).ok().map_or_else(|| fallback.into(), |b| sha256_hex(&b))
 }
@@ -268,12 +261,6 @@ fn hash_env(allow: Option<&[String]>) -> u64 {
             }
             h.finish()
         }
-        #[cfg(not(test))]
-        None => {
-            static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            hash_val((*BASE.get_or_init(scan_all), env::var_os("OPENMAX_RUN_EXAMPLES"), env::var_os("OPENMAX_CHECK")))
-        }
-        #[cfg(test)]
         None => scan_all(),
     }
 }

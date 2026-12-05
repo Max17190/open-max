@@ -14,6 +14,8 @@ use open_max_core::state::CancelToken;
 use open_max_core::tools::OutputCaps;
 use serde_json::json;
 
+static ENV_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 struct TempProj {
     root: PathBuf,
     data: PathBuf,
@@ -767,6 +769,7 @@ async fn warm_worker_eof_crash_and_oversized_response_recovery() {
 
 #[tokio::test]
 async fn warm_worker_env_scrubbing_and_env_change_isolation() {
+    let _env_guard = ENV_TEST_LOCK.write().await;
     let t = TempProj::new("py-env");
     let secret_k = format!("OMX_SECRET_{}", std::process::id());
     let allow_k = format!("OMX_ALLOW_{}", std::process::id());
@@ -1197,6 +1200,7 @@ fn project_map_ignores_dir_symlinks_and_honors_git_info_exclude() {
 
 #[tokio::test]
 async fn legacy_toml_python_script_auto_warms_respects_env_exit_buffer_argv_and_hot_reloads() {
+    let _env_guard = ENV_TEST_LOCK.write().await;
     let t = TempProj::new("legacy-py-warm");
     let keep_k = format!("OMX_LKEEP_{}", std::process::id());
     let drop_k = format!("OMX_LDROP_{}", std::process::id());
@@ -1712,6 +1716,7 @@ async fn greptile_p1_async_py_fd0_read_custom_python_bin_and_grep_array_deny() {
 
 #[tokio::test]
 async fn apex_v13_venv_python_hooks_auto_warm_and_fresh_py_hot_reload() {
+    let _env_guard = ENV_TEST_LOCK.read().await;
     let t = TempProj::new("apex-v13-warm");
 
     // 1. Custom/absolute venv Python hooks (.toml AND .json, without explicit protocol) auto-warm on WorkerKind::PythonBin.

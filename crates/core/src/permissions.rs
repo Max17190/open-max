@@ -10,6 +10,7 @@ pub enum PermissionDecision { Default, Allow, Deny { reason: String }, Ask }
 fn restrictiveness(d: &PermissionDecision) -> u8 {
     match d { PermissionDecision::Deny { .. } => 3, PermissionDecision::Ask => 2, PermissionDecision::Default => 1, PermissionDecision::Allow => 0 }
 }
+#[derive(Clone)]
 pub struct TurnPermissions { observed: Vec<Permissions> }
 impl TurnPermissions {
     pub fn new(turn_start: Permissions) -> Self { Self { observed: vec![turn_start] } }
