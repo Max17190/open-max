@@ -382,7 +382,8 @@ struct SpamWatchState {
     streak_started: Option<Duration>,
     repeated_bytes: u64,
     total_bytes: u64,
-    err_lines: [(u64, Duration, Duration, u32); 4],
+    total_lines: u64,
+    err_lines: [(u64, Duration, Duration, u32, u64); 4],
     plain_win: (Duration, Duration, [(u64, u32); 2], u8),
     fired: Option<(Duration, u64, String)>,
 }
@@ -412,20 +413,25 @@ impl SpamWatch {
         let b = line.trim_ascii();
         if self.cfg.4 || self.triggered.load(Ordering::Relaxed) || b.is_empty() { return; }
         let (el, lbw) = (self.started.elapsed(), self.cfg.3);
-        let gap = lbw.max(Duration::from_millis(1));
+        let gap = lbw.min(Duration::from_secs(10)).max(Duration::from_millis(1));
         let mut s = lock(&self.state);
         if s.fired.is_some() { return; }
         s.total_bytes = s.total_bytes.saturating_add(line.len() as u64 + 1);
-        let bytes = s.total_bytes;
+        s.total_lines = s.total_lines.saturating_add(1);
+        let (bytes, lno) = (s.total_bytes, s.total_lines);
         let has_k = |k: &str| b.windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
+        if has_k("passed") || has_k("--- pass:") || b.ends_with(b" ok") || b.ends_with(b"... ok") {
+            s.plain_win.3 = 0;
+            return;
+        }
         if KW.split('|').any(has_k) {
             let h = norm_line_hash(b, true);
             let sl = match s.err_lines.iter().position(|e| e.3 > 0 && e.0 == h) {
                 Some(i) => &mut s.err_lines[i],
                 None => s.err_lines.iter_mut().min_by_key(|e| (e.3, e.2)).unwrap(),
             };
-            let ok = sl.3 > 0 && sl.0 == h && el.saturating_sub(sl.2) <= gap;
-            if ok { (sl.2, sl.3) = (el, sl.3 + 1); } else { *sl = (h, el, el, 1); }
+            let ok = sl.3 > 0 && sl.0 == h && el.saturating_sub(sl.2) <= gap && lno.saturating_sub(sl.4) <= 12;
+            if ok { (sl.2, sl.3, sl.4) = (el, sl.3 + 1, lno); } else { *sl = (h, el, el, 1, lno); }
             if sl.3 >= 10 && el.saturating_sub(sl.1) >= lbw { return self.fire(&mut s, el, bytes, b); }
         }
         let (ph, (pf, pl, ps, plen)) = (norm_line_hash(b, false), &mut s.plain_win);
@@ -486,7 +492,13 @@ impl SpamChunker {
                 Some(full) if self.line.is_empty() => self.watch.observe_line(full),
                 end => {
                     let s = end.unwrap_or(part);
-                    self.line.extend_from_slice(&s[..s.len().min(512 - self.line.len())]);
+                    if self.line.len() < 512 {
+                        self.line.extend_from_slice(&s[..s.len().min(512 - self.line.len())]);
+                    } else if !s.is_empty() {
+                        let tail = &s[s.len().saturating_sub(64)..];
+                        let at = 512 - tail.len();
+                        self.line[at..].copy_from_slice(tail);
+                    }
                     if end.is_some() { self.watch.observe_line(&self.line); self.line.clear(); }
                 }
             }
@@ -547,8 +559,10 @@ async fn drain_stream<R: AsyncRead + Unpin>(mut reader: R, name: &'static str, c
 #[cfg(unix)]
 fn self_link_dir() -> Option<PathBuf> {
     use std::os::unix::fs::{DirEntryExt, MetadataExt};
-    static TARGET: OnceLock<Option<(PathBuf, PathBuf, u32, u64)>> = OnceLock::new();
-    let (exe, dir, uid, ino) = TARGET.get_or_init(|| {
+    type SelfLink = (PathBuf, PathBuf, u32, u64);
+    static TARGET: OnceLock<Mutex<Option<SelfLink>>> = OnceLock::new();
+    let mut g = lock(TARGET.get_or_init(Default::default));
+    if g.is_none() {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
         let dig = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
         let uid = unsafe { libc::geteuid() };
@@ -557,15 +571,19 @@ fn self_link_dir() -> Option<PathBuf> {
         let dir = base.join(format!("openmax-{uid}-{}", &dig[..16]));
         ensure_self_link(&dir, &exe).ok()?;
         let ino = fs::symlink_metadata(dir.join("openmax")).ok()?.ino();
-        Some((exe, dir, uid, ino))
-    }).as_ref()?;
-    let m = fs::symlink_metadata(dir).ok();
+        *g = Some((exe, dir, uid, ino));
+    }
+    let (exe, dir, uid, ino) = g.as_mut()?;
+    let m = fs::symlink_metadata(&*dir).ok();
     let ok_d = m.is_some_and(|m| m.is_dir() && m.uid() == *uid && m.mode() & 0o022 == 0);
     let ok_f = |mut it: fs::ReadDir| {
         let e = it.next().and_then(Result::ok);
         e.is_some_and(|e| e.file_name() == "openmax" && e.ino() == *ino) && it.next().is_none()
     };
-    if !(ok_d && fs::read_dir(dir).ok().is_some_and(ok_f)) { ensure_self_link(dir, exe).ok()?; }
+    if !(ok_d && fs::read_dir(&*dir).ok().is_some_and(ok_f)) {
+        ensure_self_link(dir, exe).ok()?;
+        if let Ok(lm) = fs::symlink_metadata(dir.join("openmax")) { *ino = lm.ino(); }
+    }
     Some(dir.clone())
 }
 #[cfg(unix)]
@@ -596,7 +614,10 @@ fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     fs::metadata(&link).map(|_| ())
 }
 fn cmd_may_detach(req: &ProcessRequest) -> bool {
-    let f = |v: &OsString| crate::notes::has_detach_primitive(&v.to_string_lossy());
+    let f = |v: &OsString| {
+        let s = v.to_string_lossy();
+        crate::notes::has_detach_primitive(&s) || !crate::compaction::is_trivial_inspect_bash(&s)
+    };
     req.env.iter().find(|(k, _)| k == "OPENMAX_COMMAND").map_or_else(|| req.args.iter().any(f), |(_, v)| f(v))
 }
 pub(crate) async fn run_process(
@@ -2278,6 +2299,16 @@ mod tests {
             tc.push(format!("Epoch {i}/100 loss=0.{:04}\n", 5000 - i * 10).as_bytes());
         }
         assert!(train_w.info().is_none(), "unique progress lines must never false-trigger low-bw repeat kill");
+        // H5: passing pytest/cargo test lines containing 'retry' must NEVER trigger err_lines kill.
+        let pass_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(30), false,
+        ));
+        let mut psc = SpamChunker::new(pass_w.clone());
+        for i in 1..=15 {
+            if i == 8 { tokio::time::sleep(Duration::from_millis(40)).await; }
+            psc.push(format!("tests/test_retry.py::test_case[{i}] PASSED\n").as_bytes());
+        }
+        assert!(pass_w.info().is_none(), "passing test_retry lines must never trigger SpamWatch");
 
         // 3. cmd_may_detach skips normal commands and matches detach/bg primitives via OPENMAX_COMMAND env or args.
         let mk_env = |c: &str| {
@@ -2285,10 +2316,10 @@ mod tests {
             r.env.push(("OPENMAX_COMMAND".into(), c.into()));
             r
         };
-        for normal in ["cargo test", "git status && ls -la", "python3 app.py 2>&1"] {
-            assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc: {normal}");
+        for normal in ["git status && ls -la", "cat src/lib.rs", "head -n 20 app.py"] {
+            assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc for RO inspect: {normal}");
         }
-        for detach in ["srv &", "setsid python3 srv.py", "nohup ./run.sh", "systemctl start nginx", "tmux new -d", "disown"] {
+        for detach in ["srv &", "setsid python3 srv.py", "nohup ./run.sh", "./start_server.sh", "python3 app.py 2>&1", "systemctl start nginx", "tmux new -d", "disown"] {
             assert!(cmd_may_detach(&mk_env(detach)), "must walk /proc: {detach}");
         }
     }

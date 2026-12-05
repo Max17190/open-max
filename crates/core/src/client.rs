@@ -568,7 +568,9 @@ impl ChatClient {
             WireApi::Responses => (responses::serialize(self, messages, limit, tools_wire)?, None, None, "responses"),
             WireApi::ChatCompletions => (serialize_chat_request_body(self, messages, limit, tools_wire)?, None, None, "chat/completions"),
         };
-        let base_req = self.http.post(format!("{}/{suffix}", self.base_url.trim_end_matches('/'))).body(body);
+        let url = reqwest::Url::parse(&format!("{}/{suffix}", self.base_url.trim().trim_end_matches('/')))
+            .map_err(|e| format!("request failed: {e}"))?;
+        let base_req = self.http.post(url).body(body);
         let (mut attempt, mut unreached, mut cuts, mut budget, idle) = (0u32, 0u32, 0u32, MAX_ATTEMPTS, self.idle_timeout);
         let cancel = &cancelled;
         macro_rules! retry {
@@ -584,7 +586,7 @@ impl ChatClient {
             } else { None };
             let key = access.as_deref().or(self.api_key.as_deref()).filter(|k| !k.is_empty());
             let req = self.request_headers(key, beta).into_iter()
-                .fold(base_req.try_clone().expect("buffered request"), |r, (n, v)| r.header(n, v));
+                .fold(base_req.try_clone().ok_or_else(|| "request failed: uncloneable request".to_string())?, |r, (n, v)| r.header(n, v));
             let send = tokio::select! { r = tokio::time::timeout(idle, req.send()) => r, _ = cancel.cancelled() => return Ok(cancelled_response()) };
             let resp = match send {
                 Ok(Ok(r)) => r,

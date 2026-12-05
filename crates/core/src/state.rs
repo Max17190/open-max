@@ -2,17 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-
 use tokio::sync::{mpsc, oneshot};
-
 use crate::config::{ApprovalMode, ReasoningEffort, RunOnly, Settings};
 use crate::registry::Registry;
 use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 #[derive(Default, Clone)]
 pub struct SessionData {
     pub messages: Vec<ChatMessage>,
@@ -28,39 +22,28 @@ pub struct SessionData {
     pub prompt_ratio: Option<(String, f64)>,
     pub image_bytes: Option<usize>,
 }
-
 #[derive(Default)]
 pub struct CancelToken {
     flag: AtomicBool,
     notify: tokio::sync::Notify,
     pub(crate) progress: Mutex<Option<crate::execution::Progress>>,
 }
-
 impl CancelToken {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
-    }
-
+    pub fn is_cancelled(&self) -> bool { self.flag.load(Ordering::Acquire) }
     pub async fn cancelled(&self) {
         loop {
-            if self.is_cancelled() {
-                return;
-            }
+            if self.is_cancelled() { return; }
             let mut notified = std::pin::pin!(self.notify.notified());
             notified.as_mut().enable();
-            if self.is_cancelled() {
-                return;
-            }
+            if self.is_cancelled() { return; }
             notified.await;
         }
     }
 }
-
 pub struct Core {
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
@@ -73,20 +56,17 @@ pub struct Core {
     pub(crate) sessions_lock: Mutex<crate::sessions::StoreMemo>,
     pub(crate) session_owners: Mutex<HashMap<String, crate::sessions::SessionOwner>>,
     pub(crate) message_restorations: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    // Lock order: settings -> run_only -> settings_disk_fingerprint (leaf-only).
     settings_disk_fingerprint: Mutex<SettingsFingerprint>,
     run_only: Mutex<Option<RunOnly>>,
     pub(crate) event_log: Mutex<crate::sessions::EventLog>,
     pub(crate) tool_starts: Mutex<HashMap<(String, String), std::time::Instant>>,
     events: mpsc::UnboundedSender<AgentEventEnvelope>,
 }
-
 #[derive(Default)]
 struct ProjectModes {
     live: BTreeMap<PathBuf, ApprovalMode>,
     stamp: Option<crate::sessions::Stamp>,
 }
-
 fn tightened(
     live: &BTreeMap<PathBuf, ApprovalMode>,
     saved: &BTreeMap<PathBuf, ApprovalMode>,
@@ -98,21 +78,14 @@ fn tightened(
         .map(|root| (root.clone(), governing(live, root).stricter(governing(saved, root))))
         .collect()
 }
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SettingsFingerprint {
-    Missing,
-    Unreadable,
-    Bytes(u64),
-}
-
+enum SettingsFingerprint { Missing, Unreadable, Bytes(u64) }
 fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
 }
-
 fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
     match std::fs::read(crate::config::settings_path(data_dir)) {
         Ok(bytes) => SettingsFingerprint::Bytes(hash_bytes(&bytes)),
@@ -120,7 +93,6 @@ fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
         Err(_) => SettingsFingerprint::Unreadable,
     }
 }
-
 pub fn canonical_root(project_root: &Path) -> PathBuf {
     std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
 }

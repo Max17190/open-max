@@ -783,7 +783,7 @@ fn stat_stamp(m: &fs::Metadata) -> Option<StatStamp> {
     {
         use std::os::unix::fs::MetadataExt;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        (m.file_type().is_file() && m.mtime() < now && m.ctime() < now).then(|| StatStamp {
+        (m.file_type().is_file() && m.mtime() < now.saturating_sub(1) && m.ctime() < now.saturating_sub(1)).then(|| StatStamp {
             dev: m.dev(), ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()),
         })
     }
@@ -2014,8 +2014,9 @@ fn read_file_batch(
         let sh = (avail / rem.max(1)).saturating_sub(hdr.len()).clamp(128.min(max_e), max_e).min(per_cap);
         rem = rem.saturating_sub(1);
         let lim = ReadImageLimits { remaining_slots: MAX_IMAGES - images.len(), remaining_bytes: IMAGE_BUDGET - img_b, max_dim, max_area };
-        let sub = prefetched[idx].take().filter(|_| par_share.is_some_and(|p| p <= max_e))
-            .unwrap_or_else(|| read_single_file(root, entry, caps, sh, lim, cancel).unwrap_or_else(ToolOutcome::err));
+        let sub = prefetched[idx].take().filter(|sub| {
+            par_share.is_some_and(|p| p <= max_e && (sh <= p || (!sub.read_snapshots.first().is_some_and(|s| s.byte_capped) && !sub.output.contains("… output limit reached"))))
+        }).unwrap_or_else(|| read_single_file(root, entry, caps, sh, lim, cancel).unwrap_or_else(ToolOutcome::err));
         let _ = write!(out, "{sep}{hdr}");
         if !sub.ok { let _ = writeln!(out, "[error: {}]", sub.output); continue; }
         any_ok = true;
@@ -3596,7 +3597,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     let re = match mk_re(false) { Ok(r) => r, Err(e) => return ToolOutcome::err(format!("invalid regex: {e}")) };
     let simple = fixed || (!pattern.contains("\\A") && !pattern.contains("\\z") && !pattern.contains("(?"));
     let ml_pf = (!fixed && simple && pattern.contains(['^', '$'])).then(|| mk_re(true).ok()).flatten();
-    let pf = ml_pf.as_ref().or(simple.then_some(&re));
+    let pf = if !fixed && simple && pattern.contains(['^', '$']) { ml_pf.as_ref() } else { simple.then_some(&re) };
     let path_arg = args["path"].as_str().unwrap_or(".");
     let (rc, sc, search_root) = match search_roots(root, Some(path_arg)) { Ok(p) => p, Err(e) => return ToolOutcome::err(e) };
     let fm = match args["glob"].as_str() {
@@ -4562,7 +4563,8 @@ fn promoted_read_args(root: &Path, cmd: &str) -> Option<Value> {
     let n = f.read(&mut buf).ok()?;
     let h = &buf[..n];
     let utf8 = std::str::from_utf8(h).map_or_else(|e| e.error_len().is_none() && (n as u64) < m.len(), |_| true);
-    (!h.contains(&0) && (n < 12 || image_mime(h).is_none()) && utf8).then_some(args)
+    let long_line = h.split(|&b| b == b'\n').any(|l| l.len() > MAX_LINE_CHARS);
+    (!h.contains(&0) && (n < 12 || image_mime(h).is_none()) && utf8 && !long_line).then_some(args)
 }
 fn is_bash_file_dump(cmd: &str) -> bool {
     if cmd.contains('>') || cmd.contains("<<") { return false; }
@@ -6137,7 +6139,7 @@ mod tests {
         for ok_cmd in [
             "ls -la", "stat src/a.rs", "cat src/a.rs", "head -n 20 src/a.rs", "tail -n 20 src/a.rs",
             "wc -l src/a.rs", "pwd", "file src/a.rs", "which sh", "find src -type f",
-            "rg alpha src", "grep -rn alpha src", "git status", "git diff HEAD", "git log -n 5",
+            "rg alpha src", "grep -rn alpha src", "git diff HEAD", "git log -n 5",
             "git show HEAD", "git rev-parse HEAD", "git branch --list", "git branch --list -a",
             "ls src && wc -l src/a.rs | head -n 5",
         ] {

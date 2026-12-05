@@ -388,7 +388,7 @@ pub(crate) fn has_detach_primitive(cmd: &str) -> bool {
     amp || BG.split('|').any(|k| cmd.contains(k))
 }
 pub(crate) fn is_inplace_flag(f: &str) -> bool {
-    let ok = |r: &str| !r.starts_with('-') && r.chars().take_while(|&c| !"MmIefFdDVCx".contains(c)).any(|c| c == 'i');
+    let ok = |r: &str| !r.starts_with('-') && r.chars().take_while(|&c| !"MmIefFdDVCxv".contains(c)).any(|c| c == 'i');
     f.starts_with("--in-place") || f.strip_prefix('-').is_some_and(ok)
 }
 fn has_file_redir(s: &str) -> bool {
@@ -740,8 +740,9 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     saved_rc.is_some()
 }
 fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
-    const CVAL: &str = "--features|--target|--manifest-path|--profile|--jobs|-j|--color";
+    const CVAL: &str = "--features|--target|--target-dir|--manifest-path|--profile|--jobs|-j|--color|--format|--test-threads";
     const CFLG: &str = "--test|--lib|--bin|--doc|-p|--package|--filter";
+    const GVAL: &str = "-timeout|-count|-p|-parallel|-tags|-cpu|-bench|-coverprofile|-coverpkg|-covermode|-ldflags|-gcflags";
     let hit = |a: &str, f: &str| {
         a == f
             || (f.starts_with("--") && a.starts_with(f) && a.as_bytes().get(f.len()) == Some(&b'='))
@@ -750,14 +751,24 @@ fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
     let flag = |xs: &[&str], p: &str| xs.iter().any(|&a| p.split('|').any(|f| hit(a, f)));
     let pos = |xs: &[&str], ok: fn(&str) -> bool| xs.iter().any(|&x| !x.starts_with('-') && ok(x));
     let js_f = |a: &[&str]| flag(a, "-t|-k|--filter|--testNamePattern");
-    let py_p = |x: &str| x.contains("::") || x.ends_with(".py");
+    let py_p = |x: &str| x != ".";
     let go_p = |x: &str| !matches!(x, "./..." | ".");
     let mk_nr = |x: &&str| x.starts_with("TEST") || x.starts_with("FILTER") || x.contains("-k");
     let mut found = None;
     for (raw, _) in split_shell_segments(cmd) {
         let ws = shell_words(clean_seg(raw));
         let (mut w, mut r) = seg_cmd_slice(&ws);
-        if w == "npx" { (w, r) = seg_cmd_slice(r); }
+        while matches!(w, "npx" | "timeout" | "uv") {
+            match w {
+                "npx" => (w, r) = seg_cmd_slice(r),
+                "timeout" => {
+                    let k = r.iter().position(|x| !x.starts_with('-')).map_or(r.len(), |i| (i + 1).min(r.len()));
+                    (w, r) = seg_cmd_slice(&r[k..]);
+                }
+                "uv" if r.first() == Some(&"run") => (w, r) = seg_cmd_slice(&r[1..]),
+                _ => break,
+            }
+        }
         if matches!(w, "python" | "python3") {
             let m = r.windows(2).position(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest"));
             if let Some(p) = m { (w, r) = (r[p + 1], &r[p + 2..]); }
@@ -772,7 +783,11 @@ fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
                 let ok_p = |(j, &x): (usize, &&str)| x != "--" && !x.starts_with('-') && (j == 0 || !has_tok(CVAL, a[j - 1]));
                 ("cargo test", flag(a, CFLG) || a.iter().enumerate().any(ok_p))
             }
-            "go" if r.first() == Some(&"test") => ("go test", flag(&r[1..], "-run|--run") || pos(&r[1..], go_p)),
+            "go" if r.first() == Some(&"test") => {
+                let a = &r[1..];
+                let ok_g = |(j, &x): (usize, &&str)| !x.starts_with('-') && go_p(x) && (j == 0 || !has_tok(GVAL, a[j - 1]));
+                ("go test", flag(a, "-run|--run") || a.iter().enumerate().any(ok_g))
+            }
             "npm" | "pnpm" | "yarn" | "bun" => match r {
                 ["test" | "t", a @ ..] | ["run", "test", a @ ..] => {
                     let tail = a.split(|&x| x == "--").nth(1).unwrap_or(&[]);
@@ -792,8 +807,11 @@ pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     const ERRS: &str = "AssertionError|NameError|SyntaxError|ImportError|ModuleNotFoundError|TypeError|ValueError|AttributeError|KeyError|RuntimeError|ZeroDivisionError|IndexError|FileNotFoundError|ReferenceError";
     const SUB: &str = "panicked at|AddressSanitizer|Aborted (core dumped)|Floating point exception";
     let last = output.lines().rev().find(|l| !l.trim().is_empty()).map_or("", str::trim);
+    let has_pytest = output.contains("==== test session starts ====") || output.contains("collected ");
     let ok = last == "OK" || last.starts_with("OK (")
-        || (last.contains("test result: ok.") && last.contains("0 failed") && !output.contains("test result: FAILED"));
+        || (last.contains("test result: ok.") && last.contains("0 failed") && !output.contains("test result: FAILED"))
+        || (((has_pytest && last.contains(" passed in ")) || last.starts_with("ok\t") || last.starts_with("ok  ") || (last.contains("Tests:") && last.contains("passed")))
+            && !last.contains("failed") && !last.contains("error") && !output.contains("FAILED ("));
     !ok && output.lines().map(str::trim).any(|l| {
         let segv = l.split_once("Segmentation fault").is_some_and(|(a, b)| {
             let pid = a.trim_end().rsplit_once(": ").is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()));
@@ -909,7 +927,7 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn is_clean_verified(&self) -> bool {
         self.st.had_passing_bash && !self.is_dirty() && !self.st.last_bash_failed
     }
-    pub(crate) fn is_spec_audited(&self) -> bool { self.st.spec_audited }
+    pub(crate) fn is_spec_audited(&self) -> bool { self.st.spec_audited && self.st.audit_turns.0 == Some(self.st.edit_cycle) }
     pub(crate) fn observe_bash_time(&mut self, elapsed: std::time::Duration, output: &str) {
         self.st.bash_pace.0 = self.st.bash_pace.0.saturating_add(elapsed.as_millis() as u64);
         self.st.bash_pace.1 = self.st.bash_pace.1.saturating_add(u8::from(output.contains("timed out after ")));
@@ -926,7 +944,9 @@ impl<'a> ClosingCheck<'a> {
         self.st.mutated.keys().any(|p| !is_scratch(&p.to_string_lossy()))
     }
     fn snap(&self) -> Stamps {
-        snapshot_ws(&self.root_canon, self.is_git, self.git_top.as_deref(), &self.st.mutated)
+        let local_git = self.root_canon.join(".git").exists();
+        let top = if local_git { Some(self.root_canon.as_path()) } else { self.git_top.as_deref() };
+        snapshot_ws(&self.root_canon, self.is_git || local_git, top, &self.st.mutated)
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &Val) -> Opt<&'static str> {
         let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;
@@ -1072,8 +1092,7 @@ impl<'a> ClosingCheck<'a> {
         let pager = cmd.split_whitespace().any(|w| matches!(w.rsplit('/').next(), Some("less" | "more")));
         let rep = s.bash_repeat.is_some_and(|((p, _, _), n, _)| n >= 2 && ws_digest(&cmd, true) == p);
         if !may && !pager && !rep && crate::compaction::is_trivial_inspect_bash(&cmd) { return None; }
-        let files = match &s.last_ws { Some(w) if s.daemons.is_empty() => w.clone(), _ => self.snap() };
-        Some(BashSnapshot { files, before_pids: may.then(proc_watch::pids) })
+        Some(BashSnapshot { files: self.snap(), before_pids: may.then(proc_watch::pids) })
     }
     fn mark_verified(&mut self) {
         let s = &mut self.st;
@@ -1096,7 +1115,7 @@ impl<'a> ClosingCheck<'a> {
         if !ok {
             if !matches!(prev, Some((pr, false)) if pr == runner && narrow) { s.failed_test_cmd = Some(cmd.trim().into()); }
             s.asked[3] = false;
-        } else if clean_pass && matches!(prev, Some((pr, orig)) if pr == runner && (!narrow || orig)) {
+        } else if clean_pass && matches!(prev, Some((pr, orig)) if pr == runner && (!narrow || (orig && s.failed_test_cmd.as_deref().is_some_and(|fc| ws_digest(fc, true) == ws_digest(cmd, true))))) {
             (s.failed_test_cmd, s.asked[3]) = (None, false);
         }
     }
@@ -2351,6 +2370,25 @@ mod tests {
         ins2.end_round(true);
         ins2.observe_round(&[mk_tc("bash", serde_json::json!({"command": "wc -l app.py"}))]);
         assert!(ins2.take_loop_hint().unwrap().contains("2 consecutive single-command bash inspection calls"));
+
+        // Blind-Challenger H7 / M3.3 / M3.4 / L2 regressions:
+        assert!(!is_pure_file_write_cmd("awk -vi=1 '$1==i' app.py"));
+        assert!(!has_unhandled_crash_output("==== test session starts ====\ncollected 12 items\nValueError: expected in test\n=== 12 passed in 0.42s ==="));
+        assert!(!has_unhandled_crash_output("panic: recovered\nok  \tpkg/foo\t0.12s"));
+        assert_eq!(test_runner_kind("cargo test -- --test-threads 1"), Some(("cargo test", false)));
+        assert_eq!(test_runner_kind("go test -timeout 60s -count 1 ./..."), Some(("go test", false)));
+        assert_eq!(test_runner_kind("timeout 120 pytest"), Some(("pytest", false)));
+        assert_eq!(test_runner_kind("uv run pytest tests/unit/"), Some(("pytest", true)));
+        let mut debt_cc = ClosingCheck::new(&dir);
+        debt_cc.observe_test_cmd("pytest tests/test_a.py", false, false);
+        debt_cc.observe_test_cmd("pytest tests/test_b.py", true, true);
+        assert!(debt_cc.st.failed_test_cmd.is_some(), "unrelated narrow pass must not wipe test_a debt");
+        debt_cc.observe_test_cmd("pytest tests/test_a.py", true, true);
+        assert!(debt_cc.st.failed_test_cmd.is_none());
+        // L2: is_spec_audited resets on subsequent workspace edit cycle.
+        assert!(cc7.is_spec_audited());
+        cc7.advance_edit_cycle(true);
+        assert!(!cc7.is_spec_audited());
 
         let _ = fs::remove_dir_all(&dir);
     }

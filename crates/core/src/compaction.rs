@@ -476,7 +476,7 @@ fn eoq_calc([r, ocr, re, em, rd]: [f64; 5], (w, la, lo_cap, hi_cap): (usize, Opt
     let k = (r - 1.0) * re + r * 0.40 * rd + 12_000.0 * ocr;
     let raw = (2.0 * k * d).max(0.0).sqrt().max((k / 6.0) * pw.clamp(0.0, 1.0));
     let hi = eoq_cap(w, la, hi_cap);
-    let lo = ((w as f64 * 0.65).floor() as usize).clamp(16_384, lo_cap).min(hi);
+    let lo = ((w as f64 * 0.65).floor() as usize).clamp(16_384.min(lo_cap), lo_cap).min(hi);
     (raw.round() as usize).clamp(lo, hi)
 }
 #[cfg(test)]
@@ -520,7 +520,7 @@ impl EpochController {
             (if r <= 6.0 { 115_000 } else { 165_000 }, 200_000, if !ed { 1.0 } else { ws_w })
         };
         let cap = eoq_cap(w, la, ep.compaction_tokens);
-        let lo = (base_lo + ((peak_lo - base_lo) as f64 * w_hi).round() as usize).min(cap);
+        let lo = base_lo + ((peak_lo - base_lo) as f64 * w_hi).round() as usize;
         let base = eoq_calc([r, ocr, 1_000.0 + t_tok as f64, ema, rd as f64 * decay], (w, la, lo, EOQ_MAX_TOKENS.min(ep.compaction_tokens)), decay);
         let scale = 1.10_f64.powi(self.folds.min(32) as i32).min(1.15);
         (t1, tail, act, t_tok, ((base as f64 * scale).round() as usize).min(cap))
@@ -930,12 +930,15 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
     if t.is_empty() || ["$(", "`", "<<", ">", "<("].iter().any(|p| t.contains(p)) { return false; }
     let segs = n::split_shell_segments(t);
     if segs.iter().any(|(_, op)| *op == n::ShellOp::Bg) { return false; }
-    let g_ok = |w: &&str| !(*w == "--output" || w.starts_with("--output=") || w.starts_with("-c") || w.starts_with("--config-env"));
+    fn unq(w: &str) -> &str {
+        w.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| w.strip_prefix('"').and_then(|x| x.strip_suffix('"'))).unwrap_or(w)
+    }
+    let g_ok = |w: &&str| { let u = unq(w); !(u == "--output" || u.starts_with("--output=") || u.starts_with("-c") || u.starts_with("--config-env")) };
     let ok = |seg: &str| {
-        let ws = n::shell_words(seg);
+        let ws: Vec<&str> = n::shell_words(seg).into_iter().map(unq).collect();
         match n::seg_cmd_slice(&ws) {
             ("git", r) => r.iter().all(g_ok) && git_subcommand(r).is_some_and(|s| n::has_tok("status|diff|log|show|grep", s)),
-            ("find", r) => !r.iter().any(|w| n::has_tok(F_WR, w)),
+            ("find", r) => !r.iter().any(|w| n::has_tok(F_WR, unq(w))),
             ("sed", r) => sed_ro_ok(r),
             ("grep" | "egrep" | "fgrep" | "rg", r) => !is_quiet_grep(r),
             (p, _) if !p.is_empty() => n::has_tok(INS, p),
@@ -2070,10 +2073,15 @@ pub(crate) mod tests {
         assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&glm_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 115_000);
         assert_eq!(EpochController { turns_since_fold: 90, ..Default::default() }.metrics(&ds_400, (380_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est).4, 165_000);
 
-        // 3. is_trivial_inspect_bash uses split_shell_segments, rejects sed write flags, git -c, and bg &.
+        // 3. is_trivial_inspect_bash uses split_shell_segments, rejects sed write flags, git -c, single-quoted find -delete, and bg &.
         assert!(is_trivial_inspect_bash("grep 'a|b' f.txt && sed -n '1,10p' write.txt"));
-        for bad in ["sed -n '1w pwn.txt' a.py", "sed -n 's/a/b/w out' a.py", "sed -n '1e id' a.py", "sed -n -f x.sed a.py", "git -c core.pager=sh diff", "ls &"] {
+        for bad in ["sed -n '1w pwn.txt' a.py", "sed -n 's/a/b/w out' a.py", "sed -n '1e id' a.py", "sed -n -f x.sed a.py", "git -c core.pager=sh diff", "git '-c' core.pager=sh diff", "find . '-delete'", "ls &"] {
             assert!(!is_trivial_inspect_bash(bad), "should reject: {bad}");
         }
+        // 4. C2: small window / compaction_tokens < 16_384 must never panic in eoq_calc clamp!
+        let mut tiny = frontier_endpoint(36_000, None);
+        tiny.compaction_tokens = 12_000;
+        let m_tiny = EpochController { turns_since_fold: 40, ..Default::default() }.metrics(&tiny, (18_000, true, EPOCH_KEEP_MIN_TOKENS), &msgs, 1.0, est);
+        assert!(m_tiny.4 <= 12_000);
     }
 }

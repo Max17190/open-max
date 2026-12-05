@@ -281,7 +281,6 @@ async fn run_loop(
     let (mut req_budget, mut budget_noted, mut edited, mut ran) = (settings.request_budget.filter(|&b| b > 0), 0, false, false);
     if let Some(b) = req_budget { insert_startup_note(core, sid, guard.messages(), notes::request_budget_start_note(b, 0, &mut budget_noted)); }
     let (mut closing, mut read_cache, mut text_calls) = (ClosingCheck::new(root), tools::ReadCache::with_caps(root, caps), 0);
-    let creds = crate::providers::credentials(settings.api_key.as_deref(), &core.data_dir);
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
     let (mut at_reserve, mut reserve_only, mut reserve_refusal) = (false, false, None);
     let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
@@ -542,11 +541,12 @@ async fn run_loop(
         }
         text_calls = 0;
         let mem_seen = turn_usage.memory.len();
+        let mut creds = crate::providers::credentials(core.settings.lock().unwrap().api_key.as_deref(), &core.data_dir);
         let Some((ed, rn, ext_touched)) = ToolRoundCtx {
             core, sid, reg: &registry, root, canon: &canon, caps, cancel: &cancelled,
             hooks: &mut hooks, perms: &mut perms, mode: &mut mode, par: settings.max_parallel_tools,
             usage: &mut turn_usage, rc: &mut read_cache, cl: &mut closing, chg: &mut changes,
-            creds: &creds, cut: (capped && !result.calls_complete).then_some((limit, call_room)),
+            creds: &mut creds, cut: (capped && !result.calls_complete).then_some((limit, call_room)),
             msgs: guard.messages(),
         }.execute(&tool_calls, edited, ran).await else {
             stop_reason = "cancelled".into();
@@ -936,7 +936,7 @@ mod tests {
         let keys: Vec<_> = calls.iter().map(|c| {
             classify_call(c, false, ApprovalMode::Auto, &reg, &perms, &closing, &project, &canon_root, &canon_data)
         }).collect();
-        assert_eq!(schedule_waves(&keys, true), vec![vec![0], vec![1], vec![2, 3, 4], vec![5], vec![6], vec![7]]);
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0], vec![1], vec![2], vec![3, 4], vec![5], vec![6], vec![7]]);
         assert_eq!([0, 1, 4, 33, usize::MAX].map(parallel_tool_limit), [1, 1, 4, 32, 32]);
 
         let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

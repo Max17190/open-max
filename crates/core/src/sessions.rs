@@ -129,14 +129,14 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     }
     out.flush().map_err(|e| format!("cannot write the replay: {e}"))
 }
-pub(crate) type Stamp = (u64, SystemTime, (i64, i64));
+pub(crate) type Stamp = (u64, u64, u64, SystemTime, (i64, i64));
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let changed = { use std::os::unix::fs::MetadataExt; (meta.ctime(), meta.ctime_nsec()) };
+    let (dev, ino, changed) = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec())) };
     #[cfg(not(unix))]
-    let changed = (0, 0);
-    Some((meta.len(), meta.modified().ok()?, changed))
+    let (dev, ino, changed) = (0, 0, (0, 0));
+    Some((dev, ino, meta.len(), meta.modified().ok()?, changed))
 }
 fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<(Stamp, bool)>) {
     match seen { Some(s) => { memo.transcripts.insert(id.into(), s); } None => { memo.transcripts.remove(id); } }
@@ -655,7 +655,9 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         let path = session_file(core, id, "messages.json");
         let (mut memo, _flock) = lock_store(core)?;
         if !indexed_locked(&memo, core, id)? { return Ok(()); }
-        let clean = stamp(&path).and_then(|s| memo.transcripts.get(id).filter(|t| t.0 == s).map(|t| t.1));
+        let cur_st = stamp(&path);
+        let not_racy = cur_st.is_some_and(|s| s.4.0 < (unix_now() as i64).saturating_sub(1));
+        let clean = cur_st.filter(|_| not_racy).and_then(|s| memo.transcripts.get(id).filter(|t| t.0 == s).map(|t| t.1));
         let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
         if need_check && load_messages_locked(core, id)?.is_some() && !needs_rewrite {
             return Err("an existing transcript must be loaded before appending".into());
