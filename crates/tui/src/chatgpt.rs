@@ -3,26 +3,38 @@ use std::process::{Command, Stdio};
 
 use open_max_core::{chatgpt, text::one_line};
 
-pub async fn run(dir: &Path, action: &str, account: &str) -> Result<(), String> {
+/// What `out` does with a line: the shell prints each one; the app's panel
+/// shows each and keeps for the transcript the ones marked kept.
+pub type Out<'a> = &'a mut (dyn FnMut(String, bool) + Send);
+
+pub fn print(line: String, _kept: bool) {
+    println!("{line}");
+}
+
+/// Ends when the user asks to stop waiting; raced against the browser sign-in only.
+pub type Stop<'a> = &'a mut (dyn std::future::Future<Output = ()> + Send + Unpin);
+
+pub async fn run(dir: &Path, action: &str, account: &str, out: Out<'_>, stop: Stop<'_>) -> Result<(), String> {
     match action {
         "status" => {
             let lines = chatgpt::status(dir)?;
             if lines.is_empty() {
-                println!("No ChatGPT accounts. Run openmax --chatgpt login");
+                out("No ChatGPT accounts. Run openmax --chatgpt login".into(), true);
             }
             for line in lines {
-                println!("{line}");
+                out(line, true);
             }
         }
-        "logout" => println!("{}", chatgpt::logout(dir, account).await?),
+        "logout" => out(chatgpt::logout(dir, account).await?, true),
         "login" => {
             let open = if cfg!(target_os = "macos") {
                 "open"
             } else {
                 "xdg-open"
             };
-            let result = chatgpt::login(dir, account, |url| {
-                println!("Continue with ChatGPT in your browser:\n{url}");
+            // The sign-in saves in its last step, with no wait after it: a stop lands before the save or loses to it.
+            let login = chatgpt::login(dir, account, |url| {
+                out(format!("Continue with ChatGPT in your browser:\n{url}"), false);
                 let mut cmd = Command::new(open);
                 cmd.arg(url)
                     .stdin(Stdio::null())
@@ -33,34 +45,38 @@ pub async fn run(dir: &Path, action: &str, account: &str) -> Result<(), String> 
                         let _ = child.wait();
                     });
                 }
-            })
-            .await?;
-            println!("{}", result.message);
+            });
+            let result = tokio::select! {
+                biased;
+                result = login => result?,
+                () = stop => return Err("Cancelled".into()),
+            };
+            out(result.message, true);
             if result.plan_enabled {
-                refresh_models(dir, account).await?;
+                refresh_models(dir, account, out).await?;
             }
         }
-        "models" => refresh_models(dir, account).await?,
+        "models" => refresh_models(dir, account, out).await?,
         _ => return Err("unknown ChatGPT operation".into()),
     }
     Ok(())
 }
 
-async fn refresh_models(dir: &Path, account: &str) -> Result<(), String> {
+async fn refresh_models(dir: &Path, account: &str, out: Out<'_>) -> Result<(), String> {
     let catalog = chatgpt::models(dir, account).await?;
     let models = chatgpt::save_catalog(dir, account, &catalog).await?;
-    println!("Available models for chatgpt-{account}:");
+    out(format!("Available models for chatgpt-{account}:"), false);
     for m in &models {
         let ctx = m
             .context_tokens
             .map_or_else(|| "not reported".into(), |n| n.to_string());
         let (id, name) = (one_line(&m.id), one_line(m.name.as_deref().unwrap_or("")));
-        println!("  {id}  {name}  context: {ctx}");
+        out(format!("  {id}  {name}  context: {ctx}"), false);
     }
-    println!("Select chatgpt-{account} with /model, or run openmax --provider chatgpt-{account} --model <model-id>.");
+    out(format!("Select chatgpt-{account} with /model, or run openmax --provider chatgpt-{account} --model <model-id>."), false);
     if models.iter().any(|m| m.context_tokens.is_none()) {
-        println!("For models without a reported window, supply --context-tokens from the model's documentation.");
+        out("For models without a reported window, supply --context-tokens from the model's documentation.".into(), true);
     }
-    println!("Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage");
+    out("Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage".into(), true);
     Ok(())
 }

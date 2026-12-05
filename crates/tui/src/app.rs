@@ -32,7 +32,7 @@ use crate::ui::sessions as sessions_ui;
 use crate::ui::text::{self, clip, clip_inline, paint_line};
 use crate::ui::tool_card::{self, DiffText};
 use crate::ui::transcript::{wrap_lines, FileChange, RowRef, Term, Transcript};
-use crate::ui::{context, extensions, markdown, model_picker, usage};
+use crate::ui::{context, extensions, markdown, model_picker, setup_panel, usage};
 
 mod approval_keys;
 
@@ -42,7 +42,11 @@ enum Focus {
     Scrollback,
 }
 
+/// The empty conversation's hint where no provider is connected.
+const HINT_LOGIN: &str = "no model connected: type /login to connect a provider";
 const TICK: Duration = Duration::from_millis(120);
+/// How long a frame waits for the provider wizard's next question after an answer.
+const SETUP_SETTLE: Duration = Duration::from_millis(2);
 const WAIT_TICK: Duration = Duration::from_millis(50);
 const REPLY_QUIET_AFTER: Duration = Duration::from_secs(15);
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -278,6 +282,7 @@ enum Mode {
     Chat,
     ModelPicker,
     Sessions,
+    Setup,
 }
 
 struct ToolMeta {
@@ -409,6 +414,8 @@ struct ChromeCache {
     gate_change: bool,
     transcript_gen: u64,
     setup_request: Option<(crate::setup::Action, Option<String>)>,
+    /// The request is the launch's own, not a command: it is dropped without a word where a human must make it.
+    setup_unasked: bool,
     presence: Presence,
     header_line: Line<'static>,
     status_line: Line<'static>,
@@ -424,6 +431,8 @@ pub struct App {
     mode: Mode,
     composer: Composer,
     model_picker: Option<model_picker::ModelPickerState>,
+    /// The provider wizard's panel while it is open.
+    setup: Option<setup_panel::SetupPanel>,
     sessions_panel: Option<sessions_ui::SessionsState>,
     transcript: Transcript,
     focus: Focus,
@@ -583,6 +592,8 @@ async fn event_loop(
     crate::quit_is_read();
     let mut tick_period = TICK;
     let mut tick = make_tick(tick_period);
+    // A launch that opens the wizard paints it as its first frame.
+    app.serve_setup_request().await;
     let mut pacer = paint_fresh(terminal, app)?;
     let mut input = TerminalInput::start();
     let mut listing_rx = app
@@ -628,6 +639,13 @@ async fn event_loop(
                 }
                 None => app.should_quit = true,
             },
+            ended = async { app.setup.as_mut().expect("polled while the panel is open").next().await }, if app.setup.is_some() => {
+                match ended {
+                    Some(result) => app.on_setup_done(result),
+                    None => app.dirty.mark_chrome(),
+                }
+                pacer.other();
+            }
             Some((generation, lines, is_gate)) = listing_rx.recv() => {
                 if is_gate { app.on_gate(generation, lines); } else { app.on_listing(generation, lines); }
                 pacer.other();
@@ -645,38 +663,7 @@ async fn event_loop(
         if app.should_quit {
             break;
         }
-        if let Some((action, target)) = app.chrome.setup_request.take() {
-            let flag = if action == crate::setup::Action::Login {
-                "--login"
-            } else {
-                "--logout"
-            };
-            if let Err(error) = crate::require_human(
-                "changing provider authentication",
-                &format!("openmax {flag}"),
-            ) {
-                app.error(&error);
-            } else {
-                let result = tokio::select! {
-                    result = Box::pin(crate::setup_on_shell(terminal, &app.core.data_dir, action, target.as_deref(), &mut input.events)) => Some(result?),
-                    _ = &mut quit => None,
-                };
-                let Some(result) = result else { break };
-                app.refresh_connection();
-                match result {
-                    Ok(Some((provider, model)))
-                        if !crate::setup::has_selection(&app.core.settings.lock().unwrap()) =>
-                    {
-                        app.persist_model_selection(Some(provider), model);
-                    }
-                    Ok(_) if action == crate::setup::Action::Login => app.open_model_picker(),
-                    Ok(_) => app.note("Provider disconnected. Use /model or /login."),
-                    Err(error) => app.error(&error),
-                }
-                app.dirty = Dirty::all();
-                pacer = paint_fresh(terminal, app)?;
-            }
-        }
+        app.serve_setup_request().await;
         let desired_tick = app.tick_period();
         if desired_tick != tick_period {
             tick_period = desired_tick;
@@ -755,6 +742,7 @@ impl App {
             left_running: Vec::new(),
             mode: Mode::Chat,
             model_picker: None,
+            setup: None,
             sessions_panel: None,
             transcript: Transcript::new(),
             focus: Focus::Composer,
@@ -811,6 +799,12 @@ impl App {
     async fn startup(&mut self, args: &Args) {
         self.chrome.connection_started = true;
         self.refresh_connection();
+        // Nothing can answer until a provider is connected, so a launch with
+        // none opens the wizard itself; Esc leaves the hint that names /login.
+        if args.prompt.is_none() && self.empty_connection_hint() == HINT_LOGIN {
+            self.chrome.setup_request = Some((crate::setup::Action::Login, None));
+            self.chrome.setup_unasked = true;
+        }
         if let Some(notice) = crate::update::on_session_start(&self.core.data_dir) {
             self.note(&notice);
         }
@@ -1072,6 +1066,12 @@ impl App {
                     self.dirty = Dirty::all();
                 }
             }
+            TermEvent::Paste(text) if self.mode == Mode::Setup => {
+                if let Some(panel) = &mut self.setup {
+                    panel.paste(&text);
+                }
+                self.dirty.mark_chrome();
+            }
             TermEvent::Paste(text) if self.history_search.is_some() => {
                 self.chrome.quit_armed = false;
                 if let Some((query, ..)) = &mut self.history_search {
@@ -1218,6 +1218,10 @@ impl App {
             return Ok(());
         }
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            if self.mode == Mode::Setup {
+                self.on_setup_key(KeyEvent::from(KeyCode::Esc)).await;
+                return Ok(());
+            }
             if self.copy_selection() {
                 self.chrome.quit_armed = false;
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1282,6 +1286,7 @@ impl App {
                 }
             }
             _ if self.mode == Mode::ModelPicker => self.on_model_picker_key(key),
+            _ if self.mode == Mode::Setup => self.on_setup_key(key).await,
             _ if self.mode == Mode::Sessions => self.on_sessions_key(key),
             _ if self.history_search.is_some() => self.on_history_search_key(key),
             _ if self.scroll_search.is_some() => self.on_scroll_search_key(key),
@@ -1632,9 +1637,101 @@ impl App {
         }
     }
 
+    /// Opens the wizard a command or the launch asked for, where a human is there to answer it.
+    async fn serve_setup_request(&mut self) {
+        let Some((action, target)) = self.chrome.setup_request.take() else { return };
+        let flag = if action == crate::setup::Action::Login { "--login" } else { "--logout" };
+        let unasked = std::mem::take(&mut self.chrome.setup_unasked);
+        match crate::require_human("changing provider authentication", &format!("openmax {flag}")) {
+            Ok(()) => {
+                self.open_setup(action, target);
+                self.settle_setup().await;
+            }
+            Err(_) if unasked => {}
+            Err(error) => self.error(&error),
+        }
+    }
+
+    /// Opens the provider wizard's panel over the conversation.
+    fn open_setup(&mut self, action: crate::setup::Action, target: Option<String>) {
+        self.setup = Some(setup_panel::SetupPanel::start(self.core.data_dir.clone(), action, target));
+        self.transcript.clear_text_selection();
+        self.completion = None;
+        self.mode = Mode::Setup;
+        self.dirty.mark_chrome();
+    }
+
+    /// Most steps follow their answer at once, and the first follows the
+    /// open: the frame waits that moment for the question, so no state
+    /// between two is painted and the frame pacer has nothing to hold back.
+    async fn settle_setup(&mut self) {
+        let Some(panel) = &mut self.setup else { return };
+        let settle = tokio::time::sleep(SETUP_SETTLE);
+        tokio::pin!(settle);
+        while !panel.asking() {
+            tokio::select! {
+                biased;
+                ended = panel.next() => if let Some(result) = ended {
+                    return self.on_setup_done(result);
+                },
+                _ = &mut settle => break,
+            }
+        }
+    }
+
+    async fn on_setup_key(&mut self, key: KeyEvent) {
+        self.dirty.mark_chrome();
+        let Some(panel) = &mut self.setup else {
+            self.mode = Mode::Chat;
+            return;
+        };
+        match panel.key(key) {
+            setup_panel::Key::Stay => {}
+            setup_panel::Key::Sent => self.settle_setup().await,
+            setup_panel::Key::Copy(link) => {
+                let copied = clipboard::copy_text(&mut self.term_out, &link);
+                panel.copied = Some(if copied { "copied the link · esc cancel" } else { "copy failed (terminal may block OSC 52) · esc cancel" });
+            }
+            // The wizard ends cancelled at once unless a save had begun, which
+            // it finishes: either way the panel closes on how it ended.
+            setup_panel::Key::Close => {
+                panel.cancel();
+                self.settle_setup().await;
+            }
+        }
+    }
+
+    /// The wizard ended by itself: its outcomes go to the transcript, and a model it chose becomes the selection.
+    fn on_setup_done(&mut self, result: Result<Option<crate::setup::Selection>, String>) {
+        let Some(panel) = self.setup.take() else { return };
+        self.mode = Mode::Chat;
+        for line in &panel.kept {
+            self.note(line);
+        }
+        self.refresh_connection();
+        let chosen = crate::setup::has_selection(&self.settings());
+        match result {
+            Ok(Some((provider, model))) if !chosen => self.persist_model_selection(Some(provider), model),
+            // A selection made before stays until the picker changes it; the picker opens on the model just connected.
+            Ok(at) if panel.action == crate::setup::Action::Login => self.show_model_picker(at),
+            Ok(_) => self.note("Provider disconnected. Use /model or /login."),
+            Err(error) if error == "Cancelled" => {}
+            Err(error) => self.error(&error),
+        }
+        self.dirty = Dirty::all();
+    }
+
+    /// The model picker, or the provider wizard where no model is configured to pick from.
     fn open_model_picker(&mut self) {
+        self.show_model_picker(None);
+        if self.mode != Mode::ModelPicker && !self.running {
+            self.chrome.setup_request = Some((crate::setup::Action::Login, None));
+        }
+    }
+
+    fn show_model_picker(&mut self, at: Option<crate::setup::Selection>) {
         let settings = self.settings().clone();
-        let picker = model_picker::ModelPickerState::load(
+        let mut picker = model_picker::ModelPickerState::load(
             &self.core.data_dir,
             settings.provider.as_deref(),
             &settings.model,
@@ -1643,6 +1740,10 @@ impl App {
         if picker.items.is_empty() {
             self.note("no configured models; use /login to connect a provider");
             return;
+        }
+        if let Some((provider, model)) = at {
+            let wanted = |i: &usize| picker.items[*i].provider.as_deref() == Some(provider.as_str()) && picker.items[*i].id == model;
+            picker.selected = picker.filtered.iter().position(wanted).unwrap_or(0);
         }
         self.model_picker = Some(picker);
         self.transcript.clear_text_selection();
@@ -1684,9 +1785,7 @@ impl App {
                 }
                 match error {
                     ResolveError::MissingEndpoint
-                    | ResolveError::Unconfigured { endpoint: true, .. } => {
-                        "no model connected: type /login to connect a provider".into()
-                    }
+                    | ResolveError::Unconfigured { endpoint: true, .. } => HINT_LOGIN.into(),
                     _ => error.to_string(),
                 }
             }
@@ -3247,7 +3346,7 @@ impl App {
     }
 
     fn tick_armed(&self) -> bool {
-        self.running
+        self.running || self.setup.as_ref().is_some_and(setup_panel::SetupPanel::waiting)
     }
 
     fn set_presence(&mut self, presence: Presence) {
@@ -3296,6 +3395,9 @@ impl App {
         if self.running {
             self.spinner_i = (self.spinner_i + 1) % SPINNER.len();
             self.dirty.mark_tail();
+        } else if self.setup.is_some() {
+            self.spinner_i = (self.spinner_i + 1) % SPINNER.len();
+            self.dirty.mark_chrome();
         }
     }
 
@@ -3343,6 +3445,12 @@ impl App {
             Mode::ModelPicker => {
                 if let Some(picker) = &self.model_picker {
                     model_picker::render(frame, area, picker);
+                }
+                return;
+            }
+            Mode::Setup => {
+                if let Some(panel) = &self.setup {
+                    setup_panel::render(frame, area, panel, SPINNER[self.spinner_i]);
                 }
                 return;
             }

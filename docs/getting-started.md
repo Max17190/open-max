@@ -7,7 +7,7 @@ openmax --login
 cd ~/code/my-app && openmax
 ```
 
-Inspect the project before answering the trust prompt (`y` = `auto`, `a` = `ask`, `r` = `readonly`). API login saves your chosen model as default on first setup; after ChatGPT browser sign-in, choose a model with `/model`. See [Install](install.md) for other install methods and [Unattended runs](unattended.md) for CI/scripts.
+Inspect the project before answering the trust question: `y` = `auto`, `a` = `ask`, `r` = `readonly` choose an answer and Enter confirms it (the selection starts on No). `openmax --login` is optional: a launch with no provider connected opens the same wizard inside the app. API login saves your chosen model as default on first setup; after ChatGPT browser sign-in, choose a model in the picker that follows or with `/model`. See [Install](install.md) for other install methods and [Unattended runs](unattended.md) for CI/scripts.
 
 ## Configure
 

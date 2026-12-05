@@ -124,7 +124,7 @@ Define named endpoints in `~/.openmax/providers.json` (hot-reloaded per turn; `/
 
 ## Connecting and disconnecting providers
 
-Run `openmax --login [chatgpt|openai|anthropic|custom|<name>]` or `/login` in TUI (requires a human terminal; never grants trust or runs project hooks). API keys enter via hidden prompt (offers copying `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` into private storage; never paste keys as slash args). Setup fetches the model catalog (plain HTTP allowed on loopback, optional key), writes `providers.json` atomically (`0600`), selects the model as default only if no endpoint was configured yet, and preserves existing `compat`/`wire_api` on reconnect. New Anthropic presets use `wire_api: "anthropic"` and `omit_temperature: true`.
+Run `openmax --login [chatgpt|openai|anthropic|custom|<name>]` or `/login` in TUI (requires a human terminal; never grants trust or runs project hooks). In the TUI the wizard is a panel of the app: answers stay listed above the current question, a failed check asks again without losing them, and Esc cancels it with nothing saved (a save or sign-out already under way finishes first). API keys enter via a masked field (offers copying `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` into private storage; never paste keys as slash args). Setup fetches the model catalog (plain HTTP allowed on loopback, optional key), writes `providers.json` atomically (`0600`), selects the model as default only if no endpoint was configured yet, and preserves existing `compat`/`wire_api` on reconnect. New Anthropic presets use `wire_api: "anthropic"` and `omit_temperature: true`.
 
 Run `openmax --logout [name]` or `/logout`: revokes/clears ChatGPT tokens or removes an API-key provider from `providers.json` (does not revoke API keys at issuer; a still-selected removed provider fails closed).
 
@@ -156,6 +156,6 @@ Frontends (`openmax --stdio`) have a piped stdin and exit 3 on `--trust-project`
 
 ## Hardened profile
 
-- Use `ask` (`a` at trust prompt or `/permissions ask`) for confirmation on mutating calls, `deny` rules in `.openmax/permissions.toml` to block patterns, or `readonly` to disable all writes.
+- Use `ask` (`a` at the trust question or `/permissions ask`) for confirmation on mutating calls, `deny` rules in `.openmax/permissions.toml` to block patterns, or `readonly` to disable all writes.
 - External tools receive only `PATH`/`HOME`/`LANG`/`TERM` + manifest `env`.
 - Trust grants and saved mode changes refuse `OPENMAX_SESSION`, blocking accidental self-escalation. This is **not an OS sandbox**: an agent with unrestricted `bash` runs with your host user's authority. Use containers/VMs for isolation, and use TUI or `--stdio` when human `ask` approvals are needed.

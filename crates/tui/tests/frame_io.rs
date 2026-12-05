@@ -148,11 +148,6 @@ impl Session {
         }
     }
 
-    fn wait_prompt(&mut self, title: &[u8], from: usize) -> usize {
-        let at = self.wait_s(title, from, 5);
-        self.wait_s(b"Enter confirms; Esc cancels\r\n", at + title.len(), 5);
-        at
-    }
     fn pump_ms(&mut self, ms: u64) {
         let dl = Instant::now() + Duration::from_millis(ms);
         while let Some(left) = dl.checked_duration_since(Instant::now()) {
@@ -454,22 +449,23 @@ fn json_call(id: &str, name: &str, args: Value) -> String {
     json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":tc}}]}).to_string()
 }
 
+/// Answers the provider wizard's panel for a keyless connection, a step at a
+/// time: each answer waits for the text only its own question shows.
 fn connect_keyless(s: &mut Session, command: &str, name: &str, base: &str) {
-    let mut from = s.out.len();
     if !command.is_empty() {
         s.write(format!("{command}\r").as_bytes());
     }
     if command == "/login" || command.is_empty() {
-        from = s.wait_prompt(b"Connect a provider", from);
+        s.see("Other compatible API");
         s.write(b"other\r");
     }
-    for (label, ans) in [
-        ("Connection name", name),
-        ("API base URL", base),
-        ("API key (hidden", ""),
+    for (asked, ans) in [
+        ("letters, digits, hyphens or underscores", name),
+        ("including /v1 when required", base),
+        ("leave empty if the server does not require one", ""),
         ("Choose a model", ""),
     ] {
-        from = s.wait_prompt(label.as_bytes(), from);
+        s.see(asked);
         s.write(format!("{ans}\r").as_bytes());
     }
 }
@@ -537,7 +533,7 @@ fn the_first_frame_waits_on_neither_trust_nor_settings() {
 }
 
 #[test]
-fn the_trust_question_comes_after_the_first_frame_on_the_shell() {
+fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
     let asked = |tag: &str, typed: &[u8]| {
         let mut s = Session::spawn_home(tag, 80, 24, |dir, cmd, term, ctrl| {
             std::fs::write(dir.join("settings.json"), DEAD_SETTINGS).unwrap();
@@ -545,8 +541,7 @@ fn the_trust_question_comes_after_the_first_frame_on_the_shell() {
             ctrl.write_all(typed).unwrap();
         });
         let f = s.wait_s(FRAME_END, 0, 10);
-        let left = s.wait_s(LEAVE_ALT, f, 10);
-        s.wait_s(b"Trust project", left, 10);
+        s.wait_s("Trust this project?".as_bytes(), f, 10);
         s.pump_ms(50);
         s
     };
@@ -554,15 +549,49 @@ fn the_trust_question_comes_after_the_first_frame_on_the_shell() {
         |s: &Session| open_max_core::trust::is_trusted(&s.ws.data, &s.ws.project).unwrap();
 
     let mut s = asked("ask-cancel", b"");
+    assert!(s.screen_now().contains("▸ n  No") && s.screen_now().contains("/permissions"));
     s.write(b"\x03");
     assert!(s.wait_exit(5).and_then(|e| e.code()) == Some(130) && !trusted(&s));
 
+    // Enter alone, Esc, and any line that is not one answer's letter grant
+    // nothing, whatever letter the line ends with: the selection starts on "No" and goes back to it.
+    let refused: [(&str, &[u8]); 9] = [
+        ("ask-enter", b"\r"),
+        ("ask-esc", b"\x1b"),
+        ("ask-stray", b"q\r"),
+        ("ask-word", b"yes\r"),
+        ("ask-ends-a", b"ls -la\r"),
+        ("ask-ends-r", b"clear\r"),
+        ("ask-ends-y", b"python3 run.py\r"),
+        ("ask-twice", b"ya\r"),
+        ("ask-ctrl", b"\x19\r"),
+    ];
+    for (tag, keys) in refused {
+        let mut s = asked(tag, b"");
+        s.write(keys);
+        assert!(s.wait_exit(5).and_then(|e| e.code()) == Some(3) && !trusted(&s), "{tag}");
+        let left = find(&s.out, LEAVE_ALT, 0).unwrap();
+        assert!(String::from_utf8_lossy(&s.out[left..]).contains("project remains untrusted"));
+    }
+
     let mut s = asked("ask-yes", b"");
-    s.write(b"y\r");
+    s.write(b"y");
+    assert!(s.see("▸ y  Yes, auto").contains("  n  No") && !trusted(&s));
+    s.write(b"\r");
     let shown = s.see("stub-model  auto");
     assert!(
         shown.contains("project") && shown.contains("READY") && shown.contains("❯") && trusted(&s)
     );
+    s.write(ANSWER);
+    // The question and the app that follows it are one screen: the terminal is never handed back between them.
+    assert!(find(&s.out, LEAVE_ALT, 0).is_none());
+    s.quit();
+
+    // Backspace starts the answer over, and an arrow moves from where the selection is.
+    let mut s = asked("ask-arrow", b"");
+    s.write(b"ya\x7fa\x1b[B\r");
+    s.see("stub-model  readonly");
+    assert!(trusted(&s));
     s.write(ANSWER);
     s.quit();
 
@@ -576,19 +605,10 @@ fn the_trust_question_comes_after_the_first_frame_on_the_shell() {
 }
 
 #[test]
-fn provider_setup_hides_keys_and_returns_input_to_the_same_tui() {
-    let begin = |s: &mut Session, cmd: &str, prompt: &[u8]| {
-        let start = s.out.len();
+fn provider_setup_hides_keys_and_never_leaves_the_tui() {
+    let begin = |s: &mut Session, cmd: &str, shown: &str| {
         s.write(format!("{cmd}\r").as_bytes());
-        if prompt == LEAVE_ALT {
-            s.wait_s(prompt, start, 5)
-        } else {
-            s.wait_prompt(prompt, start)
-        }
-    };
-    let resume = |s: &mut Session, start: usize| {
-        let push = s.wait_s(KEYBOARD_PUSH, start, 5);
-        s.wait_s(FRAME_END, push, 5);
+        s.see(shown);
     };
     let key = format!("$fixture-hidden-key{}", "x".repeat(4096 - 19));
     let cat1 = r#"{"data":[{"id":"fixture-model","context_window":32768},{"id":"other-model","context_window":65536}]}"#;
@@ -617,27 +637,23 @@ fn provider_setup_hides_keys_and_returns_input_to_the_same_tui() {
     });
     s.ready();
     let orig_cfg = std::fs::read(s.ws.data.join("settings.json")).unwrap();
-    let kp = b"API key (hidden; leave empty if the server does not require one)";
 
-    let restored = begin(&mut s, "/login fixture", LEAVE_ALT);
-    s.wait_prompt(kp, restored);
+    begin(&mut s, "/login fixture", "leave empty if the server does not require one");
+    assert!(s.screen_now().contains("Connect a provider") && s.screen_now().contains("Connecting fixture to"));
     s.write(b"cd\x7f\x7f\x1b[120;1:3u\x01\x1bqX");
     let paste = format!(
         "\x1b[200~{key}\x1b[201~\x7f\x1b[200~bad\npaste\x1b[201~\x1b[200~{key}\x1b[201~z\r"
     );
     s.write_bounded(paste.as_bytes());
-    let model = s.wait_prompt(b"Choose a model", restored);
+    assert!(s.see("Choose a model").contains("✓ API key"));
     s.write(b"x");
-    let f = s.wait_s(b"> x\r\n", model, 5);
-    s.wait_s(b"Enter confirms; Esc cancels", f, 5);
-    let at = s.out.len();
+    assert!(!s.see("⌕ x").contains("other-model"));
     s.write(b"\x7f");
-    let c = s.wait_s(b"> fixture-model", at, 5);
-    s.wait_s(b"Enter confirms; Esc cancels", c, 5);
+    s.see("other-model");
     s.write(b"\x1b[B\x1b[A\r");
-    let push = s.wait_s(KEYBOARD_PUSH, model, 5);
-    assert!(find(&s.out[..push], b"$fixture-hidden-key", 0).is_none());
-    s.see("fixture-model");
+    // The wizard's outcome is in the transcript once the model picker that follows it closes.
+    assert!(s.see("type to filter").contains("fixture-model"));
+    assert!(find(&s.out, b"$fixture-hidden-key", 0).is_none());
     assert_eq!(
         std::fs::read(s.ws.data.join("settings.json")).unwrap(),
         orig_cfg
@@ -650,31 +666,64 @@ fn provider_setup_hides_keys_and_returns_input_to_the_same_tui() {
         .any(|m| m["id"] == "fixture-model" && m["context_tokens"] == 32768));
     let hdr = srv.headers.lock().unwrap()[0].to_ascii_lowercase();
     assert!(hdr.contains(&format!("authorization: bearer {key}\r\n")));
-    let at = s.out.len();
     s.write(b"\x1b");
-    s.wait_s(FRAME_END, at, 5);
+    s.see("Saved connection fixture.");
 
-    let q = begin(&mut s, "/logout fixture", b"Disconnect fixture?");
+    begin(&mut s, "/logout fixture", "Disconnect fixture?");
     s.write(b"\x1b[B\r");
-    resume(&mut s, q);
+    let left = s.see("Provider disconnected. Use /model or /login.");
+    assert!(left.contains("Disconnected fixture locally.") && left.contains("The credentials remain valid at the provider"));
     assert!(s.ws.json_data("providers.json")["providers"]
         .get("fixture")
         .is_none());
     for target in ["chatgpt", "plan-work"] {
-        let start = s.out.len();
+        let before = s.screen_now().matches("account 'work' signed out").count();
         s.write(format!("/logout {target}\r").as_bytes());
-        let push = s.wait_s(KEYBOARD_PUSH, start, 5);
-        let out = String::from_utf8_lossy(&s.out[start..push]);
-        assert!(out.contains("account 'work' signed out") && !out.contains("account 'main'"));
+        let shown = s.screen_when(10, |t| t.matches("account 'work' signed out").count() > before);
+        assert!(shown.matches("account 'work' signed out").count() > before && !shown.contains("account 'main'"));
     }
     assert_eq!(
         s.ws.json_data("chatgpt.json")["accounts"]["main"]["subject"],
         "main-subject"
     );
 
-    let q = begin(&mut s, "/login", b"Connect a provider");
-    s.write(b"\x03");
-    resume(&mut s, q);
+    // Ctrl+C and Esc close the wizard and save nothing; the conversation is back under it.
+    let catalog = std::fs::read(s.ws.data.join("providers.json")).unwrap();
+    for (typed, close) in [(&b""[..], &b"\x03"[..]), (b"other\rnever-saved\r", b"\x1b")] {
+        begin(&mut s, "/login", "Other compatible API");
+        s.write(typed);
+        s.see(if typed.is_empty() { "Other compatible API" } else { "including /v1 when required" });
+        s.write(close);
+        s.screen_when(10, |t| !t.contains("Connect a provider"));
+        assert!(s.screen_now().contains("Provider disconnected") && !s.screen_now().contains("Connect a provider"));
+    }
+    // Esc does not wait for a check the server never answers, and the panel
+    // follows the terminal's size while it is open.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    begin(&mut s, "/login", "Other compatible API");
+    s.write(b"other\r");
+    s.see("letters, digits, hyphens or underscores");
+    s.write(b"held\r");
+    s.see("including /v1 when required");
+    s.write(format!("http://{}/v1\r", held.local_addr().unwrap()).as_bytes());
+    s.see("leave empty if the server does not require one");
+    set_size(&s.controller, 50, 12);
+    (s.cols, s.rows) = (50, 12);
+    let narrow = s.screen_when(10, |t| t.lines().next().is_some_and(|top| top.trim_end().ends_with('╮') && top.chars().count() <= 50));
+    // Short of rows, the question and its keys stay and the answers above scroll away.
+    assert!(narrow.contains("API key") && narrow.contains("❯") && narrow.contains("esc cancel"), "{narrow}");
+    set_size(&s.controller, 80, 24);
+    (s.cols, s.rows) = (80, 24);
+    s.see("✓ Connection name  held");
+    s.write(b"\r");
+    s.see("Checking access and loading available models");
+    s.write(b"\x1b");
+    let closed = s.screen_when(3, |t| !t.contains("Connect a provider"));
+    assert!(!closed.contains("Connect a provider") && closed.contains("Provider disconnected"), "{closed}");
+    drop(held);
+    assert_eq!(std::fs::read(s.ws.data.join("providers.json")).unwrap(), catalog);
+    // Not one step of it handed the terminal back to the shell.
+    assert!(find(&s.out, LEAVE_ALT, 0).is_none());
     s.quit();
 
     assert!(find(&s.out, b"$fixture-hidden-key", 0).is_none());
@@ -705,16 +754,12 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
     let mut s = Session::spawn_home("first-login", 85, 26, |_, cmd, term, _| {
         cmd.stderr(term.try_clone().unwrap());
     });
-    s.wait_s(b"Trust project", 0, 5);
+    s.wait_s("Trust this project?".as_bytes(), 0, 5);
     s.write(b"r\r");
     s.ready();
-    let resume = |s: &mut Session, start: usize| {
-        let push = s.wait_s(KEYBOARD_PUSH, start, 5);
-        s.wait_s(FRAME_END, push, 5);
-    };
-    let start = s.out.len();
-    connect_keyless(&mut s, "/login", "solo", &srv.url);
-    resume(&mut s, start);
+    // A launch with no provider opens the wizard itself.
+    connect_keyless(&mut s, "", "solo", &srv.url);
+    s.see("model set to alpha from solo");
     s.write(b"hello\r");
     s.see_settled("first reply");
     let cfg = open_max_core::config::load(&s.ws.data).unwrap();
@@ -724,16 +769,13 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
     );
 
     // Disconnect active provider, connect replacement, refuse unknown model without context window.
-    let start = s.out.len();
     s.write(b"/logout solo\r");
-    let q = s.wait_prompt(b"Disconnect solo?", start);
+    s.see("Disconnect solo?");
     s.write(b"\x1b[B\r");
-    resume(&mut s, q);
-    assert!(s.screen_now().contains("Use /model or /login."));
-    let start = s.out.len();
+    s.see("Use /model or /login.");
     connect_keyless(&mut s, "/login custom", "replacement", &srv.url);
-    resume(&mut s, start);
-    assert!(s.screen_now().contains("replacement") && !s.screen_now().contains("solo"));
+    let picker = s.see("type to filter");
+    assert!(picker.contains("replacement") && !picker.contains("solo"));
     s.write(b"\r");
     s.screen_when(5, |t| !t.contains("navigate"));
     s.write(b"hello\r");
@@ -746,7 +788,55 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
         open_max_core::config::load(&s.ws.data).unwrap().model,
         "alpha"
     );
+    assert!(find(&s.out, LEAVE_ALT, 0).is_none());
     s.quit();
+}
+
+#[test]
+fn a_failed_check_keeps_the_wizard_on_its_step() {
+    let srv = Server::json(&[
+        ("401 Unauthorized", r#"{"error":"no"}"#),
+        ("200 OK", LOGIN_CATALOG),
+        ("200 OK", &said("fixed reply")),
+    ]);
+    let mut s = Session::spawn_home("wizard-recovers", 90, 26, |_, cmd, term, _| {
+        cmd.arg("--trust-project").stderr(term.try_clone().unwrap());
+    });
+    s.ready();
+    s.see("Other compatible API");
+    s.write(b"other\r");
+    s.see("letters, digits, hyphens or underscores");
+    s.write(b"bad name\r");
+    let refused = s.see("a connection name is 1 to 64 letters");
+    assert!(refused.contains("✓ Provider") && !refused.contains("✓ Connection name"));
+    s.write(b"mine\r");
+
+    // Nothing listens at the first URL: the answers stay, and the URL is asked again.
+    s.see("including /v1 when required");
+    s.write(b"http://127.0.0.1:9/v1\r");
+    s.see("leave empty if the server does not require one");
+    s.write(b"\r");
+    let failed = s.see("The check did not pass");
+    assert!(failed.contains("could not reach the provider") && failed.contains("▸ Try again"));
+    assert!(failed.contains("✓ Connection name  mine") && failed.contains("Change the URL"));
+    s.write(b"\x1b[B\r");
+    s.see("including /v1 when required");
+    s.write(format!("{}\r", srv.url).as_bytes());
+
+    // The server refuses the empty key: only the key is asked again.
+    let rejected = s.see("The provider rejected access (HTTP 401)");
+    assert!(!rejected.contains("✓ API key") && rejected.contains(&format!("✓ API base URL     {}", srv.url)));
+    s.write(b"fixture-secret\r");
+    s.see("Choose a model");
+    s.write(b"\r");
+    s.see("model set to alpha from mine");
+    let saved = &s.ws.json_data("providers.json")["providers"]["mine"];
+    assert_eq!((saved["api_key"].as_str(), saved["base_url"].as_str()), (Some("fixture-secret"), Some(srv.url.as_str())));
+    s.write(b"hello\r");
+    s.see_settled("fixed reply");
+    assert!(find(&s.out, b"fixture-secret", 0).is_none() && find(&s.out, LEAVE_ALT, 0).is_none());
+    s.quit();
+    srv.join();
 }
 
 #[test]

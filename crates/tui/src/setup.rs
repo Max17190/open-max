@@ -20,28 +20,96 @@ const OPENAI: &str = "https://api.openai.com/v1";
 const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 const LIMIT: usize = 1024 * 1024;
 
-pub(crate) type Keys<'a> =
-    Box<dyn futures_util::Stream<Item = std::io::Result<Event>> + Unpin + 'a>;
 pub(crate) type Selection = (String, String);
+pub(crate) type Choice = (String, String);
+
+/// What the wizard sends the app's panel, which draws it and sends each answer back.
+pub(crate) enum PanelMsg {
+    /// Progress, shown while the panel is open.
+    Note(String),
+    /// An outcome the user keeps once the panel closes.
+    Outcome(String),
+    Ask(Ask),
+    /// The wizard is about to save. It saves once the panel answers, and the
+    /// panel then stays open until the save is done, so a cancel never
+    /// crosses a save.
+    Commit(tokio::sync::oneshot::Sender<()>),
+}
+
+pub(crate) struct Ask {
+    pub title: String,
+    pub secret: bool,
+    pub choices: Option<Vec<Choice>>,
+    /// Why the answer before this one was refused.
+    pub error: Option<String>,
+    pub reply: tokio::sync::oneshot::Sender<String>,
+}
+
+type Panel = tokio::sync::mpsc::UnboundedSender<PanelMsg>;
+
+/// The choices `typed` keeps, as both front ends filter them.
+pub(crate) fn matching<'a>(choices: &'a [Choice], typed: &str) -> Vec<&'a Choice> {
+    let needle = typed.to_lowercase();
+    choices
+        .iter()
+        .filter(|(id, label)| format!("{id} {label}").to_lowercase().contains(&needle))
+        .collect()
+}
+
+/// Whether the wizard takes `pasted` into an answer `held` bytes long.
+pub(crate) fn pastes(held: usize, pasted: &str) -> bool {
+    held + pasted.trim().len() <= 4096 && !pasted.trim().chars().any(char::is_control)
+}
 
 pub(crate) fn has_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// The wizard on the shell, a line prompt at a time.
 pub async fn run(
     dir: &Path,
     action: Action,
     target: Option<&str>,
-    keys: Option<Keys<'_>>,
 ) -> Result<Option<Selection>, String> {
     if !has_terminal() {
         return Err("provider setup needs an interactive terminal".into());
     }
+    flow(dir, action, target, Prompts { events: None, panel: None, cancel: None, error: None }).await
+}
+
+/// The wizard in the app's panel: every question and line goes to `panel`.
+pub(crate) async fn run_in_panel(
+    dir: std::path::PathBuf,
+    action: Action,
+    target: Option<String>,
+    panel: Panel,
+    cancel: Cancel,
+) -> Result<Option<Selection>, String> {
+    flow(&dir, action, target.as_deref(), Prompts { events: None, panel: Some(panel), cancel: Some(cancel), error: None }).await
+}
+
+/// The panel's request to stop: true once asked, and a panel that is gone has asked.
+pub(crate) type Cancel = tokio::sync::watch::Receiver<bool>;
+
+/// Ends once the panel asks the wizard to stop; never for the shell, where
+/// the terminal's own keys do that. The wizard races only its waits against
+/// this (an answer, a check, the browser), never a save: a cancel lands
+/// before anything is written or not at all.
+async fn cancelled(cancel: &mut Option<Cancel>) {
+    match cancel {
+        Some(cancel) => drop(cancel.wait_for(|asked| *asked).await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn flow(
+    dir: &Path,
+    action: Action,
+    target: Option<&str>,
+    mut prompts: Prompts,
+) -> Result<Option<Selection>, String> {
     let login = action == Action::Login;
     let snapshot = providers::read_catalog(dir)?;
-    let mut prompts = Prompts {
-        events: keys.unwrap_or_else(|| Box::new(EventStream::new())),
-    };
     let name = match target.filter(|s| !s.is_empty()) {
         Some(n) => n.to_owned(),
         None => {
@@ -81,7 +149,21 @@ pub async fn run(
             .and_then(|e| e["chatgpt_account"].as_str())
             .unwrap_or("main");
         let verb = if login { "login" } else { "logout" };
-        return crate::chatgpt::run(dir, verb, acct).await.map(|()| None);
+        let result = match prompts.panel.clone() {
+            Some(panel) => {
+                // A sign-out revokes at the provider and then clears here: once begun it runs to its end.
+                if !login {
+                    prompts.commit().await?;
+                }
+                let mut out = move |line: String, kept: bool| {
+                    let _ = panel.send(if kept { PanelMsg::Outcome(line) } else { PanelMsg::Note(line) });
+                };
+                let stop = std::pin::pin!(cancelled(&mut prompts.cancel));
+                crate::chatgpt::run(dir, verb, acct, &mut out, &mut { stop }).await
+            }
+            None => crate::chatgpt::run(dir, verb, acct, &mut crate::chatgpt::print, &mut std::future::pending()).await,
+        };
+        return result.map(|()| None);
     }
     if !login {
         let previous = existing.ok_or("provider is not configured")?.clone();
@@ -94,13 +176,14 @@ pub async fn run(
         if prompts.pick(&q, &choices).await? != "disconnect" {
             return Err("Cancelled".into());
         }
+        prompts.commit().await?;
         providers::edit_catalog(dir, |entries| {
             unchanged(entries.get(&name), Some(&previous))?;
             entries.remove(&name);
             Ok(())
         })
         .await?;
-        eprintln!("Disconnected {shown} locally.");
+        prompts.line(format!("Disconnected {shown} locally."), true);
         let ok_str = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
         let env = &previous["api_key_env"];
         let has_hdr = previous["headers"]
@@ -111,7 +194,7 @@ pub async fn run(
             || env.as_array().is_some_and(|a| a.iter().any(ok_str))
             || has_hdr
         {
-            eprintln!("The credentials remain valid at the provider; revoke them there if needed.");
+            prompts.line("The credentials remain valid at the provider; revoke them there if needed.".into(), true);
         }
         return Ok(None);
     }
@@ -153,34 +236,28 @@ pub async fn run(
             );
         }
     }
-    let base = match preset.or_else(|| entry["base_url"].as_str()) {
-        Some(base) => base.trim_end_matches('/').to_owned(),
-        None => {
-            prompts
-                .ask_until("API base URL (including /v1 when required)", false, |b| {
-                    let b = b.trim_end_matches('/').to_owned();
-                    validate_url(&b).map(|_| b)
-                })
-                .await?
-        }
+    const ASK_URL: &str = "API base URL (including /v1 when required)";
+    let checked_url = |b: String| {
+        let b = b.trim_end_matches('/').to_owned();
+        validate_url(&b).map(|_| b)
     };
-    let local = validate_url(&base)?;
+    let mut base = match preset.or_else(|| entry["base_url"].as_str()) {
+        Some(base) => base.trim_end_matches('/').to_owned(),
+        None => prompts.ask_until(ASK_URL, false, checked_url).await?,
+    };
+    let mut local = validate_url(&base)?;
     let billed = if local {
         ""
     } else {
         " API usage is billed by this provider."
     };
     let (shown, shown_base) = (one_line(&name), one_line(&base));
-    eprintln!("Connecting {shown} to {shown_base}.{billed}");
+    prompts.say(format!("Connecting {shown} to {shown_base}.{billed}"));
     let native = entry["wire_api"] == "anthropic" || (name == "anthropic" && previous.is_none());
     if native {
-        eprintln!(
-            "This connection uses the native Messages API with model-dependent reasoning effort."
-        );
+        prompts.say("This connection uses the native Messages API with model-dependent reasoning effort.".into());
     } else if name == "anthropic" {
-        eprintln!(
-            "This connection uses the compatible API, which does not provide prompt caching."
-        );
+        prompts.say("This connection uses the compatible API, which does not provide prompt caching.".into());
     }
     let prompt = match env.filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty())) {
         Some(k) => format!("API key (hidden; Enter copies {k} into this connection)"),
@@ -210,23 +287,48 @@ pub async fn run(
         }
     }
     let models = loop {
-        eprintln!("Checking access and loading available models...");
-        match discover(&base, &key, headers, base == OPENAI, native).await {
+        prompts.say("Checking access and loading available models...".into());
+        let found = tokio::select! {
+            biased;
+            found = discover(&base, &key, headers, base == OPENAI, native) => found,
+            () = cancelled(&mut prompts.cancel) => return Err("Cancelled".into()),
+        };
+        match found {
             Ok(models) => break models,
             Err(e) => match e
                 .strip_prefix("model discovery returned HTTP ")
                 .and_then(|s| s.split(';').next())
             {
                 Some(s @ ("401" | "403")) => {
-                    eprintln!("The provider rejected access (HTTP {s}). Enter the API key again, or press Esc to cancel.");
+                    prompts.fail(format!("The provider rejected access (HTTP {s}). Enter the API key again, or press Esc to cancel."));
                     key = prompts.ask_key("API key (hidden)", None, local).await?;
+                }
+                // The panel keeps the answers given so far: the check runs again, or the URL changes.
+                _ if prompts.panel.is_some() => {
+                    let mut next = vec![("retry".to_owned(), "Try again".to_owned())];
+                    if preset.is_none() {
+                        next.push(("url".into(), "Change the URL".into()));
+                    }
+                    next.push(("cancel".into(), "Cancel".into()));
+                    prompts.fail(e);
+                    match prompts.pick("The check did not pass", &next).await?.as_str() {
+                        "retry" => {}
+                        "url" => {
+                            base = prompts.ask_until(ASK_URL, false, checked_url).await?;
+                            local = validate_url(&base)?;
+                            if key.is_empty() && !local {
+                                key = prompts.ask_key("API key (hidden)", None, local).await?;
+                            }
+                        }
+                        _ => return Err("Cancelled".into()),
+                    }
                 }
                 _ => return Err(e),
             },
         }
     };
     let model = if models.is_empty() {
-        eprintln!("This endpoint does not expose a model catalog, so access could not be verified. Enter its exact model ID.");
+        prompts.say("This endpoint does not expose a model catalog, so access could not be verified. Enter its exact model ID.".into());
         prompts
             .ask_until("Model ID", false, |id| {
                 (1..=256)
@@ -255,7 +357,7 @@ pub async fn run(
     let window = match window {
         Some(n) => n,
         None => {
-            eprintln!("The API did not report this model's context window. Use the value from its documentation.");
+            prompts.say("The API did not report this model's context window. Use the value from its documentation.".into());
             prompts
                 .ask_until("Context window in tokens (such as 128000 or 128k)", false, |t| {
                     context_window(&t).ok_or("a context window is a positive number of tokens, such as 128000 or 128k")
@@ -288,6 +390,7 @@ pub async fn run(
         obj.insert("api_key".into(), json!(stored));
     }
     obj.remove("api_key_env");
+    prompts.commit().await?;
     providers::edit_catalog(dir, |entries| {
         unchanged(entries.get(&name), previous.as_ref())?;
         entries.insert(name.clone(), entry);
@@ -299,7 +402,7 @@ pub async fn run(
     } else {
         ". Credentials are stored locally with owner-only permissions."
     };
-    eprintln!("Saved connection {shown}{tail}");
+    prompts.line(format!("Saved connection {shown}{tail}"), true);
     Ok(Some((name, model)))
 }
 
@@ -619,10 +722,42 @@ fn draw_prompt(
     Ok(written + 1)
 }
 
-struct Prompts<'a> {
-    events: Keys<'a>,
+/// The wizard's front end: the shell's line prompts, or the app's panel where `panel` is set.
+struct Prompts {
+    events: Option<EventStream>,
+    panel: Option<Panel>,
+    cancel: Option<Cancel>,
+    error: Option<String>,
 }
-impl Prompts<'_> {
+impl Prompts {
+    /// A line for the user; `kept` marks an outcome that outlives the panel.
+    fn line(&self, text: String, kept: bool) {
+        match &self.panel {
+            Some(panel) => drop(panel.send(if kept { PanelMsg::Outcome(text) } else { PanelMsg::Note(text) })),
+            None => eprintln!("{text}"),
+        }
+    }
+
+    fn say(&self, text: String) {
+        self.line(text, false);
+    }
+
+    /// Waits for the panel's leave to save; a panel that closed first cancels.
+    async fn commit(&self) -> Result<(), String> {
+        let Some(panel) = &self.panel else { return Ok(()) };
+        let (go, gone) = tokio::sync::oneshot::channel();
+        let _ = panel.send(PanelMsg::Commit(go));
+        gone.await.map_err(|_| "Cancelled".into())
+    }
+
+    /// Why an answer was refused, shown with the question that follows.
+    fn fail(&mut self, why: String) {
+        match self.panel {
+            Some(_) => self.error = Some(why),
+            None => eprintln!("{why}"),
+        }
+    }
+
     async fn ask(&mut self, title: &str, secret: bool) -> Result<String, String> {
         self.input(title, secret, None).await
     }
@@ -636,7 +771,7 @@ impl Prompts<'_> {
         loop {
             match check(self.ask(title, secret).await?) {
                 Ok(ans) => return Ok(ans),
-                Err(why) => eprintln!("{why}"),
+                Err(why) => self.fail(why.to_string()),
             }
         }
     }
@@ -674,23 +809,31 @@ impl Prompts<'_> {
         secret: bool,
         choices: Option<&[(String, String)]>,
     ) -> Result<String, String> {
+        if let Some(panel) = &self.panel {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let ask = Ask {
+                title: title.to_owned(),
+                secret,
+                choices: choices.map(<[Choice]>::to_vec),
+                error: self.error.take(),
+                reply,
+            };
+            // A panel that closed, or that dropped the question, cancelled the wizard.
+            let _ = panel.send(PanelMsg::Ask(ask));
+            return answer.await.map_err(|_| "Cancelled".into());
+        }
+        let events = self.events.get_or_insert_with(EventStream::new);
         let _mode = InputMode::enter()?;
         eprint!("{}\r\n", one_line(title));
         let (mut text, mut selected, mut rows) = (String::new(), 0usize, 0u16);
         loop {
-            let needle = text.to_lowercase();
-            let filtered: Vec<_> = choices
-                .into_iter()
-                .flatten()
-                .filter(|(id, label)| format!("{id} {label}").to_lowercase().contains(&needle))
-                .collect();
+            let filtered = matching(choices.unwrap_or_default(), &text);
             let max_sel = filtered.len().saturating_sub(1);
             selected = selected.min(max_sel);
             let shown_items = choices.map(|_| filtered.as_slice());
             rows = draw_prompt(rows, &text, secret, shown_items, selected)
                 .map_err(|_| "terminal write failed")?;
-            let event = self
-                .events
+            let event = events
                 .next()
                 .await
                 .ok_or("terminal input closed")?
@@ -723,10 +866,7 @@ impl Prompts<'_> {
                         _ => {}
                     }
                 }
-                Event::Paste(v)
-                    if text.len() + v.trim().len() <= 4096
-                        && !v.trim().chars().any(char::is_control) =>
-                {
+                Event::Paste(v) if pastes(text.len(), &v) => {
                     text.push_str(v.trim());
                     selected = 0;
                 }

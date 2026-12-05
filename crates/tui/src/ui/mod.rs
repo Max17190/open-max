@@ -8,7 +8,9 @@ pub mod screen;
 #[cfg(test)]
 pub mod screen_model;
 pub mod sessions;
+pub mod setup_panel;
 pub mod text;
 pub mod tool_card;
 pub mod transcript;
+pub mod trust_card;
 pub mod usage;
