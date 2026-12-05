@@ -3714,10 +3714,7 @@ impl App {
         let inner = block.inner(area);
         block.render(area, frame.buffer_mut());
         let granted = approval_env_wrap(env, inner.width as usize).into_iter().map(|row| Line::from(Span::styled(row, theme::WARN_BOLD))).collect();
-        let mut lines = self.aux.approval_call.lines(step, name, granted, inner.width, frame.area().height);
-        if lines.len() > inner.height as usize {
-            lines.remove(lines.len() - 2);
-        }
+        let lines = self.aux.approval_call.lines(step, name, granted, inner.width, inner.height);
         let row_count = lines.len() as u16;
         Paragraph::new(lines).render(inner, frame.buffer_mut());
 

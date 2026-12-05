@@ -282,38 +282,34 @@ impl Call {
         &self.wrapped.1
     }
 
-    /// How many of `total` rows a screen `screen` rows tall gives the card:
-    /// two thirds of it, less the card's own rows, so that the end of the
-    /// conversation stays in view above the card.
-    fn shown(total: usize, screen: u16) -> usize {
-        let room = (usize::from(screen) * 2 / 3).saturating_sub(4).max(2);
-        if total > room {
-            room - 1
-        } else {
-            total
-        }
-    }
-
     /// The rows of the card inside its border, with `granted` rows of
-    /// forwarded variables.
+    /// forwarded variables, on a screen `screen` rows tall. The call gets up
+    /// to two thirds of the screen less the card's own rows, and no more
+    /// than leaves the end of the conversation in view above the card.
     pub(super) fn height(&mut self, granted: usize, width: u16, screen: u16) -> u16 {
         let total = self.wrapped(width as usize).len();
-        let shown = Self::shown(total, screen);
-        (3 + granted + shown + usize::from(shown < total)) as u16
+        let screen = usize::from(screen);
+        let room = (screen * 2 / 3).saturating_sub(4).min(screen.saturating_sub(granted + 8)).max(2);
+        (3 + granted + total.min(room)) as u16
     }
 
-    /// The card's lines: the tool, the `granted` lines, the rows of the
-    /// call in view with where they are in it, the hint and the choices.
-    pub(super) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, screen: u16) -> Vec<Line<'static>> {
+    /// The card's lines for the `inner` rows it has inside its border: the
+    /// tool, the `granted` lines, the rows of the call in view with where
+    /// they are in it, the hint where there is room for it, and the choices.
+    pub(super) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, inner: u16) -> Vec<Line<'static>> {
         let (read, hold_all) = (self.read, self.hold_all);
         let total = self.wrapped(width as usize).len();
-        let shown = Self::shown(total, screen);
+        // The call has the rows the tool, the variables and the choices leave; the hint gives its row up to it.
+        let left = usize::from(inner).saturating_sub(2 + granted.len());
+        let hint = left > total.min(3);
+        let left = left - usize::from(hint);
+        let shown = if total <= left { total } else { left.saturating_sub(1) };
         (self.top, self.page) = (self.top.min(total - shown), shown);
         let (top, rows) = (self.top, &self.wrapped.1);
         let mut lines = vec![Line::from(Span::styled(tool_card::human_name(name), theme::WARN_BOLD))];
         lines.extend(granted);
         lines.extend(rows[top..top + shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
-        if shown < total {
+        if shown < total && left > 0 {
             // Looked for only until the call is read: a frame then costs the rows in view.
             let held_below = !read && rows[(top + shown).max(self.seen)..].iter().any(|(kind, _)| hold_all || *kind == Kind::Runs);
             let (how, style) = if held_below {
@@ -324,7 +320,9 @@ impl Call {
             let said = format!("rows {}-{} of {total} · {how}", top + 1, top + shown);
             lines.push(Line::from(Span::styled(clip(&said, width as usize), style)));
         }
-        lines.push(approval_keys::hint_line(step, width as usize));
+        if hint {
+            lines.push(approval_keys::hint_line(step, width as usize));
+        }
         lines.push(approval_keys::choice_line(step));
         lines
     }
@@ -463,9 +461,9 @@ mod tests {
         for (name, args, allowed) in cases {
             let mut call = Call::of(name, &registry::summarize_call(name, &args), &detail_of(&args), Some(&args), &|_| None);
             let total = call.wrapped(80).len();
-            assert_eq!(call.height(0, 80, 30), 3 + 15 + 1);
+            assert_eq!(call.height(0, 80, 30), 3 + 16);
             assert!(!call.scroll(1), "a card that has not been drawn has no page to move by");
-            let lines = call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+            let lines = call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 19);
             assert_eq!(lines.len(), 19, "{name}");
             assert!(lines[16].to_string().starts_with(&format!("rows 1-15 of {total}")), "{}", lines[16]);
             // A frame that was not drawn whole shows nothing.
@@ -476,7 +474,7 @@ mod tests {
             for _ in 0..total {
                 assert!(call.scroll(call.page()));
             }
-            call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+            call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 19);
             call.drew();
             assert_eq!(call.read, allowed, "{name}");
             // Each page drawn in turn reads it.
@@ -484,14 +482,34 @@ mod tests {
                 call.scroll(-call.page());
             }
             for _ in 0..total.div_ceil(15) + 1 {
-                call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+                call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 19);
                 call.drew();
                 call.scroll(call.page());
             }
             assert!(call.read, "{name}");
             // Another width wraps the rows again and starts from the top; what was read stays read.
-            call.lines(approval_keys::Step::Choose, name, Vec::new(), 40, 30);
+            call.lines(approval_keys::Step::Choose, name, Vec::new(), 40, 19);
             assert!(call.top == 0 && call.read);
         }
+
+        // Rows of forwarded variables take room from the call, not from the choices: on a short screen the
+        // card still fits what it is given, and the call pages to its end.
+        let args = json!({"command": body});
+        let mut call = Call::of("bash", &registry::summarize_call("bash", &args), &detail_of(&args), Some(&args), &|_| None);
+        let granted = || (0..9).map(|n| Line::from(format!("receives env: SECRET_{n}"))).collect::<Vec<_>>();
+        let inner = call.height(9, 78, 24).min(22);
+        assert!(inner <= 24 - 5, "{inner}");
+        for _ in 0..200 {
+            let lines = call.lines(approval_keys::Step::Choose, "bash", granted(), 78, inner);
+            assert!(lines.len() <= usize::from(inner) && call.page >= 1, "{} rows for {inner}", lines.len());
+            call.drew();
+            call.scroll(call.page());
+        }
+        assert!(call.read);
+        // With no room for a row of the call, none is counted as shown.
+        let mut call = Call::of("bash", &registry::summarize_call("bash", &args), &detail_of(&args), Some(&args), &|_| None);
+        assert_eq!(call.lines(approval_keys::Step::Choose, "bash", granted(), 78, 11).len(), 11);
+        call.drew();
+        assert!(!call.read && call.page == 0 && !call.scroll(1));
     }
 }
