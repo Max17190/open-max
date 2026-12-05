@@ -1,13 +1,17 @@
 use super::*;
 use ring::digest::{Context, SHA256};
 use std::borrow::Cow;
+use std::io::Write as _;
 
+struct PrefixState {
+    prefix: Context, wire_bytes: Vec<u8>, last: Option<Value>,
+    ms_range: Option<(usize, usize)>, ms_marked: Vec<u8>, ms_in_last: Option<usize>,
+    last_marked: Vec<u8>, final_digest: Option<ring::digest::Digest>, dirty: bool,
+}
 #[derive(Default)]
 pub(super) struct PrefixCache {
-    key: (String, bool, String, Vec<Value>),
-    changes: Vec<(usize, ReasoningEffort)>,
-    msgs: Vec<ChatMessage>,
-    state: Option<(Context, Vec<Value>, Vec<Vec<u8>>)>,
+    key: (String, bool), tools_arc: Option<Arc<ParsedTools>>, sys_texts: Vec<String>,
+    sys_marked: Vec<u8>, changes: Vec<(usize, ReasoningEffort)>, msgs: Vec<ChatMessage>, state: Option<PrefixState>,
 }
 type ParsedTools = (Vec<u8>, Option<Vec<u8>>);
 fn parse_tools(tools: &str) -> Result<Arc<ParsedTools>, String> {
@@ -38,44 +42,49 @@ pub(super) fn serialize_with_prefix(
     let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
     let parsed_tools = parse_tools(tools)?;
     let (fn_bytes, fn_raw) = (&parsed_tools.0, parsed_tools.1.as_deref());
-    let mut system: Vec<Value> = messages.iter().filter(|m| m.role == "system")
-        .filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty())).map(|text| json!({"type":"text","text":text})).collect();
+    let sys_iter = || messages.iter().filter(|m| m.role == "system").filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty()));
     let mut cache = client.anthropic_prefix.lock().unwrap_or_else(|e| e.into_inner());
     let n = cache.msgs.len();
     let ch_ok = changes.iter().take_while(|(at, _)| *at < n).eq(&cache.changes);
-    let key_hit = cache.key.0 == origin.as_ref()
-        && cache.key.1 == client.images
-        && cache.key.2 == tools
-        && cache.key.3 == system;
-    let start = if cache.state.is_some() && key_hit && ch_ok && prefix_hit(&cache.msgs, messages, client.images, false) {
-        n
-    } else {
+    let key_hit = cache.key.0 == origin.as_ref() && cache.key.1 == client.images
+        && cache.tools_arc.as_ref().is_some_and(|t| Arc::ptr_eq(t, &parsed_tools))
+        && cache.sys_texts.iter().map(String::as_str).eq(sys_iter());
+    let start = if cache.state.is_some() && key_hit && ch_ok && prefix_hit(&cache.msgs, messages, client.images, false) { n } else {
+        let sys_texts: Vec<String> = sys_iter().map(str::to_owned).collect();
+        let mut sys_vals: Vec<Value> = sys_texts.iter().map(|text| json!({"type":"text","text":text})).collect();
         let mut p = Context::new(&SHA256);
         p.update(b"native-prefix-v1\n");
-        let _ = serde_json::to_writer(HashWriter(&mut p), &system);
+        let _ = serde_json::to_writer(HashWriter(&mut p), &sys_vals);
         p.update(b"\n");
         p.update(fn_bytes);
-        let key = (origin.to_string(), client.images, tools.to_owned(), system.clone());
-        (cache.key, cache.msgs, cache.state) = (key, Vec::new(), Some((p, Vec::new(), Vec::new())));
+        let mut sys_marked = Vec::new();
+        if let Some(last) = sys_vals.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".into(), json!({"type":"ephemeral"}));
+            sys_marked.extend_from_slice(b",\"system\":");
+            let _ = serde_json::to_writer(&mut sys_marked, &sys_vals);
+        }
+        (cache.key, cache.tools_arc, cache.sys_texts, cache.sys_marked, cache.msgs) = ((origin.to_string(), client.images), Some(Arc::clone(&parsed_tools)), sys_texts, sys_marked, Vec::new());
+        cache.state = Some(PrefixState { prefix: p, wire_bytes: Vec::new(), last: None, ms_range: None, ms_marked: Vec::new(), ms_in_last: None, last_marked: Vec::new(), final_digest: None, dirty: true });
         0
     };
-    let PrefixCache { state, msgs, changes: c_changes, .. } = &mut *cache;
-    let (prefix, input, wire_items) = state.as_mut().unwrap();
+    let PrefixCache { state, msgs, changes: c_changes, sys_marked, .. } = &mut *cache;
+    let st = state.as_mut().unwrap();
     let appended: Result<(), String> = (|| {
         for (i, m) in messages.iter().enumerate().skip(start) {
             if m.role == "system" { continue; }
             let text = m.content.as_deref().unwrap_or_default();
             if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
-                freeze_last(prefix, input, wire_items)?;
-                input.push(json!({"role":"system","content":[],"output_config":{"effort":level}}));
+                freeze_last(st)?;
+                st.last = Some(json!({"role":"system","content":[],"output_config":{"effort":level}}));
+                st.dirty = true;
             }
             let role = if m.role == "tool" { "user" } else { &m.role };
             if !matches!(role, "user" | "assistant") { return Err("unsupported Messages role".into()); }
             let mut blocks = Vec::new();
             if let Some(raw) = m.reasoning_details.as_deref().filter(|_| role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref())) {
                 let stored: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Messages content")?;
-                let mut at = prefix.clone();
-                if let Some(last) = input.last() { hash_message(&mut at, last); }
+                let mut at = st.prefix.clone();
+                if let Some(last) = &st.last { hash_message(&mut at, last); }
                 if let Some(c) = stored["content"].as_array().filter(|c| {
                     stored["prefix"] == crate::text::hex(at.finish().as_ref()) && {
                         let t: String = c.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
@@ -102,93 +111,82 @@ pub(super) fn serialize_with_prefix(
                     if !text.is_empty() && !(role == "assistant" && text.trim().is_empty()) { blocks.push(json!({"type":"text","text":text})); }
                     for call in m.tool_calls.iter().flatten() {
                         let args = match serde_json::from_str::<Value>(&call.function.arguments) {
-                            Ok(v) if v.is_object() => v,
-                            Ok(v) => json!({"_raw": v}),
-                            Err(_) => json!({}),
+                            Ok(v) if v.is_object() => v, Ok(v) => json!({"_raw": v}), Err(_) => json!({}),
                         };
                         blocks.push(json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":args}));
                     }
                 }
             }
             if !blocks.is_empty() {
-                if role == "user" && input.last().is_some_and(|x| x["role"] == role) {
-                    input.last_mut().unwrap()["content"].as_array_mut().unwrap().extend(blocks);
-                } else {
-                    freeze_last(prefix, input, wire_items)?;
-                    input.push(json!({"role":role,"content":blocks}));
+                let base = if role == "user" && st.last.as_ref().is_some_and(|x| x["role"] == role) {
+                    let arr = st.last.as_mut().unwrap()["content"].as_array_mut().unwrap();
+                    let n = arr.len(); arr.extend(blocks); n
+                } else { freeze_last(st)?; st.last = Some(json!({"role":role,"content":blocks})); 0 };
+                if role == "user" {
+                    if let Some(off) = st.last.as_ref().unwrap()["content"].as_array().unwrap()[base..].iter().rposition(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.starts_with(crate::compaction::MILESTONE_PREFIX))) {
+                        st.ms_in_last = Some(base + off);
+                    }
                 }
+                st.dirty = true;
             }
         }
         Ok(())
     })();
     if let Err(e) = appended { *state = None; return Err(e); }
-    let mut final_p = prefix.clone();
-    if let Some(last) = input.last() { hash_message(&mut final_p, last); }
-    let digest = final_p.finish();
-    let ms = input.iter().enumerate().rev().filter(|(_, m)| m["role"] == "user").find_map(|(mi, m)| {
-        m["content"].as_array()?.iter().enumerate().rev()
-            .find(|(_, b)| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.starts_with(crate::compaction::MILESTONE_PREFIX)))
-            .map(|(bi, _)| (mi, bi))
-    });
-    let tail = input.last().and_then(|m| {
-        let bi = m["content"].as_array()?.len().checked_sub(1)?;
-        matches!(m["content"][bi]["type"].as_str(), Some("text" | "tool_use" | "tool_result")).then_some((input.len() - 1, bi))
-    });
-    let mark = |inp: &mut [Value], sys: &mut [Value], on: bool| {
-        let set = |v: &mut Value| if let Some(o) = v.as_object_mut() { if on { o.insert("cache_control".into(), json!({"type":"ephemeral"})); } else { o.remove("cache_control"); } };
-        for (mi, bi) in [ms, tail].into_iter().flatten() { set(&mut inp[mi]["content"][bi]); }
-        if let Some(s) = sys.last_mut() { set(s); }
-    };
-    mark(input, &mut system, true);
-    let mut body = json!({"max_tokens": limit, "model": client.model, "stream": true});
-    if let Some(e) = effort { body["output_config"] = json!({"effort": e}); }
-    if !system.is_empty() { body["system"] = json!(&system); }
-    if let Some(t) = client.temperature { body["temperature"] = json!(t); }
-    if fn_raw.is_some() { body["tool_choice"] = json!({"type": "auto"}); }
-    let wire = serde_json::to_vec(&body).and_then(|mut buf| {
-        let est_msgs: usize = wire_items.iter().map(|b| b.len() + 1).sum::<usize>() + 4_096;
-        let extra = 14 + est_msgs + fn_raw.map_or(0, |t| 9 + t.len());
-        buf.reserve(extra);
-        buf.pop();
-        buf.extend_from_slice(b",\"messages\":[");
-        let (mi, ti) = (ms.map(|m| m.0), tail.map(|t| t.0));
-        for (i, v) in input.iter().enumerate() {
-            if i > 0 { buf.push(b','); }
-            if let Some(b) = wire_items.get(i).filter(|_| Some(i) != mi && Some(i) != ti) { buf.extend_from_slice(b); }
-            else { serde_json::to_writer(&mut buf, v)?; }
+    if st.dirty {
+        let mut final_p = st.prefix.clone();
+        if let Some(last) = &st.last { hash_message(&mut final_p, last); }
+        st.final_digest = Some(final_p.finish());
+        st.last_marked.clear();
+        if let Some(last) = &mut st.last {
+            let tail = last["content"].as_array().and_then(|c| c.len().checked_sub(1).filter(|&i| matches!(c[i]["type"].as_str(), Some("text" | "tool_use" | "tool_result"))));
+            let set = |v: &mut Value, on| if let Some(o) = v.as_object_mut() { if on { o.insert("cache_control".into(), json!({"type":"ephemeral"})); } else { o.remove("cache_control"); } };
+            for bi in [st.ms_in_last, tail].into_iter().flatten() { set(&mut last["content"][bi], true); }
+            serde_json::to_writer(&mut st.last_marked, last).map_err(|_| "cannot serialize Messages request")?;
+            for bi in [st.ms_in_last, tail].into_iter().flatten() { set(&mut last["content"][bi], false); }
         }
-        buf.push(b']');
-        if let Some(t) = fn_raw { buf.extend_from_slice(b",\"tools\":"); buf.extend_from_slice(t); }
-        buf.push(b'}');
-        Ok(buf)
-    });
-    mark(input, &mut system, false);
+        st.dirty = false;
+    }
+    let (digest, ms_active) = (st.final_digest.unwrap(), st.ms_range.filter(|_| st.ms_in_last.is_none()));
+    let ms_delta = ms_active.map_or(0, |(lo, hi)| st.ms_marked.len().saturating_sub(hi - lo));
+    let mut buf = Vec::with_capacity(160 + client.model.len() + sys_marked.len() + st.wire_bytes.len() + ms_delta + st.last_marked.len() + fn_raw.map_or(0, |t| 9 + t.len()));
+    let _ = write!(buf, "{{\"max_tokens\":{limit},\"model\":");
+    serde_json::to_writer(&mut buf, &client.model).map_err(|_| "cannot serialize Messages request")?;
+    if let Some(e) = effort { let _ = write!(buf, ",\"output_config\":{{\"effort\":\"{}\"}}", e.as_str()); }
+    buf.extend_from_slice(b",\"stream\":true"); buf.extend_from_slice(sys_marked);
+    if let Some(t) = client.temperature { buf.extend_from_slice(b",\"temperature\":"); serde_json::to_writer(&mut buf, &t).map_err(|_| "cannot serialize Messages request")?; }
+    if fn_raw.is_some() { buf.extend_from_slice(b",\"tool_choice\":{\"type\":\"auto\"}"); }
+    buf.extend_from_slice(b",\"messages\":[");
+    if let Some((lo, hi)) = ms_active { buf.extend_from_slice(&st.wire_bytes[..lo]); buf.extend_from_slice(&st.ms_marked); buf.extend_from_slice(&st.wire_bytes[hi..]); }
+    else { buf.extend_from_slice(&st.wire_bytes); }
+    if !st.last_marked.is_empty() { if !st.wire_bytes.is_empty() { buf.push(b','); } buf.extend_from_slice(&st.last_marked); }
+    buf.push(b']');
+    if let Some(t) = fn_raw { buf.extend_from_slice(b",\"tools\":"); buf.extend_from_slice(t); }
+    buf.push(b'}');
     msgs.extend_from_slice(&messages[start..]);
     let has_changes = !changes.is_empty();
     *c_changes = changes;
-    Ok((wire.map_err(|_| "cannot serialize Messages request")?, digest, has_changes))
+    Ok((buf, digest, has_changes))
 }
 struct HashWriter<'a>(&'a mut Context);
 impl std::io::Write for HashWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.update(buf); Ok(buf.len()) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
-fn hash_message(hash: &mut Context, value: &Value) {
-    let _ = serde_json::to_writer(HashWriter(hash), value);
-    hash.update(b"\n");
-}
-fn freeze_last(prefix: &mut Context, input: &[Value], wire: &mut Vec<Vec<u8>>) -> Result<(), String> {
-    let Some(last) = input.last() else { return Ok(()) };
-    let b = serde_json::to_vec(last).map_err(|_| "cannot serialize Messages item")?;
-    prefix.update(&b);
-    prefix.update(b"\n");
-    wire.push(b);
-    Ok(())
-}
-pub(super) fn stamp_prefix(reply: &mut CompletionResult, prefix: &ring::digest::Digest) -> Result<(), String> {
-    let Some(content) = reply.reasoning_details.take() else { return Ok(()) };
-    let wrapped = format!("{{\"prefix\":\"{}\",\"content\":{}}}", crate::text::hex(prefix.as_ref()), content.get());
-    reply.reasoning_details = Some(RawValue::from_string(wrapped).map_err(|_| "cannot preserve Messages content")?);
+fn hash_message(hash: &mut Context, value: &Value) { let _ = serde_json::to_writer(HashWriter(hash), value); hash.update(b"\n"); }
+fn freeze_last(st: &mut PrefixState) -> Result<(), String> {
+    let Some(mut last) = st.last.take() else { return Ok(()) };
+    if !st.wire_bytes.is_empty() { st.wire_bytes.push(b','); }
+    let lo = st.wire_bytes.len();
+    serde_json::to_writer(&mut st.wire_bytes, &last).map_err(|_| "cannot serialize Messages item")?;
+    let hi = st.wire_bytes.len();
+    st.prefix.update(&st.wire_bytes[lo..hi]); st.prefix.update(b"\n");
+    if let Some(bi) = st.ms_in_last.take() {
+        if let Some(o) = last["content"][bi].as_object_mut() { o.insert("cache_control".into(), json!({"type":"ephemeral"})); }
+        st.ms_marked.clear();
+        serde_json::to_writer(&mut st.ms_marked, &last).map_err(|_| "cannot serialize Messages item")?;
+        st.ms_range = Some((lo, hi));
+    }
     Ok(())
 }
 fn is_cut(reason: Option<&str>) -> bool { matches!(reason, Some("max_tokens" | "model_context_window_exceeded")) }
@@ -202,10 +200,7 @@ fn validate_blocks(blocks: &[Value]) -> Result<(), String> {
             Some("text") => b["text"].is_string(),
             Some("thinking") => b["thinking"].is_string() && b.get("signature").is_none_or(|s| s.as_str().is_some_and(|s| !s.is_empty())),
             Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
-            Some("tool_use") => {
-                b["id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
-                    && b["name"].as_str().is_some_and(valid_name) && b["input"].is_object()
-            }
+            Some("tool_use") => b["id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id)) && b["name"].as_str().is_some_and(valid_name) && b["input"].is_object(),
             _ => false,
         };
         if !valid { return Err("invalid or unsupported Messages content block".into()); }
@@ -213,135 +208,167 @@ fn validate_blocks(blocks: &[Value]) -> Result<(), String> {
     if ids.len() > MAX_TOOL_CALLS { return Err("Messages exceeded the tool-call limit".into()); }
     Ok(())
 }
-fn complete(blocks: Vec<Value>, reason: &str, usage: Value) -> Result<CompletionResult, String> {
-    validate_blocks(&blocks)?;
+enum BlockKind { Text(String), Thinking { thinking: String, signature: Option<String> }, RedactedThinking(Value), ToolUse { id: String, name: String, input: Value, arguments: String } }
+impl BlockKind {
+    fn from_value(mut v: Value) -> Result<Self, &'static str> {
+        match v["type"].as_str() {
+            Some("text") => Ok(Self::Text(v["text"].as_str().ok_or("invalid Messages text")?.into())),
+            Some("thinking") => Ok(Self::Thinking {
+                thinking: v["thinking"].as_str().ok_or("invalid Messages thinking")?.into(),
+                signature: match v.get("signature") { None => None, Some(Value::String(s)) => Some(s.clone()), Some(Value::Null) => Some(String::new()), _ => return Err("invalid Messages block field") },
+            }),
+            Some("redacted_thinking") => Ok(Self::RedactedThinking(v)),
+            Some("tool_use") => Ok(Self::ToolUse { id: v["id"].as_str().unwrap_or_default().into(), name: v["name"].as_str().unwrap_or_default().into(), input: v["input"].take(), arguments: String::new() }),
+            _ => Err("unsupported Messages content block"),
+        }
+    }
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Text(_) => true, Self::Thinking { signature, .. } => signature.as_deref().is_none_or(|s| !s.is_empty()),
+            Self::RedactedThinking(v) => v["data"].as_str().is_some_and(|s| !s.is_empty()),
+            Self::ToolUse { id, name, input, .. } => !id.is_empty() && valid_name(name) && input.is_object(),
+        }
+    }
+}
+impl Serialize for BlockKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::RedactedThinking(v) => v.serialize(s),
+            Self::Text(t) => { let mut m = s.serialize_map(Some(2))?; m.serialize_entry("text", t)?; m.serialize_entry("type", "text")?; m.end() }
+            Self::Thinking { thinking, signature } => {
+                let mut m = s.serialize_map(Some(2 + usize::from(signature.is_some())))?;
+                if let Some(sig) = signature { m.serialize_entry("signature", sig)?; }
+                m.serialize_entry("thinking", thinking)?; m.serialize_entry("type", "thinking")?; m.end()
+            }
+            Self::ToolUse { id, name, input, .. } => {
+                let mut m = s.serialize_map(Some(4))?;
+                m.serialize_entry("id", id)?; m.serialize_entry("input", input)?; m.serialize_entry("name", name)?; m.serialize_entry("type", "tool_use")?; m.end()
+            }
+        }
+    }
+}
+fn complete(blocks: Vec<BlockKind>, reason: &str, usage: Value, prefix: Option<&ring::digest::Digest>) -> Result<CompletionResult, String> {
+    let mut ids = std::collections::HashSet::new();
+    for b in &blocks { if !b.is_valid() || matches!(b, BlockKind::ToolUse { id, .. } if !ids.insert(id.as_str())) { return Err("invalid or unsupported Messages content block".into()); } }
+    if ids.len() > MAX_TOOL_CALLS { return Err("Messages exceeded the tool-call limit".into()); }
     let mut reply = cancelled_response();
     reply.finish_reason = match reason {
-        "end_turn" | "stop_sequence" => "stop",
-        "refusal" => "refusal",
-        "tool_use" => "tool_calls",
-        "max_tokens" | "model_context_window_exceeded" => "length",
-        _ => return Err("Messages returned an unsupported stop reason".into()),
+        "end_turn" | "stop_sequence" => "stop", "refusal" => "refusal", "tool_use" => "tool_calls",
+        "max_tokens" | "model_context_window_exceeded" => "length", _ => return Err("Messages returned an unsupported stop reason".into()),
     }.into();
+    let mut has_thinking = false;
     for b in &blocks {
-        match b["type"].as_str() {
-            Some("text") => reply.content.push_str(b["text"].as_str().unwrap()),
-            Some("tool_use") => reply.tool_calls.push(make_tool_call(
-                b["id"].as_str().unwrap().into(), b["name"].as_str().unwrap().into(), b["input"].to_string(), None,
-            )),
-            _ => {}
+        match b {
+            BlockKind::Text(t) => reply.content.push_str(t),
+            BlockKind::Thinking { .. } | BlockKind::RedactedThinking(_) => has_thinking = true,
+            BlockKind::ToolUse { id, name, input, .. } => reply.tool_calls.push(make_tool_call(id.clone(), name.clone(), input.to_string(), None)),
         }
     }
     if reason == "tool_use" && reply.tool_calls.is_empty() { return Err("Messages stopped for tool use without a call".into()); }
     let cut = is_cut(Some(reason));
-    if reason != "tool_use" && !cut && !reply.tool_calls.is_empty() {
-        return Err("Messages returned tool calls without a tool-use stop".into());
-    }
+    if reason != "tool_use" && !cut && !reply.tool_calls.is_empty() { return Err("Messages returned tool calls without a tool-use stop".into()); }
     reply.calls_complete = cut && !reply.tool_calls.is_empty();
-    if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
-        reply.reasoning_details = Some(serde_json::value::to_raw_value(&blocks).map_err(|_| "invalid Messages reasoning")?);
+    if has_thinking {
+        #[derive(Serialize)] struct Stamped<'a> { prefix: String, content: &'a [BlockKind] }
+        reply.reasoning_details = Some(match prefix {
+            Some(p) => serde_json::value::to_raw_value(&Stamped { prefix: crate::text::hex(p.as_ref()), content: &blocks }).map_err(|_| "cannot preserve Messages content")?,
+            None => serde_json::value::to_raw_value(&blocks).map_err(|_| "invalid Messages reasoning")?,
+        });
     }
     reply.usage = parse_usage(&usage);
     Ok(reply)
 }
-struct Block { value: Value, arguments: String, closed: bool }
+struct Block { kind: BlockKind, closed: bool }
 #[derive(Default)]
-struct StreamState {
-    started: bool,
-    blocks: Vec<Block>,
-    reason: Option<String>,
-    usage: Value,
-    dropped_cut_tool_use: bool,
-    dropped_cut_thinking: bool,
-}
+struct StreamState { started: bool, blocks: Vec<Block>, reason: Option<String>, usage: Value, dropped_cut_tool_use: bool, dropped_cut_thinking: bool }
 #[derive(Deserialize)]
-struct AnthDelta<'a> {
-    #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
-    index: usize,
-    #[serde(borrow)] delta: AnthD<'a>,
-}
+struct AnthDelta<'a> { #[serde(rename = "type", borrow)] kind: Cow<'a, str>, index: usize, #[serde(borrow)] delta: AnthD<'a> }
 #[derive(Deserialize)]
 struct AnthD<'a> {
     #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
-    #[serde(default, borrow)] text: Option<Cow<'a, str>>,
-    #[serde(default, borrow)] thinking: Option<Cow<'a, str>>,
-    #[serde(default, borrow)] signature: Option<Cow<'a, str>>,
-    #[serde(default, borrow)] partial_json: Option<Cow<'a, str>>,
+    #[serde(default, borrow)] text: Option<Cow<'a, str>>, #[serde(default, borrow)] thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow)] signature: Option<Cow<'a, str>>, #[serde(default, borrow)] partial_json: Option<Cow<'a, str>>,
+}
+#[inline]
+fn fast_anth_delta(data: &[u8]) -> Option<(usize, u8, &str)> {
+    let rest = data.strip_prefix(b"{\"type\":\"content_block_delta\",\"index\":")?;
+    let after = fast_uint(rest)?;
+    let idx = std::str::from_utf8(&rest[..rest.len() - after.len()]).ok()?.parse().ok()?;
+    let d = after.strip_prefix(b",\"delta\":{\"type\":\"")?;
+    let (k, r) = if let Some(r) = d.strip_prefix(b"text_delta\",\"text\":\"") { (0u8, r) }
+        else if let Some(r) = d.strip_prefix(b"thinking_delta\",\"thinking\":\"") { (1, r) }
+        else if let Some(r) = d.strip_prefix(b"signature_delta\",\"signature\":\"") { (2, r) }
+        else { (3, d.strip_prefix(b"input_json_delta\",\"partial_json\":\"")?) };
+    let (v, tail) = fast_plain_str(r)?;
+    (tail == b"}}").then_some((idx, k, v))
 }
 impl StreamState {
     fn try_delta(&mut self, data: &[u8], finder: &memchr::memmem::Finder<'_>, r: &mut CompletionResult, on: &mut impl FnMut(StreamDelta), p: &mut bool) -> Result<bool, String> {
-        let Some(ev) = finder.find(data).and_then(|_| serde_json::from_slice::<AnthDelta>(data).ok()) else { return Ok(false); };
-        if ev.kind != "content_block_delta" { return Ok(false); }
-        if is_cut(self.reason.as_deref()) { return Ok(true); }
-        let b = self.blocks.get_mut(ev.index).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
-        let d = ev.delta;
-        let (key, val) = match (b.value["type"].as_str(), d.kind.as_ref()) {
-            (Some("text"), "text_delta") => ("text", d.text),
-            (Some("thinking"), "thinking_delta") => ("thinking", d.thinking),
-            (Some("thinking"), "signature_delta") => ("signature", d.signature),
-            (Some("tool_use"), "input_json_delta") => ("input", d.partial_json),
-            _ => return Err("unsupported Messages block delta".into()),
+        let (idx, kind, owned, fast) = if let Some((i, k, v)) = fast_anth_delta(data) { (i, k, None, Some(v)) } else {
+            let Some(ev) = finder.find(data).and_then(|_| serde_json::from_slice::<AnthDelta>(data).ok()) else { return Ok(false); };
+            if ev.kind != "content_block_delta" { return Ok(false); }
+            let (k, v) = match ev.delta.kind.as_ref() {
+                "text_delta" => (0u8, ev.delta.text), "thinking_delta" => (1, ev.delta.thinking),
+                "signature_delta" => (2, ev.delta.signature), "input_json_delta" => (3, ev.delta.partial_json), _ => (4, None),
+            };
+            (ev.index, k, v, None)
         };
-        let v = val.ok_or("invalid Messages delta value")?;
-        if key == "input" { b.arguments.push_str(&v); return Ok(true); }
-        if b.value[key].is_null() { b.value[key] = json!(""); }
-        let Value::String(s) = &mut b.value[key] else { return Err("invalid Messages block field".into()); };
-        s.push_str(&v);
-        if key == "text" { r.content.push_str(&v); on(StreamDelta::Content(v.into_owned())); }
-        else if key == "thinking" { *p |= !v.is_empty(); on(StreamDelta::Reasoning(v.into_owned())); }
+        if is_cut(self.reason.as_deref()) { return Ok(true); }
+        let b = self.blocks.get_mut(idx).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
+        let val = || fast.or(owned.as_deref()).ok_or("invalid Messages delta value");
+        match (&mut b.kind, kind) {
+            (BlockKind::Text(s), 0) => {
+                let v = val()?;
+                if s.is_empty() { s.reserve(1024); }
+                if r.content.is_empty() { r.content.reserve(1024); }
+                s.push_str(v); r.content.push_str(v); on(StreamDelta::Content(v.to_owned()));
+            }
+            (BlockKind::Thinking { thinking, .. }, 1) => { let v = val()?; if thinking.is_empty() { thinking.reserve(1024); } thinking.push_str(v); *p |= !v.is_empty(); on(StreamDelta::Reasoning(v.to_owned())); }
+            (BlockKind::Thinking { signature, .. }, 2) => signature.get_or_insert_with(String::new).push_str(val()?),
+            (BlockKind::ToolUse { arguments, .. }, 3) => arguments.push_str(val()?),
+            _ => return Err("unsupported Messages block delta".into()),
+        }
         Ok(true)
     }
-    fn apply(
-        &mut self, event: &Value, reply: &mut CompletionResult, on_delta: &mut impl FnMut(StreamDelta), partial: &mut bool,
-    ) -> Result<(), String> {
+    fn apply(&mut self, event: &mut Value, reply: &mut CompletionResult, on_delta: &mut impl FnMut(StreamDelta), partial: &mut bool) -> Result<(), String> {
         match event["type"].as_str() {
             Some("message_start") => {
                 let m = &event["message"];
-                if self.started || m["role"] != "assistant" || m["content"].as_array().is_none_or(|a| !a.is_empty()) {
-                    return Err("invalid Messages message_start".into());
-                }
-                (self.started, self.usage) = (true, m["usage"].clone());
+                if self.started || m["role"] != "assistant" || m["content"].as_array().is_none_or(|a| !a.is_empty()) { return Err("invalid Messages message_start".into()); }
+                (self.started, self.usage) = (true, event["message"]["usage"].take());
             }
             Some("content_block_start") => {
-                let block = event["content_block"].clone();
-                let bt = block["type"].as_str();
+                let bt = event["content_block"]["type"].as_str();
                 if !self.started || self.reason.is_some() || event["index"].as_u64() != Some(self.blocks.len() as u64)
-                    || (self.blocks.iter().any(|b| !b.closed) && matches!(bt, Some("text" | "thinking")))
-                    || self.blocks.len() >= MAX_TOOL_CALLS * 4
-                {
-                    return Err("invalid Messages block index or order".into());
+                    || (self.blocks.iter().any(|b| !b.closed) && matches!(bt, Some("text" | "thinking"))) || self.blocks.len() >= MAX_TOOL_CALLS * 4
+                { return Err("invalid Messages block index or order".into()); }
+                let kind = BlockKind::from_value(event["content_block"].take())?;
+                match &kind {
+                    BlockKind::Text(t) => { reply.content.push_str(t); if !t.is_empty() { on_delta(StreamDelta::Content(t.clone())); } }
+                    BlockKind::Thinking { thinking, .. } => *partial |= !thinking.is_empty(),
+                    BlockKind::RedactedThinking(_) | BlockKind::ToolUse { .. } => *partial = true,
                 }
-                match bt {
-                    Some("text") => {
-                        let t = block["text"].as_str().ok_or("invalid Messages text")?;
-                        reply.content.push_str(t);
-                        if !t.is_empty() { on_delta(StreamDelta::Content(t.into())); }
-                    }
-                    Some("thinking") => *partial |= !block["thinking"].as_str().ok_or("invalid Messages thinking")?.is_empty(),
-                    Some("redacted_thinking" | "tool_use") => *partial = true,
-                    _ => return Err("unsupported Messages content block".into()),
-                }
-                self.blocks.push(Block { value: block, arguments: String::new(), closed: false });
+                self.blocks.push(Block { kind, closed: false });
             }
             Some("content_block_delta" | "content_block_stop") if is_cut(self.reason.as_deref()) => {}
             Some("content_block_delta" | "content_block_stop") => {
                 let idx = event["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid Messages block index")?;
                 let b = self.blocks.get_mut(idx).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
                 if event["type"] != "content_block_stop" { return Err("invalid Messages delta value".into()); }
-                if b.value["type"] == "tool_use" && !b.arguments.is_empty() {
-                    b.value["input"] = serde_json::from_str(&b.arguments).map_err(|_| "invalid Messages tool JSON")?;
+                if let BlockKind::ToolUse { input, arguments, .. } = &mut b.kind {
+                    if !arguments.is_empty() { *input = serde_json::from_str(arguments).map_err(|_| "invalid Messages tool JSON")?; }
                 }
-                validate_blocks(std::slice::from_ref(&b.value))?;
+                if !b.kind.is_valid() { return Err("invalid or unsupported Messages content block".into()); }
                 b.closed = true;
             }
             Some("message_delta") => {
                 let stop = event["delta"]["stop_reason"].as_str();
                 if self.started && is_cut(stop) {
                     self.blocks.retain_mut(|b| {
-                        let t = b.value["type"].as_str();
-                        b.closed |= t == Some("text");
-                        self.dropped_cut_tool_use |= !b.closed && t == Some("tool_use");
-                        self.dropped_cut_thinking |= !b.closed && matches!(t, Some("thinking" | "redacted_thinking"));
+                        b.closed |= matches!(b.kind, BlockKind::Text(_));
+                        self.dropped_cut_tool_use |= !b.closed && matches!(b.kind, BlockKind::ToolUse { .. });
+                        self.dropped_cut_thinking |= !b.closed && matches!(b.kind, BlockKind::Thinking { .. } | BlockKind::RedactedThinking(_));
                         b.closed
                     });
                 }
@@ -358,8 +385,9 @@ impl StreamState {
     }
 }
 pub(super) async fn read(
-    resp: reqwest::Response, cancelled: &CancelToken, idle: Duration, on_delta: &mut impl FnMut(StreamDelta), partial: &mut bool,
+    resp: reqwest::Response, cancelled: &CancelToken, idle: Duration, prefix: Option<&ring::digest::Digest>, on_delta: &mut impl FnMut(StreamDelta), partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
+    let close = conn_closes(&resp);
     let mut reply = CompletionResult { finish_reason: TRUNCATED.into(), ..Default::default() };
     let request_id = header_str(&resp, "request-id").map(str::to_owned);
     let failure = |error: &Value| {
@@ -369,25 +397,23 @@ pub(super) async fn read(
         Some(Unfinished::Failed(f))
     };
     if header_str(&resp, "content-type").is_some_and(|v| v.contains("application/json")) {
-        let bytes = match read_body(resp, cancelled, idle).await {
-            Ok(Some(b)) => b,
-            Ok(None) => return (cancelled_response(), None),
-            Err(e) => return (reply, fatal(e)),
-        };
-        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return (reply, fatal("invalid Messages JSON")); };
+        let bytes = match read_body(resp, cancelled, idle).await { Ok(Some(b)) => b, Ok(None) => return (cancelled_response(), None), Err(e) => return (reply, fatal(e)) };
+        let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else { return (reply, fatal("invalid Messages JSON")); };
         if let Some(error) = v.get("error") { return (reply, failure(error)); }
         if v["type"] != "message" || v["role"] != "assistant" { return (reply, fatal("invalid Messages response envelope")); }
-        let Some(bs) = v["content"].as_array() else { return (reply, fatal("Messages response lacks content")); };
-        return match complete(bs.clone(), v["stop_reason"].as_str().unwrap_or(""), v["usage"].clone()) {
+        let Some(bs) = v["content"].as_array_mut() else { return (reply, fatal("Messages response lacks content")); };
+        let blocks = match bs.drain(..).map(BlockKind::from_value).collect::<Result<Vec<_>, _>>() { Ok(b) => b, Err(e) => return (reply, fatal(e)) };
+        let usage = v["usage"].take();
+        return match complete(blocks, v["stop_reason"].as_str().unwrap_or(""), usage, prefix) {
             Ok(done) => {
                 if !done.content.is_empty() { on_delta(StreamDelta::Content(done.content.clone())); }
-                if cancelled.is_cancelled() { (CompletionResult { content: done.content, finish_reason: "cancelled".into(), ..reply }, None) }
-                else { (done, None) }
+                if cancelled.is_cancelled() { (CompletionResult { content: done.content, finish_reason: "cancelled".into(), ..reply }, None) } else { (done, None) }
             }
             Err(e) => (reply, fatal(e)),
         };
     }
-    let delta_finder = memchr::memmem::Finder::new(b"\"content_block_delta\"");
+    static DELTA_FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> = std::sync::OnceLock::new();
+    let delta_finder = DELTA_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"\"content_block_delta\""));
     let (mut stream, mut events, mut received, mut st) = (resp.bytes_stream(), SseEvents::default(), 0usize, StreamState::default());
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Messages stream ended before message_stop").await {
@@ -397,27 +423,25 @@ pub(super) async fn read(
             SseFeed::Ended(u) => { reply.usage = parse_usage(&st.usage).filter(|_| st.started); return (reply, Some(u)); }
         }
         while let Some(data) = events.next_event() {
-            match st.try_delta(data, &delta_finder, &mut reply, on_delta, partial) {
-                Ok(true) => {
-                    if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
-                    continue;
-                }
+            match st.try_delta(data, delta_finder, &mut reply, on_delta, partial) {
+                Ok(true) => { if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); } continue; }
                 Err(e) => return (reply, fatal(e)),
                 Ok(false) => {}
             }
-            let Ok(event) = serde_json::from_slice::<Value>(data) else { return (reply, fatal("invalid Messages event")); };
-            let applied = st.apply(&event, &mut reply, on_delta, partial);
-            if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
-            if let Err(e) = applied { return (reply, fatal(e)); }
-            if event["type"] == "error" { return (reply, failure(&event["error"])); }
-            if event["type"] == "message_stop" {
+            let is_stop = data == b"{\"type\":\"message_stop\"}" || {
+                let Ok(mut event) = serde_json::from_slice::<Value>(data) else { return (reply, fatal("invalid Messages event")); };
+                let applied = st.apply(&mut event, &mut reply, on_delta, partial);
+                if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
+                if let Err(e) = applied { return (reply, fatal(e)); }
+                if event["type"] == "error" { return (reply, failure(&event["error"])); }
+                event["type"] == "message_stop"
+            };
+            if is_stop {
+                if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
                 if !st.started || st.blocks.iter().any(|b| !b.closed) { return (reply, fatal("Messages stopped before blocks completed")); }
-                drain(stream);
-                return match complete(st.blocks.into_iter().map(|b| b.value).collect(), st.reason.as_deref().unwrap_or(""), st.usage) {
-                    Ok(mut done) => {
-                        (done.dropped_cut_tool_use, done.dropped_cut_thinking) = (st.dropped_cut_tool_use, st.dropped_cut_thinking);
-                        (done, None)
-                    }
+                if !close { drain(stream); }
+                return match complete(st.blocks.into_iter().map(|b| b.kind).collect(), st.reason.as_deref().unwrap_or(""), st.usage, prefix) {
+                    Ok(mut done) => { (done.dropped_cut_tool_use, done.dropped_cut_thinking) = (st.dropped_cut_tool_use, st.dropped_cut_thinking); (done, None) }
                     Err(e) => (reply, fatal(e)),
                 };
             }
