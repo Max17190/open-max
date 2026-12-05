@@ -3,7 +3,7 @@ use crate::config::ApprovalMode;
 use crate::text::one_line;
 use crate::{hooks::*, permissions::TurnPermissions, state::Core, types::*};
 use ring::digest::{digest, SHA256};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::{collections::*, fs, path::*, sync::{Arc, Mutex}, time::Duration};
 pub(crate) const POLICY_NOTE_PREFIX: &str = "[policy notice: ";
 const PERMISSION_NOTE_PREFIX: &str = "\n[permission notice: ";
@@ -175,6 +175,27 @@ pub(crate) fn git_idx(dir: &Path, args: &[&str], idx: Opt<&Path>) -> Opt<String>
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 pub(crate) fn git_out(root: &Path, args: &[&str]) -> String { git_idx(root, args, None).unwrap_or_default() }
+fn git_cmd_async(dir: &Path, args: &[&str], idx: Opt<&Path>) -> tokio::process::Command {
+    use std::process::Stdio;
+    let mut c = tokio::process::Command::new("git");
+    c.current_dir(dir)
+        .envs([("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")])
+        .args(["-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "core.quotepath=false"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(p) = idx { c.env("GIT_INDEX_FILE", p); }
+    c
+}
+pub(crate) async fn git_idx_async(dir: &Path, args: &[&str], idx: Opt<&Path>) -> Opt<String> {
+    let o = git_cmd_async(dir, args, idx).output().await.ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+pub(crate) async fn git_out_async(root: &Path, args: &[&str]) -> String {
+    git_idx_async(root, args, None).await.unwrap_or_default()
+}
 pub(crate) fn resolve_git_dirs(root: &Path) -> Opt<(PathBuf, PathBuf, PathBuf)> {
     let top = root.ancestors().find(|d| d.join(".git").exists())?;
     let dot = top.join(".git");
@@ -186,24 +207,30 @@ pub(crate) fn resolve_git_dirs(root: &Path) -> Opt<(PathBuf, PathBuf, PathBuf)> 
     let canon = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
     Some((canon, gd, cd))
 }
-pub(crate) fn git_head(root: &Path) -> Opt<String> {
+fn git_head_fast(root: &Path) -> Opt<Opt<String>> {
     let hex = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let rd = |p: PathBuf| fs::read_to_string(p).ok();
-    if let Some((_, gd, cd)) = resolve_git_dirs(root) {
-        if let Some(mut cur) = rd(gd.join("HEAD")).map(|s| s.trim().to_string()) {
-            for _ in 0..8 {
-                let false = hex(&cur) else { return Some(cur) };
-                let Some(rf) = cur.strip_prefix("ref:").map(str::trim) else { break };
-                if let Some(v) = rd(gd.join(rf)).or_else(|| rd(cd.join(rf))) { cur = v.trim().into(); continue; }
-                let pk = rd(cd.join("packed-refs")).unwrap_or_default();
-                let m = |l: &str| l.split_once(' ').filter(|(s, n)| n.trim() == rf && hex(s)).map(|(s, _)| s.into());
-                if let Some(h) = pk.lines().find_map(m) { return Some(h); }
-                let true = (gd.join("reftable").exists() || cd.join("reftable").exists()) else { return None };
-                break;
-            }
-        }
+    let (_, gd, cd) = resolve_git_dirs(root)?;
+    let mut cur = rd(gd.join("HEAD")).map(|s| s.trim().to_string())?;
+    for _ in 0..8 {
+        if hex(&cur) { return Some(Some(cur)); }
+        let rf = cur.strip_prefix("ref:").map(str::trim)?;
+        if let Some(v) = rd(gd.join(rf)).or_else(|| rd(cd.join(rf))) { cur = v.trim().into(); continue; }
+        let pk = rd(cd.join("packed-refs")).unwrap_or_default();
+        let m = |l: &str| l.split_once(' ').filter(|(s, n)| n.trim() == rf && hex(s)).map(|(s, _)| s.into());
+        if let Some(h) = pk.lines().find_map(m) { return Some(Some(h)); }
+        return (!gd.join("reftable").exists() && !cd.join("reftable").exists()).then_some(None);
     }
+    None
+}
+pub(crate) fn git_head(root: &Path) -> Opt<String> {
+    if let Some(res) = git_head_fast(root) { return res; }
     let h = git_out(root, &["rev-parse", "--verify", "HEAD"]);
+    (!h.trim().is_empty()).then(|| h.trim().into())
+}
+pub(crate) async fn git_head_async(root: &Path) -> Opt<String> {
+    if let Some(res) = git_head_fast(root) { return res; }
+    let h = git_out_async(root, &["rev-parse", "--verify", "HEAD"]).await;
     (!h.trim().is_empty()).then(|| h.trim().into())
 }
 pub(crate) fn git_top(root: &Path) -> Opt<PathBuf> {
@@ -212,6 +239,12 @@ pub(crate) fn git_top(root: &Path) -> Opt<PathBuf> {
         let t = s.trim();
         (!t.is_empty()).then(|| fs::canonicalize(t).unwrap_or_else(|_| PathBuf::from(t)))
     })
+}
+pub(crate) async fn git_top_async(root: &Path) -> Opt<PathBuf> {
+    if let Some((t, ..)) = resolve_git_dirs(root) { return Some(t); }
+    let s = git_out_async(root, &["rev-parse", "--show-toplevel"]).await;
+    let t = s.trim();
+    (!t.is_empty()).then(|| fs::canonicalize(t).unwrap_or_else(|_| PathBuf::from(t)))
 }
 fn parse_porcelain_z(raw: &str, top: &Path) -> (Vec<PathBuf>, bool) {
     let (mut out, mut staged, mut it) = (Vec::new(), false, raw.split('\0'));
@@ -332,11 +365,12 @@ pub(crate) fn walk_nongit(root: &Path) -> (Stamps, bool) {
     let (mut out, mut q) = (BTreeMap::new(), VecDeque::from([(root.to_path_buf(), 0u8)]));
     let (mut nt, mut nb, mut tr) = (0usize, 0usize, false);
     while let Some((dir, d)) = q.pop_front() {
-        let mut es: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().collect();
+        let Ok(rd) = fs::read_dir(&dir) else { tr = true; continue };
+        let mut es: Vec<_> = rd.flatten().collect();
         es.sort_by_key(|e| e.file_name());
         let (mut dt, mut db) = (0usize, 0usize);
         for e in es {
-            let Ok(ft) = e.file_type() else { continue };
+            let Ok(ft) = e.file_type() else { tr = true; continue };
             let false = is_meta(&e.file_name().to_string_lossy()) else { continue };
             let p = e.path();
             if ft.is_file() {
@@ -350,8 +384,8 @@ pub(crate) fn walk_nongit(root: &Path) -> (Stamps, bool) {
                     let lim = if b { 0 } else { 128 << 10 };
                     out.insert(p.clone(), stamp_lim(&p, lim));
                 }
-            } else if ft.is_dir() && d < 3 {
-                q.push_back((p, d + 1));
+            } else if ft.is_dir() {
+                if d < 3 { q.push_back((p, d + 1)); } else { tr = true; }
             }
         }
     }
@@ -497,24 +531,50 @@ fn snapshot_ws(r: &Path, g: bool, t: Opt<&Path>, tr: &Stamps, sig: &Sig) -> Stam
     snap
 }
 const NON_GIT_SNAP_CAP: usize = 512 * 1024;
-static SHADOW_IDX_SEQ: AtomicU64 = AtomicU64::new(0);
-fn run_blocking_opt<T: Send + 'static>(to_s: u64, f: impl FnOnce() -> T + Send + 'static) -> Opt<T> {
+fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
     let cur = Handle::try_current().ok();
-    let Some(h) = cur.filter(|h| h.runtime_flavor() == MultiThread) else { return Some(f()) };
-    tokio::task::block_in_place(|| {
-        let j = tokio::task::spawn_blocking(f);
-        if to_s > 0 { h.block_on(tokio::time::timeout(Duration::from_secs(to_s), j)).ok()?.ok() }
-        else { h.block_on(j).ok() }
-    })
+    let Some(h) = cur.filter(|h| h.runtime_flavor() == MultiThread) else { return f() };
+    tokio::task::block_in_place(|| h.block_on(tokio::task::spawn_blocking(f)).expect("blocking task"))
 }
-fn with_temp_idx<T>(f: impl FnOnce(&Path) -> T) -> T {
-    let seq = SHADOW_IDX_SEQ.fetch_add(1, Relaxed);
-    let p = std::env::temp_dir().join(format!("omx-idx-{}-{seq}.idx", std::process::id()));
-    let _ = fs::remove_file(&p);
-    let out = f(&p);
-    let _ = (fs::remove_file(&p), fs::remove_file(format!("{}.lock", p.display())));
-    out
+fn run_async_opt<F, T>(to_s: u64, fut: F, fallback: impl FnOnce() -> T) -> Opt<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+    let cur = Handle::try_current().ok();
+    let Some(h) = cur.filter(|h| h.runtime_flavor() == MultiThread) else { return Some(fallback()) };
+    tokio::task::block_in_place(|| h.block_on(tokio::time::timeout(Duration::from_secs(to_s), fut)).ok())
+}
+struct TempIdx {
+    dir: PathBuf,
+    path: PathBuf,
+}
+impl TempIdx {
+    fn new() -> Opt<Self> {
+        let dir = std::env::temp_dir().join(format!("omx-idx-{}", uuid::Uuid::new_v4()));
+        let mut db = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            db.mode(0o700);
+        }
+        db.create(&dir).ok()?;
+        let path = dir.join(format!("{}.idx", uuid::Uuid::new_v4()));
+        Some(Self { dir, path })
+    }
+    fn path(&self) -> &Path { &self.path }
+}
+impl Drop for TempIdx {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(format!("{}.lock", self.path.display()));
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+fn with_temp_idx<T>(f: impl FnOnce(&Path) -> T) -> Opt<T> {
+    let idx = TempIdx::new()?;
+    Some(f(idx.path()))
 }
 pub(crate) fn capture_git_tree_oid(root: &Path) -> Os {
     let top = git_top(root)?;
@@ -525,18 +585,30 @@ pub(crate) fn capture_git_tree_oid(root: &Path) -> Os {
         let o = out.trim();
         let hex = matches!(o.len(), 40 | 64) && o.bytes().all(|b| b.is_ascii_hexdigit());
         hex.then(|| o.into())
-    })
+    })?
+}
+pub(crate) async fn capture_git_tree_oid_async(root: &Path) -> Os {
+    let top = git_top_async(root).await?;
+    let idx = TempIdx::new()?;
+    if git_head_async(&top).await.is_some() {
+        git_idx_async(&top, &["read-tree", "HEAD"], Some(idx.path())).await?;
+    }
+    git_idx_async(&top, &["add", "-A"], Some(idx.path())).await?;
+    let out = git_idx_async(&top, &["write-tree"], Some(idx.path())).await?;
+    let o = out.trim();
+    let hex = matches!(o.len(), 40 | 64) && o.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| o.into())
 }
 pub(crate) fn remove_file_and_empty_parents(root: &Path, full: &Path) {
     let _ = fs::remove_file(full);
     let mut cur = full.parent();
     while let Some(d) = cur.filter(|d| *d != root && fs::remove_dir(d).is_ok()) { cur = d.parent(); }
 }
-pub(crate) fn revert_git_tree(top: &Path, pre: &str, post: Opt<&str>) -> bool {
+pub(crate) async fn revert_git_tree_async(top: &Path, pre: &str, post: Opt<&str>) -> bool {
     let mut rest = Vec::new();
     if let Some(po) = post {
         let true = po != pre else { return true };
-        let raw = git_out(top, &["diff-tree", "-r", "--name-status", "-z", pre, po]);
+        let raw = git_out_async(top, &["diff-tree", "-r", "--no-renames", "--name-status", "-z", pre, po]).await;
         let mut it = raw.split('\0');
         while let (Some(st), Some(p)) = (it.next(), it.next()) {
             match (st, p.is_empty()) {
@@ -546,37 +618,71 @@ pub(crate) fn revert_git_tree(top: &Path, pre: &str, post: Opt<&str>) -> bool {
             }
         }
     }
-    with_temp_idx(|idx| {
-        let mut a = vec!["checkout-index", "-f"];
-        if rest.is_empty() { a.push("-a"); }
-        else { a.push("--"); a.extend(rest.iter().map(String::as_str)); }
-        let ok = git_idx(top, &["read-tree", pre], Some(idx)).is_some();
-        ok && ((rest.is_empty() && post.is_some()) || git_idx(top, &a, Some(idx)).is_some())
-    })
+    let Some(idx) = TempIdx::new() else { return false };
+    let mut a = vec!["checkout-index", "-f"];
+    if rest.is_empty() { a.push("-a"); }
+    else { a.push("--"); a.extend(rest.iter().map(String::as_str)); }
+    let ok = git_idx_async(top, &["read-tree", pre], Some(idx.path())).await.is_some();
+    ok && ((rest.is_empty() && post.is_some()) || git_idx_async(top, &a, Some(idx.path())).await.is_some())
 }
-pub(crate) type MemFiles = BTreeMap<PathBuf, Opt<Vec<u8>>>;
+pub(crate) type MemEntry = (Vec<u8>, Opt<u32>);
+pub(crate) type MemFiles = BTreeMap<PathBuf, Opt<MemEntry>>;
 pub(crate) fn capture_mem_files(
     paths: impl IntoIterator<Item = PathBuf>, cap: usize,
-) -> (MemFiles, BTreeSet<PathBuf>) {
-    let (mut map, mut seen, mut tot) = (BTreeMap::new(), BTreeSet::new(), 0usize);
+) -> (MemFiles, BTreeSet<PathBuf>, bool) {
+    let (mut map, mut seen, mut tot, mut omitted) = (BTreeMap::new(), BTreeSet::new(), 0usize, false);
     for p in paths {
         if !p.exists() { map.entry(p).or_insert(None); continue; }
         let true = seen.insert(p.clone()) else { continue };
-        let m = fs::metadata(&p).ok().filter(|m| m.is_file());
-        let fits = m.is_some_and(|m| tot.saturating_add(m.len() as usize) <= cap);
-        let true = fits else { continue };
-        if let Ok(b) = fs::read(&p) { tot += b.len(); map.insert(p, Some(b)); }
+        let Some(m) = fs::metadata(&p).ok().filter(|m| m.is_file()) else { omitted = true; continue };
+        if tot.checked_add(m.len() as usize).is_none_or(|n| n > cap) { omitted = true; continue; }
+        let Ok(b) = fs::read(&p) else { omitted = true; continue };
+        let Some(next) = tot.checked_add(b.len()).filter(|&n| n <= cap) else { omitted = true; continue };
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
+        #[cfg(not(unix))]
+        let mode = None;
+        tot = next;
+        map.insert(p, Some((b, mode)));
     }
-    (map, seen)
+    (map, seen, omitted)
 }
 pub(crate) fn restore_mem_files(files: &MemFiles) -> Result<usize, String> {
     let mut n = 0;
     for (p, data) in files {
         match data {
-            Some(b) if fs::read(p).ok().as_deref() != Some(b.as_slice()) => {
-                if let Some(d) = p.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-                crate::sessions::write_atomic(p, b)?;
-                n += 1;
+            Some((b, mode)) => {
+                let is_reg = fs::symlink_metadata(p).ok().is_some_and(|m| m.is_file());
+                let diff_b = !is_reg || fs::read(p).ok().as_deref() != Some(b.as_slice());
+                #[cfg(unix)]
+                let diff_m = mode.is_some_and(|w| {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::metadata(p).ok().map(|m| m.permissions().mode() & 0o7777) != Some(w)
+                });
+                #[cfg(not(unix))]
+                let diff_m = { let _ = mode; false };
+                if diff_b {
+                    if let Some(d) = p.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let m = mode.unwrap_or(0o666);
+                        crate::sessions::replace_atomic(p, b, m, |f| {
+                            if let Some(w) = mode { f.set_permissions(fs::Permissions::from_mode(*w))?; }
+                            Ok(())
+                        }).map_err(|e| e.to_string())?;
+                    }
+                    #[cfg(not(unix))]
+                    crate::sessions::write_atomic(p, b)?;
+                    n += 1;
+                } else if diff_m {
+                    #[cfg(unix)]
+                    if let Some(w) = mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(p, fs::Permissions::from_mode(*w)).map_err(|e| e.to_string())?;
+                        n += 1;
+                    }
+                }
             }
             None if p.exists() => { let _ = fs::remove_file(p); n += 1; }
             _ => {}
@@ -584,16 +690,26 @@ pub(crate) fn restore_mem_files(files: &MemFiles) -> Result<usize, String> {
     }
     Ok(n)
 }
+fn format_diff_stat(raw: &str) -> String {
+    let ls: Vec<_> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let j = ls.join("; ");
+    if j.is_empty() { "no file diff".into() } else { take_note_bytes(&j, 180).into() }
+}
 pub(crate) fn git_diff_stat_oid(root: &Path, oid: &str) -> String {
     let raw = match capture_git_tree_oid(root).as_deref() {
         Some(c) if c == oid => return "no file diff".into(),
         Some(c) => git_out(root, &["diff", "--stat", oid, c]),
         None => git_out(root, &["diff", "--stat", oid]),
     };
-    let it = raw.lines().map(str::trim);
-    let ls: Vec<_> = it.filter(|l| !l.is_empty()).collect();
-    let j = ls.join("; ");
-    if j.is_empty() { "no file diff".into() } else { take_note_bytes(&j, 180).into() }
+    format_diff_stat(&raw)
+}
+pub(crate) async fn git_diff_stat_oid_async(root: &Path, oid: &str) -> String {
+    let raw = match capture_git_tree_oid_async(root).await.as_deref() {
+        Some(c) if c == oid => return "no file diff".into(),
+        Some(c) => git_out_async(root, &["diff", "--stat", oid, c]).await,
+        None => git_out_async(root, &["diff", "--stat", oid]).await,
+    };
+    format_diff_stat(&raw)
 }
 #[derive(Clone, Debug)]
 pub(crate) struct GreenCheckpoint {
@@ -610,12 +726,34 @@ fn count_pairs(s: &str) -> Opt<(u32, u32)> {
     for w in s.split(sep) {
         if let Ok(n) = w.parse::<u32>() { prev = Some(n); continue; }
         match (prev.take(), w) {
-            (Some(n), "passed" | "passing") => (p, ok) = (p + n, true),
-            (Some(n), "failed" | "failing" | "error" | "errors") => (f, ok) = (f + n, true),
+            (Some(n), "passed" | "passing") => (p, ok) = (p.saturating_add(n), true),
+            (Some(n), "failed" | "failing" | "error" | "errors") => (f, ok) = (f.saturating_add(n), true),
             _ => {}
         }
     }
     ok.then_some((p, f))
+}
+fn is_mocha_line(l: &str) -> bool {
+    let d = l.bytes().take_while(u8::is_ascii_digit).count();
+    d > 0 && (l[d..].starts_with(" passing (") || &l[d..] == " failing")
+}
+fn has_pytest_secs(s: &str) -> bool {
+    let Some((_, tail)) = s.rsplit_once(" in ") else { return false };
+    let Some(num) = tail.split_whitespace().next().and_then(|t| t.strip_suffix('s')) else { return false };
+    let Some((a, b)) = num.split_once('.') else { return false };
+    !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+}
+fn is_pytest_summary(l: &str) -> bool {
+    let bordered = l.starts_with('=') && l.ends_with('=');
+    let inner = if bordered { l.trim_matches('=').trim() } else { l };
+    let Some((head, _)) = inner.rsplit_once(" in ").filter(|_| has_pytest_secs(inner)) else { return false };
+    let ok_k = |w: &str| {
+        has_tok("passed|failed|error|errors|skipped|xfailed|xpassed|deselected|warning|warnings|rerun|reruns|subtest|subtests", w)
+    };
+    let mut ws = head.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty());
+    let (Some(n), Some(k)) = (ws.next(), ws.next()) else { return false };
+    if !n.bytes().all(|b| b.is_ascii_digit()) || !ok_k(k) { return false; }
+    bordered || ws.all(|w| w.bytes().all(|b| b.is_ascii_digit()) || ok_k(w))
 }
 pub(crate) fn parse_test_counts(runner: Opt<&str>, output: &str) -> Opt<(String, u32, u32)> {
     let clean = output.contains('\x1b').then(|| {
@@ -631,8 +769,9 @@ pub(crate) fn parse_test_counts(runner: Opt<&str>, output: &str) -> Opt<(String,
     let text = clean.as_deref().unwrap_or(output);
     let (mut cg, mut js, mut ut, mut mc, mut pt) = (None, None, None, None, None);
     let (mut gv, mut gp, mut ran) = ((0u32, 0u32), (0u32, 0u32), None::<u32>);
+    let mc_ok = runner.is_none_or(|r| matches!(r, "mocha" | "npm test" | "make test"));
     let add = |a: Opt<(u32, u32)>, b: Opt<(u32, u32)>| match (a, b) {
-        (Some((x, y)), Some((p, f))) => Some((x + p, y + f)),
+        (Some((x, y)), Some((p, f))) => Some((x.saturating_add(p), y.saturating_add(f))),
         _ => b.or(a),
     };
     for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -647,25 +786,24 @@ pub(crate) fn parse_test_counts(runner: Opt<&str>, output: &str) -> Opt<(String,
             if l == "OK" || l.starts_with("OK (") { ut = Some((tot, 0)); }
             else if let Some(r) = l.strip_prefix("FAILED (") {
                 let p = |t: &str| t.strip_prefix("failures=").or_else(|| t.strip_prefix("errors="))?.parse::<u32>().ok();
-                let fl: u32 = r.split([',', ')', ' ']).filter_map(p).sum();
+                let fl: u32 = r.split([',', ')', ' ']).filter_map(p).fold(0u32, u32::saturating_add);
                 ut = Some((tot.saturating_sub(fl), fl));
             }
         }
-        gv.0 += u32::from(l.starts_with("--- PASS:"));
-        gv.1 += u32::from(l.starts_with("--- FAIL:"));
+        gv.0 = gv.0.saturating_add(u32::from(l.starts_with("--- PASS:")));
+        gv.1 = gv.1.saturating_add(u32::from(l.starts_with("--- FAIL:")));
         let ge = l.contains('\t') || l.ends_with('s') || l.ends_with("(cached)");
-        gp.0 += u32::from(l.starts_with("ok\t") || (l.starts_with("ok  ") && ge));
-        gp.1 += u32::from(l.starts_with("FAIL\t"));
-        if l.contains(" passing") || l.ends_with(" failing") { mc = add(mc, count_pairs(l)); }
-        let pt_h = (l.starts_with("==") && l.ends_with("==")) || (l.contains(" in ") && l.ends_with('s'));
-        let pt_k = (pt_h || runner == Some("pytest")) && " passed| failed| error".split('|').any(|k| l.contains(k));
-        pt = pt_k.then(|| count_pairs(l)).flatten().or(pt);
+        gp.0 = gp.0.saturating_add(u32::from(l.starts_with("ok\t") || (l.starts_with("ok  ") && ge)));
+        gp.1 = gp.1.saturating_add(u32::from(l.starts_with("FAIL\t")));
+        if mc_ok && is_mocha_line(l) { mc = add(mc, count_pairs(l)); }
+        if is_pytest_summary(l) { pt = count_pairs(l).or(pt); }
     }
-    let gp_ok = gp.0 + gp.1 > 0 && runner.is_none_or(|r| r == "go test");
-    let go = if gv.0 + gv.1 > 0 { Some(gv) } else { gp_ok.then_some(gp) };
+    let gp_ok = (gp.0 | gp.1) > 0 && runner.is_none_or(|r| r == "go test");
+    let go = if (gv.0 | gv.1) > 0 { Some(gv) } else { gp_ok.then_some(gp) };
     let mut h = cg.map(|x| ("cargo test", x)).or(js);
     h = h.or_else(|| ut.map(|x| ("unittest", x)));
     h = h.or_else(|| go.map(|x| ("go test", x)));
+    if runner == Some("pytest") { h = h.or_else(|| pt.map(|x| ("pytest", x))); }
     h = h.or_else(|| mc.map(|x| ("mocha", x)));
     let (k, (p, f)) = h.or_else(|| pt.map(|x| ("pytest", x)))?;
     Some((runner.unwrap_or(k).into(), p, f))
@@ -1530,7 +1668,7 @@ impl<'a> ClosingCheck<'a> {
         let top = if lg { Some(self.root_canon.clone()) } else { self.git_top.clone() };
         let (rc, ig) = (self.root_canon.clone(), self.is_git || lg);
         let (tr, sig) = (self.st.mutated.clone(), Arc::clone(&self.st.git_idx_sig));
-        run_blocking_opt(0, move || snapshot_ws(&rc, ig, top.as_deref(), &tr, &sig)).expect("snap")
+        run_blocking(move || snapshot_ws(&rc, ig, top.as_deref(), &tr, &sig))
     }
     pub(crate) fn mark_par_wave_dirty(&mut self) {
         self.st.verified.clear();
@@ -1554,8 +1692,8 @@ impl<'a> ClosingCheck<'a> {
     }
     fn rollback_clause(&self, cp: &GreenCheckpoint) -> String {
         if let Some(oid) = &cp.oid {
-            let (rc, o) = (self.root_canon.clone(), oid.clone());
-            let st = run_blocking_opt(2, move || git_diff_stat_oid(&rc, &o));
+            let (rc, o) = (&self.root_canon, oid.as_str());
+            let st = run_async_opt(2, git_diff_stat_oid_async(rc, o), || git_diff_stat_oid(rc, o));
             let st = st.unwrap_or_else(|| "diff timed out".into());
             return format!("delta: {st} — inspect or restore with git checkout {oid} -- <path>");
         }
@@ -1573,8 +1711,8 @@ impl<'a> ClosingCheck<'a> {
         let ks = self.st.mutated.keys().filter(|p| !is_scr(p));
         let files_touched: Vec<_> = ks.cloned().collect();
         let (oid, mem_files) = if self.in_git() {
-            let rc = self.root_canon.clone();
-            let o = run_blocking_opt(2, move || capture_git_tree_oid(&rc)).flatten();
+            let rc = &self.root_canon;
+            let o = run_async_opt(2, capture_git_tree_oid_async(rc), || capture_git_tree_oid(rc)).flatten();
             (o, BTreeMap::new())
         } else {
             let m = capture_mem_files(files_touched.iter().cloned(), NON_GIT_SNAP_CAP).0;
@@ -1660,7 +1798,7 @@ impl<'a> ClosingCheck<'a> {
     fn observe_test_cmd(&mut self, cmd: &str, f: (bool, bool, bool), out: &str) -> bool {
         let (ok, clean, ver_ok) = f;
         let (runs, dig) = (test_runner_segments(cmd), ws_digest(cmd, true));
-        let counts = parse_test_counts(runs.last().map(|r| r.0), out);
+        let counts = runs.last().and_then(|r| parse_test_counts(Some(r.0), out));
         if let Some(&(rn, nr, _)) = runs.last() {
             if !ok {
                 let s = &mut self.st;
@@ -3463,8 +3601,8 @@ mod tests {
         let huge = dir.join("huge.bin");
         fs::write(&huge, vec![b'x'; NON_GIT_SNAP_CAP + 1024]).unwrap();
         let ghost = dir.join("ghost.txt");
-        let (map, _) = capture_mem_files([dir.join("app.py"), huge.clone(), ghost.clone()], NON_GIT_SNAP_CAP);
-        assert!(map.contains_key(&dir.join("app.py")) && !map.contains_key(&huge));
+        let (map, _, omitted) = capture_mem_files([dir.join("app.py"), huge.clone(), ghost.clone()], NON_GIT_SNAP_CAP);
+        assert!(omitted && map.contains_key(&dir.join("app.py")) && !map.contains_key(&huge));
         assert_eq!(map.get(&ghost), Some(&None));
         fs::write(&ghost, "stray\n").unwrap();
         assert_eq!(restore_mem_files(&map).unwrap(), 1);
@@ -3602,5 +3740,134 @@ mod tests {
             assert!(scc.before_bash("bash", &serde_json::json!({"command": mut_cmd})).is_some(), "before_bash must snapshot `{mut_cmd}`");
         }
         let _ = fs::remove_dir_all(&single);
+    }
+
+    #[test]
+    fn h2_c3_temp_idx_permissions_drop_and_restore_mem_unix_mode() {
+        // 1. with_temp_idx creates a 0o700 random UUID subdir and cleans up on both normal return and panic.
+        let mut seen_paths = Vec::new();
+        for _ in 0..2 {
+            let captured = with_temp_idx(|idx| {
+                let dir = idx.parent().unwrap().to_path_buf();
+                let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+                let file_name = idx.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(dir_name.starts_with("omx-idx-"));
+                assert!(!dir_name.contains(&format!("-{}-", std::process::id())));
+                assert!(file_name.ends_with(".idx") && file_name.len() == 40);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o700, "temp index dir must be 0o700");
+                }
+                fs::write(idx, b"idx").unwrap();
+                fs::write(format!("{}.lock", idx.display()), b"lock").unwrap();
+                (dir, idx.to_path_buf())
+            }).unwrap();
+            assert!(!captured.0.exists(), "temp index dir must be cleaned up on drop");
+            assert!(!captured.1.exists(), "temp index file must be cleaned up on drop");
+            seen_paths.push(captured.1);
+        }
+        assert_ne!(seen_paths[0], seen_paths[1], "temp index paths must be random UUIDs");
+
+        let panic_dir = Arc::new(Mutex::new(None::<PathBuf>));
+        let pd_ref = Arc::clone(&panic_dir);
+        let res = std::panic::catch_unwind(move || {
+            let _ = with_temp_idx(|idx| {
+                *pd_ref.lock().unwrap() = Some(idx.parent().unwrap().to_path_buf());
+                fs::write(idx, b"boom").unwrap();
+                panic!("simulated panic during temp idx use");
+            });
+        });
+        assert!(res.is_err());
+        let leaked = panic_dir.lock().unwrap().clone().unwrap();
+        assert!(!leaked.exists(), "Drop guard must clean temp index dir on panic unwind");
+
+        // 2. restore_mem_files preserves Unix mode 0o755 on both content+mode rewrite and chmod-only change.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = temp_ws("h2-mem-mode");
+            let script = dir.join("run.sh");
+            fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let (map, _, omitted) = capture_mem_files([script.clone()], NON_GIT_SNAP_CAP);
+            assert!(!omitted);
+
+            // Rewrite with different bytes and downgrade mode to 0o644 -> restore brings back bytes AND 0o755.
+            fs::write(&script, "#!/bin/sh\necho corrupted\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(restore_mem_files(&map).unwrap(), 1);
+            assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho ok\n");
+            assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+            // Mode-only mutation (chmod 0o644 without byte change) -> restore still detects and restores 0o755.
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(restore_mem_files(&map).unwrap(), 1);
+            assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(restore_mem_files(&map).unwrap(), 0, "clean file must report 0 restores");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn h2_h6_parse_test_counts_false_positives_runner_priority_and_u32_overflow() {
+        // 1. Non-test commands like grep/curl outputting "0 failed requests in 10 seconds" must be ignored.
+        assert_eq!(parse_test_counts(None, "0 failed requests in 10 seconds"), None);
+        assert_eq!(parse_test_counts(Some("pytest"), "0 failed requests in 10 seconds"), None);
+        assert_eq!(parse_test_counts(Some("pytest"), "0 failed requests in 0.10s"), None);
+        assert_eq!(parse_test_counts(None, "1 passing check"), None);
+
+        let dir = temp_ws("h2-h6-grep");
+        fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        fs::write(dir.join("app.py"), "x = 2\n").unwrap();
+        rec_edit(&mut cc, "write_file", "app.py", None, "ok");
+        rec_bash(&mut cc, "pytest", true, "=== 5 passed in 0.12s ===", || {});
+        assert_eq!(cc.st.best_green_tests.get("pytest"), Some(&(5, 0)));
+        rec_bash(&mut cc, "grep failed app.log", true, "0 failed requests in 10 seconds\ntest result: FAILED. 0 passed; 9 failed", || {});
+        assert_eq!(cc.take_loop_hint(), None, "non-test grep output must never trigger test count parsing or regression");
+        assert_eq!(cc.st.best_green_tests.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Pytest stdout containing "1 passing check" or even "1 passing (1ms)" keeps real pytest count.
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "1 passing check\n=== 7 passed, 1 failed in 0.34s ==="),
+            Some(("pytest".into(), 7, 1))
+        );
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "1 passing (1ms)\n=== 7 passed in 0.34s ==="),
+            Some(("pytest".into(), 7, 0))
+        );
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "4 passed in 0.08s"),
+            Some(("pytest".into(), 4, 0))
+        );
+
+        // 3. Large u32 counts saturate cleanly without overflow panic.
+        assert_eq!(count_pairs("4000000000 passed 1000000000 passed"), Some((u32::MAX, 0)));
+        assert_eq!(count_pairs("4000000000 failed 1000000000 errors"), Some((0, u32::MAX)));
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "=== 4000000000 passed 1000000000 passed in 0.12s ==="),
+            Some(("pytest".into(), u32::MAX, 0))
+        );
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "4000000000 passed 1000000000 passed"),
+            None
+        );
+        assert_eq!(
+            parse_test_counts(
+                Some("cargo test"),
+                "test result: ok. 4000000000 passed; 0 failed\ntest result: ok. 1000000000 passed; 0 failed"
+            ),
+            Some(("cargo test".into(), u32::MAX, 0))
+        );
+        assert_eq!(
+            parse_test_counts(
+                Some("unittest"),
+                "Ran 4000000000 tests in 0.10s\n\nFAILED (failures=4000000000, errors=1000000000)"
+            ),
+            Some(("unittest".into(), 0, u32::MAX))
+        );
     }
 }
