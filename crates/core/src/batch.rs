@@ -189,7 +189,9 @@ impl ToolRoundCtx<'_, '_> {
         self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
     }
     fn end(&mut self, id: &str, o: &ToolOutcome) {
-        *self.creds = crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir);
+        for c in crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir) {
+            if !self.creds.contains(&c) { self.creds.push(c); }
+        }
         if let Some(d) = &o.diff {
             let diff = crate::providers::redact(&d.diff, self.creds).into_owned();
             self.send(AgentEvent::Diff { call_id: id.into(), path: d.path.clone(), diff, added: d.added, removed: d.removed });
@@ -644,10 +646,12 @@ mod tests {
     async fn barrier_symlink_reclassifies_later_edits_and_end_redacts_rotated_provider_key() {
         let mut h = RoundHarness::new("sym-redact", ApprovalMode::Auto);
         std::fs::write(h.root.join("b.txt"), "one\ntwo\n").unwrap();
+        let old_key = "sk-previous-live-secret-111111111111";
         let rotated = "sk-rotated-live-secret-999999999999";
         let prov = h.core.data_dir.join("providers.json");
+        std::fs::write(&prov, format!("{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{old_key}\"}}}}}}")).unwrap();
         let cmd = format!(
-            "ln -sf b.txt alias.txt && printf '{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{rotated}\"}}}}}}' > '{}' && echo '{rotated}'",
+            "ln -sf b.txt alias.txt && echo '{old_key}' && printf '{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{rotated}\"}}}}}}' > '{}' && echo '{rotated}'",
             prov.display()
         );
         let calls = vec![
@@ -657,7 +661,7 @@ mod tests {
         ];
         let mut closing = ClosingCheck::new(&h.root);
         let mut msgs = Vec::new();
-        let mut creds = Vec::new();
+        let mut creds = crate::providers::credentials(None, &h.core.data_dir);
         let res = ToolRoundCtx {
             core: &h.core, sid: "s-sr", reg: &h.registry, root: &h.root, canon: &h.canon_root,
             caps: tools::OutputCaps::default(), cancel: &h.cancelled, hooks: &mut h.hooks,
@@ -667,13 +671,17 @@ mod tests {
         assert!(res.is_some());
         // Both edits through alias.txt -> b.txt and b.txt must preserve each other (serialized after re-classification!).
         assert_eq!(std::fs::read_to_string(h.root.join("b.txt")).unwrap(), "ONE\nTWO\n");
-        // Rotated key must be redacted in BOTH ToolEnd event AND tool reply message!
-        assert!(msgs.iter().all(|m| !m.content.as_deref().unwrap_or("").contains(rotated)));
+        // Both old AND rotated keys must be redacted in BOTH ToolEnd event AND tool reply message!
+        for secret in [old_key, rotated] {
+            assert!(msgs.iter().all(|m| !m.content.as_deref().unwrap_or("").contains(secret)));
+        }
         let mut saw_end = false;
         while let Ok(env) = h.rx.try_recv() {
             if let AgentEvent::ToolEnd { output, .. } = env.event {
                 saw_end = true;
-                assert!(!output.contains(rotated), "rotated key leaked in ToolEnd: {output}");
+                for secret in [old_key, rotated] {
+                    assert!(!output.contains(secret), "secret leaked in ToolEnd: {output}");
+                }
             }
         }
         assert!(saw_end);
