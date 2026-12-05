@@ -961,6 +961,124 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     }
     saved_rc.is_some()
 }
+fn output_is_truncated(o: &str) -> bool {
+    ["[middle of output truncated", "[start of output truncated", "[output truncated", "[openmax: output truncated]", " bytes omitted …]"].iter().any(|m| o.contains(m))
+}
+fn extract_probe_tag(seg: &str, saved_rc: Opt<&str>, pipe_only: bool) -> Opt<String> {
+    let mvar = |s: &str| -> Opt<usize> {
+        if let Some(rc) = saved_rc {
+            return s.strip_prefix("${").and_then(|x| x.strip_prefix(rc)).and_then(|x| x.strip_prefix('}')).map(|r| s.len() - r.len())
+                .or_else(|| s.strip_prefix('$').and_then(|x| x.strip_prefix(rc)).filter(|r| r.as_bytes().first().is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')).map(|r| s.len() - r.len()));
+        }
+        if s.starts_with("${PIPESTATUS[0]}") { Some(16) } else if !pipe_only && s.starts_with("$?") { Some(2) } else if !pipe_only && s.starts_with("${?}") { Some(4) } else { None }
+    };
+    let dec = |arg: &str| -> Opt<(String, bool, bool)> {
+        let (b, mut i, mut q, mut out) = (arg.as_bytes(), 0, 0u8, Vec::new());
+        while i < b.len() {
+            let c = b[i];
+            if q == b'\'' { if c == b'\'' { q = 0; } else { out.push(c); } i += 1; continue; }
+            if c == b'\\' && i + 1 < b.len() {
+                if q == b'"' && !matches!(b[i + 1], b'"' | b'\\' | b'$' | b'`' | b'\n') { out.push(b'\\'); i += 1; } else { out.push(b[i + 1]); i += 2; }
+                continue;
+            }
+            if (q == 0 && matches!(c, b'\'' | b'"')) || (q == b'"' && c == b'"') { (q, i) = (if q == 0 { c } else { 0 }, i + 1); continue; }
+            if c == b'$' { let n = mvar(&arg[i..])?; return Some((String::from_utf8(out).ok()?, true, arg[i + n..].trim_matches(['"', '\'']).is_empty())); }
+            if c == b'`' { return None; }
+            out.push(c); i += 1;
+        }
+        Some((String::from_utf8(out).ok()?, false, true))
+    };
+    let ws = shell_words(seg.trim());
+    let (w, mut r) = seg_cmd_slice(&ws);
+    let (raw_tag, unesc) = match w {
+        "echo" => {
+            let mut ef = false;
+            while let Some(&a) = r.first().filter(|a| a.starts_with('-') && a.len() >= 2 && a.as_bytes()[1..].iter().all(|b| matches!(b, b'n' | b'e' | b'E'))) { (ef, r) = (ef | a.contains('e'), &r[1..]); }
+            let (mut prev, mut found) = (None::<String>, None);
+            for &a in r {
+                let (lit, hit, _) = dec(a)?;
+                if hit { found = if !lit.is_empty() { Some(lit) } else { prev.map(|p| format!("{p} ")) }; break; }
+                prev = Some(lit);
+            }
+            (found?, ef)
+        }
+        "printf" => {
+            if r.first() == Some(&"--") { r = &r[1..]; }
+            let (lit, hit, _) = dec(r.first()?)?;
+            if hit { (lit, true) } else {
+                let (vl, vh, vt) = dec(r.get(1)?)?;
+                if !vh || !vl.is_empty() || !vt { return None; }
+                let (mut pre, mut cs, mut ok) = (String::new(), lit.chars().peekable(), false);
+                while let Some(c) = cs.next() {
+                    if c == '%' { if cs.peek() == Some(&'%') { cs.next(); pre.push('%'); continue; } ok = matches!(cs.peek(), Some('d' | 'i' | 'u' | 's')); break; }
+                    pre.push(c);
+                }
+                if !ok { return None; }
+                (pre, true)
+            }
+        }
+        _ => return None,
+    };
+    let tag = if unesc { raw_tag.rsplit_once("\\n").map_or(raw_tag.as_str(), |(_, t)| t) } else { raw_tag.as_str() };
+    let tag = tag.rsplit_once('\n').map_or(tag, |(_, t)| t);
+    (!tag.trim().is_empty()).then(|| tag.to_owned())
+}
+pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt<bool> {
+    const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed|grep|rg|egrep|fgrep|sort|uniq";
+    const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
+    const SETUP: &str = "chmod|mkdir|rm|touch|ln|sleep|pkill|kill|killall|service|systemctl|nginx";
+    let (triv, segs) = (crate::compaction::is_trivial_inspect_bash, split_shell_segments(cmd));
+    if segs.iter().any(|(_, op)| *op == ShellOp::Bg) { return None; }
+    let last = segs.iter().rposition(|(s, _)| !s.trim().is_empty())?;
+    let prev = (last > 0 && !has_file_redir(segs[last].0) && !segs[last].0.contains("<<")).then(|| segs[..last].iter().rposition(|(s, _)| !s.trim().is_empty())).flatten()?;
+    if !matches!(segs[prev].1, ShellOp::Semi | ShellOp::Newline) { return None; }
+    let (mut pf, mut ee, mut work, mut semi, mut saved_rc, mut pipe_m, mut idx) = (false, false, false, false, None::<&str>, false, 0);
+    while idx < last {
+        let (op, seg) = (segs[idx].1, segs[idx].0.trim());
+        let core = seg.trim_start_matches(['(', '{', ' ', '\t']);
+        update_shell_opts(seg, &mut pf, &mut ee);
+        if !core.is_empty() && !core.starts_with('#') {
+            let mut cap = false;
+            if let Some((k, v)) = core.split_once('=').filter(|(k, _)| is_ident(k)) {
+                let vt = v.trim().trim_matches('"');
+                if semi && saved_rc.is_none() && ((vt == "$?" && !pipe_m) || vt == "${PIPESTATUS[0]}") { (saved_rc, cap, pipe_m) = (Some(k), true, false); }
+                else if saved_rc == Some(k) || (semi && saved_rc.is_none()) { return None; }
+            }
+            if !cap {
+                let w = cmd_head(core).0;
+                if semi { if !(saved_rc.is_some() && !w.is_empty() && !has_tok(KWS, w) && triv(core)) { return None; } }
+                else if !w.is_empty() && !has_tok(KWS, w) && !triv(core) && !has_tok(SETUP, w) { if discards_stderr(seg) { return None; } work = true; }
+            }
+        }
+        match op {
+            ShellOp::Or => return None,
+            ShellOp::Pipe if !pf => {
+                if semi || pipe_m || discards_stderr(seg) { return None; }
+                if !core.is_empty() && !triv(core) && !has_tok(SETUP, cmd_head(core).0) {
+                    if idx > 0 && segs[idx - 1].1 == ShellOp::Pipe { return None; }
+                    let mut j = idx; while j + 1 < last && segs[j].1 == ShellOp::Pipe { j += 1; }
+                    let sinks = segs[idx + 1..=j].iter().all(|(s, _)| { let c = clean_seg(s); !c.is_empty() && has_tok(SINKS, cmd_head(c).0) });
+                    if !sinks || !matches!(segs[j].1, ShellOp::Semi | ShellOp::Newline) { return None; }
+                    (work, semi, pipe_m, idx) = (true, true, true, j + 1); continue;
+                }
+            }
+            ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
+            _ => {}
+        }
+        idx += 1;
+    }
+    let tag = (work && semi).then(|| extract_probe_tag(segs[last].0, saved_rc, pipe_m)).flatten()?;
+    let (ob, id0, mut found, mut all0, mut pos) = (output.as_bytes(), tag.as_bytes()[0].is_ascii_alphanumeric() || tag.as_bytes()[0] == b'_', false, true, 0);
+    while let Some(off) = output[pos..].find(&tag) {
+        let i = pos + off; pos = i + tag.len();
+        if id0 && i > 0 && (ob[i - 1].is_ascii_alphanumeric() || ob[i - 1] == b'_') { continue; }
+        let rest = &output[pos..];
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 || rest.as_bytes().get(n).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { continue; }
+        found = true; all0 &= &rest[..n] == "0";
+    }
+    if !found { None } else if !all0 { Some(false) } else { (!truncated && !has_unhandled_crash_output(output)).then_some(true) }
+}
 fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
     const CVAL: &str = "--features|--target|--target-dir|--manifest-path|--profile|--jobs|-j|--color|--format|--test-threads";
     const CFLG: &str = "--test|--lib|--bin|--doc|-p|--package|--filter";
@@ -1147,6 +1265,7 @@ pub(crate) struct ClosingState {
     had_non_triv_bash: bool,
     had_streak_failure: bool,
     had_full_suite_pass: bool,
+    clean_verify_digests: HashSet<u64>,
     pub(crate) failed_test_cmds: Vec<(&'static str, bool, String)>,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     last_ws: Opt<Stamps>,
@@ -1252,6 +1371,7 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn mark_par_wave_dirty(&mut self) {
         self.st.verified.clear();
         self.st.had_full_suite_pass = false;
+        self.st.clean_verify_digests.clear();
         self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &Val) -> Opt<&'static str> {
@@ -1463,6 +1583,7 @@ impl<'a> ClosingCheck<'a> {
         (s.audit_turns.1, s.bash_pace.0, s.bash_pace.1) = (0, 0, 0);
         if reset_bash_streak { s.bash_edit.0 = 0; }
         s.thought_cut_iters.clear();
+        s.clean_verify_digests.clear();
     }
     fn bump_edit(&mut self, p: PathBuf, st: Stamp) {
         self.st.mutated.insert(p.clone(), st);
@@ -1510,9 +1631,17 @@ impl<'a> ClosingCheck<'a> {
             if let Some((vc, (_, rest))) = ver {
                 if !rest.starts_with("skipped:") { self.st.last_ws = None; }
                 if let Some(body) = rest.strip_prefix("exit 0]") {
-                    let clean = !is_masked_verify_cmd(vc) && !has_unhandled_crash_output(body);
-                    self.observe_test_cmd(vc, true, clean, true);
-                    if clean && !triv(vc) && !is_pure_file_write_cmd(vc) && !is_recall_only_cmd(vc) { self.mark_verified(); }
+                    let masked = is_masked_verify_cmd(vc);
+                    let probe = masked.then(|| verify_exit_probe(vc, body, output_is_truncated(body))).flatten();
+                    let (clean, eff_ok) = ((!masked || probe == Some(true)) && !has_unhandled_crash_output(body), probe != Some(false));
+                    self.observe_test_cmd(vc, eff_ok, clean, eff_ok);
+                    if !eff_ok { self.mark_bash_fail(true); }
+                    else if clean && !triv(vc) && !is_pure_file_write_cmd(vc) && !is_recall_only_cmd(vc) {
+                        if self.st.clean_verify_digests.len() < 8 {
+                            self.st.clean_verify_digests.insert(u64::from_le_bytes(ws_digest(vc, false)[..8].try_into().unwrap()));
+                        }
+                        self.mark_verified();
+                    }
                 } else if !rest.starts_with("skipped:") {
                     self.observe_test_cmd(vc, false, false, false);
                     self.mark_bash_fail(true);
@@ -1530,21 +1659,27 @@ impl<'a> ClosingCheck<'a> {
         if let Some(b) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) { self.add_daemons(proc_watch::new_daemons(b, &self.root_canon), &cmd); }
         let (mut chg, mut del, mut del_tr, mut post_ws) = (Vec::new(), false, false, None);
         if let Some(snap) = pre {
-            let after = self.snap();
+            let (mut after, mut rm_bash) = (self.snap(), Vec::new());
+            let bash_tmp = |p: &Path| !self.st.tool_edited.contains(p) && self.st.mutated.contains_key(p) && !self.initial_files.contains_key(p);
             for (p, &st) in &after {
-                if snap.files.get(p) != Some(&st) && !is_scratch(&p.to_string_lossy()) { chg.push((p.clone(), st)); }
+                if snap.files.get(p) == Some(&st) || is_scratch(&p.to_string_lossy()) { continue; }
+                if st.is_none() && !p.exists() {
+                    if bash_tmp(p) { rm_bash.push(p.clone()); } else { chg.push((p.clone(), None)); (del, del_tr) = (true, true); }
+                } else { chg.push((p.clone(), st)); }
             }
             for p in snap.files.keys().filter(|p| !after.contains_key(*p) && !p.exists()) {
                 if is_scratch(&p.to_string_lossy()) { continue; }
-                if self.st.tool_edited.contains(p) { self.bump_edit(p.clone(), None); del_tr = true; }
-                else { self.st.mutated.remove(p); self.st.verified.remove(p); self.st.edit_counts.remove(p); }
-                del = true;
+                if bash_tmp(p) { rm_bash.push(p.clone()); } else { chg.push((p.clone(), None)); (del, del_tr) = (true, true); }
+            }
+            for p in rm_bash {
+                self.st.mutated.remove(&p); self.st.verified.remove(&p); self.st.edit_counts.remove(&p); after.remove(&p);
             }
             post_ws = Some(after);
         }
         let (segs, was_dirty, changed) = (split_shell_segments(&cmd), self.is_dirty(), del || !chg.is_empty());
-        let crash = has_unhandled_crash_output(output);
-        let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !crash;
+        let (crash, masked) = (has_unhandled_crash_output(output), is_masked_verify_cmd(&cmd));
+        let probe = (ok && masked).then(|| verify_exit_probe(&cmd, output, output_is_truncated(output))).flatten();
+        let (clean_pass, eff_ok) = (ok && (!masked || probe == Some(true)) && !crash, ok && probe != Some(false));
         let pa_seg = |(s, _): &(&str, ShellOp)| {
             let c = clean_seg(s);
             c.is_empty() || matches!(cmd_head(c).0, "perl" | "awk") || is_pure_file_write_cmd(c)
@@ -1577,8 +1712,29 @@ impl<'a> ClosingCheck<'a> {
                 slot => *slot = Some((sig, 1, false)),
             }
         }
-        let trailing_v = segs.iter().rposition(|(_, op)| *op == ShellOp::And).is_some_and(|i| {
-            let r = &segs[i + 1..];
+        let is_ro_tail = |raw: &str| {
+            let t = clean_seg(raw);
+            if t.is_empty() { return true; }
+            if has_file_redir(raw) || ["$(", "`", "<<", "<("].iter().any(|p| raw.contains(p)) { return false; }
+            if triv(t) { return true; }
+            let ws = shell_words(t);
+            let (w, a) = seg_cmd_slice(&ws);
+            has_tok("echo|printf|ls|wc|cat|head|tail|stat|file", w)
+                || (has_tok("sha256sum|md5sum|sha1sum|cksum", w) && !a.iter().any(|&x| matches!(x, "-c" | "--check")))
+        };
+        let mut eff_end = segs.len();
+        while eff_end > 0 && segs[eff_end - 1].0.trim().is_empty() { eff_end -= 1; }
+        while eff_end > 1 {
+            let mut k = eff_end - 1;
+            while k > 0 && segs[k - 1].1 == ShellOp::Pipe { k -= 1; }
+            if k > 0 && segs[k - 1].1 == ShellOp::And && segs[k..eff_end].iter().all(|(s, _)| is_ro_tail(s)) { eff_end = k; } else { break; }
+        }
+        let trailing_v = (eff_end > 1).then(|| segs[..eff_end - 1].iter().rposition(|(_, op)| *op == ShellOp::And)).flatten().is_some_and(|i| {
+            let has_work = segs[..=i].iter().any(|(s, _)| {
+                let w = cmd_head(clean_seg(s)).0;
+                !w.is_empty() && !has_tok("cd|export|set|unset|shopt|umask|local|readonly|true|:", w)
+            });
+            let r = &segs[i + 1..eff_end];
             let is_mut_tail = |t: &str| {
                 let ws = shell_words(clean_seg(t));
                 match seg_cmd_slice(&ws) {
@@ -1588,7 +1744,7 @@ impl<'a> ClosingCheck<'a> {
                 }
             };
             let v = |t: &str| !t.is_empty() && !triv(t) && !is_pure_file_write_cmd(t) && !is_recall_only_cmd(t) && !is_mut_tail(t);
-            !r.is_empty() && r.iter().all(|(s, _)| !has_file_redir(s) && !s.contains("<<") && !is_mut_tail(s.trim())) && r.iter().any(|(s, _)| v(s.trim()))
+            has_work && !r.is_empty() && r.iter().all(|(s, _)| !has_file_redir(s) && !s.contains("<<") && !is_mut_tail(s.trim())) && r.iter().any(|(s, _)| v(s.trim()))
         });
         let q_assert = segs.iter().any(|(s, _)| {
             let ws = shell_words(s);
@@ -1601,22 +1757,24 @@ impl<'a> ClosingCheck<'a> {
         let t = output.trim();
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         let non_triv = !trv && !pure_wr && !rec;
-        if crash { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
-        self.observe_test_cmd(&cmd, ok, clean_pass, !changed || art_like || trailing_v);
-        if !ok {
+        if crash || probe == Some(false) { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
+        self.observe_test_cmd(&cmd, eff_ok, clean_pass, !changed || art_like || trailing_v);
+        if !eff_ok {
             let ro_triv = self.st.mutated.is_empty() && !changed && trv;
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1 && !q_assert) {
                 self.st.had_non_triv_bash |= !trv && !rec && (!e1 || q_assert);
                 self.mark_bash_fail(!changed);
             }
         } else {
-            let s = &mut self.st;
-            s.had_non_triv_bash |= non_triv;
-            let unb = !changed && non_triv && !crash && !s.last_bash_failed;
+            self.st.had_non_triv_bash |= non_triv;
+            let unb = !changed && non_triv && !crash && !self.st.last_bash_failed;
             if clean_pass {
+                if !changed && non_triv && self.st.clean_verify_digests.len() < 8 {
+                    self.st.clean_verify_digests.insert(u64::from_le_bytes(ws_digest(&cmd, false)[..8].try_into().unwrap()));
+                }
                 if (art && !was_dirty) || verify_art_only || (changed && trailing_v) || (!changed && non_triv) { self.mark_verified(); }
-                else if s.mutated.is_empty() && !trv && !rec { s.last_bash_failed = false; }
-            } else if unb && s.unverified_asked_cycle == Some(s.edit_cycle) { s.audit_turns.3 = Some(s.edit_cycle); }
+                else if self.st.mutated.is_empty() && !trv && !rec { self.st.last_bash_failed = false; }
+            } else if unb && self.st.unverified_asked_cycle == Some(self.st.edit_cycle) { self.st.audit_turns.3 = Some(self.st.edit_cycle); }
         }
         changed
     }
@@ -1645,7 +1803,7 @@ impl<'a> ClosingCheck<'a> {
         let unv = pre && r >= 3 && dirty && s.unverified_asked_cycle != cyc;
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
         let debt = pre && !s.asked[3] && !s.failed_test_cmds.is_empty();
-        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && r >= 5;
+        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && s.clean_verify_digests.len() < 2 && r >= 5;
         let mut note = if unv && (s.edited_after_bash || !fail) {
             s.unverified_asked_cycle = cyc;
             Some(UNVERIFIED_EDIT_NOTE.into())
@@ -2643,7 +2801,7 @@ mod tests {
         let mut cc_unb = ClosingCheck::new(&dir);
         cc_unb.st.executed_rounds = 5;
         rec_edit(&mut cc_unb, "edit_file", "app.py", None, "ok");
-        rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?", true, "exit=0", || {});
+        rec_bash(&mut cc_unb, "python3 app.py; echo done", true, "done", || {});
         assert_eq!(cc_unb.note_if_due_with_env(5, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
         rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?; cmp a b && echo OK", true, "OK", || {});
         rec_bash(&mut cc_unb, "python3 app.py | head -5", true, "Traceback (most recent call last):\nRuntimeError: x", || {});
@@ -2957,6 +3115,140 @@ mod tests {
             assert!(!fast_git_snap(&canon, &tracked, &mut fb), "index v4 must fall back to git status");
             let _ = fs::remove_dir_all(&repo);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apex_v12_2_closing_check_four_bug_fixes() {
+        let dir = temp_ws("v12-2-cc");
+        let app = dir.join("app.py");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        fs::write(&app, "x = 1\n").unwrap();
+        fs::write(dir.join("out/base.txt"), "base\n").unwrap();
+
+        // Bug 1: bash-created temp file deleted later by bash does NOT dirty, bump edit_cycle, or leave stale post_ws;
+        // pre-existing files (rm out/base.txt) and write_file/edit_file targets ARE still flagged!
+        let mut cc1 = ClosingCheck::new(&dir);
+        cc1.st.executed_rounds = 4;
+        fs::write(&app, "x = 2\n").unwrap();
+        rec_edit(&mut cc1, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc1, "python3 app.py", true, "ok", || {});
+        assert!(!cc1.is_dirty());
+        let tmp_f = dir.join("notes/hello.txt");
+        assert!(rec_bash(&mut cc1, "echo hi > notes/hello.txt", true, "", || fs::write(&tmp_f, "hi\n").unwrap()));
+        let cyc_before = cc1.st.edit_cycle;
+        let tmp_canon = fs::canonicalize(&tmp_f).unwrap();
+        assert!(cc1.st.mutated.contains_key(&tmp_canon) && !cc1.st.tool_edited.contains(&tmp_canon));
+        let rm_chg = rec_bash(&mut cc1, "rm notes/hello.txt", true, "", || fs::remove_file(&tmp_f).unwrap());
+        assert!(!rm_chg, "deleting bash-created temp file must not report changed");
+        assert_eq!(cc1.st.edit_cycle, cyc_before, "deleting bash-created temp file must not bump edit_cycle");
+        assert!(!cc1.st.mutated.contains_key(&tmp_canon) && !cc1.st.verified.contains_key(&tmp_canon));
+        assert!(cc1.st.last_ws.as_ref().is_some_and(|w| !w.contains_key(&tmp_canon)));
+        assert!(!cc1.is_dirty(), "deleting bash-created temp file must leave workspace clean");
+        // Deleting a pre-existing file (out/base.txt) MUST still be flagged!
+        let pre_rm = rec_bash(&mut cc1, "rm out/base.txt", true, "", || fs::remove_file(dir.join("out/base.txt")).unwrap());
+        assert!(pre_rm && cc1.is_dirty() && cc1.st.edit_cycle > cyc_before, "rm out/base.txt must still be flagged");
+        rec_bash(&mut cc1, "python3 app.py", true, "ok", || {});
+        assert!(!cc1.is_dirty());
+        // Deleting a write_file target MUST still be flagged!
+        let wf = dir.join("notes/written.txt");
+        fs::write(&wf, "saved\n").unwrap();
+        rec_edit(&mut cc1, "write_file", "notes/written.txt", None, "ok");
+        rec_bash(&mut cc1, "python3 app.py", true, "ok", || {});
+        assert!(!cc1.is_dirty());
+        let cyc_wf = cc1.st.edit_cycle;
+        let wf_rm = rec_bash(&mut cc1, "rm notes/written.txt", true, "", || fs::remove_file(&wf).unwrap());
+        assert!(wf_rm && cc1.is_dirty() && cc1.st.edit_cycle > cyc_wf, "deleting write_file target must still be flagged");
+
+        // Bug 2: verify_exit_probe unmasks output-verified probes, rejects unsafe/masked probes,
+        // and converts non-zero probe matches into explicit test failures!
+        assert!(is_masked_verify_cmd("pytest; echo EXIT=$?"), "is_masked_verify_cmd must remain untouched");
+        assert_eq!(verify_exit_probe("pytest; echo EXIT=$?", "2 passed\nEXIT=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; echo \"EXIT: $?\"", "EXIT: 0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; echo EXIT: $?", "EXIT: 0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; printf 'EXIT=%d\\n' $?", "EXIT=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest | tail -20; echo EXIT=${PIPESTATUS[0]}", "ok\nEXIT=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest | tail -20; rc=${PIPESTATUS[0]}; echo RC=${rc}", "RC=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; rc=$?; ls -la; echo RC=$rc", "RC=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; echo rc=$?", "src=1\nrc=0\n", false), Some(true));
+        assert_eq!(verify_exit_probe("pytest; echo EXIT=$?", "1 failed\nEXIT=1\n", false), Some(false));
+        assert_eq!(verify_exit_probe("pytest; echo EXIT=$?", "EXIT=0\nEXIT=1\n", false), Some(false));
+        assert_eq!(verify_exit_probe("pytest | tail -20; echo EXIT=${PIPESTATUS[0]}", "EXIT=2\n", false), Some(false));
+        assert_eq!(verify_exit_probe("pytest; printf 'EXIT=%d\\n' $?", "EXIT=1\n", false), Some(false));
+        for (cmd, out, tr) in [
+            ("pytest; echo ok", "ok\n", false),
+            ("pytest; echo $?", "0\n", false),
+            ("pytest; echo 'EXIT=$?'", "EXIT=0\n", false),
+            ("pytest; echo EXIT=$?", "EXIT=0\n", true),
+            ("pytest; echo EXIT=$?", "Traceback (most recent call last):\nRuntimeError: x\nEXIT=0\n", false),
+            ("pytest || true; echo EXIT=$?", "EXIT=0\n", false),
+            ("pytest || :; echo EXIT=$?", "EXIT=0\n", false),
+            ("pytest & echo EXIT=$?", "EXIT=0\n", false),
+            ("pytest 2>/dev/null; echo EXIT=$?", "EXIT=0\n", false),
+            ("pytest | tail -20; echo EXIT=$?", "EXIT=0\n", false),
+            ("pytest; rc=$?; rc=0; echo RC=$rc", "RC=0\n", false),
+            ("cargo check; pytest; echo EXIT=$?", "EXIT=0\n", false),
+        ] {
+            assert_eq!(verify_exit_probe(cmd, out, tr), None, "must stay masked: {cmd} (tr={tr})");
+        }
+        let mut cc2 = ClosingCheck::new(&dir);
+        cc2.st.executed_rounds = 5;
+        fs::write(&app, "x = 3\n").unwrap();
+        rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc2, "pytest; echo ok", true, "ok\n", || {});
+        assert!(cc2.is_dirty(), "pytest; echo ok must stay masked/dirty");
+        rec_bash(&mut cc2, "pytest; echo EXIT=$?", true, "1 failed\nEXIT=1\n", || {});
+        assert!(cc2.is_dirty() && cc2.st.last_bash_failed && !cc2.st.failed_test_cmds.is_empty(), "EXIT=1 probe must record explicit test failure");
+        rec_bash(&mut cc2, "pytest; echo EXIT=$?", true, "[middle of output truncated]\nEXIT=0\n", || {});
+        assert!(cc2.is_dirty() && !cc2.st.failed_test_cmds.is_empty(), "truncated EXIT=0 output must stay masked");
+        rec_bash(&mut cc2, "pytest; echo EXIT=$?", true, "3 passed\nEXIT=0\n", || {});
+        assert!(!cc2.is_dirty() && !cc2.st.last_bash_failed && cc2.st.failed_test_cmds.is_empty() && cc2.st.had_full_suite_pass, "clean EXIT=0 probe must verify and clear test debt");
+
+        // Bug 3: trailing read-only inspection stripping in trailing_v + non-setup prefix guard.
+        for (cmd, want_clean) in [
+            ("build && ./test && ls -l out", true),
+            ("build && ./test && echo ok && sha256sum out/res.bin", true),
+            ("build && ./test && cat out/res.bin | head -5", true),
+            ("build && echo ok", false),
+            ("build && ls -l out", false),
+            ("cd /app && python3 gen.py", false),
+            ("cd /app && export FOO=1 && set -e && python3 gen.py && ls -l out", false),
+            ("build && ./test && echo ok > out/log.txt", false),
+            ("build && ./test && echo $(touch out/x)", false),
+        ] {
+            let mut cc3 = ClosingCheck::new(&dir);
+            cc3.st.executed_rounds = 4;
+            let gen = dir.join("gen.py");
+            rec_bash(&mut cc3, cmd, true, "ok", || fs::write(&gen, format!("# {cmd}\n")).unwrap());
+            assert_eq!(!cc3.is_dirty(), want_clean, "trailing_v mismatch for `{cmd}`");
+        }
+
+        // Bug 4: 2 distinct clean non-mutating verify cmds suppress SPEC_AUDIT_NOTE; 1 cmd or duplicate cmd still fires it; edit_cycle clears it.
+        let mut cc4 = ClosingCheck::new(&dir);
+        cc4.st.executed_rounds = 6;
+        fs::write(&app, "x = 4\n").unwrap();
+        rec_edit(&mut cc4, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc4, "python3 check_a.py", true, "ok", || {});
+        rec_bash(&mut cc4, "python3  check_a.py", true, "ok", || {});
+        assert_eq!(cc4.st.clean_verify_digests.len(), 1, "whitespace-identical verify must dedup");
+        assert_eq!(cc4.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+
+        let mut cc4b = ClosingCheck::new(&dir);
+        cc4b.st.executed_rounds = 6;
+        fs::write(&app, "x = 5\n").unwrap();
+        rec_edit(&mut cc4b, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut cc4b, "python3 check_a.py", true, "ok", || {});
+        rec_bash(&mut cc4b, "python3 check_b.py", true, "ok", || {});
+        assert_eq!(cc4b.st.clean_verify_digests.len(), 2);
+        assert_eq!(cc4b.note_if_due_with_env(6, 20, false, None), None, "2 distinct clean verify cmds must suppress SPEC_AUDIT_NOTE");
+        // New edit clears clean_verify_digests; 1 verify triggers SPEC_AUDIT_NOTE again!
+        fs::write(&app, "x = 6\n").unwrap();
+        rec_edit(&mut cc4b, "edit_file", "app.py", None, "ok");
+        assert!(cc4b.st.clean_verify_digests.is_empty());
+        rec_bash(&mut cc4b, "python3 check_a.py", true, "ok", || {});
+        assert_eq!(cc4b.note_if_due_with_env(7, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
 
         let _ = fs::remove_dir_all(&dir);
     }

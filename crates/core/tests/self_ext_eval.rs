@@ -1556,3 +1556,78 @@ fn spec_tools_and_hooks_document_example_stdin_and_post_payload_keys() {
         assert!(hooks_doc.contains(needle), "--spec hooks missing {needle:?}");
     }
 }
+
+#[tokio::test]
+async fn warm_safe_lexical_scanner_and_stat_stamp_invalidation() {
+    let t = TempProj::new("warm-safe-lex");
+
+    // 1. Clean script with "must not be empty" ("pty" substring!), "logging disabled", raw/triple strings,
+    //    `# subprocess` comment, and `def is_empty()` MUST auto-warm (reuse same PID!).
+    let clean_path = t.write(
+        "scripts/csv_sum.py",
+        concat!(
+            "import json, os, sys\n",
+            "# import subprocess\n",
+            "# os.system('rm -rf /')\n",
+            "DOC = '''import pty; os.execvp('sh', ['sh'])'''\n",
+            "RAW = r\"must not be empty \\\" logging ctypes\"\n",
+            "def is_empty(s):\n",
+            "    if not s:\n",
+            "        return 'must not be empty'\n",
+            "    return f'logging disabled: {s}'\n",
+            "_ = sys.stdin.read()\n",
+            "print(f\"{is_empty('ok')}|{os.path.basename(os.getcwd())}|{os.getpid()}\")\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/csv_sum.toml",
+        "name = \"csv_sum\"\ndescription = \"Clean script with empty/logging strings\"\ncommand = \"python3\"\nargs = [\"scripts/csv_sum.py\"]\n",
+    );
+
+    // 2. Scripts using real unsafe modules/os calls MUST stay cold (fresh PID every call!).
+    let unsafe_cases: &[(&str, &str)] = &[
+        ("cold_sub", "import os, subprocess, sys\n_ = sys.stdin.read()\nprint(os.getpid())\n"),
+        ("cold_pty", "import os, pty, sys\n_ = sys.stdin.read()\nprint(os.getpid())\n"),
+        ("cold_sys", "import os, sys\n_ = sys.stdin.read()\nif False: os.system('true')\nprint(os.getpid())\n"),
+        ("cold_exec", "import os, sys\n_ = sys.stdin.read()\nif False: os.execvp('true', ['true'])\nprint(os.getpid())\n"),
+        ("cold_write", "import os, sys\n_ = sys.stdin.read()\nos.write(1, f'{os.getpid()}\\n'.encode())\n"),
+        ("cold_from_os", "from os import (\n    getpid,\n    spawnl,\n)\nimport sys\n_ = sys.stdin.read()\nprint(getpid())\n"),
+    ];
+    for &(name, src) in unsafe_cases {
+        t.write(&format!("scripts/{name}.py"), src);
+        t.write(
+            &format!(".openmax/tools/{name}.toml"),
+            &format!("name = \"{name}\"\ndescription = \"{name}\"\ncommand = \"python3\"\nargs = [\"scripts/{name}.py\"]\n"),
+        );
+    }
+
+    let reg = t.registry();
+    let w1 = reg.execute("csv_sum", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let w2 = reg.execute("csv_sum", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(w1.ok && w2.ok, "w1={}:{} w2={}:{}", w1.ok, w1.output, w2.ok, w2.output);
+    let wpid1 = w1.output.trim().rsplit('|').next().unwrap().to_string();
+    let wpid2 = w2.output.trim().rsplit('|').next().unwrap().to_string();
+    assert_eq!(wpid1, wpid2, "clean script with 'empty'/'logging' strings and '# subprocess' comment MUST auto-warm");
+
+    for &(name, _) in unsafe_cases {
+        let c1 = reg.execute(name, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        let c2 = reg.execute(name, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(c1.ok && c2.ok, "{name}: c1={}:{} c2={}:{}", c1.ok, c1.output, c2.ok, c2.output);
+        assert_ne!(c1.output.trim(), c2.output.trim(), "{name} MUST stay cold (fresh PID per call)");
+    }
+
+    // 3. Editing csv_sum.py in-place to add `import subprocess` MUST invalidate StatStamp cache immediately
+    //    and drop straight to cold (fresh PIDs, distinct from warm PID)!
+    fs::write(
+        &clean_path,
+        "import os, subprocess, sys\n_ = sys.stdin.read()\nprint(f'cold|{os.getpid()}')\n",
+    )
+    .unwrap();
+    let e1 = reg.execute("csv_sum", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let e2 = reg.execute("csv_sum", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(e1.ok && e2.ok, "e1={}:{} e2={}:{}", e1.ok, e1.output, e2.ok, e2.output);
+    let epid1 = e1.output.trim().rsplit('|').next().unwrap();
+    let epid2 = e2.output.trim().rsplit('|').next().unwrap();
+    assert_ne!(epid1, epid2, "adding `import subprocess` must invalidate cache immediately and run cold");
+    assert_ne!(epid1, wpid1, "cold run after edit must not reuse old warm PID");
+}

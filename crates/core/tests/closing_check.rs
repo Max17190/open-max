@@ -602,3 +602,47 @@ async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
     assert_eq!(reqs2.len(), 8);
     assert_eq!(stop_reason(&ev2), "stop");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v12_2_temp_cleanup_exit_probe_trailing_ro_and_two_clean_verifies() {
+    const SPEC_AUDIT_NOTE: &str = "[harness: final 1-turn audit: re-read the request verbatim for exact naming, format, and edge cases; run ONE non-destructive check only if untested. Edit only for a real gap; otherwise reply concisely now.]";
+
+    // End-to-end: edit -> bash creates & deletes temp file -> verify with trailing `; echo EXIT=$?`
+    // + 2nd distinct verify -> zero UNVERIFIED_EDIT_NOTE, zero FAILING_BASH_NOTE, zero SPEC_AUDIT_NOTE!
+    let (reqs, ev) = run_one(
+        &[("app.py", "print(1)\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "1", "new_string": "2" })),
+            call("t1", "bash", json!({ "command": "echo scratch > scratch_note.txt" })),
+            call("t2", "bash", json!({ "command": "rm scratch_note.txt" })),
+            call("v1", "bash", json!({ "command": "python3 app.py; echo EXIT=$?" })),
+            call("v2", "bash", json!({ "command": "python3 -c \"assert '2' in open('app.py').read()\"" })),
+            text("all done cleanly"),
+        ],
+        "update app.py and verify",
+    )
+    .await;
+    assert_eq!(count_note(&ev, UNVERIFIED_EDIT_NOTE), 0);
+    assert_eq!(count_note(&ev, FAILING_BASH_NOTE), 0);
+    assert_eq!(count_note(&ev, SPEC_AUDIT_NOTE), 0);
+    assert_eq!(reqs.len(), 7);
+    assert_eq!(stop_reason(&ev), "stop");
+
+    // End-to-end: masked `python3 -c 'import sys; sys.exit(1)'; echo EXIT=$?` converts to explicit failure!
+    let (reqs_f, ev_f) = run_one(
+        &[("app.py", "print(1)\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "1", "new_string": "2" })),
+            call("bad", "bash", json!({ "command": "python3 -c 'import sys; sys.exit(1)'; echo EXIT=$?" })),
+            text("looks fine"),
+            text("acknowledged failure"),
+        ],
+        "edit and check",
+    )
+    .await;
+    assert_eq!(count_note(&ev_f, FAILING_BASH_NOTE) + count_note(&ev_f, UNVERIFIED_EDIT_NOTE), 1);
+    assert_eq!(reqs_f.len(), 5);
+    assert_eq!(stop_reason(&ev_f), "stop");
+}

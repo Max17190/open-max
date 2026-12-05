@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use serde_json::{json, Value};
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::skills::{self, SkillSpec};
@@ -48,12 +48,77 @@ pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String], allow_
     }
     Some((target, &args[i + 1..]))
 }
+fn is_os_unsafe(t: &str) -> bool {
+    matches!(t, "system" | "popen" | "fork" | "write" | "forkpty" | "openpty" | "posix_spawn" | "posix_spawnp")
+        || t.starts_with("exec") || t.starts_with("spawn")
+}
+pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
+    let (b, mut i, id) = (src.as_bytes(), 0, |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80);
+    let pfx = |t: &[u8]| match t {
+        [a] => matches!(a.to_ascii_lowercase(), b'r' | b'u' | b'b' | b'f'),
+        [a, c] => matches!((a.to_ascii_lowercase(), c.to_ascii_lowercase()), (b'r', b'f' | b'b') | (b'f' | b'b', b'r')),
+        _ => false,
+    };
+    let (mut dot, mut os, mut imp, mut par, mut ias, mut cont) = (false, 0u8, 0u8, 0u32, false, false);
+    while i < b.len() {
+        match b[i] {
+            b'#' => { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
+            b' ' | b'\t' | b'\r' => { i += 1; continue; }
+            b'\\' => { (cont, i) = (true, i + 1); continue; }
+            b'\n' => { if !cont && par == 0 { (imp, ias) = (0, false); } (cont, i) = (false, i + 1); continue; }
+            _ => cont = false,
+        }
+        let str_raw = if id(b[i]) {
+            let s = i; while i < b.len() && id(b[i]) { i += 1; }
+            let tok = &src[s..i];
+            if matches!(b.get(i), Some(b'\'' | b'"')) && pfx(tok.as_bytes()) {
+                Some(tok.as_bytes().iter().any(|x| x.eq_ignore_ascii_case(&b'r')))
+            } else {
+                if matches!(tok, "subprocess" | "multiprocessing" | "ctypes" | "logging" | "pty") || (os == 2 && is_os_unsafe(tok)) { return false; }
+                os = u8::from(!dot && tok == "os");
+                match imp {
+                    0 if !dot && tok == "from" => imp = 1, 1 if tok == "os" => imp = 2, 2 if tok == "import" => (imp, ias) = (3, false),
+                    3 if tok == "as" => ias = true, 3 => { if !ias && is_os_unsafe(tok) { return false; } ias = false; } _ => (imp, ias) = (0, false),
+                }
+                dot = false; continue;
+            }
+        } else { matches!(b[i], b'\'' | b'"').then_some(false) };
+        if let Some(raw) = str_raw {
+            let (q, tri) = (b[i], b.get(i + 1) == Some(&b[i]) && b.get(i + 2) == Some(&b[i]));
+            i += if tri { 3 } else { 1 };
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() { i += 2 + usize::from(!raw && b[i + 1] == b'\r' && b.get(i + 2) == Some(&b'\n')); continue; }
+                if tri && b[i..].starts_with(&[q, q, q]) { i += 3; break; }
+                if !tri && (b[i] == q || b[i] == b'\n') { i += usize::from(b[i] == q); break; }
+                i += 1;
+            }
+            (dot, os) = (false, 0); continue;
+        }
+        match b[i] {
+            b'.' => { os = u8::from(os == 1) * 2; if imp == 1 || imp == 2 { imp = 0; } dot = true; }
+            b'(' | b')' if imp == 3 => { par = if b[i] == b'(' { par + 1 } else { par.saturating_sub(1) }; (dot, os) = (false, 0); }
+            b'*' if imp == 3 => return false, b';' => (dot, os, imp, par, ias) = (false, 0, 0, 0, false),
+            _ => { (dot, os) = (false, 0); if imp < 3 { imp = 0; } }
+        }
+        i += 1;
+    }
+    true
+}
+static WARM_SAFE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (StatStamp, bool)>>> = OnceLock::new();
 pub(crate) fn python_script_is_warm_safe(cwd: &Path, target: &str) -> bool {
-    let Ok(bytes) = std::fs::read(cwd.join(target)) else { return false };
-    let Ok(src) = std::str::from_utf8(&bytes) else { return false };
-    !["subprocess", "os.system", "os.popen", "os.exec", "os.spawn", "os.fork", "os.write(", "multiprocessing", "ctypes", "logging", "pty"]
-        .iter()
-        .any(|k| src.contains(k))
+    let (path, cache) = (cwd.join(target), || WARM_SAFE_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()));
+    let Ok(meta) = std::fs::metadata(&path) else { return false };
+    if let Some(cur) = tools::stat_stamp(&meta) { if let Some(&(_, ok)) = cache().get(&path).filter(|&&(st, _)| st == cur) { return ok; } }
+    let (Ok(mut f), mut bytes) = (std::fs::File::open(&path), Vec::new()) else { return false };
+    let pre = f.metadata().ok().as_ref().and_then(tools::stat_stamp);
+    if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() { return false; }
+    let safe = std::str::from_utf8(&bytes).is_ok_and(python_src_is_warm_safe);
+    let mut g = cache();
+    match pre.filter(|s| f.metadata().ok().as_ref().and_then(tools::stat_stamp) == Some(*s)) {
+        Some(st) => { if g.len() >= 256 && !g.contains_key(&path) { g.clear(); } g.insert(path, (st, safe)); }
+        None => { g.remove(&path); }
+    }
+    safe
 }
 #[derive(Clone, Debug)]
 pub enum ToolKind { Builtin, External(ExternalTool) }
