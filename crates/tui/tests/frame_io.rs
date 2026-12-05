@@ -585,6 +585,21 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
         assert!(String::from_utf8_lossy(&s.out[left..]).contains("project remains untrusted"));
     }
 
+    // A second thought after a pause chooses again; letters in a run do not.
+    let mut s = asked("ask-again", b"");
+    s.write(b"a");
+    s.see("▸ a  Yes, ask");
+    s.pump_ms(500);
+    s.write(b"r");
+    s.see("▸ r  Yes, readonly");
+    s.write(b"ya");
+    s.see("▸ n  No");
+    s.pump_ms(500);
+    s.write(b"a\r");
+    let shown = s.see("stub-model  ask");
+    assert!(shown.contains("READY") && trusted(&s), "{shown}");
+    s.quit();
+
     let mut s = asked("ask-yes", b"");
     s.write(b"y");
     assert!(s.see("▸ y  Yes, auto").contains("  n  No") && !trusted(&s));
@@ -679,6 +694,13 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
     let hdr = srv.headers.lock().unwrap()[0].to_ascii_lowercase();
     assert!(hdr.contains(&format!("authorization: bearer {key}\r\n")));
     s.see("Saved connection fixture.");
+    // The other model the server listed is kept with its window, and one
+    // already in the catalog stays as written: /model switches to either.
+    assert!(ms.iter().any(|m| m["id"] == "other-model" && m["context_tokens"] == 65536));
+    assert!(ms.iter().any(|m| m["id"] == "previous-model" && m["context_tokens"] == 16384));
+    s.write(b"/model other-model\r");
+    s.see("model set to other-model");
+    assert_eq!(open_max_core::config::load(&s.ws.data).unwrap().model, "other-model");
 
     // Disconnecting the provider in use leaves no selection pointing at it.
     begin(&mut s, "/logout fixture", "Disconnect fixture?");
