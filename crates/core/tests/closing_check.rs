@@ -535,3 +535,70 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     .await;
     assert_eq!((reqs2.len(), count_note(&ev2, UNVERIFIED_EDIT_NOTE)), (6, 1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_edit_never_double_fires_on_check_artifacts_and_scratch_writes() {
+    let (reqs, events) = run_one(
+        &[("app.py", "print('v1')\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "v1", "new_string": "v2" })),
+            call("s1", "write_file", json!({ "path": "/tmp/openmax-scratch/scratch_note.txt", "content": "tmp\n" })),
+            text("edited app.py"),
+            // After UNVERIFIED_EDIT_NOTE, verification writes report.json + check.log artifacts.
+            call("v1", "bash", json!({ "command": "python3 -c \"import json; open('report.json','w').write(json.dumps({'ok':True})); open('check.log','w').write('ok\\n')\"" })),
+            text("verified cleanly"),
+            text("spec audit confirmed"),
+        ],
+        "edit app.py and verify",
+    )
+    .await;
+    assert_eq!(count_note(&events, UNVERIFIED_EDIT_NOTE), 1, "UNVERIFIED_EDIT_NOTE must not double-fire on check artifacts");
+    assert_eq!(stop_reason(&events), "stop");
+    assert!(reqs.len() <= 7);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
+    const SPEC_AUDIT_NOTE: &str = "[harness: final 1-turn audit: re-read the request verbatim for exact naming, format, and edge cases; run ONE non-destructive check only if untested. Edit only for a real gap; otherwise reply concisely now.]";
+    const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
+
+    // 1. Full suite pass (`python3 -m unittest`) skips SPEC_AUDIT_NOTE cleanly.
+    let (reqs1, ev1) = run_one(
+        &[("app.py", "def f(): return 1\n"), ("test_app.py", "import unittest, app\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(app.f(), 2)\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("r2", "read_file", json!({ "path": "test_app.py" })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "return 1", "new_string": "return 2" })),
+            call("l1", "list_dir", json!({ "path": "." })),
+            call("v1", "bash", json!({ "command": "python3 -m unittest" })),
+            text("all unit tests pass"),
+        ],
+        "fix f() and run unit tests",
+    )
+    .await;
+    assert_eq!(count_note(&ev1, SPEC_AUDIT_NOTE), 0, "full unittest pass must skip SPEC_AUDIT_NOTE");
+    assert_eq!(reqs1.len(), 6);
+    assert_eq!(stop_reason(&ev1), "stop");
+
+    // 2. Ad-hoc verification triggers SPEC_AUDIT_NOTE once, and 1 post-audit check with no edits fires CLEAN_PASS_CONVERGE_NOTE.
+    let (reqs2, ev2) = run_one(
+        &[("app.py", "print(1)\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("l1", "list_dir", json!({ "path": "." })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "1", "new_string": "2" })),
+            call("l2", "list_dir", json!({ "path": "." })),
+            call("v1", "bash", json!({ "command": "python3 app.py" })),
+            text("updated"),
+            call("a1", "bash", json!({ "command": "python3 -c \"assert open('app.py').read().strip() == 'print(2)'\"" })),
+            text("audit passed"),
+        ],
+        "update app.py",
+    )
+    .await;
+    assert_eq!(count_note(&ev2, SPEC_AUDIT_NOTE), 1);
+    assert_eq!(count_note(&ev2, CLEAN_PASS_CONVERGE_NOTE), 1, "CLEAN_PASS_CONVERGE_NOTE must fire immediately on audit_turns == 1");
+    assert_eq!(reqs2.len(), 8);
+    assert_eq!(stop_reason(&ev2), "stop");
+}

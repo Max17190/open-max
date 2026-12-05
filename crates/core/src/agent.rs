@@ -13,10 +13,10 @@ use crate::compaction::{
 use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult, TurnEndAttempt};
 use crate::notes::{
-    self, append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check,
-    narrate_approval_policy, novel_policy_notices, report_hook_failures,
+    self, append_and_emit_note, insert_startup_note, maybe_closing_check,
+    narrate_approval_policy, narrate_startup_notices, report_hook_failures,
     report_schemas_over_budget, save_note, settings_drift_note, store_note, ChangeWatch,
-    ClosingCheck, CutKind, NOTICE_JOINER, POLICY_NOTE_PREFIX,
+    ClosingCheck, CutKind,
 };
 use crate::permissions::{Permissions, TurnPermissions};
 pub use crate::refreeze::reload_session;
@@ -223,6 +223,7 @@ async fn run_loop(
         PreToolResult::Cancelled => return "cancelled".into(),
         PreToolResult::Allow => {}
     }
+    let fresh_turn = !core.sessions.lock().await.contains_key(sid) && !core.data_dir.join(format!("sessions/{sid}.manifest.json")).exists();
     let (conversation, hydrated) = (sessions::conversation_root(core, sid), hydrate_for_turn(core, sid, root).await);
     let title = sessions::title_of(&user_text);
     let mut touch = Deferred::spawn(core, sid, move |c, id| { sessions::set_turn_title(c, id, title); sessions::settle_manifest(c, id); });
@@ -232,7 +233,7 @@ async fn run_loop(
         end_turn_hooks(core, sid, &hooks, root, "error", &[]).await;
         return "error".into();
     }
-    let turn_start_receipt = refreeze_if_extensions_changed(core, sid, root, &mut touch).await;
+    let turn_start_receipt = if fresh_turn { None } else { refreeze_if_extensions_changed(core, sid, root, &mut touch).await };
     let (messages, mut registry, mut note, take_seq, first_turn) = {
         let mut map = core.sessions.lock().await;
         let data = map.get_mut(sid).expect("session was hydrated");
@@ -245,16 +246,8 @@ async fn run_loop(
     let mut guard = MessageGuard::new(core.clone(), sid, messages, take_seq);
     if let Some(receipt) = turn_start_receipt { insert_startup_note(core, sid, guard.messages(), receipt); }
     let policy = Permissions::discover_for_mode(root, &core.data_dir, core.approval_mode_canonical(&canon));
-    let mut notices: Vec<String> = policy.notices().to_vec();
+    narrate_startup_notices(core, sid, root, &policy, &hooks, &unchecked, guard.messages()).await;
     let mut perms = TurnPermissions::new(policy);
-    let hk = |f: &crate::hooks::HookFailure, s: &str| format!("hook {}", hook_clause(f, s));
-    notices.extend(hooks.notices().iter().map(|f| hk(f, " did not load")));
-    notices.extend(unchecked.iter().map(|f| hk(f, "")));
-    let unv = " cannot start, so no turn's end is verified until it is repaired";
-    notices.extend(hooks.completion_gates_that_cannot_start(root).iter().map(|f| hk(f, unv)));
-    notices.extend(hooks.fail_closed_reason().map(|r| format!("no turn's end is verified until this is repaired: {r}")));
-    let novel = novel_policy_notices(core, sid, notices).await;
-    if !novel.is_empty() { insert_startup_note(core, sid, guard.messages(), format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER))); }
     let mut changes = ChangeWatch::new(core, root);
     if let Some(n) = settings_drift_note(core) { insert_startup_note(core, sid, guard.messages(), n); }
     let mut ep = match crate::providers::resolve(&settings, &core.data_dir) {
@@ -296,8 +289,10 @@ async fn run_loop(
         accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await;
         narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
         notes::say_owed_budget_mark(core, sid, guard.messages(), req_budget, iter, &mut budget_noted, settings.request_budget.is_none()).await;
-        crate::compaction::bound_session_images(core, sid, guard.messages(), settings.image_bytes).await;
         let msgs = guard.messages();
+        if msgs.iter().any(|m| m.images.as_deref().is_some_and(|v| !v.is_empty())) {
+            crate::compaction::bound_session_images(core, sid, msgs, settings.image_bytes).await;
+        }
         let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
         let window_budget = context_tokens.saturating_sub(ep.reply_reserve + 1024);
         let budget = to_estimate(window_budget, factor);
@@ -613,7 +608,7 @@ mod tests {
     use std::time::Duration;
     use crate::client::StreamDelta;
     use crate::compaction::DIGEST_PREFIX;
-    use crate::notes::{canonical_notice, policy_notice_hash, rehydrate_policy_notices};
+    use crate::notes::{canonical_notice, novel_policy_notices, policy_notice_hash, rehydrate_policy_notices, NOTICE_JOINER, POLICY_NOTE_PREFIX};
     use crate::state::SessionData;
     use crate::stream::{FLUSH_INTERVAL, IDLE_FIRES};
     use crate::transcript::build_session_data;

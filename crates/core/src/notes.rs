@@ -15,7 +15,7 @@ pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection tu
 pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
 pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 pub(crate) const SINGLE_EDIT_BATCH_NOTE: &str = "[harness: 3+ consecutive single-file edit_file calls. Batch multi-file edits with edit_file.files[] and pass verify=\"<cmd>\" to check in the same turn.]";
-pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: final 1-turn audit: re-read the request verbatim for every exact naming, format, boundary, and constraint; run ONE batched check (testing a perturbed/unseen test input if not already checked, without re-running slow already-passing suites). Only edit if a real gap is found; otherwise reply concisely now.]";
+pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: final 1-turn audit: re-read the request verbatim for exact naming, format, and edge cases; run ONE non-destructive check only if untested. Edit only for a real gap; otherwise reply concisely now.]";
 pub(crate) const EDIT_BASH_VERIFY_NOTE: &str = "[harness: alternating edit_file and bash turns. Pass verify=\"<cmd>\" on edit_file to edit and check in one turn.]";
 pub(crate) const BASH_EDIT_BYPASS_NOTE: &str = "[harness: 3+ workspace file edits via bash. Prefer edit_file (with edits[] / files[] and verify=\"<cmd>\") for safer, cleaner edits.]";
 pub(crate) const LONG_BASH_PACE_NOTE: &str = "[harness: long bash exploration or timeout since the last workspace edit. Apply your best validated finding to disk and run a concise end-to-end check.]";
@@ -115,6 +115,20 @@ pub(crate) async fn novel_policy_notices(c: &Arc<Core>, sid: &str, ns: Vec<Strin
     let Some(d) = map.get_mut(sid) else { return Vec::new() };
     let keep = |n: &String| d.reported_policy_notices.insert(policy_notice_hash(n));
     ns.into_iter().map(|n| canonical_notice(&n)).filter(keep).collect()
+}
+pub(crate) async fn narrate_startup_notices(
+    core: &Arc<Core>, sid: &str, root: &Path, policy: &crate::permissions::Permissions,
+    hooks: &Hooks, unchecked: &[HookFailure], msgs: &mut Msgs,
+) {
+    let mut notices: Vec<String> = policy.notices().to_vec();
+    let hk = |f: &HookFailure, s: &str| format!("hook {}", hook_clause(f, s));
+    notices.extend(hooks.notices().iter().map(|f| hk(f, " did not load")));
+    notices.extend(unchecked.iter().map(|f| hk(f, "")));
+    let unv = " cannot start, so no turn's end is verified until it is repaired";
+    notices.extend(hooks.completion_gates_that_cannot_start(root).iter().map(|f| hk(f, unv)));
+    notices.extend(hooks.fail_closed_reason().map(|r| format!("no turn's end is verified until this is repaired: {r}")));
+    let novel = novel_policy_notices(core, sid, notices).await;
+    if !novel.is_empty() { insert_startup_note(core, sid, msgs, format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER))); }
 }
 pub(crate) async fn report_schemas_over_budget(c: &AC, s: &str, m: &mut Msgs, st: usize, b: usize) {
     let dup = |d: &mut crate::state::SessionData| std::mem::replace(&mut d.schemas_over_budget_reported, true);
@@ -305,6 +319,18 @@ fn is_artifact_path(p: &Path) -> bool {
     let man = n.eq_ignore_ascii_case("cmakelists.txt") || n.starts_with("requirements") || n.starts_with("constraints");
     !man && (has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__") || is_compiled_binary(p))
 }
+fn is_verify_artifact_path(p: &Path) -> bool {
+    const EXTRA: &str = "json|jsonl|ndjson|xml|html|htm|svg|md|rst|err|trace|prof|lcov|cov|coverage|junit|tap|db|sqlite|sqlite3|wal|shm|cache|bak|zip|tar|gz|tgz|bz2|xz|7z";
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let cfg = n.eq_ignore_ascii_case("package.json")
+        || n.eq_ignore_ascii_case("tsconfig.json")
+        || n.eq_ignore_ascii_case("jsconfig.json")
+        || n.eq_ignore_ascii_case("pom.xml")
+        || n.eq_ignore_ascii_case("build.xml")
+        || n.eq_ignore_ascii_case("settings.json")
+        || n.eq_ignore_ascii_case("providers.json");
+    is_artifact_path(p) || (!cfg && has_ext(p, EXTRA))
+}
 fn is_shared_meta_dir(c: &str) -> bool {
     has_tok(".openmax|.agents|.git|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.coverage", c)
 }
@@ -351,14 +377,115 @@ pub(crate) fn walk_nongit(root: &Path) -> (Stamps, bool) {
     }
     (out, tr)
 }
+#[cfg(unix)]
+fn fast_git_snap(root: &Path, tracked: &Stamps, snap: &mut Stamps) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some((top, gitdir, commondir)) = resolve_git_dirs(root) else { return false };
+    if top.join(".gitmodules").exists()
+        || gitdir.join("info/sparse-checkout").exists()
+        || commondir.join("info/sparse-checkout").exists()
+    {
+        return false;
+    }
+    let Ok(prefix) = root.strip_prefix(&top) else { return false };
+    let Some(prefix) = prefix.to_str() else { return false };
+    let idx_path = gitdir.join("index");
+    let Ok(idx_meta) = fs::metadata(&idx_path) else { return false };
+    let idx_mt_s = idx_meta.mtime() as u32;
+    let Ok(data) = fs::read(&idx_path) else { return false };
+    if data.len() < 32 || &data[..4] != b"DIRC" { return false; }
+    let u32_be = |o: usize| u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let u16_be = |o: usize| u16::from_be_bytes([data[o], data[o + 1]]);
+    let (ver, count) = (u32_be(4), u32_be(8) as usize);
+    if !matches!(ver, 2 | 3) || count > 4_096 { return false; }
+    let cap = tracked.len() + 64;
+    let (mut indexed, mut off, mut dirty) = (HashSet::with_capacity(count), 12usize, Vec::new());
+    for _ in 0..count {
+        if off + 62 > data.len() { return false; }
+        let (ct_s, ct_ns, mt_s, mt_ns) = (u32_be(off), u32_be(off + 4), u32_be(off + 8), u32_be(off + 12));
+        let (dev, ino, mode, size) = (u32_be(off + 16), u32_be(off + 20), u32_be(off + 24), u32_be(off + 36));
+        let flags = u16_be(off + 60);
+        if (mode & 0o170000) == 0o160000 || (flags & 0xB000) != 0 { return false; }
+        let ns = if (flags & 0x4000) != 0 {
+            if ver < 3 || off + 64 > data.len() || (u16_be(off + 62) & 0x6000) != 0 { return false; }
+            off + 64
+        } else { off + 62 };
+        let hint = (flags & 0x0FFF) as usize;
+        let nul = if hint < 0x0FFF && data.get(ns + hint) == Some(&0) { ns + hint }
+        else { let Some(r) = memchr::memchr(0, &data[ns..]) else { return false }; ns + r };
+        let Ok(path_s) = std::str::from_utf8(&data[ns..nul]) else { return false };
+        off += ((nul + 1 - off) + 7) & !7;
+        let rel = if prefix.is_empty() { path_s }
+        else if let Some(r) = path_s.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) { r }
+        else { continue };
+        indexed.insert(rel);
+        if is_meta(rel) { continue; }
+        let full = root.join(rel);
+        if snap.contains_key(&full) { continue; }
+        let clean = fs::symlink_metadata(&full).ok().is_some_and(|m| {
+            let ty_ok = match mode & 0o170000 { 0o100000 => m.file_type().is_file(), 0o120000 => m.file_type().is_symlink(), _ => false };
+            ty_ok && mt_s < idx_mt_s
+                && m.ctime() as u32 == ct_s && (ct_ns == 0 || m.ctime_nsec() as u32 == ct_ns)
+                && m.mtime() as u32 == mt_s && (mt_ns == 0 || m.mtime_nsec() as u32 == mt_ns)
+                && (dev == 0 || m.dev() as u32 == dev) && (ino == 0 || m.ino() as u32 == ino)
+                && m.len() == size as u64
+        });
+        if !clean {
+            if snap.len() + dirty.len() >= cap { return false; }
+            dirty.push(full);
+        }
+    }
+    while off + 20 < data.len() {
+        if off + 8 > data.len() { return false; }
+        let sig = &data[off..off + 4];
+        if !sig.iter().all(|b| b.is_ascii_alphabetic()) || sig == b"link" || sig == b"sdir" { return false; }
+        off = match off.checked_add(8).and_then(|o| o.checked_add(u32_be(off + 4) as usize)) { Some(n) if n <= data.len() => n, _ => return false };
+    }
+    if off + 20 != data.len() { return false; }
+    let mut wb = ignore::WalkBuilder::new(root);
+    wb.standard_filters(false).git_ignore(true).git_global(true).git_exclude(true).parents(true).require_git(true);
+    if commondir != gitdir {
+        let ex = commondir.join("info/exclude");
+        if ex.is_file() {
+            if !prefix.is_empty() && fs::read_to_string(&ex).is_ok_and(|s| s.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') })) {
+                return false;
+            }
+            wb.add_ignore(ex);
+        }
+    }
+    let nested_git = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ng = nested_git.clone();
+    wb.filter_entry(move |e| {
+        if e.depth() == 0 { return true; }
+        if e.depth() >= 2 && e.file_name() == ".git" { ng.store(true, std::sync::atomic::Ordering::Relaxed); return false; }
+        !is_meta(&e.file_name().to_string_lossy())
+    });
+    for ent in wb.build() {
+        if nested_git.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        let Ok(e) = ent else { continue };
+        if e.depth() == 0 || !e.file_type().is_some_and(|ft| ft.is_file() || ft.is_symlink()) { continue; }
+        let Ok(rel_p) = e.path().strip_prefix(root) else { continue };
+        let Some(rel_s) = rel_p.to_str() else { return false };
+        if !indexed.contains(rel_s) && !snap.contains_key(e.path()) {
+            if snap.len() + dirty.len() >= cap { return false; }
+            dirty.push(e.into_path());
+        }
+    }
+    if nested_git.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    for p in dirty { snap.entry(p.clone()).or_insert_with(|| snap_stamp(&p)); }
+    true
+}
+#[cfg(not(unix))]
+fn fast_git_snap(_: &Path, _: &Stamps, _: &mut Stamps) -> bool { false }
 fn snapshot_ws(root: &Path, is_git: bool, top: Opt<&Path>, tracked: &Stamps) -> Stamps {
     let mut snap: Stamps = tracked.keys().map(|p| (p.clone(), snap_stamp(p))).collect();
     if !is_git {
         for (p, st) in walk_nongit(root).0 { snap.entry(p).or_insert(st); }
         return snap;
     }
+    if fast_git_snap(root, tracked, &mut snap) { return snap; }
     let top = top.unwrap_or(root);
-    let raw = git_out(root, &["status", "--porcelain=v1", "-z", "-unormal", "--", "."]);
+    let raw = git_out(root, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-unormal", "--", "."]);
     for (_, p) in parse_porcelain_z(&raw, top) {
         if !is_meta(&p.strip_prefix(root).unwrap_or(&p).to_string_lossy()) {
             snap.entry(p.clone()).or_insert_with(|| snap_stamp(&p));
@@ -799,81 +926,122 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     }
     saved_rc.is_some()
 }
-fn test_runner_kind_pos(cmd: &str) -> Opt<(&'static str, bool, bool)> {
+fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
     const CVAL: &str = "--features|--target|--target-dir|--manifest-path|--profile|--jobs|-j|--color|--format|--test-threads";
     const CFLG: &str = "--test|--lib|--bin|--doc|-p|--package|--filter";
     const GVAL: &str = "-timeout|-count|-p|-parallel|-tags|-cpu|-bench|-coverprofile|-coverpkg|-covermode|-ldflags|-gcflags";
+    const PVAL: &str = "--timeout|--maxfail|--tb|--durations|--durations-min|--junitxml|--rootdir|--basetemp|-c|-o|-p|--confcutdir|--cov|--cov-report|-n|--numprocesses|--dist|--log-level|--capture|-W|--ignore|--deselect|--reruns";
+    const UVAL: &str = "-s|--start-directory|-p|--pattern|-t|--top-level-directory";
+    const JSVAL: &str = "--timeout|--testTimeout|--reporter|--reporters|--config|-c|--maxWorkers|-w|--root|--require|-r";
+    const MVAL: &str = "-t|--timeout|--reporter|--reporters|--config|-c|--require|-r|--extension";
     let hit = |a: &str, f: &str| {
         a == f
             || (f.starts_with("--") && a.starts_with(f) && a.as_bytes().get(f.len()) == Some(&b'='))
             || (f.len() == 2 && !a.starts_with("--") && a.starts_with(f))
     };
     let flag = |xs: &[&str], p: &str| xs.iter().any(|&a| p.split('|').any(|f| hit(a, f)));
-    let pos = |xs: &[&str], ok: fn(&str) -> bool| xs.iter().any(|&x| !x.starts_with('-') && ok(x));
+    let pos_v = |xs: &[&str], vals: &str, ok: fn(&str) -> bool| {
+        xs.iter().enumerate().any(|(j, &x)| !x.starts_with('-') && ok(x) && (j == 0 || !has_tok(vals, xs[j - 1])))
+    };
     let js_f = |a: &[&str]| flag(a, "-t|-k|--filter|--testNamePattern|-g|--grep|-m|--match");
     let py_p = |x: &str| x != ".";
     let go_p = |x: &str| !matches!(x, "./..." | ".");
     let mk_nr = |x: &&str| x.starts_with("TEST") || x.starts_with("FILTER") || x.contains("-k");
-    let segs = split_shell_segments(cmd);
-    let mut found: Opt<(&'static str, bool, usize)> = None;
-    let mut last_non_triv = 0usize;
-    for (idx, (raw, _)) in segs.iter().enumerate() {
-        let c = clean_seg(raw);
-        if !c.is_empty() && !crate::compaction::is_trivial_inspect_bash(c) { last_non_triv = idx; }
-        let ws = shell_words(c);
-        let (mut w, mut r) = seg_cmd_slice(&ws);
-        while matches!(w, "npx" | "timeout" | "uv" | "bundle") {
-            let next = match w {
-                "npx" => r,
-                "timeout" => &r[r.iter().position(|x| !x.starts_with('-')).map_or(r.len(), |i| (i + 1).min(r.len()))..],
-                "uv" if r.first() == Some(&"run") => &r[1..],
-                "bundle" if r.first() == Some(&"exec") => &r[1..],
-                _ => break,
-            };
-            (w, r) = seg_cmd_slice(next);
-        }
-        if matches!(w, "python" | "python3") {
-            let m = r.windows(2).position(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest"));
-            if let Some(p) = m { (w, r) = (r[p + 1], &r[p + 2..]); }
-        }
-        let kind = match w {
-            "pytest" if !flag(r, "--collect-only|--co") => ("pytest", flag(r, "-k|-m|--filter") || pos(r, py_p)),
-            "unittest" => ("unittest", flag(r, "-k") || pos(r, |x| x != "discover")),
-            "cargo" => {
-                let Some(p) = r.iter().position(|a| !a.starts_with(['-', '+'])) else { continue };
-                let a = &r[p + 1..];
-                if r[p] != "test" || flag(a, "--no-run|--list") { continue; }
-                let ok_p = |(j, &x): (usize, &&str)| x != "--" && !x.starts_with('-') && (j == 0 || !has_tok(CVAL, a[j - 1]));
-                ("cargo test", flag(a, CFLG) || a.iter().enumerate().any(ok_p))
+    let ws = shell_words(c);
+    let (mut w, mut r) = seg_cmd_slice(&ws);
+    while matches!(w, "npx" | "pnpx" | "bunx" | "timeout" | "uv" | "bundle" | "pnpm" | "npm" | "yarn" | "bun") {
+        let next = match w {
+            "npx" | "pnpx" | "bunx" => {
+                let i = r.iter().position(|x| !x.starts_with('-')).unwrap_or(r.len());
+                &r[i..]
             }
-            "go" if r.first() == Some(&"test") && !r[1..].iter().any(|&x| x == "-c" || x == "-list" || x.starts_with("-list=")) => {
-                let a = &r[1..];
-                let ok_g = |(j, &x): (usize, &&str)| !x.starts_with('-') && go_p(x) && (j == 0 || !has_tok(GVAL, a[j - 1]));
-                ("go test", flag(a, "-run|--run") || a.iter().enumerate().any(ok_g))
-            }
-            "npm" | "pnpm" | "yarn" | "bun" => match r {
-                ["test" | "t", a @ ..] | ["run", "test", a @ ..] if !flag(a, "--listTests") => {
-                    let tail = a.split(|&x| x == "--").nth(1).unwrap_or(&[]);
-                    ("npm test", js_f(a) || pos(tail, |_| true))
+            "timeout" => {
+                let mut i = 0;
+                while let Some(&a) = r.get(i) {
+                    if matches!(a, "-k" | "-s" | "--kill-after" | "--signal") { i += 2; }
+                    else if a.starts_with('-') { i += 1; }
+                    else { i += 1; break; }
                 }
-                _ => continue,
-            },
-            "jest" | "vitest" if !flag(r, "--listTests") => (if w == "jest" { "jest" } else { "vitest" }, js_f(r) || pos(r, |x| x != "run")),
-            "ava" | "mocha" | "tap" | "rspec" => (match w { "ava" => "ava", "mocha" => "mocha", "tap" => "tap", _ => "rspec" }, js_f(r) || pos(r, |x| x != "spec" && x != "test")),
-            "ctest" if !flag(r, "-N|--show-only") => ("ctest", flag(r, "-R|--tests-regex|-I|-L|-E")),
-            "dotnet" if r.first() == Some(&"test") && !flag(&r[1..], "--list-tests|--no-build") => ("dotnet test", flag(&r[1..], "--filter")),
-            "dune" if matches!(r.first().copied(), Some("runtest" | "test")) => ("dune test", pos(&r[1..], |_| true)),
-            "mix" if r.first() == Some(&"test") => ("mix test", pos(&r[1..], |_| true)),
-            "make" if r.contains(&"test") => ("make test", r.iter().any(mk_nr)),
-            _ => continue,
+                &r[i.min(r.len())..]
+            }
+            "uv" if r.first() == Some(&"run") => &r[1..],
+            "bundle" | "pnpm" | "npm" | "yarn" | "bun" if r.first() == Some(&"exec") => {
+                let rest = &r[1..];
+                if rest.first() == Some(&"--") { &rest[1..] } else { rest }
+            }
+            _ => break,
         };
-        found = Some((kind.0, kind.1, idx));
+        (w, r) = seg_cmd_slice(next);
     }
-    found.map(|(k, nr, i)| (k, nr, i == last_non_triv))
+    if w == "python" || w.starts_with("python3") {
+        let m = r.windows(2).position(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest"));
+        if let Some(p) = m { (w, r) = (r[p + 1], &r[p + 2..]); }
+    }
+    match w {
+        "pytest" if !flag(r, "--collect-only|--co") => Some(("pytest", flag(r, "-k|-m|--filter") || pos_v(r, PVAL, py_p))),
+        "unittest" => Some(("unittest", flag(r, "-k") || pos_v(r, UVAL, |x| x != "discover"))),
+        "cargo" => {
+            let p = r.iter().position(|a| !a.starts_with(['-', '+']))?;
+            let a = &r[p + 1..];
+            if r[p] != "test" || flag(a, "--no-run|--list") { return None; }
+            let ok_p = |(j, &x): (usize, &&str)| x != "--" && !x.starts_with('-') && (j == 0 || !has_tok(CVAL, a[j - 1]));
+            Some(("cargo test", flag(a, CFLG) || a.iter().enumerate().any(ok_p)))
+        }
+        "go" if r.first() == Some(&"test") && !r[1..].iter().any(|&x| x == "-c" || x == "-list" || x.starts_with("-list=")) => {
+            let a = &r[1..];
+            let ok_g = |(j, &x): (usize, &&str)| !x.starts_with('-') && go_p(x) && (j == 0 || !has_tok(GVAL, a[j - 1]));
+            Some(("go test", flag(a, "-run|--run") || a.iter().enumerate().any(ok_g)))
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => match r {
+            ["test" | "t", a @ ..] | ["run", "test", a @ ..] if !flag(a, "--listTests") => {
+                let tail = a.split(|&x| x == "--").nth(1).unwrap_or(&[]);
+                Some(("npm test", js_f(a) || pos_v(tail, JSVAL, |_| true)))
+            }
+            _ => None,
+        },
+        "jest" | "vitest" if !flag(r, "--listTests") => Some((if w == "jest" { "jest" } else { "vitest" }, js_f(r) || pos_v(r, JSVAL, |x| x != "run"))),
+        "mocha" => Some(("mocha", flag(r, "-g|--grep|-f|--fgrep") || pos_v(r, MVAL, |x| x != "spec" && x != "test"))),
+        "ava" | "tap" | "rspec" => Some((
+            match w { "ava" => "ava", "tap" => "tap", _ => "rspec" },
+            js_f(r) || pos_v(r, JSVAL, |x| x != "spec" && x != "test"),
+        )),
+        "ctest" if !flag(r, "-N|--show-only") => Some(("ctest", flag(r, "-R|--tests-regex|-I|-L|-E"))),
+        "dotnet" if r.first() == Some(&"test") && !flag(&r[1..], "--list-tests|--no-build") => Some(("dotnet test", flag(&r[1..], "--filter"))),
+        "dune" if matches!(r.first().copied(), Some("runtest" | "test")) => Some(("dune test", pos_v(&r[1..], "", |_| true))),
+        "mix" if r.first() == Some(&"test") => Some(("mix test", pos_v(&r[1..], "", |_| true))),
+        "make" if r.iter().any(|&a| matches!(a, "test" | "check")) => Some(("make test", r.iter().any(mk_nr))),
+        "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" if r.contains(&"--check") && !r.contains(&"--stdio") => Some(("openmax --check", false)),
+        _ => None,
+    }
+}
+fn is_nonmut_tail_check(c: &str) -> bool {
+    if c.is_empty() || crate::compaction::is_trivial_inspect_bash(c) || parse_test_runner_seg(c).is_some() {
+        return true;
+    }
+    if has_file_redir(c) || c.contains("<<") || is_bash_file_edit(c) { return false; }
+    let ws = shell_words(c);
+    let (w, r) = seg_cmd_slice(&ws);
+    match w {
+        "true" | ":" | "ruff" | "mypy" | "flake8" | "eslint" | "tsc" | "pyright" | "shellcheck" | "hadolint" => true,
+        "cargo" => r.iter().find(|a| !a.starts_with(['-', '+'])).is_some_and(|&s| matches!(s, "check" | "clippy" | "doc")),
+        "go" => matches!(r.first().copied(), Some("vet" | "build")),
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(r, ["run", "lint" | "typecheck" | "check" | "build", ..] | ["lint" | "typecheck" | "check", ..]),
+        "npx" | "pnpx" | "bunx" => r.first().is_some_and(|&a| matches!(a, "tsc" | "eslint" | "prettier" | "biome")),
+        _ => false,
+    }
+}
+fn test_runner_segments(cmd: &str) -> Vec<(&'static str, bool, bool)> {
+    let segs = split_shell_segments(cmd);
+    let cleaned: Vec<&str> = segs.iter().map(|(raw, _)| clean_seg(raw)).collect();
+    let last_mut = cleaned.iter().enumerate().rev().find_map(|(i, c)| (!is_nonmut_tail_check(c)).then_some(i));
+    cleaned.iter().enumerate().filter_map(|(idx, c)| {
+        let (rn, nr) = parse_test_runner_seg(c)?;
+        Some((rn, nr, last_mut.is_none_or(|m| idx >= m)))
+    }).collect()
 }
 #[cfg(test)]
 fn test_runner_kind(cmd: &str) -> Opt<(&'static str, bool)> {
-    test_runner_kind_pos(cmd).map(|(k, nr, _)| (k, nr))
+    test_runner_segments(cmd).last().map(|&(k, nr, _)| (k, nr))
 }
 pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     const ERRS: &str = "AssertionError|NameError|SyntaxError|ImportError|ModuleNotFoundError|TypeError|ValueError|AttributeError|KeyError|RuntimeError|ZeroDivisionError|IndexError|FileNotFoundError|ReferenceError";
@@ -941,6 +1109,7 @@ pub(crate) struct ClosingState {
     pub(crate) failed_test_cmds: Vec<(&'static str, bool, String)>,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     last_ws: Opt<Stamps>,
+    dirty_cache: std::sync::atomic::AtomicU8,
     single_ro: (u8, usize),
     slice: (Opt<(String, u8)>, usize),
     pub(crate) cmd_streak: Opt<(String, String, u8)>,
@@ -972,7 +1141,8 @@ impl<'a> ClosingCheck<'a> {
         let git_top = is_git.then(|| git_top(&rc)).flatten();
         let initial_head = is_git.then(|| git_head(&rc)).flatten();
         let (initial_files, initial_truncated) = if is_git { (Stamps::new(), false) } else { walk_nongit(&rc) };
-        let st = ClosingState::default();
+        let mut st = ClosingState::default();
+        if !is_git { st.last_ws = Some(initial_files.clone()); }
         Self { project_root, root_canon: rc, is_git, git_top, initial_head, initial_files, initial_truncated, st }
     }
     pub(crate) fn has_nongit_changes(&self) -> bool {
@@ -992,11 +1162,21 @@ impl<'a> ClosingCheck<'a> {
             || !git_out(&self.root_canon, &["status", "--porcelain=v1", "--", "."]).trim().is_empty()
     }
     pub(crate) fn is_dirty(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.st.daemons.is_empty() {
+            match self.st.dirty_cache.load(Relaxed) {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+        }
         let ver = &self.st.verified;
-        self.st.mutated.iter().any(|(p, rec)| {
+        let d = self.st.mutated.iter().any(|(p, rec)| {
             let (cur, v) = (file_stamp(p, true), ver.get(p).copied());
             v.map_or(cur.is_some() || rec.is_none(), |v| cur != v)
-        })
+        });
+        if self.st.daemons.is_empty() { self.st.dirty_cache.store(if d { 2 } else { 1 }, Relaxed); }
+        d
     }
     pub(crate) fn is_clean_verified(&self) -> bool {
         self.st.had_passing_bash && !self.is_dirty() && !self.st.last_bash_failed
@@ -1105,7 +1285,10 @@ impl<'a> ClosingCheck<'a> {
             (None, slot) => *slot = None,
         }
     }
-    pub(crate) fn invalidate_ws_cache(&mut self) { self.st.last_ws = None; }
+    pub(crate) fn invalidate_ws_cache(&mut self) {
+        self.st.last_ws = None;
+        self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
         let clean_conv = !self.is_dirty() && !self.st.last_bash_failed && self.st.failed_test_cmds.is_empty() && self.st.had_passing_bash;
         let s = &mut self.st;
@@ -1133,13 +1316,13 @@ impl<'a> ClosingCheck<'a> {
             ok
         };
         let (ms, to, cyc) = s.bash_pace;
-        if (ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000)) && cyc != Some(s.edit_cycle) {
+        if !s.spec_audited && (ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000)) && cyc != Some(s.edit_cycle) {
             s.bash_pace.2 = Some(s.edit_cycle);
             return Some(LONG_BASH_PACE_NOTE.into());
         }
         if f(&mut s.bash_edit.0, &mut s.bash_edit.1, (3, 8), c6) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
         if f(&mut s.edit_bash.1, &mut s.edit_bash.2, (2, 8), c0) { return Some(EDIT_BASH_VERIFY_NOTE.into()); }
-        if (s.post_verify_ro >= 6 || (clean_conv && s.audit_turns.1 >= 2)) && s.audit_turns.2 != Some(s.edit_cycle) {
+        if (s.post_verify_ro >= 6 || (clean_conv && s.audit_turns.1 >= 1)) && s.audit_turns.2 != Some(s.edit_cycle) {
             (s.audit_turns.2, s.audit_turns.1, s.post_verify_ro) = (Some(s.edit_cycle), 0, 0);
             (s.single_ro.0, s.insp.0) = (0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
@@ -1183,6 +1366,7 @@ impl<'a> ClosingCheck<'a> {
         let s = &mut self.st;
         s.mutated.iter_mut().for_each(|(p, st)| *st = file_stamp(p, true));
         s.verified = s.mutated.clone();
+        s.dirty_cache.store(if s.daemons.is_empty() { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         s.edit_counts.clear();
         s.loop_nudged.clear();
         (s.had_passing_bash, s.last_bash_failed, s.asked[0]) = (true, false, false);
@@ -1195,19 +1379,25 @@ impl<'a> ClosingCheck<'a> {
         s.edited_after_bash &= !clear_edited;
     }
     fn observe_test_cmd(&mut self, cmd: &str, ok: bool, clean_pass: bool, verified_ok: bool) {
-        let Some((rn, nr, is_final)) = test_runner_kind_pos(cmd) else { return };
+        let runs = test_runner_segments(cmd);
+        if runs.is_empty() { return; }
         let (fs, dig) = (&mut self.st.failed_test_cmds, ws_digest(cmd, true));
-        let hit = |e: &(&str, bool, String)| e.0 == rn && (!e.1 || ws_digest(&e.2, true) == dig);
         if !ok {
+            let &(rn, nr, _) = runs.last().unwrap();
+            let hit = |e: &(&str, bool, String)| e.0 == rn && (!e.1 || ws_digest(&e.2, true) == dig);
             self.st.had_full_suite_pass = false;
             if !nr { fs.retain(|e| e.0 != rn); }
             if !fs.iter().any(hit) && fs.len() < 8 { fs.push((rn, nr, cmd.trim().into())); }
             self.st.asked[3] = false;
         } else if clean_pass {
-            let n = fs.len();
-            fs.retain(|e| e.0 != rn || (nr && (!e.1 || ws_digest(&e.2, true) != dig)));
-            if fs.len() != n { self.st.asked[3] = false; }
-            if !nr && verified_ok && is_final && fs.is_empty() { self.st.had_full_suite_pass = true; }
+            let mut any_full = false;
+            for &(rn, nr, no_mut_after) in &runs {
+                let n = fs.len();
+                fs.retain(|e| e.0 != rn || (nr && (!e.1 || ws_digest(&e.2, true) != dig)));
+                if fs.len() != n { self.st.asked[3] = false; }
+                if !nr && verified_ok && no_mut_after { any_full = true; }
+            }
+            if any_full && fs.is_empty() { self.st.had_full_suite_pass = true; }
         }
     }
     fn add_daemons(&mut self, found: Vec<Daemon>, cmd: &str) {
@@ -1230,6 +1420,7 @@ impl<'a> ClosingCheck<'a> {
     fn bump_edit(&mut self, p: PathBuf, st: Stamp) {
         self.st.mutated.insert(p.clone(), st);
         *self.st.edit_counts.entry(p).or_insert(0) += 1;
+        self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn record(&mut self, n: &str, a: &Val, r: bool, ok: bool, o: &str, p: Snap) -> bool {
         if !r { return false; }
@@ -1238,7 +1429,9 @@ impl<'a> ClosingCheck<'a> {
         if !ok { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
         let triv = crate::compaction::is_trivial_inspect_bash;
         if matches!(name, "edit_file" | "write_file") && ok {
-            (self.st.bash_repeat, self.st.last_ws) = (None, None);
+            self.st.bash_repeat = None;
+            self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
+            if !self.st.daemons.is_empty() { self.st.last_ws = None; }
             let targets = crate::tools::edit_target_paths(args);
             let mut seen = HashSet::new();
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
@@ -1255,14 +1448,20 @@ impl<'a> ClosingCheck<'a> {
                     _ => None,
                 };
                 if let Some(p) = p.filter(|p| seen.insert(p.clone())) {
+                    let st = file_stamp(&p, true);
+                    if let Some(ref mut ws) = self.st.last_ws {
+                        let w_st = if is_bin_ext(&p) || fs::metadata(&p).is_ok_and(|m| m.len() > (128 << 10)) { snap_stamp(&p) } else { st };
+                        ws.insert(p.clone(), w_st);
+                    }
                     self.st.tool_edited.insert(p.clone());
-                    self.bump_edit(p.clone(), file_stamp(&p, true));
+                    self.bump_edit(p, st);
                 }
             }
             let mutated = !seen.is_empty();
             if mutated { self.st.round_mutated = true; self.advance_edit_cycle(true); }
             let ver = crate::tools::verify_command(args).zip(output.rsplit_once("\n[verify "));
             if let Some((vc, (_, rest))) = ver {
+                if !rest.starts_with("skipped:") { self.st.last_ws = None; }
                 if let Some(body) = rest.strip_prefix("exit 0]") {
                     let clean = !is_masked_verify_cmd(vc) && !has_unhandled_crash_output(body);
                     self.observe_test_cmd(vc, true, clean, true);
@@ -1275,9 +1474,10 @@ impl<'a> ClosingCheck<'a> {
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
         if name != "bash" {
-            if !matches!(name, "read_file" | "grep" | "glob" | "list_dir") { self.st.last_ws = None; }
+            if !matches!(name, "read_file" | "grep" | "glob" | "list_dir") { self.invalidate_ws_cache(); }
             return false;
         }
+        self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         self.add_daemons(detached_from_output(output), &cmd);
         if let Some(b) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) { self.add_daemons(proc_watch::new_daemons(b, &self.root_canon), &cmd); }
@@ -1285,9 +1485,10 @@ impl<'a> ClosingCheck<'a> {
         if let Some(snap) = pre {
             let after = self.snap();
             for (p, &st) in &after {
-                if snap.files.get(p) != Some(&st) { chg.push((p.clone(), st)); }
+                if snap.files.get(p) != Some(&st) && !is_scratch(&p.to_string_lossy()) { chg.push((p.clone(), st)); }
             }
             for p in snap.files.keys().filter(|p| !after.contains_key(*p) && !p.exists()) {
+                if is_scratch(&p.to_string_lossy()) { continue; }
                 if self.st.tool_edited.contains(p) { self.bump_edit(p.clone(), None); del_tr = true; }
                 else { self.st.mutated.remove(p); self.st.verified.remove(p); self.st.edit_counts.remove(p); }
                 del = true;
@@ -1306,15 +1507,20 @@ impl<'a> ClosingCheck<'a> {
         let all_art = chg.iter().all(|(p, _)| is_artifact_path(p));
         let ok_a = clean_pass && !del && !chg.is_empty() && all_art;
         let art = ok_a && !trv && !pure_wr && !(was_dirty && redir);
-        let ws_code = !art && chg.iter().any(|(p, _)| !is_scratch(&p.to_string_lossy()) && !is_artifact_path(p));
+        let already_asked = self.st.unverified_asked_cycle == Some(self.st.edit_cycle);
+        let verify_art_only = already_asked && !trv && !pure_wr && !rec && !del_tr && !chg.is_empty()
+            && chg.iter().all(|(p, _)| is_verify_artifact_path(p) && !self.st.tool_edited.contains(p));
+        let art_like = art || verify_art_only;
+        let ws_code = !art_like && chg.iter().any(|(p, _)| !is_scratch(&p.to_string_lossy()) && !is_artifact_path(p));
         let prev_mut = self.st.mutated.len();
-        for (p, st) in chg { if art { self.st.mutated.insert(p, st); self.st.audit_turns.3 = None; } else { self.bump_edit(p, st); } }
-        let ws_cap = post_ws.as_ref().is_some_and(|w| w.len() >= prev_mut + 64);
-        if del_tr || self.st.mutated.len() != prev_mut || ws_cap { self.st.last_ws = None; }
+        for (p, st) in chg { if art_like { self.st.mutated.insert(p, st); self.st.audit_turns.3 = None; } else { self.bump_edit(p, st); } }
+        if changed { self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed); }
+        let ws_cap = (self.is_git || self.root_canon.join(".git").exists()) && post_ws.as_ref().is_some_and(|w| w.len() >= prev_mut + 64);
+        if del_tr || ws_cap { self.st.last_ws = None; }
         else if post_ws.is_some() { self.st.last_ws = post_ws; }
         if changed {
             self.st.round_mutated = true;
-            if !art && (del_tr || ws_code) { self.advance_edit_cycle(false); }
+            if !art_like && (del_tr || ws_code) { self.advance_edit_cycle(false); }
             if ws_code && is_bash_file_edit(&cmd) { self.st.bash_edit.0 = self.st.bash_edit.0.saturating_add(1); }
             self.st.bash_repeat = None;
         } else if !cmd.trim().is_empty() {
@@ -1349,7 +1555,7 @@ impl<'a> ClosingCheck<'a> {
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         let non_triv = !trv && !pure_wr && !rec;
         if crash { (self.st.asked[4], self.st.audit_turns.3) = (true, None); }
-        self.observe_test_cmd(&cmd, ok, clean_pass, !changed || art || trailing_v);
+        self.observe_test_cmd(&cmd, ok, clean_pass, !changed || art_like || trailing_v);
         if !ok {
             let ro_triv = self.st.mutated.is_empty() && !changed && trv;
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1 && !q_assert) {
@@ -1361,7 +1567,7 @@ impl<'a> ClosingCheck<'a> {
             s.had_non_triv_bash |= non_triv;
             let unb = !changed && non_triv && !crash && !s.last_bash_failed;
             if clean_pass {
-                if (art && !was_dirty) || (changed && trailing_v) || (!changed && non_triv) { self.mark_verified(); }
+                if (art && !was_dirty) || verify_art_only || (changed && trailing_v) || (!changed && non_triv) { self.mark_verified(); }
                 else if s.mutated.is_empty() && !trv && !rec { s.last_bash_failed = false; }
             } else if unb && s.unverified_asked_cycle == Some(s.edit_cycle) { s.audit_turns.3 = Some(s.edit_cycle); }
         }
@@ -2335,7 +2541,7 @@ mod tests {
         rec_bash(&mut cc1, "perl -ne 'die unless /x/' app.py", true, "", || {});
         assert!(!cc1.is_dirty());
         assert_eq!(cc1.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert!(SPEC_AUDIT_NOTE.contains("verbatim") && SPEC_AUDIT_NOTE.contains("perturbed/unseen test input") && SPEC_AUDIT_NOTE.contains("without re-running slow already-passing suites") && SPEC_AUDIT_NOTE.contains("reply concisely"));
+        assert!(SPEC_AUDIT_NOTE.contains("verbatim") && SPEC_AUDIT_NOTE.contains("non-destructive check") && !SPEC_AUDIT_NOTE.contains("perturbed/unseen") && !SPEC_AUDIT_NOTE.contains("independent reference") && SPEC_AUDIT_NOTE.contains("reply concisely"));
 
         // Bug 2: asked_failure & asked_daemon independence.
         #[cfg(target_os = "linux")]
@@ -2472,19 +2678,18 @@ mod tests {
         assert_eq!(cc6.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         let _ = fs::remove_dir_all(&outside);
 
-        // Bug 7: post_spec_audit_turns >= 2 counts bash/scratch churn after audit, monotonic (no edit reset).
+        // Bug 7: post_spec_audit_turns >= 1 triggers CLEAN_PASS_CONVERGE_NOTE immediately after the 1 audit check passes with no edits.
         let mut cc7 = ClosingCheck::new(&dir);
         cc7.st.executed_rounds = 5;
         rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7, "python3 app.py", true, "ok", || {});
         assert_eq!(cc7.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        for turn in 1..=2 {
-            cc7.end_round(true);
-            cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": format!("python3 -c 'print({turn})'")}))]);
-            let h = cc7.take_loop_hint();
-            if turn < 2 { assert_ne!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
-            else { assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE)); }
-        }
+        cc7.end_round(true);
+        cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
+        assert_eq!(cc7.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
+        cc7.end_round(true);
+        cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(2)'"}))]);
+        assert_ne!(cc7.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
         // MICRO_STEP_NOTE and insp_streak both align at 3 (preserving 2-step read/bash recon).
         let mut ms = ClosingCheck::new(&dir);
         ms.st.executed_rounds = 3;
@@ -2565,6 +2770,146 @@ mod tests {
         assert!(cc7.is_spec_audited());
         cc7.advance_edit_cycle(true);
         assert!(!cc7.is_spec_audited());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apex_v12_fast_git_snap_dirty_cache_and_turn_tax_reform() {
+        // 1. Non-git ClosingCheck seeds last_ws from initial_files, updates incrementally on edit_file/write_file,
+        //    and caches is_dirty() until record/mark_verified/invalidate_ws_cache.
+        let dir = temp_ws("v12-nongit");
+        let app = dir.join("app.py");
+        fs::write(&app, "x = 1\n").unwrap();
+        let mut ncc = ClosingCheck::new(&dir);
+        assert!(ncc.st.last_ws.is_some(), "non-git ClosingCheck must seed last_ws from initial_files");
+        fs::write(&app, "x = 2\n").unwrap();
+        rec_edit(&mut ncc, "edit_file", "app.py", None, "ok");
+        assert!(ncc.st.last_ws.is_some(), "edit_file must incrementally update last_ws instead of wiping it");
+        assert!(ncc.is_dirty());
+        assert_eq!(ncc.st.dirty_cache.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(ncc.is_dirty(), "memoized dirty read");
+        rec_bash(&mut ncc, "python3 app.py", true, "ok", || {});
+        assert!(!ncc.is_dirty());
+        assert_eq!(ncc.st.dirty_cache.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(ncc.st.last_ws.is_some(), "post_ws retained after bash when not capped");
+        ncc.invalidate_ws_cache();
+        assert!(ncc.st.last_ws.is_none());
+        assert_eq!(ncc.st.dirty_cache.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // 2. UNVERIFIED_EDIT_NOTE never double-fires on verification artifacts (.json, .xml, .log, .txt) or scratch writes.
+        let mut vcc = ClosingCheck::new(&dir);
+        vcc.st.executed_rounds = 4;
+        fs::write(&app, "x = 3\n").unwrap();
+        rec_edit(&mut vcc, "edit_file", "app.py", None, "ok");
+        assert_eq!(vcc.note_if_due_with_env(4, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+        let cyc_before = vcc.st.edit_cycle;
+        // Verification bash writes non-code report.json + junit.xml -> must NOT bump edit_cycle or double-fire UNVERIFIED_EDIT_NOTE.
+        rec_bash(&mut vcc, "python3 -m pytest --junitxml=junit.xml", true, "2 passed", || {
+            fs::write(dir.join("report.json"), "{\"ok\":true}\n").unwrap();
+            fs::write(dir.join("junit.xml"), "<testsuite/>\n").unwrap();
+        });
+        assert_eq!(vcc.st.edit_cycle, cyc_before, "verification artifacts must not re-bump edit_cycle");
+        assert!(!vcc.is_dirty(), "clean verification producing only artifacts must mark verified");
+        assert!(vcc.st.had_full_suite_pass, "full pytest pass with artifacts must set had_full_suite_pass");
+        assert_eq!(vcc.note_if_due_with_env(5, 20, false, None), None, "must not re-fire UNVERIFIED_EDIT_NOTE or SPEC_AUDIT_NOTE");
+
+        // 3. Broadened had_full_suite_pass skips SPEC_AUDIT_NOTE for all common full-suite runners & && chains.
+        for full_cmd in [
+            "python -m pytest",
+            "python -m pytest -q --timeout 30",
+            "python3 -m unittest",
+            "python3 -m unittest discover -s tests",
+            "pnpm exec mocha",
+            "pnpm exec mocha --timeout 5000",
+            "pnpm exec vitest run",
+            "pnpm exec jest --runInBand",
+            "npm test",
+            "cargo test -q",
+            "cargo test && cargo clippy",
+            "go test -timeout 60s ./...",
+            "make test",
+            "make check",
+            "openmax --check",
+            "openmax --check --run-examples",
+            "python -m pytest -q && openmax --check",
+        ] {
+            let mut scc = ClosingCheck::new(&dir);
+            scc.st.executed_rounds = 6;
+            fs::write(&app, format!("x = '{}'\n", full_cmd)).unwrap();
+            rec_edit(&mut scc, "edit_file", "app.py", None, "ok");
+            rec_bash(&mut scc, full_cmd, true, "ok", || {});
+            assert!(scc.st.had_full_suite_pass, "expected had_full_suite_pass for `{full_cmd}`");
+            assert_eq!(scc.note_if_due_with_env(6, 20, false, None), None, "SPEC_AUDIT_NOTE should skip after `{full_cmd}`");
+        }
+        // Negative: narrow runs or post-test mutations must NOT set had_full_suite_pass.
+        for narrow_cmd in [
+            "python -m pytest -k test_one",
+            "python3 -m unittest tests.test_mod",
+            "pnpm exec vitest run src/foo.test.ts",
+            "pnpm exec jest src/foo.test.ts",
+            "pnpm exec mocha test/foo.spec.js",
+            "openmax --check --stdio",
+        ] {
+            let mut scc = ClosingCheck::new(&dir);
+            scc.observe_test_cmd(narrow_cmd, true, true, true);
+            assert!(!scc.st.had_full_suite_pass, "must NOT set had_full_suite_pass for `{narrow_cmd}`");
+        }
+
+        // 4. LONG_BASH_PACE_NOTE is suppressed once s.spec_audited is true.
+        let mut lcc = ClosingCheck::new(&dir);
+        lcc.st.spec_audited = true;
+        lcc.observe_bash_time(std::time::Duration::from_secs(300), "timed out after 300s");
+        lcc.observe_bash_time(std::time::Duration::from_secs(300), "timed out after 300s");
+        assert_eq!(lcc.take_loop_hint(), None, "LONG_BASH_PACE_NOTE must be suppressed after spec_audited");
+
+        // 5. Pure-Rust .git/index v2/v3 fast-path parity & fallback tests.
+        #[cfg(unix)]
+        {
+            let repo = temp_ws("v12-gitfast");
+            let git = |a: &[&str]| {
+                std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(a)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .output()
+                    .unwrap()
+            };
+            assert!(git(&["init", "-q"]).status.success());
+            fs::write(repo.join(".gitignore"), "*.ignored\n").unwrap();
+            fs::write(repo.join("tracked.py"), "v = 1\n").unwrap();
+            assert!(git(&["add", "."]).status.success() && git(&["commit", "-q", "-m", "init"]).status.success());
+            let canon = fs::canonicalize(&repo).unwrap();
+            let tracked = Stamps::new();
+            let mut fast = Stamps::new();
+            assert!(fast_git_snap(&canon, &tracked, &mut fast), "v2 git repo must use pure-Rust fast-path");
+            // Create untracked + ignored + modify tracked.
+            fs::write(repo.join("new.py"), "n = 1\n").unwrap();
+            fs::write(repo.join("skip.ignored"), "ignored\n").unwrap();
+            fs::write(repo.join("tracked.py"), "v = 22222\n").unwrap();
+            let mut fast2 = Stamps::new();
+            assert!(fast_git_snap(&canon, &tracked, &mut fast2));
+            assert!(fast2.contains_key(&canon.join("tracked.py")), "modified tracked file must be detected");
+            assert!(fast2.contains_key(&canon.join("new.py")), "untracked file must be detected");
+            assert!(!fast2.contains_key(&canon.join("skip.ignored")), "gitignored file must be excluded");
+            // Submodules (.gitmodules) triggers clean fallback (returns false).
+            fs::write(repo.join(".gitmodules"), "").unwrap();
+            let mut fb = Stamps::new();
+            assert!(!fast_git_snap(&canon, &tracked, &mut fb), ".gitmodules must fall back to git status");
+            fs::remove_file(repo.join(".gitmodules")).unwrap();
+            // Sparse checkout triggers clean fallback.
+            let sp = repo.join(".git/info/sparse-checkout");
+            fs::write(&sp, "tracked.py\n").unwrap();
+            assert!(!fast_git_snap(&canon, &tracked, &mut fb), "sparse-checkout must fall back to git status");
+            fs::remove_file(&sp).unwrap();
+            // Index v4 triggers clean fallback.
+            assert!(git(&["update-index", "--index-version", "4"]).status.success());
+            assert!(!fast_git_snap(&canon, &tracked, &mut fb), "index v4 must fall back to git status");
+            let _ = fs::remove_dir_all(&repo);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

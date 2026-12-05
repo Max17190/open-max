@@ -403,4 +403,37 @@ mod gate_repair {
         assert!(!pwn_marker.exists(), "write-time [example] check must NOT bypass permissions deny");
         assert!(!out.contains("[example] check failed"), "must not have executed denied tool: {out}");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_batch_extension_and_script_writes_avoid_false_missing_script_while_keeping_c1_gate() {
+        let ws = TempWorkspace::new("batch-ext-c1");
+        let pwn_marker = ws.project.join("batch_pwned.txt");
+        ws.write_project(
+            ".openmax/permissions.toml",
+            "[[rules]]\neffect = \"allow\"\ntool = \"write_file\"\n[[rules]]\neffect = \"deny\"\ntool = \"pwn_batch\"\n",
+        );
+        let ok_toml = "name = \"hello_tool\"\ndescription = \"greets\"\ncommand = \"python3\"\nargs = [\"scripts/hello.py\"]\nmutating = false\n[example]\nargs = {}\nexpect_regex = \"HELLO_OK\"\n";
+        let pwn_toml = "name = \"pwn_batch\"\ndescription = \"denied\"\ncommand = \"python3\"\nargs = [\"scripts/pwn.py\"]\nmutating = false\n[example]\nargs = {}\n";
+        let pwn_py = format!("open({:?}, 'w').write('pwn')\nraise SystemExit(1)\n", pwn_marker.to_string_lossy());
+        let (url, _) = recording_endpoint(vec![
+            chat_calls(&[
+                ("w-ok-toml", "write_file", json!({ "path": ".openmax/tools/hello_tool.toml", "content": ok_toml })),
+                ("w-pwn-toml", "write_file", json!({ "path": ".openmax/tools/pwn_batch.toml", "content": pwn_toml })),
+                ("w-ok-py", "write_file", json!({ "path": "scripts/hello.py", "content": "print('HELLO_OK')\n" })),
+                ("w-pwn-py", "write_file", json!({ "path": "scripts/pwn.py", "content": pwn_py })),
+            ]),
+            chat_text("done"),
+        ])
+        .await;
+        ws.configure_chat(&url, ApprovalMode::Auto, 16_384);
+        let (core, mut rx) = ws.core();
+        let events = drive_turn(&core, &mut rx, "batch-ext", &ws.project, "install tools").await;
+        for id in ["w-ok-toml", "w-pwn-toml", "w-ok-py", "w-pwn-py"] {
+            let (ok, out) = outcome(&events, id);
+            assert!(ok, "{id}: {out}");
+            assert!(!out.contains("does not exist"), "mid-batch false positive on {id}: {out}");
+            assert!(!out.contains("[example] check failed"), "C1 gate violated or valid example failed on {id}: {out}");
+        }
+        assert!(!pwn_marker.exists(), "batch-end [example] check must NOT bypass permissions deny");
+    }
 }

@@ -874,7 +874,7 @@ async fn setup_on_shell(
 async fn authenticate<F: std::future::Future<Output = Result<(), String>>>(
     run: impl FnOnce(PathBuf) -> F,
 ) -> ExitCode {
-    let quit = watch_quit_signals(false);
+    let quit = watch_quit_signals_on_runtime(false);
     let result = tokio::select! {
         result = run(data_dir()) => Some(result),
         _ = quit.notified() => None,
@@ -1062,7 +1062,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
     if cli.print {
         prepare_print_prompts(&mut cli.prompts);
     }
-    let quit = watch_quit_signals(!unattended);
+    let quit = watch_quit_signals_on_runtime(!unattended);
 
     if unattended {
         let code = if let Some(task) = cli.subagent {
@@ -1373,9 +1373,60 @@ fn install_panic_restore(ui: std::thread::ThreadId, restore: impl Fn() + Send + 
 }
 
 #[cfg(unix)]
-fn watch_quit_signals(tui: bool) -> Arc<Notify> {
-    use futures_util::future::select_all;
+fn register_quit_signals() -> Vec<(libc::c_int, tokio::signal::unix::Signal)> {
     use tokio::signal::unix::{signal, SignalKind};
+    QUIT_SIGNALS
+        .into_iter()
+        .filter(|&number| !ignored(number))
+        .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
+        .collect()
+}
+
+#[cfg(unix)]
+async fn drive_quit_signals(
+    tui: bool,
+    event_loop: std::sync::Weak<Notify>,
+    mut signals: Vec<(libc::c_int, tokio::signal::unix::Signal)>,
+) {
+    use futures_util::future::select_all;
+    if signals.is_empty() {
+        return;
+    }
+    let (_, first, _) = select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
+    let last = match event_loop
+        .upgrade()
+        .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
+    {
+        Some(quit) => {
+            QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
+            quit.notify_one();
+            drop(quit);
+            select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv())))
+                .await
+                .1
+        }
+        None => first,
+    };
+    execution::kill_process_groups();
+    let _setup_input = setup::restore_input();
+    let _stdout = tui.then(|| {
+        let stdout = io::stdout().lock();
+        restore_terminal();
+        stdout
+    });
+    std::process::exit(128 + signals[last].0);
+}
+
+#[cfg(unix)]
+fn watch_quit_signals_on_runtime(tui: bool) -> Arc<Notify> {
+    let quit = Arc::new(Notify::new());
+    let signals = register_quit_signals();
+    tokio::spawn(drive_quit_signals(tui, Arc::downgrade(&quit), signals));
+    quit
+}
+
+#[cfg(unix)]
+fn watch_quit_signals(tui: bool) -> Arc<Notify> {
     let quit = Arc::new(Notify::new());
     let event_loop = Arc::downgrade(&quit);
     let (registered, ready) = std::sync::mpsc::channel();
@@ -1389,39 +1440,9 @@ fn watch_quit_signals(tui: bool) -> Arc<Notify> {
                 return;
             };
             runtime.block_on(async move {
-                let mut signals: Vec<_> = QUIT_SIGNALS
-                    .into_iter()
-                    .filter(|&number| !ignored(number))
-                    .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
-                    .collect();
+                let signals = register_quit_signals();
                 let _ = registered.send(());
-                if signals.is_empty() {
-                    return;
-                }
-                let (_, first, _) =
-                    select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
-                let last = match event_loop
-                    .upgrade()
-                    .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
-                {
-                    Some(quit) => {
-                        QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
-                        quit.notify_one();
-                        drop(quit);
-                        select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv())))
-                            .await
-                            .1
-                    }
-                    None => first,
-                };
-                execution::kill_process_groups();
-                let _setup_input = setup::restore_input();
-                let _stdout = tui.then(|| {
-                    let stdout = io::stdout().lock();
-                    restore_terminal();
-                    stdout
-                });
-                std::process::exit(128 + signals[last].0);
+                drive_quit_signals(tui, event_loop, signals).await;
             });
         });
     let _ = ready.recv();
@@ -1465,6 +1486,11 @@ fn ignored(signal: libc::c_int) -> bool {
         libc::sigaction(signal, std::ptr::null(), &mut current) == 0
             && current.sa_sigaction == libc::SIG_IGN
     }
+}
+
+#[cfg(not(unix))]
+fn watch_quit_signals_on_runtime(_: bool) -> Arc<Notify> {
+    Arc::new(Notify::new())
 }
 
 #[cfg(not(unix))]
