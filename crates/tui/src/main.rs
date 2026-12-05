@@ -749,9 +749,11 @@ fn session(cli: CliArgs) -> io::Result<ExitCode> {
     // The question is a frame of the app's own screen: nothing of the project
     // has loaded yet, and the terminal stays where the first frame put it.
     let ask = || {
+        // Pasted text reaches the card as a paste, which answers nothing.
+        enable_mode(MODE_PASTE, crossterm::event::EnableBracketedPaste);
         let mode = ui::trust_card::ask(&mut terminal, &project, crossterm::event::read)
             .unwrap_or_else(|e| refuse(1, &format!("failed to ask on the terminal: {e}"), None))
-            .ok_or("project remains untrusted")?;
+            .ok_or("project remains untrusted; run openmax again to choose a mode")?;
         trust::grant_trust(&data_dir, &project, mode)?;
         app::draw_shell(&mut terminal, &project).map_err(|e| format!("failed to draw the first frame: {e}"))
     };

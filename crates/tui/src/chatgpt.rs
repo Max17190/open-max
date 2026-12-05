@@ -7,6 +7,9 @@ use open_max_core::{chatgpt, text::one_line};
 /// shows each and keeps for the transcript the ones marked kept.
 pub type Out<'a> = &'a mut (dyn FnMut(String, bool) + Send);
 
+/// Said while the model list loads; the app's panel shows it as what it waits on.
+pub const LOADING: &str = "Loading the model list...";
+
 pub fn print(line: String, _kept: bool) {
     println!("{line}");
 }
@@ -34,7 +37,7 @@ pub async fn run(dir: &Path, action: &str, account: &str, out: Out<'_>, stop: St
             };
             // The sign-in saves in its last step, with no wait after it: a stop lands before the save or loses to it.
             let login = chatgpt::login(dir, account, |url| {
-                out(format!("Continue with ChatGPT in your browser:\n{url}"), false);
+                out(format!("Sign in with ChatGPT in your browser. If it did not open, use this link:\n{url}"), false);
                 let mut cmd = Command::new(open);
                 cmd.arg(url)
                     .stdin(Stdio::null())
@@ -64,6 +67,7 @@ pub async fn run(dir: &Path, action: &str, account: &str, out: Out<'_>, stop: St
 
 async fn refresh_models(dir: &Path, account: &str, out: Out<'_>, stop: Stop<'_>) -> Result<(), String> {
     // Loading the list can be given up; saving it cannot. The sign-in before it is already saved, so a stop here says what is left to do.
+    out(LOADING.into(), false);
     let catalog = tokio::select! {
         biased;
         catalog = chatgpt::models(dir, account) => catalog?,

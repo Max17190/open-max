@@ -20,13 +20,25 @@ const OPENAI: &str = "https://api.openai.com/v1";
 const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 const LIMIT: usize = 1024 * 1024;
 
+/// What a sign-out says where no connection exists to sign out of.
+pub(crate) const NOTHING_CONFIGURED: &str = "no configured providers; use /login or openmax --login first";
+
 pub(crate) type Selection = (String, String);
+
+/// A question's title as its label and the hint after it: "API key (hidden)" is "API key" and "hidden".
+pub(crate) fn label(title: &str) -> (&str, &str) {
+    title.split_once(" (").map_or((title, ""), |(label, hint)| (label, hint.strip_suffix(')').unwrap_or(hint)))
+}
 pub(crate) type Choice = (String, String);
 
 /// What the wizard sends the app's panel, which draws it and sends each answer back.
 pub(crate) enum PanelMsg {
-    /// Progress, shown while the panel is open.
+    /// Something to know, shown while the panel is open.
     Note(String),
+    /// What the wizard is waiting on; the next message replaces it.
+    Progress(String),
+    /// What the answer to the question labelled `.0` was taken as, where that is not what was typed.
+    Took(String, String),
     /// An outcome the user keeps once the panel closes.
     Outcome(String),
     Ask(Ask),
@@ -42,6 +54,10 @@ pub(crate) struct Ask {
     pub choices: Option<Vec<Choice>>,
     /// Why the answer before this one was refused.
     pub error: Option<String>,
+    /// What the answer starts as: a refused answer to correct.
+    pub initial: Option<String>,
+    /// What an empty answer stands for.
+    pub offer: Option<String>,
     pub reply: tokio::sync::oneshot::Sender<String>,
 }
 
@@ -52,7 +68,7 @@ pub(crate) fn matching<'a>(choices: &'a [Choice], typed: &str) -> Vec<&'a Choice
     let needle = typed.to_lowercase();
     choices
         .iter()
-        .filter(|(id, label)| format!("{id} {label}").to_lowercase().contains(&needle))
+        .filter(|(id, shown)| format!("{id} {}", label(shown).0).to_lowercase().contains(&needle))
         .collect()
 }
 
@@ -74,7 +90,7 @@ pub async fn run(
     if !has_terminal() {
         return Err("provider setup needs an interactive terminal".into());
     }
-    flow(dir, action, target, Prompts { events: None, panel: None, cancel: None, error: None }).await
+    flow(dir, action, target, Prompts { events: None, panel: None, cancel: None, error: None, offer: None, replay: Default::default() }).await
 }
 
 /// The wizard in the app's panel: every question and line goes to `panel`.
@@ -84,8 +100,10 @@ pub(crate) async fn run_in_panel(
     target: Option<String>,
     panel: Panel,
     cancel: Cancel,
+    replay: Vec<(String, String)>,
 ) -> Result<Option<Selection>, String> {
-    flow(&dir, action, target.as_deref(), Prompts { events: None, panel: Some(panel), cancel: Some(cancel), error: None }).await
+    let prompts = Prompts { events: None, panel: Some(panel), cancel: Some(cancel), error: None, offer: None, replay: replay.into() };
+    flow(&dir, action, target.as_deref(), prompts).await
 }
 
 /// The panel's request to stop: true once asked, and a panel that is gone has asked.
@@ -118,7 +136,7 @@ async fn flow(
                     ("chatgpt", "OpenAI: ChatGPT plan (browser sign-in)"),
                     ("openai", "OpenAI API (API key, separate billing)"),
                     ("anthropic", "Anthropic API (API key, separate billing)"),
-                    ("custom", "Other compatible API"),
+                    ("custom", "Other compatible API (any OpenAI-compatible URL, local or hosted)"),
                 ]
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
@@ -156,7 +174,11 @@ async fn flow(
                     prompts.commit().await?;
                 }
                 let mut out = move |line: String, kept: bool| {
-                    let _ = panel.send(if kept { PanelMsg::Outcome(line) } else { PanelMsg::Note(line) });
+                    let _ = panel.send(match kept {
+                        true => PanelMsg::Outcome(line),
+                        false if line == crate::chatgpt::LOADING => PanelMsg::Progress(line),
+                        false => PanelMsg::Note(line),
+                    });
                 };
                 let stop = std::pin::pin!(cancelled(&mut prompts.cancel));
                 crate::chatgpt::run(dir, verb, acct, &mut out, &mut { stop }).await
@@ -198,22 +220,37 @@ async fn flow(
         }
         return Ok(None);
     }
-    let name = if name == "custom" {
-        prompts
-            .ask_until("Connection name (letters, digits, hyphens or underscores)", false, |n| {
+    const ASK_URL: &str = "API base URL (including /v1 when required, such as http://localhost:11434/v1)";
+    let checked_url = |b: String| {
+        let b = with_scheme(b.trim_end_matches('/'));
+        validate_url(&b).map(|_| b)
+    };
+    // A new connection gives its URL first: the name it is then offered comes from the host.
+    let (name, asked) = if name == "custom" {
+        let base = prompts.ask_until(ASK_URL, false, None, checked_url).await?;
+        prompts.took(ASK_URL, &base);
+        let offer = suggested_name(&base, &snapshot);
+        let ask_name = format!("Connection name (letters, digits, hyphens or underscores; Enter accepts {offer})");
+        prompts.offer = Some(offer);
+        let name = prompts
+            .ask_until(&ask_name, false, None, |n| {
                 let valid = (1..=64).contains(&n.len())
                     && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                let elsewhere = snapshot.get(&n).is_some_and(|old| old["base_url"].as_str().map(|s| s.trim_end_matches('/')) != Some(base.as_str()));
                 if matches!(n.as_str(), "chatgpt" | "openai" | "anthropic" | "custom") {
                     Err("choose a connection name other than chatgpt, openai, anthropic, or custom")
+                } else if elsewhere {
+                    Err("a connection with this name uses another URL; choose another name")
                 } else if snapshot.contains_key(&n) || valid {
                     Ok(n)
                 } else {
                     Err("a connection name is 1 to 64 letters, digits, hyphens or underscores")
                 }
             })
-            .await?
+            .await?;
+        (name, Some(base))
     } else {
-        name
+        (name, None)
     };
     let previous = snapshot.get(&name).cloned();
     let (preset, env) = match name.as_str() {
@@ -236,14 +273,14 @@ async fn flow(
             );
         }
     }
-    const ASK_URL: &str = "API base URL (including /v1 when required)";
-    let checked_url = |b: String| {
-        let b = b.trim_end_matches('/').to_owned();
-        validate_url(&b).map(|_| b)
-    };
-    let mut base = match preset.or_else(|| entry["base_url"].as_str()) {
-        Some(base) => base.trim_end_matches('/').to_owned(),
-        None => prompts.ask_until(ASK_URL, false, checked_url).await?,
+    let stored = preset.or_else(|| entry["base_url"].as_str()).map(|base| base.trim_end_matches('/').to_owned());
+    let mut base = match asked.or(stored) {
+        Some(base) => base,
+        None => {
+            let base = prompts.ask_until(ASK_URL, false, None, checked_url).await?;
+            prompts.took(ASK_URL, &base);
+            base
+        }
     };
     let mut local = validate_url(&base)?;
     let billed = if local {
@@ -252,19 +289,36 @@ async fn flow(
         " API usage is billed by this provider."
     };
     let (shown, shown_base) = (one_line(&name), one_line(&base));
-    prompts.say(format!("Connecting {shown} to {shown_base}.{billed}"));
+    // The panel lists the name and the URL as answers already.
+    match prompts.panel {
+        Some(_) if billed.is_empty() => {}
+        Some(_) => prompts.say(billed.trim().into()),
+        None => prompts.say(format!("Connecting {shown} to {shown_base}.{billed}")),
+    }
     let native = entry["wire_api"] == "anthropic" || (name == "anthropic" && previous.is_none());
     if native {
         prompts.say("This connection uses the native Messages API with model-dependent reasoning effort.".into());
     } else if name == "anthropic" {
         prompts.say("This connection uses the compatible API, which does not provide prompt caching.".into());
     }
+    // A connection given again keeps its key unless another is typed: the one written
+    // in it, or else the one in the first set variable it names.
+    let named = &entry["api_key_env"];
+    let named = named.as_array().map_or_else(|| vec![named], |names| names.iter().collect());
+    let saved = entry["api_key"]
+        .as_str()
+        .and_then(|raw| providers::expand_headers(&[(String::from("k"), raw.to_owned())].into()).pop().map(|(_, key)| key))
+        .or_else(|| named.iter().find_map(|name| std::env::var(name.as_str()?).ok()).map(|key| key.trim().to_owned()))
+        .filter(|key| !key.is_empty());
     let prompt = match env.filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty())) {
+        _ if saved.is_some() => "API key (hidden; Enter keeps the saved key)".into(),
         Some(k) => format!("API key (hidden; Enter copies {k} into this connection)"),
         None if local => "API key (hidden; leave empty if the server does not require one)".into(),
+        None if name == "openai" => "API key (hidden; create one at https://platform.openai.com/api-keys)".into(),
+        None if name == "anthropic" => "API key (hidden; create one at https://platform.claude.com/settings/keys)".into(),
         None => "API key (hidden)".into(),
     };
-    let mut key = prompts.ask_key(&prompt, env, local).await?;
+    let mut key = prompts.ask_key(&prompt, saved.as_deref(), env, local).await?;
     let headers = ensure_obj_mut(&mut entry, "headers", "provider headers must be an object")?;
     if headers.keys().any(|k| is_credential_header(k)) {
         return Err(
@@ -276,7 +330,7 @@ async fn flow(
         headers.insert("anthropic-version".into(), json!("2023-06-01"));
         let ws = prompts
             .ask(
-                "Workspace ID (leave empty for a workspace-scoped key)",
+                "Workspace ID (optional; only for a key that spans workspaces)",
                 false,
             )
             .await?;
@@ -287,21 +341,49 @@ async fn flow(
         }
     }
     let models = loop {
-        prompts.say("Checking access and loading available models...".into());
-        let found = tokio::select! {
+        prompts.progress("Checking access and loading available models...");
+        let mut found = tokio::select! {
             biased;
             found = discover(&base, &key, headers, base == OPENAI, native) => found,
             () = cancelled(&mut prompts.cancel) => return Err("Cancelled".into()),
         };
+        // A URL given without its /v1 has no catalog where one was looked for: the one under /v1 says so.
+        if preset.is_none() && !base.ends_with("/v1") && matches!(&found, Ok(models) if models.is_empty()) {
+            let deeper = format!("{base}/v1");
+            let under = tokio::select! {
+                biased;
+                under = discover(&deeper, &key, headers, false, native) => under,
+                () = cancelled(&mut prompts.cancel) => return Err("Cancelled".into()),
+            };
+            let answers = match &under {
+                Ok(models) => !models.is_empty(),
+                Err(e) => e.starts_with("model discovery returned HTTP 401") || e.starts_with("model discovery returned HTTP 403"),
+            };
+            if answers {
+                prompts.say(format!("Using {}: this server's API is under /v1.", one_line(&deeper)));
+                prompts.took(ASK_URL, &deeper);
+                (base, found) = (deeper, under);
+            }
+        }
         match found {
-            Ok(models) => break models,
+            Ok(models) => {
+                if !models.is_empty() {
+                    let count = models.len();
+                    prompts.say(format!("Connected: {count} model{} available.", if count == 1 { "" } else { "s" }));
+                }
+                break models;
+            }
             Err(e) => match e
                 .strip_prefix("model discovery returned HTTP ")
                 .and_then(|s| s.split(';').next())
             {
                 Some(s @ ("401" | "403")) => {
-                    prompts.fail(format!("The provider rejected access (HTTP {s}). Enter the API key again, or press Esc to cancel."));
-                    key = prompts.ask_key("API key (hidden)", None, local).await?;
+                    prompts.fail(if key.is_empty() {
+                        format!("This server requires an API key (HTTP {s}).")
+                    } else {
+                        format!("The provider rejected this key (HTTP {s}). Enter the API key again.")
+                    });
+                    key = prompts.ask_key("API key (hidden)", None, None, local).await?;
                 }
                 // The panel keeps the answers given so far: the check runs again, or the URL changes.
                 _ if prompts.panel.is_some() => {
@@ -314,10 +396,11 @@ async fn flow(
                     match prompts.pick("The check did not pass", &next).await?.as_str() {
                         "retry" => {}
                         "url" => {
-                            base = prompts.ask_until(ASK_URL, false, checked_url).await?;
+                            base = prompts.ask_until(ASK_URL, false, Some(base.clone()), checked_url).await?;
+                            prompts.took(ASK_URL, &base);
                             local = validate_url(&base)?;
                             if key.is_empty() && !local {
-                                key = prompts.ask_key("API key (hidden)", None, local).await?;
+                                key = prompts.ask_key("API key (hidden)", None, None, local).await?;
                             }
                         }
                         _ => return Err("Cancelled".into()),
@@ -330,7 +413,7 @@ async fn flow(
     let model = if models.is_empty() {
         prompts.say("This endpoint does not expose a model catalog, so access could not be verified. Enter its exact model ID.".into());
         prompts
-            .ask_until("Model ID", false, |id| {
+            .ask_until("Model ID", false, None, |id| {
                 (1..=256)
                     .contains(&id.len())
                     .then_some(id)
@@ -340,7 +423,10 @@ async fn flow(
     } else {
         let choices: Vec<_> = models
             .iter()
-            .filter_map(|m| m["id"].as_str().map(|id| (id.to_owned(), id.to_owned())))
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                Some((id.to_owned(), reported_window(m).map_or_else(|| id.to_owned(), |n| format!("{id} ({} context)", compact_tokens(n)))))
+            })
             .collect();
         prompts
             .pick("Choose a model (type to filter)", &choices)
@@ -350,16 +436,13 @@ async fn flow(
         .iter()
         .find(|m| m["id"] == model)
         .unwrap_or(&Value::Null);
-    let window = ["context_window", "context_length", "max_input_tokens"]
-        .iter()
-        .find_map(|k| metadata[*k].as_u64())
-        .filter(|&n| n > 0 && usize::try_from(n).is_ok());
+    let window = reported_window(metadata);
     let window = match window {
         Some(n) => n,
         None => {
             prompts.say("The API did not report this model's context window. Use the value from its documentation.".into());
             prompts
-                .ask_until("Context window in tokens (such as 128000 or 128k)", false, |t| {
+                .ask_until("Context window in tokens (such as 128000 or 128k)", false, None, |t| {
                     context_window(&t).ok_or("a context window is a positive number of tokens, such as 128000 or 128k")
                 })
                 .await?
@@ -379,9 +462,13 @@ async fn flow(
     record_model(catalog, &model, window, metadata, inherited);
     obj.insert("base_url".into(), json!(base));
     let keyless = key.is_empty();
-    if keyless {
+    if saved.as_deref() == Some(key.as_str()) {
+        // The saved key stays as it is written, which may name a variable.
+    } else if keyless {
         obj.remove("api_key");
+        obj.remove("api_key_env");
     } else {
+        obj.remove("api_key_env");
         let stored = if key.starts_with('$') {
             format!("${key}")
         } else {
@@ -389,7 +476,6 @@ async fn flow(
         };
         obj.insert("api_key".into(), json!(stored));
     }
-    obj.remove("api_key_env");
     prompts.commit().await?;
     providers::edit_catalog(dir, |entries| {
         unchanged(entries.get(&name), previous.as_ref())?;
@@ -512,14 +598,70 @@ fn unchanged(current: Option<&Value>, previous: Option<&Value>) -> Result<(), St
     }
 }
 
+/// The context window a model's catalog entry reports.
+fn reported_window(model: &Value) -> Option<u64> {
+    ["context_window", "context_length", "max_input_tokens"]
+        .iter()
+        .find_map(|k| model[*k].as_u64())
+        .filter(|&n| n > 0 && usize::try_from(n).is_ok())
+}
+
+/// A token count as a person reads it: 200k, 1M, and 32k for 32768.
+fn compact_tokens(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 && n % 100_000 == 0 => format!("{}M", n as f64 / 1e6),
+        n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{}M", n >> 20),
+        n if n >= 1000 && n % 1000 == 0 => format!("{}k", n / 1000),
+        n if n >= 1024 && n % 1024 == 0 => format!("{}k", n / 1024),
+        n => n.to_string(),
+    }
+}
+
+/// Whether `host` names this machine.
+fn is_loopback(host: &str) -> bool {
+    host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `typed` with `http://` in front where it names a server on this machine
+/// and gives no scheme, as `localhost:11434/v1` does.
+fn with_scheme(typed: &str) -> String {
+    let host = typed.split('/').next().unwrap_or("");
+    let host = host.rsplit_once(':').filter(|(h, port)| !h.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
+    if !typed.contains("://") && is_loopback(host) {
+        format!("http://{typed}")
+    } else {
+        typed.to_owned()
+    }
+}
+
+/// A name to offer for a new connection to `base`: `local` for this machine,
+/// otherwise the host's own name (`api.example.com` gives `example`), with a
+/// number where a connection already has it.
+fn suggested_name(base: &str, taken: &Map<String, Value>) -> String {
+    let host = reqwest::Url::parse(base).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    let stem = match labels.as_slice() {
+        _ if is_loopback(&host) => "local",
+        [.., name, _tld] => name,
+        _ => host.as_str(),
+    };
+    let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(48).collect();
+    let stem = if stem.is_empty() || matches!(stem.as_str(), "chatgpt" | "openai" | "anthropic" | "custom") { "api".to_owned() } else { stem };
+    (1..).map(|n| if n == 1 { stem.clone() } else { format!("{stem}-{n}") }).find(|name| !taken.contains_key(name)).unwrap_or(stem)
+}
+
 fn validate_url(base: &str) -> Result<bool, String> {
+    if base.chars().any(char::is_whitespace) {
+        return Err("a URL has no spaces".into());
+    }
+    if !base.contains("://") {
+        return Err("start the URL with https://, or http:// for a server on this machine, such as http://localhost:11434/v1".into());
+    }
     let url = reqwest::Url::parse(base).map_err(|_| "invalid API base URL")?;
-    let local = url.host_str().is_some_and(|h| {
-        h == "localhost"
-            || h.trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let local = url.host_str().is_some_and(is_loopback);
+    if url.scheme() == "http" && !local && url.host_str().is_some() {
+        return Err("plain HTTP is allowed only for a server on this machine; use HTTPS for other hosts".into());
+    }
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -702,7 +844,8 @@ fn draw_prompt(
     } else {
         one_line(text).chars().take(width).collect()
     };
-    write!(out, "> {shown}\r\n")?;
+    let mark = if filtered.is_some() { "filter: " } else { "> " };
+    write!(out, "{mark}{shown}\r\n")?;
     let mut written = 1u16;
     if let Some(items) = filtered {
         for (i, (_, label)) in items
@@ -728,6 +871,13 @@ struct Prompts {
     panel: Option<Panel>,
     cancel: Option<Cancel>,
     error: Option<String>,
+    /// What an empty answer to the next question stands for.
+    offer: Option<String>,
+    /// Answers the panel already has, each with its question's label, given
+    /// again without asking: a step back is the wizard run again up to the
+    /// question before. An answer is given only to the question it was for,
+    /// and none once the run parts from the one that took them.
+    replay: std::collections::VecDeque<(String, String)>,
 }
 impl Prompts {
     /// A line for the user; `kept` marks an outcome that outlives the panel.
@@ -742,6 +892,21 @@ impl Prompts {
         self.line(text, false);
     }
 
+    /// What the wizard waits on next.
+    fn progress(&self, text: &str) {
+        match &self.panel {
+            Some(panel) => drop(panel.send(PanelMsg::Progress(text.to_owned()))),
+            None => self.say(text.to_owned()),
+        }
+    }
+
+    /// Tells the panel what the answer to `title` was taken as.
+    fn took(&self, title: &str, value: &str) {
+        if let Some(panel) = &self.panel {
+            let _ = panel.send(PanelMsg::Took(label(title).0.to_owned(), value.to_owned()));
+        }
+    }
+
     /// Waits for the panel's leave to save; a panel that closed first cancels.
     async fn commit(&self) -> Result<(), String> {
         let Some(panel) = &self.panel else { return Ok(()) };
@@ -752,6 +917,7 @@ impl Prompts {
 
     /// Why an answer was refused, shown with the question that follows.
     fn fail(&mut self, why: String) {
+        self.replay.clear();
         match self.panel {
             Some(_) => self.error = Some(why),
             None => eprintln!("{why}"),
@@ -759,35 +925,44 @@ impl Prompts {
     }
 
     async fn ask(&mut self, title: &str, secret: bool) -> Result<String, String> {
-        self.input(title, secret, None).await
+        self.input(title, secret, None, None).await
     }
 
+    /// Asks until `check` takes the answer, which starts as `initial`; a
+    /// refused answer that is no secret comes back to be corrected.
     async fn ask_until<T, E: std::fmt::Display>(
         &mut self,
         title: &str,
         secret: bool,
+        mut initial: Option<String>,
         check: impl Fn(String) -> Result<T, E>,
     ) -> Result<T, String> {
+        let offer = self.offer.take();
         loop {
-            match check(self.ask(title, secret).await?) {
+            self.offer.clone_from(&offer);
+            let typed = self.input(title, secret, None, initial.take()).await?;
+            match check(typed.clone()) {
                 Ok(ans) => return Ok(ans),
-                Err(why) => self.fail(why.to_string()),
+                Err(why) => {
+                    self.fail(why.to_string());
+                    initial = (!secret).then_some(typed);
+                }
             }
         }
     }
 
+    /// Asks for a key; an empty answer stands for the `saved` one, or else the one in `env`.
     async fn ask_key(
         &mut self,
         prompt: &str,
+        saved: Option<&str>,
         env: Option<&str>,
         local: bool,
     ) -> Result<String, String> {
-        self.ask_until(prompt, true, |typed| {
-            let key = if typed.is_empty() {
-                env.and_then(|k| std::env::var(k).ok()).unwrap_or_default()
-            } else {
-                typed
-            };
+        let held = saved.map(str::to_owned).or_else(|| env.and_then(|k| std::env::var(k).ok())).filter(|k| !k.trim().is_empty());
+        self.offer.clone_from(&held);
+        self.ask_until(prompt, true, None, |typed| {
+            let key = if typed.is_empty() { held.clone().unwrap_or_default() } else { typed };
             match reqwest::header::HeaderValue::from_str(&key) {
                 Ok(_) if !key.is_empty() || local => Ok(key),
                 _ => Err("enter a valid API key; only a server on this machine may take none"),
@@ -798,9 +973,9 @@ impl Prompts {
 
     async fn pick(&mut self, title: &str, choices: &[(String, String)]) -> Result<String, String> {
         if choices.is_empty() {
-            return Err("no configured providers; use /login or openmax --login first".into());
+            return Err(NOTHING_CONFIGURED.into());
         }
-        self.input(title, false, Some(choices)).await
+        self.input(title, false, Some(choices), None).await
     }
 
     async fn input(
@@ -808,14 +983,22 @@ impl Prompts {
         title: &str,
         secret: bool,
         choices: Option<&[(String, String)]>,
+        initial: Option<String>,
     ) -> Result<String, String> {
+        let offer = self.offer.take();
         if let Some(panel) = &self.panel {
+            match self.replay.pop_front() {
+                Some((asked, answer)) if asked == label(title).0 && self.error.is_none() => return Ok(answer),
+                _ => self.replay.clear(),
+            }
             let (reply, answer) = tokio::sync::oneshot::channel();
             let ask = Ask {
                 title: title.to_owned(),
                 secret,
                 choices: choices.map(<[Choice]>::to_vec),
                 error: self.error.take(),
+                initial,
+                offer,
                 reply,
             };
             // A panel that closed, or that dropped the question, cancelled the wizard.
@@ -825,7 +1008,7 @@ impl Prompts {
         let events = self.events.get_or_insert_with(EventStream::new);
         let _mode = InputMode::enter()?;
         eprint!("{}\r\n", one_line(title));
-        let (mut text, mut selected, mut rows) = (String::new(), 0usize, 0u16);
+        let (mut text, mut selected, mut rows) = (initial.unwrap_or_default(), 0usize, 0u16);
         loop {
             let filtered = matching(choices.unwrap_or_default(), &text);
             let max_sel = filtered.len().saturating_sub(1);
@@ -847,7 +1030,10 @@ impl Prompts {
                     match k.code {
                         KeyCode::Esc => return Err("Cancelled".into()),
                         KeyCode::Char('c' | 'd') if ctrl => return Err("Cancelled".into()),
-                        KeyCode::Enter if choices.is_none() => return Ok(text.trim().to_owned()),
+                        KeyCode::Enter if choices.is_none() => {
+                            let typed = text.trim();
+                            return Ok(if typed.is_empty() { offer.unwrap_or_default() } else { typed.to_owned() });
+                        }
                         KeyCode::Enter => {
                             if let Some((id, _)) = filtered.get(selected) {
                                 return Ok(id.to_string());

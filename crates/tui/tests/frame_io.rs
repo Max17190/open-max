@@ -460,8 +460,8 @@ fn connect_keyless(s: &mut Session, command: &str, name: &str, base: &str) {
         s.write(b"other\r");
     }
     for (asked, ans) in [
-        ("letters, digits, hyphens or underscores", name),
         ("including /v1 when required", base),
+        ("letters, digits, hyphens or underscores", name),
         ("leave empty if the server does not require one", ""),
         ("Choose a model", ""),
     ] {
@@ -650,25 +650,26 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
     let orig_cfg = std::fs::read(s.ws.data.join("settings.json")).unwrap();
 
     begin(&mut s, "/login fixture", "leave empty if the server does not require one");
-    assert!(s.screen_now().contains("Connect a provider") && s.screen_now().contains("Connecting fixture to"));
+    assert!(s.screen_now().contains("Connect a provider") && s.screen_now().contains("esc close"));
     s.write(b"cd\x7f\x7f\x1b[120;1:3u\x01\x1bqX");
     let paste = format!(
         "\x1b[200~{key}\x1b[201~\x7f\x1b[200~bad\npaste\x1b[201~\x1b[200~{key}\x1b[201~z\r"
     );
     s.write_bounded(paste.as_bytes());
-    assert!(s.see("Choose a model").contains("✓ API key"));
+    let models = s.see("Choose a model");
+    assert!(models.contains("✓ API key") && models.contains("fixture-model  32k context") && models.contains("Connected: 2 models available."));
+    // A list filters by its names, not by what is said beside them.
     s.write(b"x");
     assert!(!s.see("⌕ x").contains("other-model"));
     s.write(b"\x7f");
     s.see("other-model");
     s.write(b"\x1b[B\x1b[A\r");
-    // The wizard's outcome is in the transcript once the model picker that follows it closes.
-    assert!(s.see("type to filter").contains("fixture-model"));
+    // The model chosen in the wizard is the one in use, whatever was selected before.
+    s.see("model set to fixture-model from fixture");
     assert!(find(&s.out, b"$fixture-hidden-key", 0).is_none());
-    assert_eq!(
-        std::fs::read(s.ws.data.join("settings.json")).unwrap(),
-        orig_cfg
-    );
+    assert_ne!(std::fs::read(s.ws.data.join("settings.json")).unwrap(), orig_cfg);
+    let cfg = open_max_core::config::load(&s.ws.data).unwrap();
+    assert_eq!((cfg.provider.as_deref(), cfg.model.as_str()), (Some("fixture"), "fixture-model"));
     let cat = s.ws.json_data("providers.json");
     assert_eq!(cat["providers"]["fixture"]["api_key"], format!("${key}"));
     let ms = cat["providers"]["fixture"]["models"].as_array().unwrap();
@@ -677,13 +678,15 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
         .any(|m| m["id"] == "fixture-model" && m["context_tokens"] == 32768));
     let hdr = srv.headers.lock().unwrap()[0].to_ascii_lowercase();
     assert!(hdr.contains(&format!("authorization: bearer {key}\r\n")));
-    s.write(b"\x1b");
     s.see("Saved connection fixture.");
 
+    // Disconnecting the provider in use leaves no selection pointing at it.
     begin(&mut s, "/logout fixture", "Disconnect fixture?");
     s.write(b"\x1b[B\r");
-    let left = s.see("Provider disconnected. Use /model or /login.");
+    let left = s.see("no model is selected. Use /model or /login.");
     assert!(left.contains("Disconnected fixture locally.") && left.contains("The credentials remain valid at the provider"));
+    let cfg = open_max_core::config::load(&s.ws.data).unwrap();
+    assert_eq!((cfg.provider, cfg.model.as_str()), (None, ""));
     assert!(s.ws.json_data("providers.json")["providers"]
         .get("fixture")
         .is_none());
@@ -698,37 +701,63 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
         "main-subject"
     );
 
-    // Ctrl+C and Esc close the wizard and save nothing; the conversation is back under it.
+    // Ctrl+C closes the wizard from any step and Esc from the first, and
+    // nothing is saved; the conversation is back under it. From a later
+    // step Esc goes back one question, with what was answered there to change.
     let catalog = std::fs::read(s.ws.data.join("providers.json")).unwrap();
-    for (typed, close) in [(&b""[..], &b"\x03"[..]), (b"other\rnever-saved\r", b"\x1b")] {
-        begin(&mut s, "/login", "Other compatible API");
-        s.write(typed);
-        s.see(if typed.is_empty() { "Other compatible API" } else { "including /v1 when required" });
-        s.write(close);
+    let closed = |s: &mut Session| {
         s.screen_when(10, |t| !t.contains("Connect a provider"));
         assert!(s.screen_now().contains("Provider disconnected") && !s.screen_now().contains("Connect a provider"));
-    }
-    // Esc does not wait for a check the server never answers, and the panel
-    // follows the terminal's size while it is open.
+    };
+    begin(&mut s, "/login", "Other compatible API");
+    assert!(s.screen_now().contains("esc close") && !s.screen_now().contains("esc back"));
+    s.write(b"\x03");
+    closed(&mut s);
+    begin(&mut s, "/login", "Other compatible API");
+    s.write(b"other\r");
+    s.see("including /v1 when required");
+    // A refused answer stays in the field to be corrected.
+    s.write(b"never-saved\r");
+    let refused = s.see("start the URL with https://");
+    assert!(refused.contains("❯ never-saved") && refused.contains("esc back · ctrl+c close"), "{refused}");
+    s.write(b"\x1b");
+    let first = s.screen_when(10, |t| t.contains("esc close") && t.contains("▸ Other compatible API"));
+    assert!(first.contains("▸ Other compatible API") && !first.contains("✓ Provider"), "{first}");
+    s.write(b"\r");
+    s.see("including /v1 when required");
+    s.write(b"\x03");
+    closed(&mut s);
+    begin(&mut s, "/login", "Other compatible API");
+    s.write(b"\x1b");
+    closed(&mut s);
+    // Esc does not wait for a check the server never answers: it returns to
+    // the question before. The panel follows the terminal's size while it is open.
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     begin(&mut s, "/login", "Other compatible API");
     s.write(b"other\r");
-    s.see("letters, digits, hyphens or underscores");
-    s.write(b"held\r");
     s.see("including /v1 when required");
-    s.write(format!("http://{}/v1\r", held.local_addr().unwrap()).as_bytes());
+    s.write(format!("{}/v1\r", held.local_addr().unwrap()).as_bytes());
+    // A server on this machine needs no scheme typed, and is offered a name.
+    let named = s.see("Enter accepts local");
+    assert!(named.contains(&format!("✓ API base URL  http://{}/v1", held.local_addr().unwrap())), "{named}");
+    s.write(b"held\r");
     s.see("leave empty if the server does not require one");
     set_size(&s.controller, 50, 12);
     (s.cols, s.rows) = (50, 12);
     let narrow = s.screen_when(10, |t| t.lines().next().is_some_and(|top| top.trim_end().ends_with('╮') && top.chars().count() <= 50));
     // Short of rows, the question and its keys stay and the answers above scroll away.
-    assert!(narrow.contains("API key") && narrow.contains("❯") && narrow.contains("esc cancel"), "{narrow}");
+    assert!(narrow.contains("API key") && narrow.contains("❯") && narrow.contains("enter confirm · esc back · ctrl+c close"), "{narrow}");
     set_size(&s.controller, 80, 24);
     (s.cols, s.rows) = (80, 24);
     s.see("✓ Connection name  held");
     s.write(b"\r");
     s.see("Checking access and loading available models");
     s.write(b"\x1b");
+    let back = s.screen_when(3, |t| t.contains("leave empty if the server does not require one"));
+    assert!(back.contains("✓ Connection name  held") && !back.contains("Checking access") && !back.contains("✓ API key"), "{back}");
+    s.write(b"\r");
+    s.see("Checking access and loading available models");
+    s.write(b"\x03");
     let closed = s.screen_when(3, |t| !t.contains("Connect a provider"));
     assert!(!closed.contains("Connect a provider") && closed.contains("Provider disconnected"), "{closed}");
     drop(held);
@@ -779,18 +808,24 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
         (Some("solo"), "alpha")
     );
 
-    // Disconnect active provider, connect replacement, refuse unknown model without context window.
+    // With the provider in use disconnected, a prompt has no model to go to:
+    // it waits while the wizard connects one, comes back to the composer if
+    // the wizard is closed, and goes out by itself once a model is there.
     s.write(b"/logout solo\r");
     s.see("Disconnect solo?");
     s.write(b"\x1b[B\r");
     s.see("Use /model or /login.");
-    connect_keyless(&mut s, "/login custom", "replacement", &srv.url);
-    let picker = s.see("type to filter");
-    assert!(picker.contains("replacement") && !picker.contains("solo"));
+    s.write(b"held words\r");
+    let waits = s.see("Connect a model to send your prompt");
+    assert!(waits.contains("Other compatible API") && !waits.contains("❯ held words"), "{waits}");
+    s.write(b"\x03");
+    let returned = s.screen_when(10, |t| !t.contains("Connect a provider") && t.contains("❯ held words"));
+    assert!(returned.contains("❯ held words") && !returned.contains("no endpoint"), "{returned}");
     s.write(b"\r");
-    s.screen_when(5, |t| !t.contains("navigate"));
-    s.write(b"hello\r");
-    s.see_settled("second reply");
+    s.see("Connect a model to send your prompt");
+    connect_keyless(&mut s, "", "replacement", &srv.url);
+    let sent = s.see_settled("second reply");
+    assert!(sent.contains("model set to alpha from replacement") && sent.contains("❯ held words"), "{sent}");
     s.write(b"/model beta\r");
     assert!(!s
         .see("no context window saved for beta")
@@ -806,45 +841,73 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
 #[test]
 fn a_failed_check_keeps_the_wizard_on_its_step() {
     let srv = Server::json(&[
+        ("404 Not Found", "{}"),
         ("401 Unauthorized", r#"{"error":"no"}"#),
         ("200 OK", LOGIN_CATALOG),
         ("200 OK", &said("fixed reply")),
+        ("200 OK", LOGIN_CATALOG),
     ]);
     let mut s = Session::spawn_home("wizard-recovers", 90, 26, |_, cmd, term, _| {
         cmd.arg("--trust-project").stderr(term.try_clone().unwrap());
     });
     s.ready();
-    s.see("Other compatible API");
+    let opened = s.see("Other compatible API");
+    assert!(opened.contains("Open Max needs a model to work with."), "{opened}");
     s.write(b"other\r");
-    s.see("letters, digits, hyphens or underscores");
-    s.write(b"bad name\r");
-    let refused = s.see("a connection name is 1 to 64 letters");
-    assert!(refused.contains("✓ Provider") && !refused.contains("✓ Connection name"));
-    s.write(b"mine\r");
 
     // Nothing listens at the first URL: the answers stay, and the URL is asked again.
     s.see("including /v1 when required");
-    s.write(b"http://127.0.0.1:9/v1\r");
+    s.write(b"localhost:9/v1\r");
+    s.see("letters, digits, hyphens or underscores");
+    s.write(b"bad name\r");
+    let refused = s.see("a connection name is 1 to 64 letters");
+    assert!(refused.contains("✓ Provider") && refused.contains("❯ bad name") && !refused.contains("✓ Connection name"), "{refused}");
+    s.write(b"\x15mine\r");
     s.see("leave empty if the server does not require one");
     s.write(b"\r");
     let failed = s.see("The check did not pass");
     assert!(failed.contains("could not reach the provider") && failed.contains("▸ Try again"));
     assert!(failed.contains("✓ Connection name  mine") && failed.contains("Change the URL"));
+    assert!(failed.contains("✓ API base URL     http://localhost:9/v1") && !failed.contains("Checking access"), "{failed}");
     s.write(b"\x1b[B\r");
-    s.see("including /v1 when required");
-    s.write(format!("{}\r", srv.url).as_bytes());
+    // The URL comes back to be changed. Given without its /v1, it is found there.
+    s.see("❯ http://localhost:9/v1");
+    let root = srv.url.trim_end_matches("/v1");
+    s.write(format!("\x15{root}\r").as_bytes());
 
     // The server refuses the empty key: only the key is asked again.
-    let rejected = s.see("The provider rejected access (HTTP 401)");
-    assert!(!rejected.contains("✓ API key") && rejected.contains(&format!("✓ API base URL     {}", srv.url)));
+    let rejected = s.see("This server requires an API key (HTTP 401)");
+    assert!(!rejected.contains("✓ API key") && rejected.contains(&format!("✓ API base URL     {}", srv.url)), "{rejected}");
+    assert!(rejected.contains("this server's API is under /v1"), "{rejected}");
+    let asked: Vec<String> = srv.headers.lock().unwrap().iter().map(|head| head.lines().next().unwrap_or_default().to_owned()).collect();
+    assert!(asked[0].starts_with("GET /models ") && asked[1].starts_with("GET /v1/models "), "{asked:?}");
+
+    // Esc goes back one question, with its answer there to change; the answers before it stand.
+    s.write(b"\x1b");
+    let back = s.see("❯ mine");
+    assert!(back.contains(&format!("✓ API base URL  {}", srv.url)) && !back.contains("✓ Connection name") && back.contains("esc back"), "{back}");
+    s.write(b"\r");
+    s.see("leave empty if the server does not require one");
     s.write(b"fixture-secret\r");
     s.see("Choose a model");
     s.write(b"\r");
-    s.see("model set to alpha from mine");
+    let ready = s.see("Ready: describe a task below.");
+    assert!(ready.contains("model set to alpha from mine"), "{ready}");
     let saved = &s.ws.json_data("providers.json")["providers"]["mine"];
     assert_eq!((saved["api_key"].as_str(), saved["base_url"].as_str()), (Some("fixture-secret"), Some(srv.url.as_str())));
     s.write(b"hello\r");
     s.see_settled("fixed reply");
+
+    // A connection given again keeps its key unless another is typed.
+    s.write(b"/login mine\r");
+    s.see("Enter keeps the saved key");
+    s.write(b"\r");
+    s.see("Choose a model");
+    s.write(b"\r");
+    s.screen_when(10, |t| t.matches("Saved connection mine.").count() == 2);
+    assert_eq!(s.ws.json_data("providers.json")["providers"]["mine"]["api_key"], "fixture-secret");
+    let asked = srv.headers.lock().unwrap().last().unwrap().to_ascii_lowercase();
+    assert!(asked.contains("authorization: bearer fixture-secret\r\n"), "{asked}");
     assert!(find(&s.out, b"fixture-secret", 0).is_none() && find(&s.out, LEAVE_ALT, 0).is_none());
     s.quit();
     srv.join();

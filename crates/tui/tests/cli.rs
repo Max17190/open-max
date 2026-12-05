@@ -937,8 +937,8 @@ fn shell_login_selects_default_retries_keys_and_ignores_corrupt_trust() {
             &ws,
             &["--login", "custom"],
             &[
-                ("Connection name", &n),
                 ("API base URL", &url),
+                ("Connection name", &n),
                 ("API key", "fixture-key\r"),
                 ("Choose a model", "\r"),
             ],
@@ -968,8 +968,8 @@ fn shell_login_selects_default_retries_keys_and_ignores_corrupt_trust() {
         &ws,
         &["--login", "custom"],
         &[
-            ("Connection name", "remote\r"),
             ("API base URL", "https://example.invalid/v1\r"),
+            ("Connection name", "remote\r"),
             ("API key", "\r"),
             (
                 "only a server on this machine may take none\nAPI key",
@@ -993,15 +993,15 @@ fn shell_login_selects_default_retries_keys_and_ignores_corrupt_trust() {
         &ws,
         &["--login", "custom"],
         &[
-            ("Connection name", "rf\r"),
             ("API base URL", &url),
+            ("Connection name", "rf\r"),
             ("API key", "bad-1\r"),
             (
-                "HTTP 401). Enter the API key again, or press Esc to cancel.\nAPI key",
+                "HTTP 401). Enter the API key again.\nAPI key",
                 "bad-2\r",
             ),
             (
-                "HTTP 403). Enter the API key again, or press Esc to cancel.\nAPI key",
+                "HTTP 403). Enter the API key again.\nAPI key",
                 "good-k\r",
             ),
             ("Choose a model", "\r"),

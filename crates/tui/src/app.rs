@@ -44,6 +44,8 @@ enum Focus {
 
 /// The empty conversation's hint where no provider is connected.
 const HINT_LOGIN: &str = "no model connected: type /login to connect a provider";
+const NO_MODELS: &str = "no configured models; use /login to connect a provider";
+const WHY_FIRST: &str = "Open Max needs a model to work with. Choose how to connect.";
 const TICK: Duration = Duration::from_millis(120);
 /// How long a frame waits for the provider wizard's next question after an answer.
 const SETUP_SETTLE: Duration = Duration::from_millis(2);
@@ -416,6 +418,8 @@ struct ChromeCache {
     setup_request: Option<(crate::setup::Action, Option<String>)>,
     /// The request is the launch's own, not a command: it is dropped without a word where a human must make it.
     setup_unasked: bool,
+    /// Why the wizard opens, for its first question.
+    setup_why: Option<&'static str>,
     presence: Presence,
     header_line: Line<'static>,
     status_line: Line<'static>,
@@ -433,6 +437,8 @@ pub struct App {
     model_picker: Option<model_picker::ModelPickerState>,
     /// The provider wizard's panel while it is open.
     setup: Option<setup_panel::SetupPanel>,
+    /// A prompt entered with no model connected, until the wizard it opened ends.
+    held_prompt: Option<String>,
     sessions_panel: Option<sessions_ui::SessionsState>,
     transcript: Transcript,
     focus: Focus,
@@ -743,6 +749,7 @@ impl App {
             mode: Mode::Chat,
             model_picker: None,
             setup: None,
+            held_prompt: None,
             sessions_panel: None,
             transcript: Transcript::new(),
             focus: Focus::Composer,
@@ -804,6 +811,7 @@ impl App {
         if args.prompt.is_none() && self.empty_connection_hint() == HINT_LOGIN {
             self.chrome.setup_request = Some((crate::setup::Action::Login, None));
             self.chrome.setup_unasked = true;
+            self.chrome.setup_why = Some(WHY_FIRST);
         }
         if let Some(notice) = crate::update::on_session_start(&self.core.data_dir) {
             self.note(&notice);
@@ -1218,8 +1226,13 @@ impl App {
             return Ok(());
         }
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            // Esc steps back through the wizard; this leaves it.
             if self.mode == Mode::Setup {
-                self.on_setup_key(KeyEvent::from(KeyCode::Esc)).await;
+                if let Some(panel) = &mut self.setup {
+                    panel.cancel();
+                }
+                self.settle_setup().await;
+                self.dirty.mark_chrome();
                 return Ok(());
             }
             if self.copy_selection() {
@@ -1642,9 +1655,13 @@ impl App {
         let Some((action, target)) = self.chrome.setup_request.take() else { return };
         let flag = if action == crate::setup::Action::Login { "--login" } else { "--logout" };
         let unasked = std::mem::take(&mut self.chrome.setup_unasked);
+        let why = self.chrome.setup_why.take();
         match crate::require_human("changing provider authentication", &format!("openmax {flag}")) {
             Ok(()) => {
                 self.open_setup(action, target);
+                if let Some(panel) = &mut self.setup {
+                    panel.intro = why;
+                }
                 self.settle_setup().await;
             }
             Err(_) if unasked => {}
@@ -1690,7 +1707,7 @@ impl App {
             setup_panel::Key::Sent => self.settle_setup().await,
             setup_panel::Key::Copy(link) => {
                 let copied = clipboard::copy_text(&mut self.term_out, &link);
-                panel.copied = Some(if copied { "copied the link · esc cancel" } else { "copy failed (terminal may block OSC 52) · esc cancel" });
+                panel.notice = Some(if copied { "copied the link" } else { "copy failed (the terminal may block OSC 52)" });
             }
             // The wizard ends cancelled at once unless a save had begun, which
             // it finishes: either way the panel closes on how it ended.
@@ -1709,27 +1726,66 @@ impl App {
             self.note(line);
         }
         self.refresh_connection();
-        let chosen = crate::setup::has_selection(&self.settings());
+        let first = !crate::setup::has_selection(&self.settings());
         match result {
-            Ok(Some((provider, model))) if !chosen => self.persist_model_selection(Some(provider), model),
-            // A selection made before stays until the picker changes it; the picker opens on the model just connected.
-            Ok(at) if panel.action == crate::setup::Action::Login => self.show_model_picker(at),
-            Ok(_) => self.note("Provider disconnected. Use /model or /login."),
+            // The model chosen in the wizard is the one to use.
+            Ok(Some((provider, model))) => {
+                self.persist_model_selection(Some(provider), model);
+                if first && self.held_prompt.is_none() {
+                    self.note("Ready: describe a task below. /model switches models, /help lists commands.");
+                }
+            }
+            // A sign-in connects an account's models and chooses none of them.
+            Ok(None) if panel.action == crate::setup::Action::Login => {
+                if !self.show_model_picker(None) {
+                    self.note(NO_MODELS);
+                }
+            }
+            Ok(None) => self.after_disconnect(),
             Err(error) if error == "Cancelled" => {}
+            Err(error) if error == crate::setup::NOTHING_CONFIGURED => self.note("Nothing to disconnect. Use /login to connect a provider."),
             Err(error) => self.error(&error),
+        }
+        // The prompt that opened the wizard goes out now that a model can take it, or back to be sent later.
+        if let Some(prompt) = self.held_prompt.take() {
+            if self.mode == Mode::Chat && self.empty_connection_hint() == "READY" {
+                self.submit_prompt(prompt);
+            } else if self.composer.text().is_empty() {
+                self.composer.load(&prompt);
+            }
         }
         self.dirty = Dirty::all();
     }
 
+    /// Leaves no selection pointing at a connection that is gone: the next
+    /// prompt, and `/model`, then lead to one that is there.
+    fn after_disconnect(&mut self) {
+        let settings = self.settings().clone();
+        let gone = settings.provider.as_ref().is_some_and(|name| !providers::load_providers(&self.core.data_dir).contains_key(name));
+        if gone {
+            let next = config::Settings { provider: None, model: String::new(), ..settings };
+            match self.core.save_settings(&next) {
+                Ok(()) => *self.settings() = next,
+                Err(error) => self.error(&format!("could not clear the model selection: {error}")),
+            }
+            self.refresh_connection();
+        }
+        self.note(if gone { "Provider disconnected, and no model is selected. Use /model or /login." } else { "Provider disconnected." });
+    }
+
     /// The model picker, or the provider wizard where no model is configured to pick from.
     fn open_model_picker(&mut self) {
-        self.show_model_picker(None);
-        if self.mode != Mode::ModelPicker && !self.running {
+        if self.show_model_picker(None) {
+        } else if self.running {
+            self.note(NO_MODELS);
+        } else {
             self.chrome.setup_request = Some((crate::setup::Action::Login, None));
+            self.chrome.setup_why = Some("No model is connected yet. Choose how to connect.");
         }
     }
 
-    fn show_model_picker(&mut self, at: Option<crate::setup::Selection>) {
+    /// Opens the model picker; false where no model is configured to pick from.
+    fn show_model_picker(&mut self, at: Option<crate::setup::Selection>) -> bool {
         let settings = self.settings().clone();
         let mut picker = model_picker::ModelPickerState::load(
             &self.core.data_dir,
@@ -1738,8 +1794,7 @@ impl App {
             !settings.base_url.trim().is_empty(),
         );
         if picker.items.is_empty() {
-            self.note("no configured models; use /login to connect a provider");
-            return;
+            return false;
         }
         if let Some((provider, model)) = at {
             let wanted = |i: &usize| picker.items[*i].provider.as_deref() == Some(provider.as_str()) && picker.items[*i].id == model;
@@ -1750,6 +1805,7 @@ impl App {
         self.completion = None;
         self.mode = Mode::ModelPicker;
         self.dirty.mark_chrome();
+        true
     }
 
     fn refresh_connection(&mut self) {
@@ -2206,6 +2262,19 @@ impl App {
     }
 
     fn submit_prompt(&mut self, text: String) {
+        // With no model to send it to, the prompt waits while the wizard connects one.
+        if !self.running
+            && self.queued.is_empty()
+            && self.settings().model.is_empty()
+            && !crate::setup::has_selection(&self.settings())
+            && self.empty_connection_hint() == HINT_LOGIN
+            && crate::require_human("changing provider authentication", "openmax --login").is_ok()
+        {
+            self.held_prompt = Some(text);
+            self.chrome.setup_request = Some((crate::setup::Action::Login, None));
+            self.chrome.setup_why = Some("Connect a model to send your prompt. It goes out as soon as one is connected.");
+            return;
+        }
         if !self.running && self.chrome.gate_change {
             self.queued.push(text);
             self.transcript.follow();
