@@ -464,6 +464,7 @@ pub struct App {
     show_thinking: bool,
     turn_started: Option<Instant>,
     first_token: Option<Instant>,
+    /// What the model wrote in the time `stream_time` counts.
     stream_chars: usize,
     /// When the reply being written last grew: none while a tool runs or a reply is awaited.
     last_token: Option<Instant>,
@@ -3113,10 +3114,12 @@ impl App {
                 let now = Instant::now();
                 self.aux.reply_wait = Some(now);
                 self.first_token.get_or_insert(now);
+                // The first piece of a reply was written before any time
+                // was counted for it: neither it nor that time is in the rate.
                 if let Some(last) = self.last_token.replace(now) {
                     self.stream_time += now.saturating_duration_since(last);
+                    self.stream_chars += text.len();
                 }
-                self.stream_chars += text.len();
                 if is_token {
                     self.stream_text.push_str(text);
                 } else {

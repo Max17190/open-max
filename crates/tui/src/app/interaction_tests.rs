@@ -1131,12 +1131,12 @@ fn the_token_rate_counts_only_the_time_the_model_writes() {
     let token = || AgentEvent::Token { text: "x".repeat(400) };
     let shown = |app: &mut App| frame(app, 80, 12).join("\n");
 
-    // Two seconds between two pieces of a reply: 200 tokens in two seconds.
+    // Two seconds between two pieces of a reply: the second piece, 100 tokens, took them.
     app.on_agent_event(token());
     app.last_token = app.last_token.and_then(|at| at.checked_sub(Duration::from_secs(2)));
     app.on_agent_event(token());
     let rate = app.tok_per_sec();
-    assert!((50.0..=100.0).contains(&rate), "{rate}");
+    assert!((25.0..=50.0).contains(&rate), "{rate}");
     assert!(shown(&mut app).contains("tok/s"));
 
     // A tool starts: writing has stopped, and the line says how long, not how fast.
@@ -1145,14 +1145,14 @@ fn the_token_rate_counts_only_the_time_the_model_writes() {
     let during = shown(&mut app);
     assert!(app.last_token.is_none() && during.contains("esc to cancel") && !during.contains("tok/s"), "{during}");
 
-    // The reply after the tool starts a new stretch of writing: the time since the last one is not added.
-    let written = app.stream_time;
+    // The reply after the tool starts a new stretch of writing: neither
+    // the time since the last one nor its first piece changes the rate.
+    let written = (app.stream_time, app.stream_chars);
     app.on_agent_event(AgentEvent::ToolEnd { call_id: "c".into(), ok: true, output: String::new(), duration_ms: Some(300_000) });
     assert!(!shown(&mut app).contains("tok/s"));
     app.on_agent_event(token());
-    assert_eq!(app.stream_time, written);
-    let rate = app.tok_per_sec();
-    assert!((75.0..=150.0).contains(&rate), "{rate}");
+    assert_eq!((app.stream_time, app.stream_chars), written);
+    assert_eq!(app.tok_per_sec(), rate);
     assert!(shown(&mut app).contains("tok/s"));
     let _ = std::fs::remove_dir_all(dir);
 }
