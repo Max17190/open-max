@@ -8,13 +8,14 @@
 //! Nothing of the arguments is left out: what is not understood is shown as
 //! it was sent.
 //!
-//! The rows that say what runs, where, and with what are held to a rule: an
-//! answer that allows the call waits until every one of them has been in
-//! front of the user, in the card or in the transcript. The lines of a file's
-//! content are not: a long write says how many rows the card leaves out.
+//! The card takes up to two thirds of the screen. A call with more rows
+//! than that scrolls inside the card. The rows that say what runs, where, and
+//! with what are held to a rule: an answer that allows the call waits until
+//! every one of them has been drawn on the card. The lines of a file's
+//! content are held to it only when the call runs something once they are
+//! written; otherwise a long write can be allowed with its end unread.
 
 use open_max_core::registry;
-use open_max_core::text::one_line;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -45,12 +46,15 @@ pub(super) struct Call {
     rows: Vec<Row>,
     /// The rows as a card `.0` cells wide wraps them.
     wrapped: (usize, Vec<Row>),
-    /// Whether every row that says what runs has been in front of the user.
+    /// Whether the content rows are held too: the call runs something after it writes them.
+    hold_all: bool,
+    /// The first wrapped row the card shows, and how many it showed last.
+    top: usize,
+    page: usize,
+    /// How many wrapped rows, from the first, a frame has drawn.
+    seen: usize,
+    /// Whether every held row has been drawn on the card.
     pub(super) read: bool,
-    /// Whether the card as last drawn left rows out.
-    cut: bool,
-    /// Whether the whole call has been put in the transcript.
-    in_transcript: bool,
 }
 
 /// The request's detail as it is made from a call's arguments: the same
@@ -92,11 +96,20 @@ fn path_of(unit: &Value) -> Option<&str> {
     unit["path"].as_str().or_else(|| unit["file"].as_str()).filter(|path| !path.trim().is_empty())
 }
 
-/// One line as a terminal can draw it: nothing it would act on, and nothing
-/// that draws in another order than it is written.
+/// One line as a terminal can draw it. A control byte is drawn as its
+/// picture, so that an escape or a carriage return is seen and not acted
+/// on. What draws nothing, or draws in another order than it is written,
+/// is left out.
 fn drawn(line: &str) -> String {
     let hidden = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
-    one_line(&line.replace('\t', "    ")).chars().filter(|c| !hidden(*c)).collect::<String>().trim_end().to_owned()
+    let picture = |c: char| match c {
+        '\0'..='\u{1f}' => char::from_u32(0x2400 + u32::from(c)).unwrap_or(' '),
+        '\u{7f}' => '\u{2421}',
+        '\u{2028}' | '\u{2029}' => ' ',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    };
+    line.replace('\t', "    ").chars().filter(|c| !hidden(*c)).map(picture).collect::<String>().trim_end().to_owned()
 }
 
 /// `text` as rows: the first after `first`, the others after `rest`. The
@@ -161,17 +174,17 @@ fn change(rows: &mut Vec<Row>, unit: &Value, write: bool) {
 /// An edit or a write: the files and what runs after first, then each
 /// file's changes. Changes given beside a list of files, with no file of
 /// their own, are shown too: they are applied to a file of the list.
-fn files(rows: &mut Vec<Row>, args: &Value, write: bool) {
+fn files(rows: &mut Vec<Row>, args: &Value, write: bool, on_disk: &dyn Fn(&str) -> Option<String>) {
     let listed = list(&args["files"]);
     let top_is_file = listed.is_none() || path_of(args).is_some();
     let listed = listed.unwrap_or_default();
     let named = usize::from(top_is_file) + listed.len();
     let units = || top_is_file.then_some(args).into_iter().chain(listed.iter());
     for unit in units() {
-        match unit.as_str() {
-            Some(path) => push(rows, Kind::Runs, "", "", path),
-            None => push(rows, Kind::Runs, "", "", path_of(unit).unwrap_or("?")),
-        }
+        let path = unit.as_str().or_else(|| path_of(unit)).unwrap_or("?");
+        // A write replaces what the file holds: the card says what that is.
+        let replaced = unit["content"].is_string().then(|| on_disk(path)).flatten();
+        push(rows, Kind::Runs, "", "", &replaced.map_or_else(|| path.to_owned(), |said| format!("{path}  ({said})")));
     }
     if let Some(verify) = args["verify"].as_str().filter(|verify| !verify.trim().is_empty()) {
         push(rows, Kind::Runs, "then runs: ", "  ", verify);
@@ -231,16 +244,20 @@ fn wrap(row: &str, width: usize) -> Vec<String> {
 impl Call {
     /// The call a request for `name` asks about. `started` is the arguments
     /// of the call that began last: they are this call's when they give the
-    /// request's summary and its detail.
-    pub(super) fn of(name: &str, summary: &str, detail: &str, started: Option<&Value>) -> Self {
+    /// request's summary and its detail. `on_disk` says what a write to a
+    /// path would replace.
+    pub(super) fn of(name: &str, summary: &str, detail: &str, started: Option<&Value>, on_disk: &dyn Fn(&str) -> Option<String>) -> Self {
         let args = started.filter(|args| registry::summarize_call(name, args) == summary && detail_of(args) == detail);
-        let mut rows = Vec::new();
+        let (mut rows, mut hold_all) = (Vec::new(), false);
         match (name, args) {
             ("bash", Some(args)) if args["command"].is_string() => {
                 push(&mut rows, Kind::Runs, "", "", args["command"].as_str().unwrap_or_default());
                 fields(&mut rows, args, |key, _| key == "command");
             }
-            ("edit_file" | "write_file", Some(args)) if args.is_object() => files(&mut rows, args, name == "write_file"),
+            ("edit_file" | "write_file", Some(args)) if args.is_object() => {
+                files(&mut rows, args, name == "write_file", on_disk);
+                hold_all = args["verify"].as_str().is_some_and(|verify| !verify.trim().is_empty());
+            }
             (_, Some(args)) if args.is_object() => fields(&mut rows, args, |_, _| false),
             // Without the arguments, what the request says of the call.
             _ => {
@@ -251,22 +268,25 @@ impl Call {
                 }
             }
         }
-        Self { rows, ..Self::default() }
+        Self { rows, hold_all, ..Self::default() }
     }
 
+    /// The rows as a card `width` cells wide wraps them. Another width starts the reading again from the top.
     fn wrapped(&mut self, width: usize) -> &[Row] {
         let width = width.max(1);
         if self.wrapped.0 != width {
             let rows = self.rows.iter().flat_map(|(kind, row)| wrap(row, width).into_iter().map(|row| (*kind, row))).collect();
             self.wrapped = (width, rows);
+            (self.top, self.seen) = (0, 0);
         }
         &self.wrapped.1
     }
 
     /// How many of `total` rows a screen `screen` rows tall gives the card:
-    /// half of it, less the card's own rows.
+    /// two thirds of it, less the card's own rows, so that the end of the
+    /// conversation stays in view above the card.
     fn shown(total: usize, screen: u16) -> usize {
-        let room = usize::from(screen / 2).saturating_sub(5).max(2);
+        let room = (usize::from(screen) * 2 / 3).saturating_sub(4).max(2);
         if total > room {
             room - 1
         } else {
@@ -282,60 +302,76 @@ impl Call {
         (3 + granted + shown + usize::from(shown < total)) as u16
     }
 
-    /// The card's lines: the tool, the `granted` lines, the call, the hint
-    /// and the choices. Returns with them whether every row that says what
-    /// runs is among them, and whether any row of the call is not.
-    pub(super) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, screen: u16) -> (Vec<Line<'static>>, bool, bool) {
-        let in_transcript = self.in_transcript;
-        let rows = self.wrapped(width as usize);
-        let shown = Self::shown(rows.len(), screen);
+    /// The card's lines: the tool, the `granted` lines, the rows of the
+    /// call in view with where they are in it, the hint and the choices.
+    pub(super) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, screen: u16) -> Vec<Line<'static>> {
+        let (read, hold_all) = (self.read, self.hold_all);
+        let total = self.wrapped(width as usize).len();
+        let shown = Self::shown(total, screen);
+        (self.top, self.page) = (self.top.min(total - shown), shown);
+        let (top, rows) = (self.top, &self.wrapped.1);
         let mut lines = vec![Line::from(Span::styled(tool_card::human_name(name), theme::WARN_BOLD))];
         lines.extend(granted);
-        lines.extend(rows[..shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
-        // A row the card cannot hold whole counts as one it does not show.
-        let all_runs = rows[shown..].iter().all(|(kind, _)| *kind != Kind::Runs) && rows[..shown].iter().all(|(kind, row)| *kind != Kind::Runs || cells(row) <= usize::from(width));
-        let cut = shown < rows.len();
-        if cut {
-            let how = if in_transcript { "the whole call is in the transcript" } else { "ctrl+o shows the whole call" };
-            let said = format!("… {} more rows · {how}", rows.len() - shown);
-            let style = if all_runs || in_transcript { Style::default().fg(theme::DIM) } else { theme::WARN_BOLD };
+        lines.extend(rows[top..top + shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
+        if shown < total {
+            let held_below = rows[(top + shown).max(self.seen)..].iter().any(|(kind, _)| hold_all || *kind == Kind::Runs);
+            let (how, style) = if held_below && !read {
+                ("pgdn shows the rest: read to the end to allow", theme::WARN_BOLD)
+            } else {
+                ("pgup/pgdn scroll", Style::default().fg(theme::DIM))
+            };
+            let said = format!("rows {}-{} of {total} · {how}", top + 1, top + shown);
             lines.push(Line::from(Span::styled(clip(&said, width as usize), style)));
         }
         lines.push(approval_keys::hint_line(step, width as usize));
         lines.push(approval_keys::choice_line(step));
-        (lines, all_runs, cut)
-    }
-
-    /// Whether the call is one line, `line`, and nothing else says what runs.
-    pub(super) fn is_line(&self, line: &str) -> bool {
-        matches!(self.rows.as_slice(), [(Kind::Runs, row)] if row == line)
-    }
-
-    /// Records what a frame showed: whether every row that says what runs
-    /// was in it, and whether it left any row out.
-    pub(super) fn drew(&mut self, all_runs: bool, cut: bool) {
-        self.read |= all_runs;
-        self.cut = cut;
-    }
-
-    /// Whether ctrl+o has more of the call to show than the card does.
-    pub(super) fn has_more(&self) -> bool {
-        self.cut && !self.in_transcript
-    }
-
-    /// The whole call as lines for the transcript, which then holds it.
-    pub(super) fn show_whole(&mut self) -> Vec<Line<'static>> {
-        (self.read, self.in_transcript) = (true, true);
-        let mut lines = vec![Line::from(Span::styled("• the call awaiting approval:", Style::default().fg(theme::DIM)))];
-        lines.extend(self.rows.iter().map(|(kind, row)| Line::from(Span::styled(format!("  {row}"), style(*kind)))));
         lines
+    }
+
+    /// A frame drew the rows in view, whole. The call is read once every
+    /// held row has been drawn, in order from the first.
+    pub(super) fn drew(&mut self) {
+        let (top, end) = (self.top, self.top + self.page);
+        let rows = &self.wrapped.1;
+        // A row the card cannot hold whole is not one it has shown.
+        let fits = rows[top..end.min(rows.len())].iter().all(|(_, row)| cells(row) <= self.wrapped.0);
+        if fits && top <= self.seen {
+            self.seen = self.seen.max(end);
+        }
+        let hold_all = self.hold_all;
+        self.read |= rows.iter().skip(self.seen).all(|(kind, _)| !hold_all && *kind != Kind::Runs);
+    }
+
+    /// A frame drew only `line` of the call, whole, as a card with no room for more does.
+    pub(super) fn drew_line(&mut self, line: &str) {
+        self.read |= matches!(self.rows.as_slice(), [(Kind::Runs, row)] if row == line);
+    }
+
+    /// Moves the rows in view by `by` rows, a page at most, and says
+    /// whether the card has rows to move through.
+    pub(super) fn scroll(&mut self, by: isize) -> bool {
+        let total = self.wrapped.1.len();
+        if self.page == 0 || total <= self.page {
+            return false;
+        }
+        let step = by.unsigned_abs().min(self.page);
+        self.top = if by < 0 { self.top.saturating_sub(step) } else { (self.top + step).min(total - self.page) };
+        true
+    }
+
+    /// A page of the card, for the keys that move by one.
+    pub(super) fn page(&self) -> isize {
+        self.page.max(1) as isize
     }
 }
 
+/// Changes are drawn as a diff of a finished edit draws them.
 fn style(kind: Kind) -> Style {
     match kind {
-        Kind::Runs | Kind::Added => Style::default(),
-        Kind::File | Kind::Removed => Style::default().fg(theme::DIM),
+        Kind::Runs => Style::default(),
+        Kind::File => Style::default().fg(theme::DIM),
+        Kind::Removed => Style::default().fg(theme::ERR),
+        Kind::Added => Style::default().fg(theme::OK),
     }
 }
 
@@ -347,16 +383,17 @@ mod tests {
 
     fn rows(name: &str, args: &Value) -> Vec<String> {
         let (summary, detail) = (registry::summarize_call(name, args), detail_of(args));
-        Call::of(name, &summary, &detail, Some(args)).rows.into_iter().map(|(_, row)| row).collect()
+        Call::of(name, &summary, &detail, Some(args), &|_| None).rows.into_iter().map(|(_, row)| row).collect()
     }
 
     /// Every shape of arguments a call can take is shown whole: none of it is
     /// dropped, and what is not understood is shown as it was sent.
     #[test]
     fn a_call_is_shown_whole_in_every_shape_its_arguments_take() {
-        // A command keeps its lines, its indentation and its blank lines; a tab and a control byte are drawn as spaces.
+        // A command keeps its lines, its indentation and its blank lines; a tab is drawn as spaces and a control byte as its picture.
+        assert_eq!(rows("bash", &json!({"command": "echo ok\rtouch gone"})), ["echo ok\u{240d}touch gone"]);
         let command = "if true; then\n\techo a\x1b[2J\n\nfi\n";
-        assert_eq!(rows("bash", &json!({"command": command, "timeout_secs": 90})), ["if true; then", "    echo a [2J", "", "fi", "timeout_secs: 90"]);
+        assert_eq!(rows("bash", &json!({"command": command, "timeout_secs": 90})), ["if true; then", "    echo a\u{241b}[2J", "", "fi", "timeout_secs: 90"]);
         // Text that would draw in another order than it is written is not drawn.
         assert_eq!(rows("bash", &json!({"command": "echo \u{202E}dne"})), ["echo dne"]);
 
@@ -383,9 +420,9 @@ mod tests {
 
         // Arguments that are another call's are not shown as this one's: the request's own words are.
         let other = json!({"path": "a.rs", "old_string": "1", "new_string": "2"});
-        let said = Call::of("edit_file", "a.rs", "path=a.rs · old_string=9 · new_string=2", Some(&other));
+        let said = Call::of("edit_file", "a.rs", "path=a.rs · old_string=9 · new_string=2", Some(&other), &|_| None);
         assert_eq!(said.rows, [(Kind::Runs, "a.rs".to_owned()), (Kind::Runs, "path=a.rs · old_string=9 · new_string=2".to_owned())]);
-        assert_eq!(Call::of("bash", "ls", "command=ls", None).rows, [(Kind::Runs, "ls".to_owned()), (Kind::Runs, "command=ls".to_owned())]);
+        assert_eq!(Call::of("bash", "ls", "command=ls", None, &|_| None).rows, [(Kind::Runs, "ls".to_owned()), (Kind::Runs, "command=ls".to_owned())]);
 
         // Wrapping drops nothing: the rows joined are the row.
         let long = format!("    {}  {}", "word ".repeat(30), "x".repeat(90));
@@ -408,17 +445,52 @@ mod tests {
         assert_eq!(wrap(&line, 96).len(), line.len().div_ceil(96));
         assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
 
-        // A long write is cut by the card and may be allowed; a long command may not until it has been shown.
+        // A write says what it replaces, where the file is there.
+        let over = json!({"path": "a.rs", "content": "x\n"});
+        let (summary, detail) = (registry::summarize_call("write_file", &over), detail_of(&over));
+        let call = Call::of("write_file", &summary, &detail, Some(&over), &|path| (path == "a.rs").then(|| "replaces 60 lines".to_owned()));
+        assert_eq!(call.rows[0], (Kind::Runs, "a.rs  (replaces 60 lines)".to_owned()));
+
+        // A call longer than the card scrolls in it. A long write may be allowed unread; a long command, or a write
+        // that something runs after, only once its last row has been drawn, and paging past rows does not draw them.
         let body: String = (0..200).map(|n| format!("line {n}\n")).collect();
-        for (name, args, allowed) in [("write_file", json!({"path": "big.txt", "content": body}), true), ("bash", json!({"command": body}), false)] {
-            let mut call = Call::of(name, &registry::summarize_call(name, &args), &detail_of(&args), Some(&args));
-            assert_eq!(call.height(0, 80, 30), 3 + 9 + 1);
-            let (lines, all_runs, cut) = call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
-            assert_eq!((lines.len(), all_runs, cut), (13, allowed, true), "{name}");
-            call.drew(all_runs, cut);
-            assert!(call.read == allowed && call.has_more());
-            assert_eq!(call.show_whole().len(), 201 + usize::from(name == "write_file"));
-            assert!(call.read && !call.has_more());
+        let cases = [
+            ("write_file", json!({"path": "big.txt", "content": body}), true),
+            ("write_file", json!({"path": "big.sh", "content": body, "verify": "sh big.sh"}), false),
+            ("bash", json!({"command": body}), false),
+        ];
+        for (name, args, allowed) in cases {
+            let mut call = Call::of(name, &registry::summarize_call(name, &args), &detail_of(&args), Some(&args), &|_| None);
+            let total = call.wrapped(80).len();
+            assert_eq!(call.height(0, 80, 30), 3 + 15 + 1);
+            assert!(!call.scroll(1), "a card that has not been drawn has no page to move by");
+            let lines = call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+            assert_eq!(lines.len(), 19, "{name}");
+            assert!(lines[16].to_string().starts_with(&format!("rows 1-15 of {total}")), "{}", lines[16]);
+            // A frame that was not drawn whole shows nothing.
+            assert!(!call.read);
+            call.drew();
+            assert_eq!(call.read, allowed, "{name}");
+            // Paging to the end without a frame between the pages leaves the rows passed over unread.
+            for _ in 0..total {
+                assert!(call.scroll(call.page()));
+            }
+            call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+            call.drew();
+            assert_eq!(call.read, allowed, "{name}");
+            // Each page drawn in turn reads it.
+            for _ in 0..total.div_ceil(15) + 1 {
+                call.scroll(-call.page());
+            }
+            for _ in 0..total.div_ceil(15) + 1 {
+                call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 30);
+                call.drew();
+                call.scroll(call.page());
+            }
+            assert!(call.read, "{name}");
+            // Another width wraps the rows again and starts from the top; what was read stays read.
+            call.lines(approval_keys::Step::Choose, name, Vec::new(), 40, 30);
+            assert!(call.top == 0 && call.read);
         }
     }
 }

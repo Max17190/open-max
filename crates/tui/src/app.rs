@@ -342,8 +342,9 @@ struct TurnAux {
     last_tool_output: Option<String>,
     /// The call that started last and has not ended, by its id, with its tool and arguments: an approval card may follow it.
     last_started: Option<(String, String, serde_json::Value)>,
-    /// The call the approval card asks about.
+    /// The call the approval card asks about, and where the card was drawn.
     approval_call: approval_call::Call,
+    approval_area: Rect,
     last_assistant_response: Option<String>,
     approval_hits: [Option<Rect>; 3],
     starting: Option<Starting>,
@@ -1179,7 +1180,10 @@ impl App {
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     let up = m.kind == MouseEventKind::ScrollUp;
-                    if self.composer_position(m.column, m.row).is_some() {
+                    let on_card = self.pending_approval.is_some() && rect_contains(self.aux.approval_area, m.column, m.row);
+                    if on_card && self.aux.approval_call.scroll(if up { -(WHEEL_LINES as isize) } else { WHEEL_LINES as isize }) {
+                        self.dirty.mark_chrome();
+                    } else if self.composer_position(m.column, m.row).is_some() {
                         let area = self.composer_draw_area;
                         self.composer
                             .scroll_by(area.width, area.height, if up { -1 } else { 1 });
@@ -1260,14 +1264,6 @@ impl App {
         self.chrome.quit_armed = false;
 
         match (ctrl, key.code) {
-            // The whole of a call too long for its card goes to the transcript, where it scrolls.
-            (true, KeyCode::Char('o')) if self.pending_approval.is_some() && self.aux.approval_call.has_more() => {
-                let lines = self.aux.approval_call.show_whole();
-                self.transcript.push(lines);
-                self.transcript.show_latest_from_start();
-                self.dirty.mark_chat();
-                self.dirty.mark_chrome();
-            }
             (true, KeyCode::Char('o')) => {
                 if self.mode == Mode::Chat
                     && self.pending_approval.is_none()
@@ -1317,6 +1313,10 @@ impl App {
             _ if self.mode == Mode::Sessions => self.on_sessions_key(key),
             _ if self.history_search.is_some() => self.on_history_search_key(key),
             _ if self.scroll_search.is_some() => self.on_scroll_search_key(key),
+            // A call longer than its card scrolls in it.
+            (_, KeyCode::PageUp | KeyCode::PageDown) if self.pending_approval.is_some() && self.aux.approval_call.scroll(if key.code == KeyCode::PageUp { -self.aux.approval_call.page() } else { self.aux.approval_call.page() }) => {
+                self.dirty.mark_chrome();
+            }
             (_, KeyCode::PageUp) => self.transcript.scroll_up(self.page_h.max(1) as usize),
             (_, KeyCode::PageDown) => self.transcript.scroll_down(self.page_h.max(1) as usize),
             _ => return self.on_chat_key(key).await,
@@ -1334,6 +1334,10 @@ impl App {
             {
                 Some(answer) => self.answer_approval(answer),
                 None if letter || approval_keys::edits_draft(&key) => {
+                    // Letters typed in a run while the card asks to widen the project are a sentence, not a yes to it: the card goes back a step.
+                    if letter && !deliberate && self.approval_keys.step() == approval_keys::Step::ConfirmAuto {
+                        self.approval_keys.show(approval_keys::Step::Choose);
+                    }
                     self.composer.handle_key(key);
                     self.sync_completion();
                     self.dirty.mark_chrome();
@@ -1624,7 +1628,7 @@ impl App {
             return;
         }
         if answer.affirmative() && !self.aux.approval_call.read {
-            self.note("the card does not show all of what this call runs: ctrl+o shows it, then approve");
+            self.note("the card has not shown all of what this call runs: page down to its end, then approve");
             return;
         }
         match answer {
@@ -3241,7 +3245,8 @@ impl App {
                 self.approval_grant_fully_shown = env.is_empty();
                 // The card follows the start of the call it asks about. Its arguments are used only if they give this request's summary and detail.
                 let started = self.aux.last_started.as_ref().filter(|(_, started, _)| *started == name).map(|(_, _, args)| args);
-                self.aux.approval_call = approval_call::Call::of(&name, &summary, &detail, started);
+                let project = self.project.clone();
+                self.aux.approval_call = approval_call::Call::of(&name, &summary, &detail, started, &|path| replaced_by_a_write(&project, path));
                 self.pending_approval = Some((approval_id, name, summary, detail, env));
                 self.approval_keys.show(approval_keys::Step::Choose);
                 self.set_presence(Presence::NeedsApproval);
@@ -3696,8 +3701,9 @@ impl App {
             self.approval_grant_fully_shown = env_empty;
             // It shows a call that is one line its first row has room for, and no other whole.
             let room = (area.width as usize).saturating_sub(tool_card::human_name(name).chars().count() + 2);
-            let whole = self.aux.approval_call.is_line(summary) && text::width(summary) <= room;
-            self.aux.approval_call.drew(whole, !whole);
+            if text::width(summary) <= room {
+                self.aux.approval_call.drew_line(summary);
+            }
             return;
         }
         let block = Block::default()
@@ -3708,7 +3714,7 @@ impl App {
         let inner = block.inner(area);
         block.render(area, frame.buffer_mut());
         let granted = approval_env_wrap(env, inner.width as usize).into_iter().map(|row| Line::from(Span::styled(row, theme::WARN_BOLD))).collect();
-        let (mut lines, all_runs, cut) = self.aux.approval_call.lines(step, name, granted, inner.width, frame.area().height);
+        let mut lines = self.aux.approval_call.lines(step, name, granted, inner.width, frame.area().height);
         if lines.len() > inner.height as usize {
             lines.remove(lines.len() - 2);
         }
@@ -3723,7 +3729,10 @@ impl App {
         };
         // Refuse affirmative approval when a clamped card hides part of an env grant, or part of the call.
         self.approval_grant_fully_shown = env_empty || fully_shown;
-        self.aux.approval_call.drew(all_runs && fully_shown, cut || !fully_shown);
+        if fully_shown {
+            self.aux.approval_call.drew();
+        }
+        self.aux.approval_area = area;
     }
 
     fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
@@ -4706,6 +4715,29 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// What a write to `path` in `project` replaces, for the card that asks
+/// about it: a file's lines, or its size where it is too large to count.
+fn replaced_by_a_write(project: &Path, path: &str) -> Option<String> {
+    const COUNTED: u64 = 4 << 20;
+    let at = project.join(path.trim());
+    let Ok(meta) = std::fs::metadata(&at) else {
+        return Some("new file".into());
+    };
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > COUNTED {
+        return Some(format!("replaces {} MiB", meta.len() >> 20));
+    }
+    let held = std::fs::read(&at).ok()?;
+    let lines = held.iter().filter(|byte| **byte == b'\n').count() + usize::from(held.last().is_some_and(|byte| *byte != b'\n'));
+    Some(match lines {
+        0 => "replaces an empty file".into(),
+        1 => "replaces 1 line".into(),
+        lines => format!("replaces {lines} lines"),
+    })
+}
+
 fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }
@@ -5091,6 +5123,15 @@ mod tests {
         app.core.set_project_approval_mode(&app.project, ApprovalMode::Ask).unwrap();
         app.pending_approval = Some(("id".into(), "bash".into(), "s".into(), "d".into(), vec![]));
         render_app(&mut app, 60, 20);
+        // A sentence that begins with the letter that asks to widen the project does not go on to confirm it.
+        app.approval_keys.settle();
+        press(&mut app, key(KeyCode::Char('a'))).await;
+        assert_eq!(app.approval_keys.step(), approval_keys::Step::ConfirmAuto);
+        for ch in "lso".chars() {
+            press(&mut app, key(KeyCode::Char(ch))).await;
+        }
+        assert_eq!((app.approval_keys.step(), app.composer.text().as_str()), (approval_keys::Step::Choose, "lso"));
+        app.composer.clear();
         let steps = [
             (approval_keys::Step::Choose, 'a'),
             (approval_keys::Step::ConfirmAuto, 'a'),
