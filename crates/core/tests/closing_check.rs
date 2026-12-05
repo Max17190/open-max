@@ -444,7 +444,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "inspect target").await;
     let exec_lines = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
 
-    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (11, 7));
+    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (12, 7));
     assert!(harness_notes(&events).iter().any(|t| t.contains("repeated 3 times in a row")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, output, .. } if call_id == "f7_blocked" && output == BASH_LOOP_BLOCK_NOTE)));
     assert_eq!(stop_reason(&events), "stop");
@@ -603,6 +603,7 @@ async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
         &[("app.py", "print(1)\n")],
         vec![
             call("r1", "read_file", json!({ "path": "app.py" })),
+            call("l1", "list_dir", json!({ "path": "." })),
             call("e1", "edit_file", json!({ "path": "app.py", "old_string": "1", "new_string": "2" })),
             call("v1", "bash", json!({ "command": "python3 app.py" })),
             call("e2", "edit_file", json!({ "path": "app.py", "old_string": "2", "new_string": "3" })),
@@ -616,7 +617,7 @@ async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
     .await;
     assert_eq!(count_note(&ev2, SPEC_AUDIT_NOTE), 1);
     assert_eq!(count_note(&ev2, CLEAN_PASS_CONVERGE_NOTE), 1, "CLEAN_PASS_CONVERGE_NOTE must fire immediately on audit_turns == 1");
-    assert_eq!(reqs2.len(), 8);
+    assert_eq!(reqs2.len(), 9);
     assert_eq!(stop_reason(&ev2), "stop");
 }
 

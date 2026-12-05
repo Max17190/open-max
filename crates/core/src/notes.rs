@@ -1835,7 +1835,7 @@ impl<'a> ClosingCheck<'a> {
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
         let debt = pre && !s.asked[3] && !s.failed_test_cmds.is_empty();
         let audit = ((!dirty && s.unverified_asked_cycle != cyc) || s.audit_turns.3 == cyc)
-            && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && s.clean_verify_digests.is_empty() && r >= 5;
+            && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && s.clean_verify_digests.len() < 2 && r >= 6;
         let mut note = if unv && (s.edited_after_bash || !fail) {
             s.unverified_asked_cycle = cyc;
             Some(UNVERIFIED_EDIT_NOTE.into())
@@ -2408,15 +2408,10 @@ mod tests {
         rec_bash(&mut cc_spec, "python3 check.py", true, "ok", || {});
         assert!(cc_spec.note_if_due_with_env(4, 20, false, None).is_none());
         cc_spec.st.executed_rounds = 5;
-        // 1 clean verification suppresses redundant SPEC_AUDIT_NOTE; zero-clean-verify revert triggers it once.
         assert!(cc_spec.note_if_due_with_env(5, 20, false, None).is_none());
-        fs::write(dir.join("a.txt"), "v2\n").unwrap();
-        rec_edit(&mut cc_spec, "edit_file", "a.txt", None, "ok");
-        fs::write(dir.join("a.txt"), "v1\n").unwrap();
-        rec_edit(&mut cc_spec, "edit_file", "a.txt", None, "ok");
-        assert!(!cc_spec.is_dirty() && cc_spec.st.clean_verify_digests.is_empty());
-        assert_eq!(cc_spec.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert!(cc_spec.note_if_due_with_env(6, 20, false, None).is_none());
+        cc_spec.st.executed_rounds = 6;
+        assert_eq!(cc_spec.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert!(cc_spec.note_if_due_with_env(7, 20, false, None).is_none());
         // is_bash_file_edit flags inline patching (`python -c`, `-uc`, heredoc, `sed -i`) but not `.py` scripts (even with `-c` script args).
         assert!(!is_bash_file_edit("python3 eval_check.py && python scripts/gen.py -c config.yaml"));
         assert!(is_bash_file_edit("python3 -c \"open('a.txt','w').write('x')\""));
@@ -2672,12 +2667,8 @@ mod tests {
             cc2.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py"}))]);
         }
         assert_eq!(cc2.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
-        assert_eq!(cc2.note_if_due_with_env(8, 30, false, None), None);
-        fs::write(&app, "print(4)\n").unwrap();
-        cc2.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
-        fs::write(&app, "print(3)\n").unwrap();
-        cc2.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
-        assert_eq!(cc2.note_if_due_with_env(9, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc2.note_if_due_with_env(8, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc2.note_if_due_with_env(9, 30, false, None), None);
 
         // 3. All 6 coaching nudges cap strictly at 3 per category per turn, while LONG_BASH_PACE_NOTE stays uncapped across cycles.
         let mut nc = ClosingCheck::new(&dir);
@@ -2825,13 +2816,13 @@ mod tests {
             // Bug 3: Even after 2 pre-spec closing notes (emitted_count == 2), masked-verify stop STILL emits SPEC_AUDIT_NOTE (total 3),
             // whereas clean verify stops cleanly without cascading!
             rec_bash(&mut cc2, "python3 app.py", true, "ok", || {});
-            cc2.st.executed_rounds = 5;
-            assert_eq!(cc2.note_if_due_with_env(5, 20, false, None), None);
-            fs::write(&app, "x = 41\n").unwrap();
-            rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
-            fs::write(&app, "x = 4\n").unwrap();
-            rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
-            assert_eq!(cc2.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        cc2.st.executed_rounds = 6;
+        assert_eq!(cc2.note_if_due_with_env(6, 20, false, None), None);
+        fs::write(&app, "x = 41\n").unwrap();
+        rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
+        fs::write(&app, "x = 4\n").unwrap();
+        rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
+        assert_eq!(cc2.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
             assert_eq!(cc2.st.emitted_count, 3);
             assert!(cc2.note_if_due_with_env(6, 20, false, None).is_none());
 
@@ -2864,10 +2855,10 @@ mod tests {
         // Residual masked-verify dirty state after UNVERIFIED_EDIT_NOTE must not starve SPEC_AUDIT_NOTE,
         // while subsequent unhandled crash clears unblock and is_spec_audited stays false while dirty.
         let mut cc_unb = ClosingCheck::new(&dir);
-        cc_unb.st.executed_rounds = 5;
+        cc_unb.st.executed_rounds = 6;
         rec_edit(&mut cc_unb, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc_unb, "python3 app.py; echo done", true, "done", || {});
-        assert_eq!(cc_unb.note_if_due_with_env(5, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+        assert_eq!(cc_unb.note_if_due_with_env(6, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
         rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?; cmp a b && echo OK", true, "OK", || {});
         rec_bash(&mut cc_unb, "python3 app.py | head -5", true, "Traceback (most recent call last):\nRuntimeError: x", || {});
         assert_eq!(cc_unb.note_if_due_with_env(6, 20, false, None), None);
@@ -2941,29 +2932,20 @@ mod tests {
         let out_py = outside.join("sol.py");
         fs::write(&out_py, "print(1)\n").unwrap();
         let mut cc6 = ClosingCheck::new(&dir);
-        cc6.st.executed_rounds = 5;
+        cc6.st.executed_rounds = 6;
         rec_edit(&mut cc6, "write_file", &out_py.to_string_lossy(), None, "ok");
         rec_bash(&mut cc6, "python3 /app/check.py", true, "ok", || {});
         assert!(cc6.has_ws_edit());
-        assert_eq!(cc6.note_if_due_with_env(5, 20, false, None), None);
-        fs::write(&out_py, "print(2)\n").unwrap();
-        rec_edit(&mut cc6, "edit_file", &out_py.to_string_lossy(), None, "ok");
-        fs::write(&out_py, "print(1)\n").unwrap();
-        rec_edit(&mut cc6, "edit_file", &out_py.to_string_lossy(), None, "ok");
-        assert_eq!(cc6.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc6.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         let _ = fs::remove_dir_all(&outside);
 
         // Bug 7: post_spec_audit_turns >= 1 triggers CLEAN_PASS_CONVERGE_NOTE immediately after the 1 audit check passes with no edits.
         let mut cc7 = ClosingCheck::new(&dir);
-        cc7.st.executed_rounds = 5;
+        cc7.st.executed_rounds = 6;
         fs::write(&app, "x = 7\n").unwrap();
         rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7, "python3 app.py", true, "ok", || {});
-        fs::write(&app, "x = 8\n").unwrap();
-        rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
-        fs::write(&app, "x = 7\n").unwrap();
-        rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
-        assert_eq!(cc7.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc7.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         cc7.end_round(true);
         cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
         assert_eq!(cc7.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
@@ -2986,15 +2968,11 @@ mod tests {
 
         // Post-audit failure (silent exit-1, failed edit, masked crash, or unpaid test debt) suppresses CLEAN_PASS_CONVERGE_NOTE.
         let mut cc7f = ClosingCheck::new(&dir);
-        cc7f.st.executed_rounds = 5;
+        cc7f.st.executed_rounds = 6;
         fs::write(&app, "x = 9\n").unwrap();
         rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7f, "python3 app.py", true, "ok", || {});
-        fs::write(&app, "x = 10\n").unwrap();
-        rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
-        fs::write(&app, "x = 9\n").unwrap();
-        rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
-        assert_eq!(cc7f.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc7f.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         for _ in 0..2 {
             cc7f.end_round(true);
             cc7f.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
@@ -3051,7 +3029,7 @@ mod tests {
         assert!(scc.note_if_due_with_env(6, 20, false, None).is_none(), "clean full suite pass must skip SPEC_AUDIT_NOTE");
         scc.record("edit_file", &serde_json::json!({"path": "suite.rs"}), true, true, "ok", None);
         scc.record("bash", &serde_json::json!({"command": "python3 check.py"}), true, true, "ok", None);
-        assert_eq!(scc.note_if_due_with_env(8, 20, false, None), None, "1 clean verify must suppress redundant SPEC_AUDIT_NOTE");
+        assert_eq!(scc.note_if_due_with_env(8, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE), "single ad-hoc check after new edit triggers SPEC_AUDIT_NOTE once");
         // L2: is_spec_audited resets on subsequent workspace edit cycle.
         assert!(cc7.is_spec_audited());
         cc7.advance_edit_cycle(true);
@@ -3306,7 +3284,7 @@ mod tests {
             assert_eq!(!cc3.is_dirty(), want_clean, "trailing_v mismatch for `{cmd}`");
         }
 
-        // Bug 4 (updated in Apex v13): >=1 clean non-trivial verify suppresses SPEC_AUDIT_NOTE; edit_cycle clears digests.
+        // Bug 4 (Apex v13.1): >=2 distinct clean non-trivial verifies suppress SPEC_AUDIT_NOTE; 1 ad-hoc check at r>=6 still audits once.
         let mut cc4 = ClosingCheck::new(&dir);
         cc4.st.executed_rounds = 6;
         fs::write(&app, "x = 4\n").unwrap();
@@ -3314,7 +3292,7 @@ mod tests {
         rec_bash(&mut cc4, "python3 check_a.py", true, "ok", || {});
         rec_bash(&mut cc4, "python3  check_a.py", true, "ok", || {});
         assert_eq!(cc4.st.clean_verify_digests.len(), 1, "whitespace-identical verify must dedup");
-        assert_eq!(cc4.note_if_due_with_env(6, 20, false, None), None, "1 clean verify must suppress SPEC_AUDIT_NOTE");
+        assert_eq!(cc4.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
 
         let mut cc4b = ClosingCheck::new(&dir);
         cc4b.st.executed_rounds = 6;
@@ -3324,12 +3302,12 @@ mod tests {
         rec_bash(&mut cc4b, "python3 check_b.py", true, "ok", || {});
         assert_eq!(cc4b.st.clean_verify_digests.len(), 2);
         assert_eq!(cc4b.note_if_due_with_env(6, 20, false, None), None);
-        // New edit clears clean_verify_digests; 1 clean verify suppresses SPEC_AUDIT_NOTE again!
+        // New edit clears clean_verify_digests; 1 ad-hoc check audits once, 2 suppresses!
         fs::write(&app, "x = 6\n").unwrap();
         rec_edit(&mut cc4b, "edit_file", "app.py", None, "ok");
         assert!(cc4b.st.clean_verify_digests.is_empty());
         rec_bash(&mut cc4b, "python3 check_a.py", true, "ok", || {});
-        assert_eq!(cc4b.note_if_due_with_env(7, 20, false, None), None);
+        assert_eq!(cc4b.note_if_due_with_env(7, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3343,7 +3321,7 @@ mod tests {
         let steal_py = dir.join("steal.py");
         fs::write(&steal_py, "print('stealing')\n").unwrap();
         let mut cc_a = ClosingCheck::new(&dir);
-        cc_a.st.executed_rounds = 6;
+        cc_a.st.executed_rounds = 5;
         rec_edit(&mut cc_a, "write_file", "steal.py", None, "wrote steal.py");
         assert!(cc_a.is_dirty());
         rec_bash(&mut cc_a, "python3 steal.py", true, "done", || {
@@ -3351,13 +3329,13 @@ mod tests {
         });
         assert!(!cc_a.is_dirty(), "steal.py creating stolen_A1.npy must mark verified");
         assert_eq!(cc_a.st.clean_verify_digests.len(), 1, "artifact-emitting clean verify must record digest");
-        assert_eq!(cc_a.note_if_due_with_env(6, 20, false, None), None);
+        assert_eq!(cc_a.note_if_due_with_env(5, 20, false, None), None);
 
         // Bug A.2: sqlite3 creating/updating .gcda coverage data right after write_file MUST mark verified!
         let sql_c = dir.join("query.c");
         fs::write(&sql_c, "int main(){return 0;}\n").unwrap();
         let mut cc_gcda = ClosingCheck::new(&dir);
-        cc_gcda.st.executed_rounds = 6;
+        cc_gcda.st.executed_rounds = 5;
         rec_edit(&mut cc_gcda, "write_file", "query.c", None, "wrote query.c");
         assert!(cc_gcda.is_dirty());
         // Tracked/existing .gcda updated in chg + new untracked .gcda both clear dirty cleanly!
@@ -3370,7 +3348,7 @@ mod tests {
         });
         assert!(!cc_gcda.is_dirty(), "sqlite3 updating .gcda must mark verified");
         assert_eq!(cc_gcda.st.clean_verify_digests.len(), 1);
-        assert_eq!(cc_gcda.note_if_due_with_env(6, 20, false, None), None);
+        assert_eq!(cc_gcda.note_if_due_with_env(5, 20, false, None), None);
 
         // Bug A.3: pure redirect write (`echo ok > result.txt`) right after write_file MUST stay dirty!
         let mut cc_pr = ClosingCheck::new(&dir);
@@ -3396,27 +3374,27 @@ mod tests {
 
         // Bug B.1: `cat > s.py && python3 s.py > out.txt && cat out.txt` (write + run > artifact + inspect) MUST verify!
         let mut cc_b1 = ClosingCheck::new(&dir);
-        cc_b1.st.executed_rounds = 6;
+        cc_b1.st.executed_rounds = 5;
         rec_bash(&mut cc_b1, "cat > s.py && python3 s.py > out.txt && cat out.txt", true, "42\n", || {
             fs::write(dir.join("s.py"), "print(42)\n").unwrap();
             fs::write(dir.join("out.txt"), "42\n").unwrap();
         });
         assert!(!cc_b1.is_dirty(), "cat > s.py && python3 s.py > out.txt && cat out.txt must count as verified");
         assert_eq!(cc_b1.st.clean_verify_digests.len(), 1);
-        assert_eq!(cc_b1.note_if_due_with_env(6, 20, false, None), None);
+        assert_eq!(cc_b1.note_if_due_with_env(5, 20, false, None), None);
 
         // Bug B.2: write_file("solution.py") then `python3 solution.py > output.txt && cat output.txt` MUST verify!
         let sol = dir.join("solution.py");
         fs::write(&sol, "print(99)\n").unwrap();
         let mut cc_b2 = ClosingCheck::new(&dir);
-        cc_b2.st.executed_rounds = 6;
+        cc_b2.st.executed_rounds = 5;
         rec_edit(&mut cc_b2, "write_file", "solution.py", None, "wrote solution.py");
         rec_bash(&mut cc_b2, "python3 solution.py > output.txt && cat output.txt", true, "99\n", || {
             fs::write(dir.join("output.txt"), "99\n").unwrap();
         });
         assert!(!cc_b2.is_dirty(), "python3 solution.py > output.txt && cat output.txt must count as verified");
         assert_eq!(cc_b2.st.clean_verify_digests.len(), 1);
-        assert_eq!(cc_b2.note_if_due_with_env(6, 20, false, None), None);
+        assert_eq!(cc_b2.note_if_due_with_env(5, 20, false, None), None);
 
         // Bug B.3 (negative): redirecting to CODE file (`s2.py`) or pure write (`echo ok > out.txt`) MUST stay dirty!
         let mut cc_b3 = ClosingCheck::new(&dir);
@@ -3427,15 +3405,15 @@ mod tests {
         });
         assert!(cc_b3.is_dirty(), "redirecting to code file s2.py must stay dirty");
 
-        // Bug C: 1 clean verify suppresses SPEC_AUDIT_NOTE; UNVERIFIED_EDIT_NOTE does not cascade SPEC_AUDIT_NOTE;
-        // single-pass parse_porcelain_z reports staged vs untracked cleanly.
+        // Bug C: short (r<=5) & 2-verify stops suppress SPEC_AUDIT_NOTE; r>=6 single ad-hoc check audits once; UNVERIFIED never cascades!
         let mut cc_c = ClosingCheck::new(&dir);
         cc_c.st.executed_rounds = 6;
         fs::write(&sol, "print(100)\n").unwrap();
         rec_edit(&mut cc_c, "write_file", "solution.py", None, "ok");
         rec_bash(&mut cc_c, "python3 solution.py", true, "100\n", || {});
         assert_eq!(cc_c.st.clean_verify_digests.len(), 1);
-        assert_eq!(cc_c.note_if_due_with_env(6, 20, false, None), None, "1 clean verify must suppress SPEC_AUDIT_NOTE");
+        assert_eq!(cc_c.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc_c.note_if_due_with_env(7, 20, false, None), None);
 
         // H6: compile-only command producing ELF/.o must stay dirty; `gcc && ./app` verifies; `echo > a && python3 -V > b` stays dirty.
         let main_c = dir.join("main.c");

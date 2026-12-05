@@ -1311,24 +1311,18 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     // Read-only Q&A (>=5 rounds, no edits) -> None.
     cc.st.executed_rounds = 6;
     assert!(cc.note_if_due_full(6, 20, false, "Answered.", None).is_none());
-    // <5 rounds with edit -> None.
-    cc.st.executed_rounds = 4;
+    // <6 rounds with edit -> None.
+    cc.st.executed_rounds = 5;
     std::fs::write(project.join("app.py"), "x = 2\n").unwrap();
     cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
     let pre = cc.before_bash("bash", &serde_json::json!({"command": "test -s app.py"}));
     cc.record("bash", &serde_json::json!({"command": "test -s app.py"}), true, true, "", pre);
-    assert!(cc.note_if_due_full(4, 20, false, "Done.", None).is_none(), "<5 rounds must skip SPEC_AUDIT_NOTE");
-    // >=5 rounds + 1 clean verify -> None (no redundant SPEC_AUDIT_NOTE!).
-    cc.st.executed_rounds = 5;
-    assert!(cc.note_if_due_full(5, 20, false, "Done.", None).is_none(), "1 clean verify must suppress SPEC_AUDIT_NOTE");
-    // Zero-clean-verify revert -> OPENMAX_CHECK skips; real stop fires SPEC_AUDIT_NOTE ONCE, then None!
-    std::fs::write(project.join("app.py"), "x = 3\n").unwrap();
-    cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
-    std::fs::write(project.join("app.py"), "x = 2\n").unwrap();
-    cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
-    assert!(cc.note_if_due_full(5, 20, false, "Done.", Some("1")).is_none(), "OPENMAX_CHECK must skip SPEC_AUDIT_NOTE");
-    assert_eq!(cc.note_if_due_full(5, 20, false, "Done.", None).as_deref(), Some(SPEC_AUDIT_NOTE));
-    assert!(cc.note_if_due_full(6, 20, false, "Done.", None).is_none(), "SPEC_AUDIT_NOTE must fire at most once per turn");
+    assert!(cc.note_if_due_full(5, 20, false, "Done.", None).is_none(), "<6 rounds must skip SPEC_AUDIT_NOTE");
+    // >=6 rounds + 1 ad-hoc verify -> OPENMAX_CHECK skips; real stop fires SPEC_AUDIT_NOTE ONCE, then None!
+    cc.st.executed_rounds = 6;
+    assert!(cc.note_if_due_full(6, 20, false, "Done.", Some("1")).is_none(), "OPENMAX_CHECK must skip SPEC_AUDIT_NOTE");
+    assert_eq!(cc.note_if_due_full(6, 20, false, "Done.", None).as_deref(), Some(SPEC_AUDIT_NOTE));
+    assert!(cc.note_if_due_full(7, 20, false, "Done.", None).is_none(), "SPEC_AUDIT_NOTE must fire at most once per turn");
 
     // Part B.3: All 4 zero-waste runtime nudges!
     // (1) Alternating edit_file(no verify) -> bash >= 2 pairs -> EDIT_BASH_VERIFY_NOTE.

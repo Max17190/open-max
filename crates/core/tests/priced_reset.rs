@@ -231,9 +231,10 @@ async fn multi_epoch_folds_replace_single_slot_milestone_and_archive_prior_lossl
         text_reply("Changed: work.txt v1+v2. Open: finish.", 265_500),
         tool_reply("v2", "bash", json!({"command": "test -s work.txt"}), 70_000),
         text_reply("all done", 70_500),
+        text_reply("spec audit ok", 71_000),
     ]);
     let (reqs, events, transcript, archive) = run_turn(RunOpts { window: 350_000, ..Default::default() }, &[], seed_exchanges(24, 32_000), replies).await;
-    assert_eq!((reqs.len(), compacted_count(&events)), (21, 2));
+    assert_eq!((reqs.len(), compacted_count(&events)), (22, 2));
     let ms = milestones(&transcript);
     assert_eq!(ms.len(), 1);
     assert!(ms[0].starts_with("[epoch milestone 1..2 | ") && ms[0].contains("Changed: work.txt v1+v2."), "{}", ms[0]);
