@@ -8,10 +8,11 @@ use tokio::sync::oneshot;
 use crate::agent::{count_usage, refresh_approval_policy_canonical, TurnUsage};
 use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
-use crate::notes::{self, narrate_permissions_reload, report_hook_failures, BashSnapshot, ChangeWatch, ClosingCheck};
+use crate::notes::{self, has_tok, narrate_permissions_reload, report_hook_failures, shell_words, BashSnapshot, ChangeWatch, ClosingCheck};
 use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
-use crate::registry::Registry;
+use crate::registry::{self, Registry};
 use crate::state::{CancelToken, Core};
+use crate::text::one_line;
 use crate::tools::{self, ToolOutcome};
 use crate::types::{AgentEvent, ChatMessage, ToolCall};
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -20,7 +21,7 @@ pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no r
 pub(crate) const USER_CANCELLED: &str = "The user cancelled this turn.";
 const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to proceed instead of retrying.";
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ResourceKey { Free, ReadBash, ParallelBash, ReadPaths(Vec<PathBuf>), WritePaths(Vec<PathBuf>), Barrier }
+pub(crate) enum ResourceKey { Free, ReadBash, ReadCheckBash, TestBash, ReadPaths(Vec<PathBuf>), WritePaths(Vec<PathBuf>), Barrier }
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize { configured.clamp(1, 32) }
 pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usize) -> Vec<F::Output> {
     let it = futures.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) });
@@ -28,165 +29,133 @@ pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usi
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, o)| o).collect()
 }
-pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
+fn clean_segs(t: &str) -> Option<Vec<&str>> {
+    let segs = notes::split_shell_segments(t);
+    if segs.is_empty() || segs.iter().any(|(_, op)| *op == notes::ShellOp::Bg) { return None; }
+    let out: Vec<_> = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('#')).collect();
+    (!out.is_empty()).then_some(out)
+}
+fn ro_seg_ok(seg: &str) -> bool {
     const RO: &str = "cd|ls|stat|cat|head|wc|pwd|echo|nl|file|which|type|dirname|basename|realpath|readlink|id|uname|printenv|true|false|test|[|[[|diff|cmp|comm|cut|tr|paste|grep|egrep|fgrep|du|df|md5sum|sha256sum|cksum|jq|od|strings|nm|objdump|readelf|ldd";
     const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     const G_RO: &str = "diff|log|show|grep|rev-parse|describe|ls-files|ls-tree|blame|shortlog|cat-file|diff-tree|merge-base|name-rev|show-ref|for-each-ref";
     const ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|TERM|COLUMNS|GIT_OPTIONAL_LOCKS";
     const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv|--open-files-in-pager";
-    let t = cmd.trim();
-    if t.is_empty()
-        || t.contains(|c: char| c.is_ascii_control() || "`$<(){}\\#!".contains(c))
-        || crate::notes::has_file_redir(t)
-        || t.contains("||")
-    {
-        return false;
-    }
-    let segs = crate::notes::split_shell_segments(t);
-    if segs.is_empty() || segs.iter().any(|(_, op)| *op == crate::notes::ShellOp::Bg) { return false; }
-    let has = |s: &str, l: &str| l.split('|').any(|x| x == s);
+    const REDIR: &str = "2>&1|1>&2|2>/dev/null|1>/dev/null|>/dev/null";
     let opt = |w: &str, f: &str| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('='));
-    let sflag = |w: &str, cs: &str| w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c));
-    fn ro_words(seg: &str) -> Option<Vec<(String, bool, bool)>> {
-        let (mut out, mut cur, mut q, mut started, mut quoted, mut glob) = (Vec::new(), String::new(), None, false, false, false);
-        for c in seg.chars() {
+    let sflag = |w: &str, cs: &str| w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c));
+    let mut ws = Vec::new();
+    for raw in shell_words(seg) {
+        let mut s = String::with_capacity(raw.len());
+        let (mut q, mut qd, mut g) = (None, false, false);
+        for c in raw.chars() {
             match q {
                 Some(qc) if c == qc => q = None,
-                Some(_) => cur.push(c),
-                None if matches!(c, '\'' | '"') => { q = Some(c); started = true; quoted = true; }
-                None if matches!(c, ' ' | '\t') => if started {
-                    out.push((std::mem::take(&mut cur), quoted, glob));
-                    (started, quoted, glob) = (false, false, false);
-                }
-                None => { glob |= matches!(c, '*' | '?' | '['); cur.push(c); started = true; }
+                Some(_) => s.push(c),
+                None if matches!(c, '\'' | '"') => { q = Some(c); qd = true; }
+                None => { g |= matches!(c, '*' | '?' | '['); s.push(c); }
             }
         }
-        if q.is_some() { return None; }
-        if started { out.push((cur, quoted, glob)); }
-        Some(out)
+        if q.is_some() { return false; }
+        if qd || !has_tok(REDIR, &s) { ws.push((s, qd, g)); }
     }
-    let is_sed_print = |e: &str| e.strip_suffix('p').is_some_and(|b| {
-        let (l, r) = b.split_once(',').unwrap_or((b, b));
-        !l.is_empty() && !r.is_empty() && l.bytes().all(|x| x.is_ascii_digit()) && r.bytes().all(|x| x.is_ascii_digit())
-    });
-    fn safe_bin(raw: &str) -> Option<&str> {
-        if !raw.contains('/') { return Some(raw); }
-        for pre in ["/bin/", "/usr/bin/", "/usr/local/bin/"] {
-            if let Some(rest) = raw.strip_prefix(pre).filter(|r| !r.is_empty() && !r.contains('/')) { return Some(rest); }
-        }
-        None
+    let mut no_locks = false;
+    let mut pos = 0;
+    while let Some((w, false, _)) = ws.get(pos) {
+        let Some((k, v)) = w.split_once('=').filter(|(k, _)| has_tok(ENV, k)) else { break };
+        no_locks |= k == "GIT_OPTIONAL_LOCKS" && v == "0";
+        pos += 1;
     }
-    let ok = |seg: &str| {
-        let Some(ws) = ro_words(seg) else { return false };
-        let clean_ws: Vec<(&str, bool, bool)> = ws.iter().filter(|(w, q, _)| *q || !(w == "2>&1" || w == "1>&2" || w == "2>/dev/null" || w == "1>/dev/null" || w == ">/dev/null"))
-            .map(|(w, q, g)| (w.as_str(), *q, *g)).collect();
-        let mut no_opt_locks = false;
-        let mut it = clean_ws.into_iter().skip_while(|(w, q, _)| {
-            if *q { return false; }
-            match w.split_once('=') {
-                Some((k, v)) if has(k, ENV) => {
-                    if k == "GIT_OPTIONAL_LOCKS" && v == "0" { no_opt_locks = true; }
-                    true
-                }
-                _ => false,
-            }
-        });
-        let Some((p_raw, _, p_glob)) = it.next() else { return false };
-        if p_glob { return false; }
-        let Some(p) = safe_bin(p_raw) else { return false };
-        let rg: Vec<(&str, bool)> = it.map(|(w, _, g)| (w, g)).collect();
-        let r: Vec<&str> = rg.iter().map(|&(w, _)| w).collect();
-        let has_glob = rg.iter().any(|&(_, g)| g);
-        match p {
-            "git" => {
-                let (mut i, mut sub) = (0, None);
-                while let Some(&w) = r.get(i) {
-                    if sflag(w, "pO") || (sub.is_none() && sflag(w, "c")) || G_BAD.split('|').any(|f| opt(w, f)) { return false; }
-                    if sub.is_none() && w == "--no-optional-locks" { no_opt_locks = true; }
-                    if sub.is_none() && !w.starts_with('-') { sub = Some(w); }
-                    i += 1 + usize::from(sub.is_none() && matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace"));
-                }
-                match sub {
-                    Some("branch") => r.contains(&"--list") && r.iter().all(|&x| x == "branch" || !x.starts_with('-') || has(x, "--list|-a|--all|-r|--remotes|-v|-vv|--verbose|--no-color|--color=never")),
-                    Some("status") => no_opt_locks && !r.iter().any(|&w| w == "-o" || opt(w, "--output")),
-                    Some(s) => has(s, G_RO) && !r.iter().any(|&w| w == "-o" || opt(w, "--output")),
-                    None => false,
-                }
-            }
-            "printf" => !r.iter().any(|w| sflag(w, "v")),
-            "find" => !r.iter().any(|w| has(w, F_WR)),
-            "rg" => !r.iter().any(|w| opt(w, "--pre")),
-            "sort" => !has_glob && !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
-            "tree" => !has_glob && !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
-            "sed" => !has_glob && matches!(r.as_slice(), ["-n", e, path] if is_sed_print(e) && !path.starts_with('-')),
-            "tail" => !r.iter().any(|w| sflag(w, "fF") || opt(w, "--follow")),
-            "uniq" => r.iter().all(|w| w.starts_with('-')),
-            _ => has(p, RO),
-        }
+    let Some((p_raw, _, false)) = ws.get(pos) else { return false };
+    let p = if !p_raw.contains('/') { p_raw.as_str() } else {
+        let Some(rest) = ["/bin/", "/usr/bin/", "/usr/local/bin/"].iter().find_map(|x| p_raw.strip_prefix(x)).filter(|r| !r.is_empty() && !r.contains('/')) else { return false };
+        rest
     };
-    let mut it = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('#'));
-    it.next().is_some_and(ok) && it.all(ok)
+    let r: Vec<&str> = ws[pos + 1..].iter().map(|(w, ..)| w.as_str()).collect();
+    let has_glob = ws[pos + 1..].iter().any(|(_, _, g)| *g);
+    match p {
+        "git" => {
+            let (mut i, mut sub) = (0, None);
+            while let Some(&w) = r.get(i) {
+                if sflag(w, "pO") || (sub.is_none() && sflag(w, "c")) || G_BAD.split('|').any(|f| opt(w, f)) { return false; }
+                no_locks |= sub.is_none() && w == "--no-optional-locks";
+                if sub.is_none() && !w.starts_with('-') { sub = Some(w); }
+                i += 1 + usize::from(sub.is_none() && matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace"));
+            }
+            let no_out = !r.iter().any(|&w| w == "-o" || opt(w, "--output"));
+            match sub {
+                Some("branch") => r.contains(&"--list") && r.iter().all(|&x| x == "branch" || !x.starts_with('-') || has_tok("--list|-a|--all|-r|--remotes|-v|-vv|--verbose|--no-color|--color=never", x)),
+                Some("status") => no_locks && no_out,
+                Some(s) => has_tok(G_RO, s) && no_out,
+                None => false,
+            }
+        }
+        "printf" => !r.iter().any(|w| sflag(w, "v")),
+        "find" => !r.iter().any(|w| has_tok(F_WR, w)),
+        "rg" => !r.iter().any(|w| opt(w, "--pre")),
+        "sort" | "tree" => !has_glob && !r.iter().any(|w| sflag(w, "o") || opt(w, "--output")),
+        "sed" => !has_glob && matches!(r.as_slice(), ["-n", e, path] if !path.starts_with('-') && e.strip_suffix('p').is_some_and(|b| { let (l, r) = b.split_once(',').unwrap_or((b, b)); !l.is_empty() && !r.is_empty() && l.bytes().chain(r.bytes()).all(|x| x.is_ascii_digit()) })),
+        "tail" => !r.iter().any(|w| sflag(w, "fF") || opt(w, "--follow")),
+        "uniq" => r.iter().all(|w| w.starts_with('-')),
+        _ => has_tok(RO, p),
+    }
 }
-pub(crate) fn is_safe_parallel_bash(cmd: &str) -> bool {
+pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     let t = cmd.trim();
-    if t.is_empty()
-        || t.contains("$(")
-        || t.contains('`')
-        || t.contains("<<")
-        || crate::notes::has_detach_primitive(t)
-        || crate::notes::has_file_redir(t)
-        || [".openmax", ".agents", "permissions.toml", "permissions.json", "providers.json", "settings.json"]
-            .iter()
-            .any(|p| t.contains(p))
-    {
-        return false;
-    }
-    if is_safe_parallel_ro_bash(t) { return true; }
-    let segs = crate::notes::split_shell_segments(t);
-    if segs.is_empty() || segs.iter().any(|(_, op)| *op == crate::notes::ShellOp::Bg) { return false; }
-    let has_mut_flag = |args: &[&str]| args.iter().any(|&a| matches!(a, "--fix" | "--write" | "-w" | "format" | "fmt") || a.starts_with("--fix=") || a.starts_with("--write="));
-    let ok = |raw: &str| {
-        if is_safe_parallel_ro_bash(raw) { return true; }
-        let c = crate::notes::clean_seg(raw);
-        let ws = crate::notes::shell_words(c);
-        let (mut w, mut r) = crate::notes::seg_cmd_slice(&ws);
-        while matches!(w, "timeout" | "nice" | "ionice" | "time") {
-            let next = if w == "timeout" {
-                let mut i = 0;
-                while let Some(&a) = r.get(i) {
-                    if matches!(a, "-k" | "-s" | "--kill-after" | "--signal") { i += 2; }
-                    else if a.starts_with('-') { i += 1; }
-                    else { i += 1; break; }
-                }
-                &r[i.min(r.len())..]
-            } else {
-                let i = r.iter().position(|a| !a.starts_with('-')).unwrap_or(r.len());
-                &r[i..]
-            };
-            (w, r) = crate::notes::seg_cmd_slice(next);
-        }
-        let sub = r.iter().copied().find(|a| !a.starts_with(['-', '+']));
-        match w {
-            "pytest" | "mypy" | "flake8" | "tsc" | "pyright" | "shellcheck" | "jest" | "vitest" | "mocha" => true,
-            "ruff" | "eslint" | "prettier" | "biome" => !has_mut_flag(r),
-            "python" | "python3" => r.windows(2).any(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest" | "mypy" | "py_compile")),
-            "cargo" => sub.is_some_and(|s| matches!(s, "test" | "check" | "clippy" | "doc" | "metadata")),
-            "go" => sub.is_some_and(|s| matches!(s, "test" | "vet" | "list")),
-            "npm" | "pnpm" | "yarn" | "bun" => matches!(r, ["test" | "t" | "lint" | "typecheck" | "check", ..] | ["run", "test" | "lint" | "typecheck" | "check", ..] | ["exec", "pytest" | "jest" | "vitest" | "mocha" | "tsc", ..]),
-            "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" => r.contains(&"--check") && !r.contains(&"--run-examples"),
-            _ => false,
-        }
-    };
-    let mut it = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('#'));
-    it.next().is_some_and(ok) && it.all(ok)
+    let bad = t.is_empty() || t.contains(|c: char| c.is_ascii_control() || "`$<(){}\\#!".contains(c)) || notes::has_file_redir(t) || t.contains("||");
+    !bad && clean_segs(t).is_some_and(|s| s.into_iter().all(ro_seg_ok))
 }
+pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
+    use ResourceKey::*;
+    const CFG: &str = ".openmax|.agents|permissions.toml|permissions.json|providers.json|settings.json";
+    let t = cmd.trim();
+    if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || notes::has_detach_primitive(t) || notes::has_file_redir(t) || CFG.split('|').any(|p| t.contains(p)) { return None; }
+    let has_mut = |r: &[&str]| r.iter().any(|&a| matches!(a, "--fix" | "--write" | "-w" | "format" | "fmt") || a.starts_with("--fix=") || a.starts_with("--write="));
+    let mut best: Option<ResourceKey> = None;
+    for raw in clean_segs(t)? {
+        let k = if is_safe_parallel_ro_bash(raw) { ReadBash } else {
+            let ws = shell_words(notes::clean_seg(raw));
+            let (mut w, mut r) = notes::seg_cmd_slice(&ws);
+            while matches!(w, "timeout" | "nice" | "ionice" | "time") {
+                let mut i = if w == "timeout" { 0 } else { r.iter().position(|a| !a.starts_with('-')).unwrap_or(r.len()) };
+                if w == "timeout" {
+                    while let Some(&a) = r.get(i) {
+                        i += 1 + usize::from(matches!(a, "-k" | "-s" | "--kill-after" | "--signal"));
+                        if !a.starts_with('-') { break; }
+                    }
+                }
+                (w, r) = notes::seg_cmd_slice(&r[i.min(r.len())..]);
+            }
+            let sub = r.iter().copied().find(|a| !a.starts_with(['-', '+']));
+            match w {
+                "mypy" | "flake8" | "pyright" | "shellcheck" => ReadCheckBash,
+                "tsc" if r.contains(&"--noEmit") => ReadCheckBash,
+                "tsc" | "pytest" | "jest" | "vitest" | "mocha" => TestBash,
+                "eslint" | "prettier" | "biome" if !has_mut(r) && !r.iter().any(|&a| a == "-o" || a == "--output-file" || a.starts_with("--output-file=")) => ReadCheckBash,
+                "ruff" if !has_mut(r) => if sub == Some("check") { ReadCheckBash } else { TestBash },
+                "python" | "python3" => match r.windows(2).find_map(|p| (p[0] == "-m").then_some(p[1]))? {
+                    "mypy" => ReadCheckBash, "pytest" | "unittest" | "py_compile" => TestBash, _ => return None,
+                },
+                "cargo" => match sub { Some("check" | "clippy" | "metadata") if !has_mut(r) => ReadCheckBash, Some("test" | "doc") => TestBash, _ => return None },
+                "go" => match sub { Some("vet" | "list") => ReadCheckBash, Some("test") => TestBash, _ => return None },
+                "npm" | "pnpm" | "yarn" | "bun" if matches!(r, ["test" | "t" | "lint" | "typecheck" | "check", ..] | ["run", "test" | "lint" | "typecheck" | "check", ..] | ["exec", "pytest" | "jest" | "vitest" | "mocha" | "tsc", ..]) => TestBash,
+                "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" if r.contains(&"--check") && !r.contains(&"--run-examples") => ReadCheckBash,
+                _ => return None,
+            }
+        };
+        best = Some(match (best, k) { (Some(TestBash), _) | (_, TestBash) => TestBash, (Some(ReadCheckBash), _) | (_, ReadCheckBash) => ReadCheckBash, _ => ReadBash });
+    }
+    best
+}
+#[cfg(test)]
+pub(crate) fn is_safe_parallel_bash(cmd: &str) -> bool { classify_parallel_bash(cmd).is_some() }
 pub(crate) fn keys_conflict(a: &ResourceKey, b: &ResourceKey) -> bool {
     use ResourceKey::*;
     match (a, b) {
         (Barrier, _) | (_, Barrier) => true,
-        (ParallelBash, ParallelBash) => false,
-        (ParallelBash, _) | (_, ParallelBash) => true,
-        (Free | ReadBash, WritePaths(_)) | (WritePaths(_), Free | ReadBash) => true,
+        (TestBash, TestBash) => false,
+        (TestBash, _) | (_, TestBash) => true,
+        (Free | ReadBash | ReadCheckBash, WritePaths(_)) | (WritePaths(_), Free | ReadBash | ReadCheckBash) => true,
         (ReadPaths(x) | WritePaths(x), WritePaths(y)) | (WritePaths(x), ReadPaths(y)) => x.iter().any(|p| y.contains(p)),
         _ => false,
     }
@@ -207,10 +176,8 @@ fn clean_write_paths(name: &str, args: &Value, root: &Path, c_root: &Path, c_dat
     let raw = tools::edit_target_paths(args);
     let ps: Vec<_> = raw.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect::<Option<_>>()?;
     let bad = |(r, c): (&String, &PathBuf)| {
-        #[cfg(unix)]
-        let lnk = std::fs::metadata(c).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
-        #[cfg(not(unix))]
-        let lnk = false;
+        #[cfg(unix)] let lnk = std::fs::metadata(c).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+        #[cfg(not(unix))] let lnk = false;
         lnk || r.contains(".openmax") || c.starts_with(c_data) || c.strip_prefix(c_root).is_ok_and(|x| x.starts_with(".openmax"))
     };
     (!ps.is_empty() && !raw.iter().zip(&ps).any(bad)).then_some(ps)
@@ -220,29 +187,23 @@ pub(crate) fn classify_call(
     call: &ToolCall, cut: bool, mode: ApprovalMode, reg: &Registry, perms: &TurnPermissions,
     cl: &ClosingCheck<'_>, root: &Path, c_root: &Path, c_data: &Path,
 ) -> ResourceKey {
+    use ResourceKey::*;
     let n = call.function.name.as_str();
-    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return ResourceKey::Barrier };
-    if cut || n.is_empty() || reg.get(n).is_none() { return ResourceKey::Barrier; }
+    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return Barrier };
+    if cut || n.is_empty() || reg.get(n).is_none() { return Barrier; }
     let perm = tools::evaluate_permissions(perms, n, &args);
-    if matches!(perm, PermissionDecision::Deny { .. }) || (matches!(perm, PermissionDecision::Ask) && mode != ApprovalMode::Auto) {
-        return ResourceKey::Barrier;
-    }
+    if matches!(perm, PermissionDecision::Deny { .. }) || (matches!(perm, PermissionDecision::Ask) && mode != ApprovalMode::Auto) { return Barrier; }
     let ok_m = mode == ApprovalMode::Auto || (mode != ApprovalMode::Readonly && matches!(perm, PermissionDecision::Allow));
     match n {
-        "list_dir" | "glob" | "grep" => ResourceKey::Free,
+        "list_dir" | "glob" | "grep" => Free,
         "read_file" => {
             let r = tools::read_target_paths(&args);
-            (!r.is_empty()).then(|| r.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect()).flatten()
-                .map_or(ResourceKey::Free, ResourceKey::ReadPaths)
+            (!r.is_empty()).then(|| r.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect()).flatten().map_or(Free, ReadPaths)
         }
-        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, root, c_root, c_data).map_or(ResourceKey::Barrier, ResourceKey::WritePaths),
-        "bash" if ok_m && args["commands"].is_null() && cl.bash_loop_block(n, &args).is_none() => match args["command"].as_str() {
-            Some(c) if is_safe_parallel_ro_bash(c) => ResourceKey::ReadBash,
-            Some(c) if is_safe_parallel_bash(c) => ResourceKey::ParallelBash,
-            _ => ResourceKey::Barrier,
-        },
-        _ if !reg.is_mutating(n) && (ok_m || mode == ApprovalMode::Readonly) => ResourceKey::ReadBash,
-        _ => ResourceKey::Barrier,
+        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, root, c_root, c_data).map_or(Barrier, WritePaths),
+        "bash" if ok_m && args["commands"].is_null() && cl.bash_loop_block(n, &args).is_none() => args["command"].as_str().and_then(classify_parallel_bash).unwrap_or(Barrier),
+        _ if !reg.is_mutating(n) && (ok_m || mode == ApprovalMode::Readonly) => ReadBash,
+        _ => Barrier,
     }
 }
 fn approval_detail(args: &Value) -> String {
@@ -294,11 +255,47 @@ struct RoundState {
     pending_ext_targets: Vec<(String, bool, bool)>,
     wave_last_ran: Option<usize>,
 }
+fn ext_fix_card(rel: &str) -> Option<&'static str> {
+    match (rel.split_once('/').and_then(|(_, r)| r.split_once('/')).map(|(d, _)| d), registry::ext_str(Path::new(rel))) {
+        (Some("tools"), "py") => Some("# @openmax {\"description\": \"What it does\"}\ndef run(x: str) -> str:\n    return x"),
+        (Some("tools"), "json") => Some("{\"name\":\"my_tool\",\"description\":\"What it does\",\"command\":\"python3\",\"args\":[\"scripts/my_tool.py\"]}"),
+        (Some("tools"), _) => Some("name = \"my_tool\"\ndescription = \"What it does\"\ncommand = \"python3\"\nargs = [\"scripts/my_tool.py\"]"),
+        (Some("hooks"), "py") => Some("# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\ndef check(event):\n    return True"),
+        (Some("hooks"), "json") => Some("{\"event\":\"pre_tool_use\",\"tool\":\"bash\",\"command\":\"sh\",\"args\":[\"scripts/gate.sh\"]}"),
+        (Some("hooks"), _) => Some("event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"sh\"\nargs = [\"scripts/gate.sh\"]"),
+        (Some("skills"), _) => Some("---\nname: my-skill\ndescription: When to use this skill\n---"),
+        _ => None,
+    }
+}
+async fn syntax_check_script(abs: &Path) -> Result<(), String> {
+    match registry::ext_str(abs) {
+        "py" => crate::worker::syntax_check(crate::worker::WorkerKind::Python, abs, "").await,
+        "js" | "mjs" => crate::worker::syntax_check(crate::worker::WorkerKind::Node, abs, "").await,
+        e @ ("sh" | "bash") => {
+            let fut = tokio::process::Command::new(if e == "bash" { "/bin/bash" } else { "/bin/sh" }).args(["-n"]).arg(abs).output();
+            match tokio::time::timeout(Duration::from_secs(1), fut).await {
+                Ok(Ok(o)) if !o.status.success() => Err(one_line(String::from_utf8_lossy(&o.stderr).trim())),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+fn manifest_target_info(rel: &str, abs: &Path, fresh: &Registry, hooks: &Hooks) -> Option<(String, bool)> {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if !rel.starts_with(".openmax/tools/") { return hooks.find_by_path(abs).and_then(|h| h.script().map(|s| (s.into(), h.command == s && h.command.contains('/')))); }
+    let c = canon(abs);
+    fresh.tools.iter().find_map(|s| match &s.kind {
+        registry::ToolKind::External(e) if canon(&e.source_path) == c => {
+            let ts = e.script_target().to_string_lossy().into_owned();
+            (ts.contains('/') || crate::hooks::interpreter_script(&e.command, &e.args).is_some()).then(|| (ts.clone(), e.command == ts && e.command.contains('/')))
+        }
+        _ => None,
+    })
+}
 impl ToolRoundCtx<'_, '_> {
     fn send(&self, ev: AgentEvent) { self.core.send_agent(self.sid, ev); }
-    fn start(&self, c: &ToolCall, args: Value) {
-        self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
-    }
+    fn start(&self, c: &ToolCall, args: Value) { self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args }); }
     fn refresh_creds(&mut self) {
         for c in crate::providers::credentials(crate::lock(&self.core.settings).api_key.as_deref(), &self.core.data_dir) {
             if !self.creds.contains(&c) { self.creds.push(c); }
@@ -318,8 +315,7 @@ impl ToolRoundCtx<'_, '_> {
         self.msgs.push(m);
     }
     fn classify(&self, calls: &[ToolCall], i: usize, c_data: &Path) -> ResourceKey {
-        let cut = self.cut.is_some() && i + 1 == calls.len();
-        classify_call(&calls[i], cut, *self.mode, self.reg, self.perms, self.cl, self.root, self.canon, c_data)
+        classify_call(&calls[i], self.cut.is_some() && i + 1 == calls.len(), *self.mode, self.reg, self.perms, self.cl, self.root, self.canon, c_data)
     }
     async fn refresh(&mut self, st: &mut RoundState) {
         let prev = *self.mode;
@@ -328,11 +324,13 @@ impl ToolRoundCtx<'_, '_> {
     }
     async fn reload_policy(&mut self, st: &mut RoundState) {
         let cur = Permissions::discover_for_mode(self.root, &self.core.data_dir, self.core.approval_mode_canonical(self.canon));
-        let (inert, fc) = (cur.notices().to_vec(), cur.fail_closed_reason().map(str::to_string));
+        let inert = cur.notices().to_vec();
+        let fc = cur.fail_closed_reason().map(str::to_string);
         self.perms.reload(cur);
         narrate_permissions_reload(self.core, self.sid, self.root, self.perms, fc, inert, self.msgs).await;
         self.chg.after_mutation(self.core, self.sid, self.root, self.canon, self.msgs);
-        (st.reload, st.epoch) = (false, st.epoch + 1);
+        st.reload = false;
+        st.epoch += 1;
     }
     async fn pre_gate(&mut self, name: &str, args: &Value, st: &mut RoundState) -> (PreToolResult, bool) {
         if self.hooks.is_empty() { return (PreToolResult::Allow, false); }
@@ -344,80 +342,81 @@ impl ToolRoundCtx<'_, '_> {
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
     async fn validate_written_extensions(&self, targets: &[(String, bool, bool)], o: &mut ToolOutcome) {
-        let ext_targets: Vec<(String, PathBuf, bool, bool)> = targets.iter()
-            .filter(|(rel, _, _)| rel.starts_with(".openmax/") || rel.starts_with(".agents/"))
-            .map(|(rel, checked, has_diag)| (rel.clone(), self.root.join(rel), *checked, *has_diag))
-            .collect();
-        if ext_targets.is_empty() { return; }
-        let raw_paths: Vec<String> = targets.iter().map(|(r, _, _)| r.clone()).collect();
-        let mut notes = crate::doctor::validate_written_paths(&raw_paths, self.root, &self.core.data_dir, *self.mode);
-        let any_diag = ext_targets.iter().any(|(_, _, _, d)| *d);
-        for (rel, abs, checked, _) in &ext_targets {
-            if *checked || notes.iter().any(|m| m.starts_with(&format!("{rel}:"))) { continue; }
-            if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) || !abs.is_file() { continue; }
-            let kind = match abs.extension().and_then(|e| e.to_str()) {
-                Some("py") => Some(crate::worker::WorkerKind::Python),
-                Some("js" | "mjs") => Some(crate::worker::WorkerKind::Node),
-                _ => None,
-            };
-            if let Some(k) = kind {
-                if let Err(e) = crate::worker::syntax_check(k, abs, "").await {
-                    notes.push(format!("{rel}: syntax error: {e}"));
+        let raw: Vec<String> = targets.iter().map(|(r, ..)| r.clone()).collect();
+        let mut notes = crate::doctor::validate_written_paths(&raw, self.root, &self.core.data_dir, *self.mode);
+        let fresh = Registry::build(&self.core.data_dir, self.root);
+        let fhooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
+        let (mut calm, canon) = (Vec::new(), |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        for (rel, checked, _) in targets {
+            if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) { continue; }
+            let (abs, pfx) = (self.root.join(rel), format!("{rel}:"));
+            if registry::is_tool_manifest(&abs) {
+                let Some((srel, direct)) = manifest_target_info(rel, &abs, &fresh, &fhooks) else { continue };
+                let tabs = self.root.join(&srel);
+                let mut hit = false;
+                let only_miss = notes.iter().filter(|m| m.starts_with(&pfx)).all(|m| { hit = true; m.contains("does not exist") }) && hit;
+                if !tabs.is_file() && only_miss {
+                    notes.retain(|m| !m.starts_with(&pfx));
+                    calm.push(format!("manifest valid; write referenced script {srel} next"));
+                } else if tabs.is_file() {
+                    if direct && std::fs::metadata(&tabs).is_ok_and(|m| !registry::is_exec(&m)) {
+                        let ip = registry::script_interp(registry::ext_str(Path::new(&srel))).unwrap_or("sh");
+                        notes.retain(|m| !(m.starts_with(&pfx) && m.contains("not executable")));
+                        notes.push(format!("{rel}: script {srel} is not executable: run chmod +x or set command = \"{ip}\""));
+                    }
+                    if let Err(e) = syntax_check_script(&tabs).await { notes.push(format!("{rel}: {srel} syntax error: {e}")); }
+                }
+            } else if !checked && !notes.iter().any(|m| m.starts_with(&pfx)) && abs.is_file() {
+                if let Err(e) = syntax_check_script(&abs).await { notes.push(format!("{rel}: syntax error: {e}")); }
+            }
+        }
+        let ok_run = notes.is_empty() && calm.is_empty() && !targets.iter().any(|x| x.2) && *self.mode == ApprovalMode::Auto
+            && self.hooks.fail_closed_reason().is_none() && fhooks.fail_closed_reason().is_none();
+        if ok_run {
+            for (rel, ..) in targets.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
+                if let Some(hk) = fhooks.find_by_path(&self.root.join(rel)) {
+                    if let Some(err) = crate::hooks::dry_run_hook(hk, self.root, self.cancel).await { notes.push(format!("{rel}: {err}")); }
+                }
+            }
+            let fperms = Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
+            let wset: std::collections::HashSet<PathBuf> = targets.iter().map(|(r, ..)| canon(&self.root.join(r))).collect();
+            let ex_caps = tools::OutputCaps { images: false, ..self.caps };
+            let ok_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
+            for spec in &fresh.tools {
+                let registry::ToolKind::External(ext) = &spec.kind else { continue };
+                let Some(ex) = ext.example.as_ref().filter(|_| !spec.mutating && wset.contains(&canon(&ext.source_path))) else { continue };
+                let (n, a) = (&spec.name, &ex.args);
+                if !ok_p(tools::evaluate_permissions(self.perms, n, a)) || !ok_p(fperms.evaluate(n, a)) { continue; }
+                let (h1, h2) = (self.hooks.pre_tool_use(self.sid, n, a, self.root, self.cancel).await, fhooks.pre_tool_use(self.sid, n, a, self.root, self.cancel).await);
+                if !matches!((h1, h2), (PreToolResult::Allow, PreToolResult::Allow)) { continue; }
+                let miss: Vec<&str> = ext.env.iter().filter(|k| std::env::var_os(k).is_none()).map(String::as_str).collect();
+                let fut = fresh.execute(n, a, &self.core.data_dir, self.root, ex_caps, self.cancel.clone());
+                match tokio::time::timeout(Duration::from_secs(2), fut).await {
+                    Err(_) => notes.push(format!("{n}: [example] check timed out (>2s)")),
+                    Ok(r) if !r.ok && !miss.is_empty() => notes.push(format!("{n}: [example] missing env var(s) {}: {}", miss.join(", "), one_line(&r.output))),
+                    Ok(r) if !r.ok => notes.push(format!("{n}: [example] check failed: {}", one_line(&r.output))),
+                    Ok(r) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&r.output))) => notes.push(format!("{n}: [example] output did not match expect_regex")),
+                    Ok(_) => {}
                 }
             }
         }
-        if notes.is_empty() && !any_diag && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
-            let fresh = Registry::build(&self.core.data_dir, self.root);
-            let fresh_perms = crate::permissions::Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
-            let fresh_hooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
-            if fresh_hooks.fail_closed_reason().is_none() {
-                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a, _, _)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
-                let mut ex_caps = self.caps;
-                ex_caps.images = false;
-                for spec in &fresh.tools {
-                    let crate::registry::ToolKind::External(ext) = &spec.kind else { continue };
-                    let Some(ex) = &ext.example else { continue };
-                    if spec.mutating || !ext.env.is_empty() { continue; }
-                    let src = ext.source_path.canonicalize().unwrap_or_else(|_| ext.source_path.clone());
-                    if !written_set.contains(&src) { continue; }
-                    let allow_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
-                    if !allow_p(tools::evaluate_permissions(self.perms, &spec.name, &ex.args)) || !allow_p(fresh_perms.evaluate(&spec.name, &ex.args)) {
-                        continue;
-                    }
-                    if !matches!(self.hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow)
-                        || !matches!(fresh_hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow)
-                    {
-                        continue;
-                    }
-                    match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, ex_caps, self.cancel.clone())).await {
-                        Err(_) => notes.push(format!("{}: [example] check timed out (>2s)", spec.name)),
-                        Ok(res) if !res.ok => notes.push(format!("{}: [example] check failed: {}", spec.name, crate::text::one_line(&res.output))),
-                        Ok(res) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&res.output))) => {
-                            notes.push(format!("{}: [example] output did not match expect_regex", spec.name));
-                        }
-                        Ok(_) => {}
-                    }
-                }
-            }
-        }
+        let card = (!notes.is_empty()).then(|| targets.iter().find(|(r, ..)| notes.iter().any(|m| m.starts_with(&format!("{r}:")))).or_else(|| targets.first()).and_then(|(r, ..)| ext_fix_card(r))).flatten();
+        notes.extend(calm);
         if !notes.is_empty() {
-            o.output.push_str("\n[ext check: ");
-            o.output.push_str(&notes.join("; "));
-            o.output.push(']');
+            let tail = card.map_or(String::new(), |c| format!("\nCanonical example:\n{c}"));
+            o.output.push_str(&format!("\n[ext check: {}{tail}]", notes.join("; ")));
         }
     }
     async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState, has_later_write: bool) {
-        let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
+        let n = call.function.name.as_str();
+        let is_mut = self.reg.is_mutating(n);
         if ran_info.is_some() && o.ok && matches!(n, "write_file" | "edit_file") {
-            let (checked, has_diag) = (tools::verify_command(&args).is_none(), o.output.contains("\n[diag:"));
+            let checked = tools::verify_command(&args).is_none();
+            let has_diag = o.output.contains("\n[diag:");
             for raw in tools::edit_target_paths(&args) {
-                let p = Path::new(&raw);
-                let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
-                let rel = rel.strip_prefix("./").unwrap_or(&rel);
-                if rel.starts_with(".openmax/") || rel.starts_with(".agents/") {
-                    if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, _, _)| r == rel) { (e.1, e.2) = (checked, has_diag); }
-                    else { st.pending_ext_targets.push((rel.to_string(), checked, has_diag)); }
-                }
+                let Some(rel) = crate::doctor::rel_ext_path(&raw, self.root) else { continue };
+                if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, ..)| *r == rel) { e.1 = checked; e.2 = has_diag; }
+                else { st.pending_ext_targets.push((rel, checked, has_diag)); }
             }
         }
         if !st.pending_ext_targets.is_empty() && !has_later_write {
@@ -439,18 +438,13 @@ impl ToolRoundCtx<'_, '_> {
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
         st.edited |= mutated;
         if is_mut && (!matches!(st.keys[idx], ResourceKey::ReadBash) || mutated) {
-            let ext_clean = matches!(n, "edit_file" | "write_file")
-                && clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_some()
-                && !tools::edit_target_paths(&args).iter().any(|p| p.contains(".agents") || p.ends_with("AGENTS.md"));
-            if !ext_clean {
+            let clean_w = clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_some();
+            let agents_w = tools::edit_target_paths(&args).iter().any(|p| p.contains(".agents") || p.ends_with("AGENTS.md"));
+            if !(matches!(n, "edit_file" | "write_file") && clean_w && !agents_w) {
                 st.ext = true;
-                let par_defer = matches!(st.keys[idx], ResourceKey::ParallelBash)
-                    && st.wave_last_ran.is_some_and(|last| idx != last);
-                if !par_defer && clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_none() {
-                    self.reload_policy(st).await;
-                }
-            }
-            else { st.reload = true; }
+                let defer = matches!(st.keys[idx], ResourceKey::ReadCheckBash | ResourceKey::TestBash) && st.wave_last_ran.is_some_and(|l| idx != l);
+                if !defer && !clean_w { self.reload_policy(st).await; }
+            } else { st.reload = true; }
         }
     }
     async fn drain(&mut self, calls: &[ToolCall], st: &mut RoundState, cancel: bool) {
@@ -459,10 +453,9 @@ impl ToolRoundCtx<'_, '_> {
             st.next + o + 1
         } else { calls.len() };
         while st.next < lim {
-            let has_later_write = !cancel
-                && (st.next + 1..calls.len()).any(|j| matches!(calls[j].function.name.as_str(), "write_file" | "edit_file"));
+            let later = !cancel && (st.next + 1..calls.len()).any(|j| matches!(calls[j].function.name.as_str(), "write_file" | "edit_file"));
             match st.ready[st.next].take() {
-                Some(r) => self.commit(&calls[st.next], st.next, r, st, has_later_write).await,
+                Some(r) => self.commit(&calls[st.next], st.next, r, st, later).await,
                 None if cancel => self.end(&calls[st.next].id, &ToolOutcome::err(USER_CANCELLED)),
                 None => break,
             }
@@ -470,7 +463,8 @@ impl ToolRoundCtx<'_, '_> {
         }
     }
     async fn check_approval(&self, n: &str, args: &Value, perm: &PermissionDecision, batch: bool) -> Option<(&'static str, bool)> {
-        let (am, ask, is_mut) = (self.core.approval_mode_canonical(self.canon), matches!(perm, PermissionDecision::Ask), self.reg.is_mutating(n));
+        let am = self.core.approval_mode_canonical(self.canon);
+        let (ask, is_mut) = (matches!(perm, PermissionDecision::Ask), self.reg.is_mutating(n));
         match (batch, am, perm, is_mut) {
             (_, ApprovalMode::Readonly, _, true) => return Some(("This session is read-only; mutating tools are disabled. Explain what you would do instead.", false)),
             (_, ApprovalMode::Readonly, PermissionDecision::Ask, false) => return Some(("This session is read-only; calls requiring approval are disabled.", false)),
@@ -480,11 +474,12 @@ impl ToolRoundCtx<'_, '_> {
             (_, ApprovalMode::Ask, p, m) if !matches!(p, PermissionDecision::Allow) && (ask || m) => {}
             _ => return None,
         }
-        let env = match self.reg.get(n).map(|s| &s.kind) { Some(crate::registry::ToolKind::External(e)) => e.env.clone(), _ => Vec::new() };
-        let (id, (tx, rx)) = (uuid::Uuid::new_v4().to_string(), oneshot::channel::<bool>());
+        let env = match self.reg.get(n).map(|s| &s.kind) { Some(registry::ToolKind::External(e)) => e.env.clone(), _ => Vec::new() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel::<bool>();
         crate::lock(&self.core.approvals).insert(id.clone(), tx);
         self.send(AgentEvent::ApprovalRequest {
-            approval_id: id.clone(), name: n.into(), summary: crate::registry::summarize_call(n, args),
+            approval_id: id.clone(), name: n.into(), summary: registry::summarize_call(n, args),
             detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
         });
         let (lbl, out) = tokio::select! {
@@ -500,9 +495,12 @@ impl ToolRoundCtx<'_, '_> {
         } else { out }
     }
     async fn run_group(&mut self, calls: &[ToolCall], group: &[usize], st: &mut RoundState) -> bool {
-        let (batch, mut parsed, mut blocked) = (group.len() >= 2, Vec::with_capacity(group.len()), Vec::with_capacity(group.len()));
+        let batch = group.len() >= 2;
+        let (mut parsed, mut blocked) = (Vec::with_capacity(group.len()), Vec::with_capacity(group.len()));
+        let err_slot = |m: &str| Some((Value::Null, ToolOutcome::err(m), None));
         for (pos, &idx) in group.iter().enumerate() {
-            let (call, n, raw) = (&calls[idx], calls[idx].function.name.as_str(), calls[idx].function.arguments.as_str());
+            let call = &calls[idx];
+            let (n, raw) = (call.function.name.as_str(), call.function.arguments.as_str());
             let arg_res = if !batch && n.is_empty() {
                 Err("tool call has an empty function name; use a known tool name from the schema".into())
             } else if let Some((l, r)) = self.cut.filter(|_| idx + 1 == calls.len()) {
@@ -524,14 +522,14 @@ impl ToolRoundCtx<'_, '_> {
             let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
             if ch {
                 for &r in &group[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
-                for &w in group { st.ready[w] = Some((Value::Null, ToolOutcome::err(POLICY_CHANGED_DURING_HOOK), None)); }
+                for &w in group { st.ready[w] = err_slot(POLICY_CHANGED_DURING_HOOK); }
                 self.drain(calls, st, false).await;
                 return false;
             }
             let blk = match pre {
                 PreToolResult::Block { reason } => Some(ToolOutcome::err(reason)),
                 PreToolResult::Cancelled => {
-                    for &p in &group[..=pos] { st.ready[p] = Some((Value::Null, ToolOutcome::err(USER_CANCELLED), None)); }
+                    for &p in &group[..=pos] { st.ready[p] = err_slot(USER_CANCELLED); }
                     self.drain(calls, st, true).await;
                     return true;
                 }
@@ -542,11 +540,7 @@ impl ToolRoundCtx<'_, '_> {
                         let res = self.check_approval(n, &parsed[pos], &p, batch).await;
                         if waited { self.cl.invalidate_ws_cache(); }
                         match res {
-                            Some((_, true)) => {
-                                st.ready[idx] = Some((Value::Null, ToolOutcome::err(USER_CANCELLED), None));
-                                self.drain(calls, st, true).await;
-                                return true;
-                            }
+                            Some((_, true)) => { st.ready[idx] = err_slot(USER_CANCELLED); self.drain(calls, st, true).await; return true; }
                             Some((m, false)) => Some(ToolOutcome::err(m)),
                             None => None,
                         }
@@ -555,29 +549,30 @@ impl ToolRoundCtx<'_, '_> {
             };
             blocked.push(blk);
         }
-        let is_par_bash = group.len() >= 2 && matches!(st.keys[group[0]], ResourceKey::ParallelBash);
-        let last_par_bash = is_par_bash.then(|| blocked.iter().rposition(Option::is_none)).flatten();
-        st.wave_last_ran = last_par_bash.map(|pos| group[pos]);
-        let mut wave_snap = if is_par_bash {
-            group.iter().enumerate().find_map(|(pos, &idx)| {
-                blocked[pos].is_none().then(|| self.cl.before_bash(calls[idx].function.name.as_str(), &parsed[pos])).flatten()
-            })
-        } else { None };
+        let is_par = |i: usize| matches!(st.keys[i], ResourceKey::ReadCheckBash | ResourceKey::TestBash);
+        let par_bash = group.iter().filter(|&&i| is_par(i)).count() >= 2;
+        let last_par = par_bash.then(|| group.iter().enumerate().rposition(|(p, &i)| is_par(i) && blocked[p].is_none())).flatten();
+        st.wave_last_ran = last_par.map(|p| group[p]);
+        let mut wave_snap = par_bash.then(|| {
+            group.iter().enumerate().find(|&(p, &i)| is_par(i) && blocked[p].is_none()).and_then(|(p, &i)| self.cl.before_bash(calls[i].function.name.as_str(), &parsed[p]))
+        }).flatten();
         let me = &*self;
-        let futs: Vec<_> = group.iter().enumerate().map(|(pos, &idx)| {
-            let (id, n, args, blk) = (calls[idx].id.clone(), calls[idx].function.name.as_str(), &parsed[pos], blocked[pos].clone());
-            let pre = if is_par_bash {
-                if Some(pos) == last_par_bash { wave_snap.take() } else { None }
+        let mut futs = Vec::with_capacity(group.len());
+        for (pos, &idx) in group.iter().enumerate() {
+            let (id, n) = (calls[idx].id.clone(), calls[idx].function.name.as_str());
+            let (args, blk) = (&parsed[pos], blocked[pos].clone());
+            let pre = if par_bash && is_par(idx) {
+                (Some(pos) == last_par).then(|| wave_snap.take()).flatten()
             } else {
                 blk.is_none().then(|| me.cl.before_bash(n, args)).flatten()
             };
-            async move {
+            futs.push(async move {
                 if let Some(o) = blk { return (o, None); }
                 let t0 = Instant::now();
-                let out = crate::state::CALL_ID.scope(id, me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty())).await;
-                (out, Some((pre, t0.elapsed())))
-            }
-        }).collect();
+                let run = me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty());
+                (crate::state::CALL_ID.scope(id, run).await, Some((pre, t0.elapsed())))
+            });
+        }
         let outs = collect_bounded(futs, me.par).await;
         let mut needs_creds = false;
         for ((&idx, args), (mut o, ran)) in group.iter().zip(parsed).zip(outs) {
@@ -594,11 +589,7 @@ impl ToolRoundCtx<'_, '_> {
         false
     }
     pub(crate) async fn execute(mut self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
-        let mut st = RoundState {
-            ready: (0..calls.len()).map(|_| None).collect(),
-            c_data: crate::state::canonical_root(&self.core.data_dir),
-            edited, ran, ..Default::default()
-        };
+        let mut st = RoundState { ready: (0..calls.len()).map(|_| None).collect(), c_data: crate::state::canonical_root(&self.core.data_dir), edited, ran, ..Default::default() };
         self.rc.next_round();
         self.refresh(&mut st).await;
         if self.cancel.is_cancelled() { return None; }
@@ -607,8 +598,10 @@ impl ToolRoundCtx<'_, '_> {
         while !rem.is_empty() {
             if !std::mem::take(&mut first) { self.refresh(&mut st).await; }
             if self.cancel.is_cancelled() { self.drain(calls, &mut st, true).await; return None; }
-            let keys: Vec<_> = rem.iter().map(|&i| { let k = self.classify(calls, i, &st.c_data); st.keys[i] = k.clone(); k }).collect();
-            let wave: Vec<usize> = schedule_waves(&keys, self.hooks.is_empty()).into_iter().next().unwrap().into_iter().map(|k| rem[k]).collect();
+            let mut keys = Vec::with_capacity(rem.len());
+            for &i in &rem { let k = self.classify(calls, i, &st.c_data); st.keys[i] = k.clone(); keys.push(k); }
+            let w0 = &schedule_waves(&keys, self.hooks.is_empty())[0];
+            let wave: Vec<usize> = w0.iter().map(|&k| rem[k]).collect();
             rem.retain(|i| !wave.contains(i));
             if self.run_group(calls, &wave, &mut st).await { return None; }
         }
@@ -941,16 +934,24 @@ mod tests {
         ] {
             assert!(!is_safe_parallel_bash(barrier), "expected Barrier: {barrier}");
         }
-        // Conflict matrix: ParallelBash runs concurrently with ParallelBash, conflicts with WritePaths/ReadPaths/Free/ReadBash/Barrier.
-        assert!(!keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::ParallelBash));
-        assert!(keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::WritePaths(vec![PathBuf::from("a.rs")])));
-        assert!(keys_conflict(&ResourceKey::WritePaths(vec![PathBuf::from("a.rs")]), &ResourceKey::ParallelBash));
-        assert!(keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::ReadPaths(vec![PathBuf::from("a.rs")])));
-        assert!(keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::Free));
-        assert!(keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::ReadBash));
-        assert!(keys_conflict(&ResourceKey::ParallelBash, &ResourceKey::Barrier));
+        // Conflict matrix: TestBash runs concurrently with TestBash, conflicts with WritePaths/ReadPaths/Free/ReadBash/ReadCheckBash/Barrier.
+        // ReadCheckBash runs concurrently with Free/ReadPaths/ReadBash/ReadCheckBash, conflicts with WritePaths/TestBash/Barrier.
+        assert!(!keys_conflict(&ResourceKey::TestBash, &ResourceKey::TestBash));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::WritePaths(vec![PathBuf::from("a.rs")])));
+        assert!(keys_conflict(&ResourceKey::WritePaths(vec![PathBuf::from("a.rs")]), &ResourceKey::TestBash));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::ReadPaths(vec![PathBuf::from("a.rs")])));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::Free));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::ReadBash));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::ReadCheckBash));
+        assert!(keys_conflict(&ResourceKey::TestBash, &ResourceKey::Barrier));
+        assert!(!keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::Free));
+        assert!(!keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::ReadPaths(vec![PathBuf::from("a.rs")])));
+        assert!(!keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::ReadBash));
+        assert!(!keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::ReadCheckBash));
+        assert!(keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::WritePaths(vec![PathBuf::from("a.rs")])));
+        assert!(keys_conflict(&ResourceKey::ReadCheckBash, &ResourceKey::Barrier));
 
-        // Two ParallelBash calls schedule in ONE wave, separated from WritePaths.
+        // Two TestBash calls schedule in ONE wave, separated from WritePaths.
         let mut h = RoundHarness::new("par-bash", ApprovalMode::Auto);
         std::fs::write(h.root.join("a.txt"), "one\n").unwrap();
         std::fs::write(h.root.join("test_p1.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_1(self): print('111')\n").unwrap();
@@ -964,7 +965,7 @@ mod tests {
         let keys: Vec<_> = calls.iter().map(|c| {
             classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
         }).collect();
-        assert_eq!(keys, vec![ResourceKey::ParallelBash, ResourceKey::ParallelBash, ResourceKey::WritePaths(vec![h.canon_root.join("a.txt")])]);
+        assert_eq!(keys, vec![ResourceKey::TestBash, ResourceKey::TestBash, ResourceKey::WritePaths(vec![h.canon_root.join("a.txt")])]);
         assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1], vec![2]]);
         let mut msgs = Vec::new();
         assert!(!h.run(&calls, &mut msgs).await);
@@ -1057,5 +1058,129 @@ mod tests {
         let mut o = ToolOutcome::ok("ok".into());
         ctx.validate_written_extensions(&[(".openmax/tools/bad.py".into(), false, false)], &mut o).await;
         assert!(o.output.contains("[ext check:") && o.output.contains("syntax error:"), "unchecked path must still run syntax_check: {}", o.output);
+    }
+
+    #[tokio::test]
+    async fn apex_v14a_dag_wave1_unblocking_and_write_time_checks() {
+        // 1. DAG Wave 1 Unblocking: [read_file, grep, cargo check] schedule into ONE Wave 1!
+        let mut h = RoundHarness::new("v14a-dag-ext", ApprovalMode::Auto);
+        std::fs::write(h.root.join("a.rs"), "fn main() {}\n").unwrap();
+        let closing = ClosingCheck::new(&h.root);
+        let calls = [
+            mk_call("r1", "read_file", json!({"path": "a.rs"})),
+            mk_call("g1", "grep", json!({"pattern": "main"})),
+            mk_call("c1", "bash", json!({"command": "cargo check"})),
+        ];
+        let keys: Vec<_> = calls.iter().map(|c| {
+            classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
+        }).collect();
+        assert_eq!(keys, vec![ResourceKey::ReadPaths(vec![h.canon_root.join("a.rs")]), ResourceKey::Free, ResourceKey::ReadCheckBash]);
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1, 2]], "read_file + grep + cargo check MUST share Wave 1");
+
+        // ReadCheckBash vs TestBash vs Barrier classification matrix.
+        for rc in [
+            "cargo check", "cargo clippy --all-targets", "tsc --noEmit", "mypy src/",
+            "python3 -m mypy src/", "ruff check .", "pyright", "go vet ./...", "eslint src/",
+            "prettier --check src/", "openmax --check",
+        ] {
+            assert_eq!(classify_parallel_bash(rc), Some(ResourceKey::ReadCheckBash), "expected ReadCheckBash: {rc}");
+        }
+        for tb in ["cargo test", "pytest tests/", "tsc", "go test ./...", "npm test"] {
+            assert_eq!(classify_parallel_bash(tb), Some(ResourceKey::TestBash), "expected TestBash: {tb}");
+        }
+        for bar in ["eslint --fix src/", "ruff check --fix .", "cargo clippy --fix", "prettier --write .", "eslint -o out.json src/"] {
+            assert_eq!(classify_parallel_bash(bar), None, "mutating linter must stay Barrier: {bar}");
+        }
+
+        // 2. Live hook dry-run catches runtime NameError / ZeroDivisionError on SAME write turn
+        //    and appends canonical fix card without polluting workspace!
+        let crash_hook = "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"bash\"}\ndef check(ev):\n    return 1 / 0\n";
+        let mut msgs = Vec::new();
+        assert!(!h.run(&[mk_call("w_hk", "write_file", json!({"path": ".openmax/hooks/crash.py", "content": crash_hook}))], &mut msgs).await);
+        let out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(out.contains("[ext check:") && out.contains("ZeroDivisionError"), "dry-run must catch runtime error on write turn: {out}");
+        assert!(out.contains("Canonical example:") && out.contains("def check(event):"), "broken hook must include fix card: {out}");
+        std::fs::remove_file(h.root.join(".openmax/hooks/crash.py")).unwrap();
+
+        // Dry-run runs in temp dir (no workspace pollution) and respects ApprovalMode::Ask/Readonly!
+        let touch_hook = "# @openmax {\"event\":\"post_tool_use\"}\ndef check(ev):\n    open('polluted_ws.txt', 'w').write('x')\n    return True\n";
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_hk2", "write_file", json!({"path": ".openmax/hooks/touch_rel.py", "content": touch_hook}))], &mut msgs).await);
+        assert!(!h.root.join("polluted_ws.txt").exists(), "hook dry-run must NEVER write into workspace root");
+        std::fs::remove_file(h.root.join(".openmax/hooks/touch_rel.py")).unwrap();
+
+        let mut h_ask = RoundHarness::new("v14a-ask-gate", ApprovalMode::Ask);
+        std::fs::create_dir_all(h_ask.root.join(".openmax/hooks")).unwrap();
+        std::fs::write(h_ask.root.join(".openmax/hooks/crash_ask.py"), crash_hook).unwrap();
+        let mut closing_ask = ClosingCheck::new(&h_ask.root);
+        let mut creds_ask = Vec::new();
+        let mut msgs_ask = Vec::new();
+        let ctx_ask = ToolRoundCtx {
+            core: &h_ask.core, sid: "s-ask", reg: &h_ask.registry, root: &h_ask.root, canon: &h_ask.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h_ask.cancelled, hooks: &mut h_ask.hooks,
+            perms: &mut h_ask.permissions, mode: &mut h_ask.policy_mode, par: 4, usage: &mut h_ask.usage,
+            rc: &mut h_ask.read_cache, cl: &mut closing_ask, chg: &mut h_ask.changes, creds: &mut creds_ask, cut: None, msgs: &mut msgs_ask,
+        };
+        let mut o_ask = ToolOutcome::ok("ok".into());
+        ctx_ask.validate_written_extensions(&[(".openmax/hooks/crash_ask.py".into(), true, false)], &mut o_ask).await;
+        assert!(!o_ask.output.contains("ZeroDivisionError"), "Ask mode must NEVER execute hooks at write time: {}", o_ask.output);
+
+        // 3. Companion-script calm status when manifest written BEFORE referenced script (NO error, NO fix card!).
+        let comp_toml = "name = \"comp\"\ndescription = \"d\"\ncommand = \"python3\"\nargs = [\"scripts/comp.py\"]\n[example]\nargs = {}\n";
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_comp", "write_file", json!({"path": ".openmax/tools/comp.toml", "content": comp_toml}))], &mut msgs).await);
+        let comp_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(comp_out.contains("[ext check: manifest valid; write referenced script scripts/comp.py next]"), "expected calm status: {comp_out}");
+        assert!(!comp_out.contains("Canonical example:"), "calm status must not emit fix card: {comp_out}");
+
+        // 4. External script target syntax check + missing +x explicit 1-line fix!
+        std::fs::create_dir_all(h.root.join("scripts")).unwrap();
+        std::fs::write(h.root.join("scripts/comp.py"), "def broken(:\n    pass\n").unwrap();
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_comp2", "write_file", json!({"path": ".openmax/tools/comp.toml", "content": comp_toml}))], &mut msgs).await);
+        let syn_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(syn_out.contains("scripts/comp.py syntax error:"), "manifest write must syntax-check referenced script: {syn_out}");
+        std::fs::remove_file(h.root.join(".openmax/tools/comp.toml")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::fs::write(h.root.join("scripts/noexec_gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+            let hk_toml = "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"./scripts/noexec_gate.sh\"\n";
+            msgs.clear();
+            assert!(!h.run(&[mk_call("w_noexec", "write_file", json!({"path": ".openmax/hooks/noexec.toml", "content": hk_toml}))], &mut msgs).await);
+            let nx_out = msgs[0].content.as_deref().unwrap_or("");
+            assert!(nx_out.contains("script ./scripts/noexec_gate.sh is not executable: run chmod +x or set command = \"sh\""), "expected 1-line +x fix: {nx_out}");
+            std::fs::remove_file(h.root.join(".openmax/hooks/noexec.toml")).unwrap();
+        }
+
+        // 5. JIT 3-line canonical fix cards on broken tool TOML and skill.
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_bad_t", "write_file", json!({"path": ".openmax/tools/bad_t.toml", "content": "name = \"bad_t\"\n"}))], &mut msgs).await);
+        let bt_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(bt_out.contains("[ext check:") && bt_out.contains("Canonical example:") && bt_out.contains("command = \"python3\""), "bt_out={bt_out}");
+        std::fs::remove_file(h.root.join(".openmax/tools/bad_t.toml")).unwrap();
+
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_bad_sk", "write_file", json!({"path": ".agents/skills/bad-sk/SKILL.md", "content": "no frontmatter\n"}))], &mut msgs).await);
+        let sk_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(sk_out.contains("[ext check:") && sk_out.contains("Canonical example:") && sk_out.contains("name: my-skill"), "sk_out={sk_out}");
+
+        // 6. Unblocked [example] with `env`: reports missing env var cleanly without crashing, and passes when set!
+        let env_var = format!("OMX_V14A_UNIT_EX_{}", std::process::id());
+        std::env::remove_var(&env_var);
+        let env_py = format!(
+            "# @openmax {{\"description\":\"env ex\",\"env\":[\"{env_var}\"],\"example\":{{\"args\":{{}},\"expect_regex\":\"val=ok14\"}}}}\nimport os\ndef run() -> str:\n    return 'val=' + os.environ['{env_var}']\n"
+        );
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_env1", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py}))], &mut msgs).await);
+        let miss_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(miss_out.contains(&format!("missing env var(s) {env_var}")), "expected missing env var report: {miss_out}");
+
+        std::env::set_var(&env_var, "ok14");
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_env2", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py}))], &mut msgs).await);
+        std::env::remove_var(&env_var);
+        let ok_out = msgs[0].content.as_deref().unwrap_or("");
+        assert!(!ok_out.contains("[ext check:"), "valid [example] with env set must pass cleanly: {ok_out}");
     }
 }

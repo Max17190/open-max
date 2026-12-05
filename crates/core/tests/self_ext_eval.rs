@@ -372,7 +372,7 @@ fn parameter_shorthand_desugaring_and_full_schema_preserved() {
 }
 
 #[test]
-fn parameters_alias_in_json_and_script_rejected_in_toml_with_hint() {
+fn parameters_alias_accepted_in_json_script_and_toml_and_both_rejected() {
     let t = TempProj::new("params-alias");
     t.write(
         ".openmax/tools/jtool.json",
@@ -384,7 +384,7 @@ fn parameters_alias_in_json_and_script_rejected_in_toml_with_hint() {
     );
     t.write(
         ".openmax/tools/ttool.toml",
-        "name = \"ttool\"\ndescription = \"TOML strict\"\ncommand = \"true\"\n[parameters]\ntype = \"object\"\n",
+        "name = \"ttool\"\ndescription = \"TOML forgiving\"\ncommand = \"true\"\n[parameters]\ntype = \"object\"\n",
     );
     t.write(
         ".openmax/tools/both.json",
@@ -393,8 +393,7 @@ fn parameters_alias_in_json_and_script_rejected_in_toml_with_hint() {
     let reg = t.registry();
     assert_eq!(reg.get("jtool").unwrap().parameters["properties"]["x"]["type"], "integer");
     assert_eq!(reg.get("stool").unwrap().parameters["properties"]["y"]["type"], "string");
-    assert!(reg.get("ttool").is_none());
-    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("ttool.toml") && r.contains("did you mean 'params'?")), "{:?}", reg.broken);
+    assert_eq!(reg.get("ttool").unwrap().parameters["type"], "object");
     assert!(reg.broken.iter().any(|(p, r)| p.ends_with("both.json") && r.contains("either params or parameters")));
 }
 
@@ -402,10 +401,10 @@ fn parameters_alias_in_json_and_script_rejected_in_toml_with_hint() {
 fn near_miss_field_hints_and_toml_regex_escape_tip() {
     let t = TempProj::new("hints");
     t.write(".openmax/tools/typo1.toml", "name = \"t1\"\ndescription = \"d\"\ncommand = \"true\"\nmutatng = true\n");
-    t.write(".openmax/tools/typo2.toml", "name = \"t2\"\ndescription = \"d\"\ncommand = \"true\"\ntimeout = 10\n");
+    t.write(".openmax/tools/typo2.toml", "name = \"t2\"\ndescription = \"d\"\ncommand = \"true\"\ntimout_sec = 10\n");
     let reg = t.registry();
-    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo1.toml") && r.contains("did you mean 'mutating'?")), "{:?}", reg.broken);
-    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo2.toml") && r.contains("did you mean 'timeout_secs'?")), "{:?}", reg.broken);
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo1.toml") && r.contains("did you mean 'mutating'?") && r.contains("allowed keys:")), "{:?}", reg.broken);
+    assert!(reg.broken.iter().any(|(p, r)| p.ends_with("typo2.toml") && r.contains("did you mean 'timeout_secs'?") && r.contains("allowed keys:")), "{:?}", reg.broken);
 
     t.write(".openmax/permissions.toml", "[[rule]]\neffect = \"deny\"\ntool = \"bash\"\n");
     let p1 = t.perms(ApprovalMode::Ask);
@@ -472,10 +471,14 @@ async fn hook_tools_array_filter_and_string_rejection() {
     assert!(matches!(h.pre_tool_use("s", "bash", &json!({"command": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "multi blocked"));
     assert!(matches!(h.pre_tool_use("s", "write_file", &json!({"path": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "multi blocked"));
 
-    // String tools = "bash" must still error and fail closed.
-    t.write(".openmax/hooks/bad_str.toml", "event = \"pre_tool_use\"\ncommand = \"true\"\ntools = \"bash\"\n");
+    // String tools = "bash" is accepted by forgiving normalize_ext_manifest; both tool and tools still fails closed.
+    t.write(".openmax/hooks/str_tools.toml", "event = \"pre_tool_use\"\ntools = \"bash\"\ndeny = \"str tools\"\n[match]\nregex = \"BOOM\"\n");
     let h2 = t.hooks();
-    assert!(matches!(h2.pre_tool_use("s", "read_file", &json!({}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("invalid hook")));
+    assert!(matches!(h2.pre_tool_use("s", "bash", &json!({"command": "BOOM"}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason == "str tools"));
+    assert_eq!(h2.pre_tool_use("s", "read_file", &json!({"path": "BOOM"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    t.write(".openmax/hooks/bad_both.toml", "event = \"pre_tool_use\"\ncommand = \"true\"\ntool = \"bash\"\ntools = [\"bash\"]\n");
+    let h3 = t.hooks();
+    assert!(matches!(h3.pre_tool_use("s", "read_file", &json!({}), &t.root, &cancel()).await, PreToolResult::Block { reason } if reason.contains("invalid hook")));
 }
 
 #[tokio::test]
@@ -1803,4 +1806,335 @@ async fn apex_v13_venv_python_hooks_auto_warm_and_fresh_py_hot_reload() {
     let fo = reg3.execute("fail_once", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
     assert!(!fo.ok && fo.output.contains("invalid worker JSON"), "fo={}:{}", fo.ok, fo.output);
     assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1, "failed script must NEVER run twice");
+}
+
+#[tokio::test]
+async fn apex_v14a_py_stdin_autobridge_and_warm_logging() {
+    let _env_guard = ENV_TEST_LOCK.read().await;
+    let t = TempProj::new("v14a-py-bridge");
+
+    // 1. Single-file `# @openmax` .py tool written with `sys.stdin` + `if __name__ == "__main__":` (NO `def run()`).
+    t.write(
+        ".openmax/tools/stdin_tool.py",
+        concat!(
+            "# @openmax {\"description\":\"stdin style tool\",\"params\":{\"msg\":\"str\"}}\n",
+            "import json, os, sys\n",
+            "if __name__ == '__main__':\n",
+            "    args = json.load(sys.stdin)\n",
+            "    if args.get('msg') == 'boom':\n",
+            "        print('bad_msg', file=sys.stderr)\n",
+            "        sys.exit(2)\n",
+            "    print(f\"echo:{args['msg']}|{os.getpid()}\")\n",
+        ),
+    );
+    // 2. Single-file `# @openmax` .py hook written with `sys.stdin` + `sys.exit()` (NO `def check()`).
+    t.write(
+        ".openmax/hooks/stdin_hook.py",
+        concat!(
+            "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"bash\"}\n",
+            "import json, os, sys\n",
+            "if __name__ == '__main__':\n",
+            "    ev = json.load(sys.stdin)\n",
+            "    if 'denyme' in ev.get('args', {}).get('command', ''):\n",
+            "        print(f'stdin_denied|{os.getpid()}')\n",
+            "        sys.exit(1)\n",
+            "    sys.exit(0)\n",
+        ),
+    );
+    // 3. `import logging` Python tool (both `def run()` AND legacy `sys.stdin` TOML script) stays warm without handler leakage!
+    t.write(
+        ".openmax/tools/log_tool.py",
+        concat!(
+            "# @openmax {\"description\":\"logging tool\"}\n",
+            "import logging, os\n",
+            "def run(msg: str) -> str:\n",
+            "    logging.basicConfig(level=logging.INFO, format='LOG:%(message)s')\n",
+            "    logging.info(msg)\n",
+            "    return f'ok:{msg}|{os.getpid()}'\n",
+        ),
+    );
+    t.write(
+        "scripts/log_script.py",
+        concat!(
+            "import json, logging, os, sys\n",
+            "d = json.load(sys.stdin)\n",
+            "logging.basicConfig(level=logging.INFO, format='SLOG:%(message)s')\n",
+            "logging.info(d.get('msg', ''))\n",
+            "print(f\"script_ok|{os.getpid()}\")\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/log_script.toml",
+        "name = \"log_script\"\ndescription = \"legacy logging script\"\ncommand = \"python3\"\nargs = [\"scripts/log_script.py\"]\n",
+    );
+
+    let reg = t.registry();
+    let hooks = t.hooks();
+
+    // Auto-bridge tool: warm same PID, handles non-zero sys.exit cleanly, < 5 ms/call warm!
+    let r1 = reg.execute("stdin_tool", &json!({"msg": "hello"}), &t.data, &t.root, caps(false), cancel()).await;
+    let r2 = reg.execute("stdin_tool", &json!({"msg": "world"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r1.output.trim().starts_with("echo:hello|"), "r1={}:{}", r1.ok, r1.output);
+    assert!(r2.ok && r2.output.trim().starts_with("echo:world|"), "r2={}:{}", r2.ok, r2.output);
+    let pid1 = r1.output.trim().rsplit('|').next().unwrap();
+    let pid2 = r2.output.trim().rsplit('|').next().unwrap();
+    assert_eq!(pid1, pid2, "stdin-style @openmax .py tool MUST reuse warm Python worker PID");
+    let r_fail = reg.execute("stdin_tool", &json!({"msg": "boom"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!r_fail.ok && r_fail.output.contains("exit code 2") && r_fail.output.contains("bad_msg"), "r_fail={}", r_fail.output);
+
+    let t0 = Instant::now();
+    for i in 0..50 {
+        let r = reg.execute("stdin_tool", &json!({"msg": format!("n{i}")}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok);
+    }
+    let stdin_ms = t0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+    eprintln!("[bench v14a] py stdin auto-bridge warm: {stdin_ms:.3} ms/call (50 calls)");
+    assert!(stdin_ms < 5.0, "py stdin auto-bridge warm must be < 5 ms/call, got {stdin_ms:.3} ms");
+
+    // Auto-bridge hook: warm same PID, allows & blocks cleanly, < 5 ms/call warm!
+    assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "echo ok"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    let PreToolResult::Block { reason: h1 } = hooks.pre_tool_use("s", "bash", &json!({"command": "denyme 1"}), &t.root, &cancel()).await else { panic!("expected Block") };
+    let PreToolResult::Block { reason: h2 } = hooks.pre_tool_use("s", "bash", &json!({"command": "denyme 2"}), &t.root, &cancel()).await else { panic!("expected Block") };
+    assert!(h1.starts_with("stdin_denied|") && h1 == h2, "stdin-style @openmax .py hook MUST reuse warm PID: h1={h1} h2={h2}");
+
+    // Warm `import logging`: same PID across calls AND zero duplicate handler leakage across 5 calls!
+    let mut log_pids = Vec::new();
+    let mut slog_pids = Vec::new();
+    for i in 0..5 {
+        let m = format!("evt_{i}");
+        let lt = reg.execute("log_tool", &json!({"msg": m}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(lt.ok && lt.output.matches(&format!("LOG:{m}")).count() == 1, "call {i} leaked logging handlers: {}", lt.output);
+        log_pids.push(lt.output.lines().next().unwrap().rsplit('|').next().unwrap().to_string());
+
+        let ls = reg.execute("log_script", &json!({"msg": m}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(ls.ok && ls.output.matches(&format!("SLOG:{m}")).count() == 1, "script call {i} leaked logging handlers: {}", ls.output);
+        slog_pids.push(ls.output.lines().next().unwrap().rsplit('|').next().unwrap().to_string());
+    }
+    assert!(log_pids.windows(2).all(|w| w[0] == w[1]), "log_tool must stay warm: {log_pids:?}");
+    assert!(slog_pids.windows(2).all(|w| w[0] == w[1]), "log_script must stay warm (logging removed from blacklist): {slog_pids:?}");
+
+    let t1 = Instant::now();
+    for i in 0..50 {
+        let r = reg.execute("log_script", &json!({"msg": format!("b{i}")}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok);
+    }
+    let log_ms = t1.elapsed().as_secs_f64() * 1000.0 / 50.0;
+    eprintln!("[bench v14a] py import logging warm: {log_ms:.3} ms/call (50 calls)");
+    assert!(log_ms < 5.0, "warm import logging must be < 5 ms/call, got {log_ms:.3} ms");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn apex_v14a_warm_shell_worker_speed_hot_reload_and_safe_fallback() {
+    let _env_guard = ENV_TEST_LOCK.write().await;
+    let t = TempProj::new("v14a-warm-sh");
+
+    // 1. Warm single-file .sh tool + TOML .sh tool + cold isolate .sh baseline.
+    let sh_path = t.write(
+        ".openmax/tools/sh_warm.sh",
+        "# @openmax {\"description\":\"warm shell tool\"}\nIFS= read -r line\nprintf 'v1:%s\\n' \"$line\"\n",
+    );
+    t.write(
+        ".openmax/tools/sh_cold.sh",
+        "# @openmax {\"description\":\"cold shell tool\",\"isolate\":true}\nIFS= read -r line\nprintf 'cold:%s\\n' \"$line\"\n",
+    );
+    // 2. Warm .sh hook (single-file).
+    t.write(
+        ".openmax/hooks/sh_gate.sh",
+        "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"bash\"}\nIFS= read -r ev\ncase \"$ev\" in *FORBID*) echo 'sh_blocked'; exit 1 ;; esac\nexit 0\n",
+    );
+    // 3. Unsafe shell scripts with `exec` and `trap` MUST safely cold-fall-back (never break warm worker!).
+    t.write(
+        "scripts/uses_exec.sh",
+        "#!/bin/sh\nIFS= read -r line\nexec printf 'exec_ok:%s\\n' \"$line\"\n",
+    );
+    t.write(
+        "scripts/uses_trap.sh",
+        "#!/bin/sh\ntrap 'printf trapped' EXIT\nIFS= read -r line\nprintf 'trap_ok:'\n",
+    );
+    t.write(
+        ".openmax/tools/uses_exec.toml",
+        "name = \"uses_exec\"\ndescription = \"uses exec\"\ncommand = \"/bin/sh\"\nargs = [\"scripts/uses_exec.sh\"]\n",
+    );
+    t.write(
+        ".openmax/tools/uses_trap.toml",
+        "name = \"uses_trap\"\ndescription = \"uses trap\"\ncommand = \"/bin/sh\"\nargs = [\"scripts/uses_trap.sh\"]\n",
+    );
+    // 4. Warm shell tool with OPENMAX_IMAGE_DIR + timeout recovery.
+    t.write(
+        ".openmax/tools/sh_img.sh",
+        "# @openmax {\"description\":\"shell image tool\"}\nIFS= read -r _\ncp img.png \"$OPENMAX_IMAGE_DIR/0000\"\necho img_ok\n",
+    );
+    t.write(
+        ".openmax/tools/sh_slow.sh",
+        "# @openmax {\"description\":\"slow shell tool\",\"timeout\":1}\nsleep 5\n",
+    );
+    let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13][..], b"IHDR", &64u32.to_be_bytes(), &48u32.to_be_bytes()].concat();
+    fs::write(t.root.join("img.png"), png).unwrap();
+
+    let reg = t.registry();
+    let hooks = t.hooks();
+
+    // Warm up 1 call (also verify shell metachars, backslashes, and delimiter text are NEVER evaluated!).
+    let tricky = json!({"a": "$(touch pwned)", "b": "`id`", "c": "$HOME", "d": "x\\y", "e": "_OMX_IN_"});
+    let w0 = reg.execute("sh_warm", &tricky, &t.data, &t.root, caps(false), cancel()).await;
+    assert!(w0.ok && w0.output == format!("v1:{tricky}\n") && !t.root.join("pwned").exists(), "w0={}: {:?}", w0.ok, w0.output);
+    let tw = Instant::now();
+    for i in 0..50 {
+        let r = reg.execute("sh_warm", &json!({"i": i}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok && r.output == format!("v1:{{\"i\":{i}}}\n"), "r={:?}", r.output);
+    }
+    let warm_ms = tw.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+    let tc = Instant::now();
+    for i in 0..10 {
+        let r = reg.execute("sh_cold", &json!({"i": i}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok && r.output == format!("cold:{{\"i\":{i}}}\n"));
+    }
+    let cold_ms = tc.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    eprintln!("[bench v14a] warm /bin/sh: {warm_ms:.3} ms/call vs cold: {cold_ms:.3} ms/call ({:.1}x speedup)", cold_ms / warm_ms.max(0.001));
+    assert!(warm_ms < 2.0, "warm /bin/sh MUST be < 2 ms/call, got {warm_ms:.3} ms");
+
+    // Hot-reload on edit of .sh script works immediately.
+    fs::write(&sh_path, "# @openmax {\"description\":\"warm shell tool\"}\nIFS= read -r line\nprintf 'v2:%s\\n' \"$line\"\n").unwrap();
+    let w_edit = reg.execute("sh_warm", &json!({"k": "b"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(w_edit.ok && w_edit.output == "v2:{\"k\":\"b\"}\n", "hot-reload failed: {:?}", w_edit.output);
+
+    // Warm .sh hook allows and blocks accurately.
+    assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "echo hi"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "FORBID"}), &t.root, &cancel()).await, PreToolResult::Block { reason: "sh_blocked".into() });
+
+    // Unsafe `exec` and `trap` scripts fall back safely to cold execution without breaking the warm worker!
+    let ex = reg.execute("uses_exec", &json!({"a": 1}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(ex.ok && ex.output.trim() == "exec_ok:{\"a\":1}", "exec fallback failed: {}", ex.output);
+    let tr = reg.execute("uses_trap", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(tr.ok && tr.output == "trap_ok:trapped", "trap fallback failed: {:?}", tr.output);
+
+    // Warm shell image attachment works and cleans up.
+    let im = reg.execute("sh_img", &json!({}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(im.ok && im.images.len() == 1 && im.images[0].width == 64 && im.output.trim() == "img_ok", "im={:?}", im.output);
+
+    // Timeout kills PGID and next warm call recovers cleanly.
+    let sl = reg.execute("sh_slow", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!sl.ok && sl.output.contains("timed out"), "sl={}", sl.output);
+    let after = reg.execute("sh_warm", &json!({"ok": true}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(after.ok && after.output == "v2:{\"ok\":true}\n", "warm /bin/sh must recover after timeout: {}", after.output);
+}
+
+#[tokio::test]
+async fn apex_v14a_forgiving_manifest_matrix_and_nonexec_autodispatch() {
+    let _env_guard = ENV_TEST_LOCK.read().await;
+    let t = TempProj::new("v14a-forgiving");
+
+    // 1. Forgiving tool manifests: parameters, timeout, cmd, args = "str", omitted name (defaults to stem)!
+    t.write("scripts/echo_arg.py", "import json, sys\nprint('got:' + json.load(sys.stdin)['x'])\n");
+    t.write(
+        ".openmax/tools/stem_default.toml",
+        concat!(
+            "description = \"Forgiving TOML tool\"\n",
+            "cmd = \"python3\"\n",
+            "args = \"scripts/echo_arg.py\"\n",
+            "timeout = 15\n",
+            "[parameters]\n",
+            "x = \"str: input text\"\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/json_forgive.json",
+        r#"{"description":"Forgiving JSON","cmd":"python3","args":"scripts/echo_arg.py","timeout":12,"parameters":{"x":"str"}}"#,
+    );
+
+    // 2. Forgiving hook manifests: matcher, timeout, cmd, tool = [...], tools = "str", camelCase & kebab-case events!
+    t.write(
+        ".openmax/hooks/camel_gate.toml",
+        concat!(
+            "event = \"PreToolUse\"\n",
+            "tool = [\"bash\", \"edit_file\"]\n",
+            "timeout = 8\n",
+            "deny = \"camel_blocked\"\n",
+            "[matcher]\n",
+            "regex = \"DANGER\"\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/kebab_gate.toml",
+        concat!(
+            "event = \"pre-tool-use\"\n",
+            "tools = \"write_file\"\n",
+            "cmd = \"python3\"\n",
+            "args = \"scripts/kebab_hook.py\"\n",
+        ),
+    );
+    t.write("scripts/kebab_hook.py", "import json, sys\nev = json.load(sys.stdin)\nsys.exit(1 if 'BAD' in ev['args'].get('path','') else 0)\n");
+    t.write(
+        ".openmax/hooks/post_camel.json",
+        r#"{"event":"postToolUse","tools":"bash","cmd":"/bin/true"}"#,
+    );
+    t.write(
+        ".openmax/hooks/turn_kebab.toml",
+        "event = \"turn-end\"\ncmd = \"/bin/true\"\n",
+    );
+
+    // 3. Unknown-field error: closest-match suggestion (1-edit AND 2-edit!) + exact allowed keys, plus alias conflict!
+    t.write(".openmax/tools/bad_typo.toml", "description = \"d\"\ncommand = \"/bin/true\"\ntimout_sec = 5\n");
+    t.write(".openmax/tools/bad_conflict.toml", "description = \"d\"\ncommand = \"/bin/true\"\ntimeout = 5\ntimeout_secs = 10\n");
+
+    let reg = t.registry();
+    let hooks = t.hooks();
+    let r_toml = reg.execute("stem_default", &json!({"x": "ok_toml"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r_toml.ok && r_toml.output.trim() == "got:ok_toml", "r_toml={}:{}", r_toml.ok, r_toml.output);
+    let r_json = reg.execute("json_forgive", &json!({"x": "ok_json"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r_json.ok && r_json.output.trim() == "got:ok_json", "r_json={}:{}", r_json.ok, r_json.output);
+
+    let typo_err = &reg.broken.iter().find(|(p, _)| p.ends_with("bad_typo.toml")).unwrap().1;
+    assert!(typo_err.contains("did you mean 'timeout_secs'?") && typo_err.contains("allowed keys:"), "typo_err={typo_err}");
+    let conf_err = &reg.broken.iter().find(|(p, _)| p.ends_with("bad_conflict.toml")).unwrap().1;
+    assert!(conf_err.contains("specify either timeout_secs or timeout, not both"), "conf_err={conf_err}");
+
+    assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason: "camel_blocked".into() });
+    assert_eq!(hooks.pre_tool_use("s", "edit_file", &json!({"path": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Block { reason: "camel_blocked".into() });
+    assert_eq!(hooks.pre_tool_use("s", "read_file", &json!({"path": "DANGER"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    assert!(matches!(hooks.pre_tool_use("s", "write_file", &json!({"path": "BAD.txt"}), &t.root, &cancel()).await, PreToolResult::Block { .. }));
+    assert_eq!(hooks.pre_tool_use("s", "write_file", &json!({"path": "good.txt"}), &t.root, &cancel()).await, PreToolResult::Allow);
+
+    // 4. Non-exec (0644) local .py and .sh custom tools auto-dispatch via shebang AND extension into warm workers!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (rel, body) in [
+            ("scripts/nx_py_shebang.py", "#!/usr/bin/env python3\nimport json, os, sys\nprint(f\"py_sb:{json.load(sys.stdin)['v']}|{os.getpid()}\")\n"),
+            ("scripts/nx_py_ext.py", "import json, os, sys\nprint(f\"py_ext:{json.load(sys.stdin)['v']}|{os.getpid()}\")\n"),
+            ("scripts/nx_sh_shebang.sh", "#!/bin/sh\nIFS= read -r l\nprintf 'sh_sb:%s\\n' \"$l\"\n"),
+            ("scripts/nx_sh_ext.sh", "IFS= read -r l\nprintf 'sh_ext:%s\\n' \"$l\"\n"),
+        ] {
+            let p = t.write(rel, body);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for (name, rel) in [
+            ("nx_py_sb", "./scripts/nx_py_shebang.py"),
+            ("nx_py_ext", "./scripts/nx_py_ext.py"),
+            ("nx_sh_sb", "./scripts/nx_sh_shebang.sh"),
+            ("nx_sh_ext", "./scripts/nx_sh_ext.sh"),
+        ] {
+            t.write(&format!(".openmax/tools/{name}.toml"), &format!("description = \"d\"\ncommand = \"{rel}\"\n"));
+        }
+        let reg2 = t.registry();
+        let p1 = reg2.execute("nx_py_sb", &json!({"v": "1"}), &t.data, &t.root, caps(false), cancel()).await;
+        let p2 = reg2.execute("nx_py_ext", &json!({"v": "2"}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(p1.ok && p1.output.starts_with("py_sb:1|"), "p1={}:{}", p1.ok, p1.output);
+        assert!(p2.ok && p2.output.starts_with("py_ext:2|"), "p2={}:{}", p2.ok, p2.output);
+        assert_eq!(p1.output.trim().rsplit('|').next(), p2.output.trim().rsplit('|').next(), "non-exec .py tools must warm-dispatch onto same Python worker");
+        let s1 = reg2.execute("nx_sh_sb", &json!({"v": 1}), &t.data, &t.root, caps(false), cancel()).await;
+        let s2 = reg2.execute("nx_sh_ext", &json!({"v": 2}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(s1.ok && s1.output == "sh_sb:{\"v\":1}\n", "s1={}:{}", s1.ok, s1.output);
+        assert!(s2.ok && s2.output == "sh_ext:{\"v\":2}\n", "s2={}:{}", s2.ok, s2.output);
+
+        // External hook with non-exec (0644) direct script preserves POSIX +x contract (blocks with repair hint)!
+        let hp = t.write("scripts/nx_hook.sh", "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(&hp, fs::Permissions::from_mode(0o644)).unwrap();
+        t.write(".openmax/hooks/nx_hook.toml", "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"./scripts/nx_hook.sh\"\n");
+        let h_auto = Hooks::discover_for_mode(&t.root, &t.data, ApprovalMode::Auto);
+        let blk = h_auto.pre_tool_use("s", "bash", &json!({"command": "echo hi"}), &t.root, &cancel()).await;
+        assert!(matches!(blk, PreToolResult::Block { ref reason } if reason.contains("command = \"sh\"")), "external non-exec hook must preserve POSIX +x contract: {blk:?}");
+    }
 }
