@@ -1033,7 +1033,8 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // ADR 0021 retires exact-byte content approvals and ledger recording from
     // `agent.rs` (merged with Apex v8), lowering the baseline to 2,042.
     // Wave-4 core runtime purge & simplification lowers the baseline to 1,590.
-    const BASELINE: usize = 1_590;
+    // Apex v11 hoists approval/pre-gate/wave scheduler cleanly to batch.rs, lowering the baseline to 1,178.
+    const BASELINE: usize = 1_178;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

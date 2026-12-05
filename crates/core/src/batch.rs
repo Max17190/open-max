@@ -35,7 +35,11 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     const ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|PAGER|GIT_PAGER|TERM|COLUMNS";
     const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv";
     let t = cmd.trim();
-    if t.is_empty() || t.split("&&").any(|s| s.contains('&')) || ["$(", "`", "<<", ">", "<("].iter().any(|s| t.contains(s)) {
+    if t.is_empty()
+        || t.contains(|c: char| "\"`$><(){}\\\n\r\0#!".contains(c))
+        || t.contains("||")
+        || t.split("&&").any(|s| s.contains('&'))
+    {
         return false;
     }
     let has = |s: &str, l: &str| l.split('|').any(|x| x == s);
@@ -52,7 +56,11 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
                     if sub.is_none() && !w.starts_with('-') { sub = Some(w); }
                     i += 1 + usize::from(sub.is_none() && matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace"));
                 }
-                sub.is_some_and(|s| has(s, G_RO))
+                match sub {
+                    Some("branch") => r.contains(&"--list") && r.iter().all(|&x| x == "branch" || !x.starts_with('-') || has(x, "--list|-a|--all|-r|--remotes|-v|-vv|--verbose|--no-color|--color=never")),
+                    Some(s) => has(s, G_RO) && !r.iter().any(|&w| w == "-o" || opt(w, "--output")),
+                    None => false,
+                }
             }
             "find" => !r.iter().any(|w| has(w, F_WR)),
             "rg" => !r.iter().any(|w| opt(w, "--pre")),

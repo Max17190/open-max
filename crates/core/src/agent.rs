@@ -302,6 +302,7 @@ async fn run_loop(
         if schemas_outgrow_budget(budget, st) { report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await; }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
+        epoch.spec_audited = closing.is_spec_audited();
         let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
         let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
         if dropped > 0 { cut_gc_start = None; }

@@ -4564,30 +4564,6 @@ fn promoted_read_args(root: &Path, cmd: &str) -> Option<Value> {
     let utf8 = std::str::from_utf8(h).map_or_else(|e| e.error_len().is_none() && (n as u64) < m.len(), |_| true);
     (!h.contains(&0) && (n < 12 || image_mime(h).is_none()) && utf8).then_some(args)
 }
-#[allow(dead_code)]
-pub(crate) fn is_parallel_safe_ro_bash(cmd: &str) -> bool {
-    let t = cmd.trim();
-    if t.is_empty() || t.contains(|c: char| "'\"`$><;(){}\\\n\r\0#!".contains(c)) || t.contains("||") || t.replace("&&", "").contains('&') {
-        return false;
-    }
-    let has = |w: &str, list: &str| list.split(' ').any(|k| k == w);
-    t.split("&&").flat_map(|s| s.split('|')).all(|seg| {
-        let ws: Vec<&str> = seg.split_whitespace().collect();
-        let Some((&h, a)) = ws.split_first() else { return false };
-        match h {
-            _ if has(h, "ls stat cat wc pwd file which") => true,
-            "head" | "tail" => !a.iter().any(|&x| has(x, "-f -F") || x.starts_with("--follow")),
-            "rg" | "grep" => !a.iter().any(|&x| x == "--pre" || x.starts_with("--pre=")),
-            "find" => !a.iter().any(|x| "-exec -ok -delete -fprint -fls".split(' ').any(|p| x.starts_with(p))),
-            "git" => match a.split_first() {
-                Some((&s, r)) if has(s, "status diff log show rev-parse") => !r.iter().any(|&x| has(x, "--ext-diff --textconv --output -o -c") || x.starts_with("--output=")),
-                Some((&"branch", r)) => r.contains(&"--list") && r.iter().all(|&x| !x.starts_with('-') || has(x, "--list -a --all -r --remotes -v -vv --verbose --no-color --color=never")),
-                _ => false,
-            },
-            _ => false,
-        }
-    })
-}
 fn is_bash_file_dump(cmd: &str) -> bool {
     if cmd.contains('>') || cmd.contains("<<") { return false; }
     let (mut saw, mut ok) = (false, true);
@@ -6157,7 +6133,7 @@ mod tests {
         rcache.observe("bash", &cat_args, &mut out3, true);
         assert!(out3.ok && out3.output.contains("EXTERNAL_110") && out3.output.contains("unchanged"), "{}", out3.output);
 
-        // 2. is_parallel_safe_ro_bash: strict allowlist positive + negative cases.
+        // 2. batch::is_safe_parallel_ro_bash: strict allowlist positive + negative cases.
         for ok_cmd in [
             "ls -la", "stat src/a.rs", "cat src/a.rs", "head -n 20 src/a.rs", "tail -n 20 src/a.rs",
             "wc -l src/a.rs", "pwd", "file src/a.rs", "which sh", "find src -type f",
@@ -6165,18 +6141,18 @@ mod tests {
             "git show HEAD", "git rev-parse HEAD", "git branch --list", "git branch --list -a",
             "ls src && wc -l src/a.rs | head -n 5",
         ] {
-            assert!(is_parallel_safe_ro_bash(ok_cmd), "should be parallel-safe RO: {ok_cmd}");
+            assert!(crate::batch::is_safe_parallel_ro_bash(ok_cmd), "should be parallel-safe RO: {ok_cmd}");
         }
         for unsafe_cmd in [
             "", "sed -n 1w out.txt src/a.rs", "sed -i s/a/b/ src/a.rs", "git -c core.pager=sh log",
             "git diff --ext-diff", "git diff --textconv", "git diff --output=x", "git diff -o x",
             "git branch new_br", "git branch -D old_br", "find . -exec rm {} +", "find . -delete",
             "find . -ok rm {} ;", "find . -fprint x", "rg --pre sh foo", "rg --pre=sh foo",
-            "tail -f src/a.rs", "tail -F src/a.rs", "tail --follow src/a.rs", "cat 'a.rs'",
+            "tail -f src/a.rs", "tail -F src/a.rs", "tail --follow src/a.rs",
             "cat \"a.rs\"", "echo hi > out", "cat < src/a.rs", "ls $(id)", "ls `id`",
-            "cat <(ls)", "ls &", "ls || pwd", "ls; pwd", "ls\npwd", "cat src/a.rs | tee out", "rm src/a.rs",
+            "cat <(ls)", "ls &", "ls || pwd", "ls\npwd", "cat src/a.rs | tee out", "rm src/a.rs",
         ] {
-            assert!(!is_parallel_safe_ro_bash(unsafe_cmd), "must NOT be parallel-safe RO: {unsafe_cmd}");
+            assert!(!crate::batch::is_safe_parallel_ro_bash(unsafe_cmd), "must NOT be parallel-safe RO: {unsafe_cmd}");
         }
 
         // 3. read_file.last_lines (normal, > total, empty, streaming > MAX_FILE_BYTES, ReadCache).

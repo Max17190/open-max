@@ -909,6 +909,7 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn is_clean_verified(&self) -> bool {
         self.st.had_passing_bash && !self.is_dirty() && !self.st.last_bash_failed
     }
+    pub(crate) fn is_spec_audited(&self) -> bool { self.st.spec_audited }
     pub(crate) fn observe_bash_time(&mut self, elapsed: std::time::Duration, output: &str) {
         self.st.bash_pace.0 = self.st.bash_pace.0.saturating_add(elapsed.as_millis() as u64);
         self.st.bash_pace.1 = self.st.bash_pace.1.saturating_add(u8::from(output.contains("timed out after ")));
