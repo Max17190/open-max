@@ -111,15 +111,20 @@ fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
 fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
     if buf.lines.is_empty() { return; }
     let path = session_file(core, id, "events.jsonl");
-    if let (Some(f), Some(prev)) = (buf.file.as_mut(), buf.stamp) {
-        if stamp(&path).is_some_and(|s| s == prev && s.2 > 0) && f.write_all(buf.lines.as_bytes()).is_ok() {
-            buf.stamp = f.metadata().ok().as_ref().and_then(stamp_meta);
-            buf.lines.clear();
-            return;
+    let mut clean = buf.stamp.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
+    if clean {
+        if let (Some(f), Some(prev)) = (buf.file.as_mut(), buf.stamp) {
+            if let Ok(st) = write_append_rollback(f, prev.2, buf.lines.as_bytes()) {
+                buf.stamp = st;
+                buf.lines.clear();
+                return;
+            }
+            buf.file = None;
+            clean = false;
         }
+    } else {
         buf.file = None;
     }
-    let clean = buf.stamp.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
     let res = append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, clean)
         .or_else(|_| if clean { append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, false) } else { Err(String::new()) });
     buf.lines.clear();
@@ -318,15 +323,19 @@ pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     buf.push(b'\n');
     let path = session_file(core, id, "usage.jsonl");
     if let Some((prev, f)) = memo.usage.get_mut(id) {
-        if stamp(&path) == Some(*prev) && f.write_all(&buf).is_ok() {
-            if let Some(s) = f.metadata().ok().as_ref().and_then(stamp_meta) { *prev = s; }
-            return;
+        if stamp(&path) == Some(*prev) {
+            if let Ok(st) = write_append_rollback(f, prev.2, &buf) {
+                match st { Some(s) => *prev = s, None => { memo.usage.remove(id); } }
+                return;
+            }
         }
         memo.usage.remove(id);
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        if f.write_all(&buf).is_ok() {
-            if let Some(s) = f.metadata().ok().as_ref().and_then(stamp_meta) { memo.usage.insert(id.into(), (s, f)); }
+        if let Ok(keep) = f.metadata().map(|m| m.len()) {
+            if let Ok(Some(s)) = write_append_rollback(&mut f, keep, &buf) {
+                memo.usage.insert(id.into(), (s, f));
+            }
         }
     }
 }
@@ -563,8 +572,20 @@ fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
+#[cfg(test)]
+fn write_append_bytes(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    if let Some(n) = FAIL_APPEND_AFTER.with(|f| f.take()) {
+        let _ = file.write_all(&bytes[..n.min(bytes.len())]);
+        return Err(io::Error::other("injected partial append failure"));
+    }
+    file.write_all(bytes)
+}
 fn write_append_rollback(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result<Option<Stamp>> {
-    if let Err(e) = file.write_all(bytes) {
+    #[cfg(test)]
+    let wrote = write_append_bytes(file, bytes);
+    #[cfg(not(test))]
+    let wrote = file.write_all(bytes);
+    if let Err(e) = wrote {
         #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
         let _ = file.set_len(keep);
         return Err(e);
@@ -930,6 +951,7 @@ thread_local! {
     static FAIL_COMPACTION_INDEX_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_COMPACTION_TRANSCRIPT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_DIR_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TRANSCRIPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
@@ -1448,5 +1470,56 @@ mod tests {
         detach(&env.core, &id).unwrap();
         let memo = env.core.sessions_lock.lock().unwrap();
         assert!(!memo.transcripts.contains_key(&id) && !memo.usage.contains_key(&id));
+    }
+
+    #[test]
+    fn cached_fd_write_events_and_append_usage_rollback_on_partial_write() {
+        let env = TestEnv::new("cached-fd-rollback");
+        let id = env.session("/proj/rollback");
+        attach(&env.core, &id).unwrap();
+        let log = events_path(&env.core, &id);
+
+        // Prime cached FD for events.jsonl.
+        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev1".into() }]);
+        assert!(env.core.event_log.lock().unwrap().pending.get(&id).is_some_and(|b| b.file.is_some()));
+
+        // Buffer ev2, then flush [ev2, ev3] with a simulated ENOSPC mid-batch after all of ev2 + 10 bytes of ev3.
+        let ev2_line = AgentEventEnvelope { session_id: id.clone(), event: AgentEvent::Token { text: "ev2".into() } }.to_json_line().unwrap();
+        env.core.send_agent(&id, AgentEvent::Token { text: "ev2".into() });
+        FAIL_APPEND_AFTER.with(|f| f.set(Some(ev2_line.len() + 1 + 10)));
+        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev3".into() }]);
+
+        let raw = fs::read_to_string(&log).unwrap();
+        assert_eq!(raw.matches(EVENTS_HEADER).count(), 1);
+        assert_eq!(raw.matches("\"ev1\"").count(), 1);
+        assert_eq!(raw.matches("\"ev2\"").count(), 1, "ev2 must not duplicate after partial cached-FD write: {raw}");
+        assert_eq!(raw.matches("\"ev3\"").count(), 1);
+        let mut replayed = Vec::new();
+        replay_events(&log, &mut replayed).unwrap();
+        assert_eq!(String::from_utf8(replayed).unwrap().lines().count(), 3);
+
+        // External file replacement invalidates cached events FD cleanly.
+        fs::remove_file(&log).unwrap();
+        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev4".into() }]);
+        let replaced = fs::read_to_string(&log).unwrap();
+        assert!(replaced.starts_with(EVENTS_HEADER) && replaced.contains("\"ev4\"") && !replaced.contains("\"ev1\""));
+
+        // Prime cached FD for usage.jsonl, then simulate partial mid-record write failure on cached FD.
+        let u = |ts, p| TokenUsage { ts, prompt_tokens: p, completion_tokens: 5, cached_tokens: Some(p / 2), cache_write_tokens: None };
+        let (u1, u2, u3) = (u(1, 100), u(2, 200), u(3, 300));
+        append_usage(&env.core, &id, &u1);
+        assert!(env.core.sessions_lock.lock().unwrap().usage.contains_key(&id));
+        FAIL_APPEND_AFTER.with(|f| f.set(Some(10)));
+        append_usage(&env.core, &id, &u2);
+        let usage_raw = fs::read_to_string(session_file(&env.core, &id, "usage.jsonl")).unwrap();
+        for line in usage_raw.lines() {
+            assert!(serde_json::from_str::<TokenUsage>(line).is_ok(), "torn usage line left behind: {line:?}");
+        }
+        assert_eq!(load_usage(&env.core, &id), vec![u1, u2]);
+
+        // External replacement of usage.jsonl invalidates cached FD and writes cleanly to new file.
+        fs::remove_file(session_file(&env.core, &id, "usage.jsonl")).unwrap();
+        append_usage(&env.core, &id, &u3);
+        assert_eq!(load_usage(&env.core, &id), vec![u3]);
     }
 }
