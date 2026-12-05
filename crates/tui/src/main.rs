@@ -588,6 +588,9 @@ fn key_flags(cli: &CliArgs) -> config::KeyFlags {
 }
 
 fn settings_conflict(cli: &CliArgs, data_dir: &Path) -> Option<String> {
+    if cli.api_key.is_none() || cli.base_url.is_some() {
+        return None;
+    }
     config::load(data_dir)
         .ok()
         .and_then(|file| key_flags(cli).conflict(&file))
@@ -651,7 +654,68 @@ fn main() -> io::Result<ExitCode> {
             usage_error("an interactive prompt needs a terminal on stdin and stdout; use -p to run without one");
         }
     }
+    dispatch_sync(&cli);
     runtime(None, runtime_workers(&cli)).block_on(run(cli))
+}
+
+fn dispatch_sync(cli: &CliArgs) {
+    if let Some(surface) = &cli.spec {
+        if surface == "usage" {
+            print_usage_economics(&data_dir());
+            std::process::exit(0);
+        }
+        match spec::render(surface) {
+            Some(text) => {
+                println!("{text}");
+                std::process::exit(0);
+            }
+            None => die(
+                2,
+                format!(
+                    "unknown spec surface '{surface}'; available: {}",
+                    spec::SURFACES.join(", ")
+                ),
+            ),
+        }
+    }
+    if cli.mcp_list || cli.mcp_call {
+        let server = cli.mcp_server.as_deref().unwrap_or_default();
+        let timeout = Duration::from_secs(cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS));
+        std::process::exit(if cli.mcp_list {
+            mcp::list(server, timeout, cli.json)
+        } else {
+            mcp::call(server, timeout)
+        });
+    }
+    if cli.check && cli.stdio {
+        std::process::exit(stdio::run_conformance());
+    }
+    if let Some(query) = &cli.recall {
+        let (data_dir, project) = (data_dir(), cwd());
+        let (core, _rx, unreadable) = Core::read_only(data_dir);
+        if let Some(reason) = unreadable {
+            eprintln!("openmax: {reason}\n  searching history anyway: recall never reads settings, but every other command will refuse until this is fixed");
+        }
+        match recall::recall(&core, &project, query) {
+            Ok(report) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    print!("{}", recall::render(&report));
+                }
+                std::process::exit(0);
+            }
+            Err(e) => die(2, e),
+        }
+    }
+    if cli.check && !cli.run_examples {
+        let (data_dir, project) = (data_dir(), cwd());
+        execution::reap_left_behind_groups(&data_dir, true);
+        std::process::exit(run_check_sync(&project, &data_dir, cli));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -922,61 +986,8 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
             authenticate(|dir| async move { chatgpt::run(&dir, action, account, &mut chatgpt::print, &mut std::future::pending()).await }).await,
         );
     }
-    if let Some(surface) = &cli.spec {
-        if surface == "usage" {
-            print_usage_economics(&data_dir());
-            std::process::exit(0);
-        }
-        match spec::render(surface) {
-            Some(text) => {
-                println!("{text}");
-                std::process::exit(0);
-            }
-            None => die(
-                2,
-                format!(
-                    "unknown spec surface '{surface}'; available: {}",
-                    spec::SURFACES.join(", ")
-                ),
-            ),
-        }
-    }
-    if cli.mcp_list || cli.mcp_call {
-        let server = cli.mcp_server.as_deref().unwrap_or_default();
-        let timeout = Duration::from_secs(cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS));
-        std::process::exit(if cli.mcp_list {
-            mcp::list(server, timeout, cli.json)
-        } else {
-            mcp::call(server, timeout)
-        });
-    }
-    if cli.check && cli.stdio {
-        std::process::exit(stdio::run_conformance());
-    }
-
     let data_dir = data_dir();
     let project = cwd();
-    if let Some(query) = &cli.recall {
-        let (core, _rx, unreadable) = Core::read_only(data_dir);
-        if let Some(reason) = unreadable {
-            eprintln!("openmax: {reason}\n  searching history anyway: recall never reads settings, but every other command will refuse until this is fixed");
-        }
-        match recall::recall(&core, &project, query) {
-            Ok(report) => {
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
-                    );
-                } else {
-                    print!("{}", recall::render(&report));
-                }
-                std::process::exit(0);
-            }
-            Err(e) => die(2, e),
-        }
-    }
-
     execution::reap_left_behind_groups(&data_dir, true);
     if cli.check {
         std::process::exit(run_check(&project, &data_dir, &cli).await);
@@ -1689,6 +1700,53 @@ fn check_json_row(surface: &str, path: &Path, status: &str, message: &str) -> se
     serde_json::json!({ "surface": surface, "path": path.display().to_string(), "status": status, "message": message })
 }
 
+fn check_json_rows(findings: &[doctor::Finding]) -> Vec<serde_json::Value> {
+    findings
+        .iter()
+        .map(|f| check_json_row(f.kind, &f.path, f.status.as_str(), f.status.summary()))
+        .collect()
+}
+
+fn print_check_rows(findings: &[doctor::Finding], project: &Path, all: bool) {
+    let (rows, summary) = if all {
+        (findings.iter().collect(), None)
+    } else {
+        doctor::default_report(findings)
+    };
+    for f in rows {
+        println!("{}", check_row(f, project));
+    }
+    if let Some(summary) = summary {
+        println!("{summary}");
+    }
+}
+
+fn print_check_warnings(findings: &[doctor::Finding]) {
+    if doctor::has_warnings(findings) {
+        println!("\nwarn lines are files the agent loop never reads, or reads but cannot act on as written. They do not fail this check.");
+    }
+}
+
+fn run_check_sync(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
+    let findings = if cli.json {
+        doctor::check(project, data_dir)
+    } else {
+        doctor::check_for_report(project, data_dir)
+    };
+    let failed = doctor::has_errors(&findings);
+    if cli.json {
+        println!("{}", serde_json::Value::Array(check_json_rows(&findings)));
+        return i32::from(failed);
+    }
+    if findings.is_empty() {
+        println!("no extension files found (tools, skills, templates, hooks, permissions, providers, settings)");
+        return 0;
+    }
+    print_check_rows(&findings, project, cli.all);
+    print_check_warnings(&findings);
+    i32::from(failed)
+}
+
 async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
     let findings = if cli.json {
         doctor::check(project, data_dir)
@@ -1697,85 +1755,62 @@ async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
     };
     let mut failed = doctor::has_errors(&findings);
     if cli.json {
-        let mut array: Vec<_> = findings
-            .iter()
-            .map(|f| check_json_row(f.kind, &f.path, f.status.as_str(), f.status.summary()))
-            .collect();
-        if cli.run_examples {
-            match doctor::run_examples(project, data_dir, |_| {}).await {
-                Ok(verdicts) => {
-                    for v in verdicts {
-                        let (st, msg) = match &v.result {
-                            Ok(()) => ("ok", format!("example for '{}' ran", v.tool)),
-                            Err(r) => {
-                                failed = true;
-                                ("err", r.clone())
-                            }
-                        };
-                        array.push(check_json_row("example", &v.path, st, &msg));
-                    }
-                }
-                Err(reason) => {
-                    failed = true;
-                    array.push(check_json_row("example", project, "err", &reason));
+        let mut array = check_json_rows(&findings);
+        match doctor::run_examples(project, data_dir, |_| {}).await {
+            Ok(verdicts) => {
+                for v in verdicts {
+                    let (st, msg) = match &v.result {
+                        Ok(()) => ("ok", format!("example for '{}' ran", v.tool)),
+                        Err(r) => {
+                            failed = true;
+                            ("err", r.clone())
+                        }
+                    };
+                    array.push(check_json_row("example", &v.path, st, &msg));
                 }
             }
-            execution::kill_process_groups();
+            Err(reason) => {
+                failed = true;
+                array.push(check_json_row("example", project, "err", &reason));
+            }
         }
+        execution::kill_process_groups();
         println!("{}", serde_json::Value::Array(array));
         return i32::from(failed);
     }
-    if findings.is_empty() && !cli.run_examples {
-        println!("no extension files found (tools, skills, templates, hooks, permissions, providers, settings)");
-        return 0;
-    }
-    let (rows, summary) = if cli.all {
-        (findings.iter().collect(), None)
-    } else {
-        doctor::default_report(&findings)
-    };
-    for f in rows {
-        println!("{}", check_row(f, project));
-    }
-    if let Some(summary) = summary {
-        println!("{summary}");
-    }
-    if cli.run_examples {
-        let (mut ran, mut err) = (0usize, false);
-        let res = doctor::run_examples(project, data_dir, |v| {
-            ran += 1;
-            err |= v.result.is_err();
-            println!("{}", example_row(v));
-            let _ = io::stdout().flush();
-        })
-        .await;
-        execution::kill_process_groups();
-        match res {
-            Err(reason) => {
-                println!(
-                    "{}",
-                    one_line(&format!("err  example     {}  {reason}", project.display()))
-                );
-                err = true;
-            }
-            Ok(_) if ran == 0 => {
-                let bad = findings
-                    .iter()
-                    .filter(|f| f.kind == "tool" && matches!(f.status, doctor::Status::Err(_)))
-                    .count();
-                if bad == 0 {
-                    println!("no tool declares an [example]");
-                } else {
-                    println!("no tool declares a runnable [example] ({bad} tool file(s) failed to load; see the err lines above)");
-                }
-            }
-            Ok(_) => {}
+    print_check_rows(&findings, project, cli.all);
+    let (mut ran, mut err) = (0usize, false);
+    let res = doctor::run_examples(project, data_dir, |v| {
+        ran += 1;
+        err |= v.result.is_err();
+        println!("{}", example_row(v));
+        let _ = io::stdout().flush();
+    })
+    .await;
+    execution::kill_process_groups();
+    match res {
+        Err(reason) => {
+            println!(
+                "{}",
+                one_line(&format!("err  example     {}  {reason}", project.display()))
+            );
+            err = true;
         }
-        failed |= err;
+        Ok(_) if ran == 0 => {
+            let bad = findings
+                .iter()
+                .filter(|f| f.kind == "tool" && matches!(f.status, doctor::Status::Err(_)))
+                .count();
+            if bad == 0 {
+                println!("no tool declares an [example]");
+            } else {
+                println!("no tool declares a runnable [example] ({bad} tool file(s) failed to load; see the err lines above)");
+            }
+        }
+        Ok(_) => {}
     }
-    if doctor::has_warnings(&findings) {
-        println!("\nwarn lines are files the agent loop never reads, or reads but cannot act on as written. They do not fail this check.");
-    }
+    failed |= err;
+    print_check_warnings(&findings);
     i32::from(failed)
 }
 

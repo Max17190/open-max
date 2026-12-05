@@ -225,6 +225,47 @@ struct RespDelta<'a> {
     #[serde(rename = "type", borrow)] kind: Cow<'a, str>,
     #[serde(default, borrow)] delta: Option<Cow<'a, str>>,
 }
+#[inline]
+fn fast_skip_json_str(b: &[u8]) -> Option<(&str, &[u8])> {
+    let mut i = 0;
+    while let Some(rel) = memchr::memchr2(b'"', b'\\', &b[i..]) {
+        let pos = i + rel;
+        if b[i..pos].iter().any(|&c| c < 0x20) { return None; }
+        if b[pos] == b'"' { return Some((std::str::from_utf8(&b[..pos]).ok()?, &b[pos + 1..])); }
+        match *b.get(pos + 1)? {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i = pos + 2,
+            _ => return None,
+        }
+    }
+    None
+}
+#[inline]
+fn fast_resp_delta(data: &[u8]) -> Option<(u8, &str)> {
+    let r = data.strip_prefix(b"{\"type\":\"response.")?;
+    let (kind, mut s) = if let Some(r) = r.strip_prefix(b"output_text.delta\"") { (0u8, r) }
+        else if let Some(r) = r.strip_prefix(b"reasoning_summary_text.delta\"") { (1, r) }
+        else if let Some(r) = r.strip_prefix(b"function_call_arguments.delta\"") { (2, r) }
+        else if let Some(r) = r.strip_prefix(b"reasoning_text.delta\"") { (2, r) }
+        else { (0, r.strip_prefix(b"refusal.delta\"")?) };
+    let mut delta = None;
+    while let Some(r) = s.strip_prefix(b",\"") {
+        let (k, r) = fast_plain_str(r)?;
+        let r = r.strip_prefix(b":")?;
+        if k == "delta" {
+            if delta.is_some() { return None; }
+            let r = r.strip_prefix(b"\"")?;
+            let (t, rest) = if kind == 2 { fast_skip_json_str(r)? } else { fast_plain_str(r)? };
+            (delta, s) = (Some(t), rest);
+        } else if k == "type" {
+            return None;
+        } else {
+            s = if let Some(v) = r.strip_prefix(b"\"") { fast_plain_str(v)?.1 }
+                else if let Some(v) = r.strip_prefix(b"[]").or_else(|| r.strip_prefix(b"null")).or_else(|| r.strip_prefix(b"true")).or_else(|| r.strip_prefix(b"false")) { v }
+                else { fast_uint(r)? };
+        }
+    }
+    (s == b"}").then_some((kind, delta?))
+}
 pub(super) async fn read(
     resp: reqwest::Response,
     cancelled: &CancelToken,
@@ -240,7 +281,8 @@ pub(super) async fn read(
         Some(Unfinished::Failed(f))
     };
     let mut stream = resp.bytes_stream();
-    let delta_finder = memchr::memmem::Finder::new(b".delta\"");
+    static DELTA_FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> = std::sync::OnceLock::new();
+    let delta_finder = DELTA_FINDER.get_or_init(|| memchr::memmem::Finder::new(b".delta\""));
     let (mut events, mut output, mut received) = (SseEvents::default(), std::collections::BTreeMap::new(), 0);
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Responses stream ended before response.completed").await {
@@ -250,17 +292,23 @@ pub(super) async fn read(
             SseFeed::Ended(u) => return (result, Some(u)),
         }
         while let Some(data) = events.next_event() {
-            if delta_finder.find(data).is_some() {
-                if let Ok(ev) = serde_json::from_slice::<RespDelta>(data) {
-                    if let Some(t) = ev.delta {
-                        match ev.kind.as_ref() {
-                            "response.output_text.delta" | "response.refusal.delta" => { result.content.push_str(&t); on_delta(StreamDelta::Content(t.into_owned())); continue; }
-                            "response.reasoning_summary_text.delta" => { *partial |= !t.is_empty(); on_delta(StreamDelta::Reasoning(t.into_owned())); continue; }
-                            "response.function_call_arguments.delta" | "response.reasoning_text.delta" => { *partial |= !t.is_empty(); continue; }
-                            _ => {}
-                        }
-                    }
+            let parsed = fast_resp_delta(data).map(|(k, t)| (k, Cow::Borrowed(t))).or_else(|| {
+                let ev = delta_finder.find(data).and_then(|_| serde_json::from_slice::<RespDelta>(data).ok())?;
+                let k = match ev.kind.as_ref() {
+                    "response.output_text.delta" | "response.refusal.delta" => 0,
+                    "response.reasoning_summary_text.delta" => 1,
+                    "response.function_call_arguments.delta" | "response.reasoning_text.delta" => 2,
+                    _ => return None,
+                };
+                Some((k, ev.delta?))
+            });
+            if let Some((kind, t)) = parsed {
+                match kind {
+                    0 => { if result.content.is_empty() { result.content.reserve(1024); } result.content.push_str(&t); on_delta(StreamDelta::Content(t.into_owned())); }
+                    1 => { *partial |= !t.is_empty(); on_delta(StreamDelta::Reasoning(t.into_owned())); }
+                    _ => *partial |= !t.is_empty(),
                 }
+                continue;
             }
             let Ok(mut ev) = serde_json::from_slice::<Value>(data) else {
                 return (result, Some(Unfinished::Interrupted("invalid Responses event".into())));
@@ -512,5 +560,77 @@ mod tests {
         assert!(!json!(inc_in).to_string().contains("open") && !json!(inc_in).to_string().contains("cb"));
         let longer = cut(json!([r1.clone(), {"id":"m4","type":"message","role":"assistant","status":"incomplete","phase":"commentary","content":[{"type":"output_text","text":"p"}]}]), "p streamed".into(), &json!({"input_tokens":10,"output_tokens":100}));
         assert_eq!(ser_one(&c, &to_msg(longer, &c.origin())), vec![r1, json!({"role":"assistant","content":"p streamed"})]);
+    }
+
+    #[tokio::test]
+    async fn fast_resp_delta_scanner_and_stream_parity() {
+        // Unescaped deltas (minimal + realistic OpenAI wire format + UTF-8).
+        assert_eq!(fast_resp_delta(br#"{"type":"response.output_text.delta","delta":"hello"}"#), Some((0, "hello")));
+        assert_eq!(
+            fast_resp_delta(br#"{"type":"response.output_text.delta","sequence_number":7,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"world","logprobs":[],"obfuscation":"abc"}"#),
+            Some((0, "world")),
+        );
+        assert_eq!(fast_resp_delta("{\"type\":\"response.output_text.delta\",\"delta\":\"こんにちは 🎉\"}".as_bytes()), Some((0, "こんにちは 🎉")));
+        assert_eq!(fast_resp_delta(br#"{"type":"response.refusal.delta","delta":"no"}"#), Some((0, "no")));
+        assert_eq!(fast_resp_delta(br#"{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"plan"}"#), Some((1, "plan")));
+        // Discarded deltas fast-skip both plain and simple-escaped JSON strings with zero allocations.
+        assert_eq!(fast_resp_delta(br#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":\"a.rs\"}"}"#), Some((2, r#"{\"path\":\"a.rs\"}"#)));
+        assert_eq!(fast_resp_delta(br#"{"type":"response.function_call_arguments.delta","delta":""}"#), Some((2, "")));
+        assert_eq!(fast_resp_delta(br#"{"type":"response.reasoning_text.delta","delta":"step1\nstep2"}"#), Some((2, r"step1\nstep2")));
+        // Escaped content/reasoning-summary, \u escapes, duplicates, nulls, and malformed JSON fall back to serde.
+        for fallback in [
+            br#"{"type":"response.output_text.delta","delta":"a\"b"}"#.as_slice(),
+            br#"{"type":"response.output_text.delta","delta":"a\nb"}"#,
+            br#"{"type":"response.output_text.delta","delta":"\u0041"}"#,
+            br#"{"type":"response.reasoning_summary_text.delta","delta":"a\nb"}"#,
+            br#"{"type":"response.function_call_arguments.delta","delta":"\u0041"}"#,
+            br#"{"type":"response.output_text.delta","delta":null}"#,
+            br#"{"type":"response.output_text.delta","delta":"a","delta":"b"}"#,
+            br#"{"type":"response.output_text.delta","delta":"a","type":"error"}"#,
+            br#"{"type":"response.output_text.delta","delta":"trunc"#,
+            br#"{"type":"response.output_text.delta","delta":"a"}trailing"#,
+            br#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ] {
+            assert_eq!(fast_resp_delta(fallback), None, "must fall back: {}", String::from_utf8_lossy(fallback));
+        }
+
+        // End-to-end SSE stream exercising fast path, escaped fallback, multi-byte UTF-8, and discarded vs emitted deltas.
+        let body = [
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":1,\"delta\":\"think\"}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"\\nmore\"}\n\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"internal\\nraw\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"x\\\":1}\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":5,\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi \",\"logprobs\":[],\"obfuscation\":\"pad\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"こんにちは 🎉\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\" \\\"q\\\"\\n\\u0021\"}\n\n",
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\" [ref]\"}\n\n",
+            &ok_sse("hi こんにちは 🎉 \"q\"\n! [ref]"),
+        ].concat();
+        let (client, _, job) = endpoint(vec![(200, body)]).await;
+        let resp = reqwest::Client::new().post(format!("{}/responses", client.base_url)).body("{}").send().await.unwrap();
+        let (mut content, mut reasoning, mut partial) = (String::new(), String::new(), false);
+        let (res, unf) = read(resp, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |d| match d {
+            StreamDelta::Content(s) => content.push_str(&s),
+            StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+            _ => {}
+        }, &mut partial).await;
+        job.await.unwrap();
+        assert!(unf.is_none() && partial);
+        assert_eq!(reasoning, "think\nmore");
+        assert_eq!(content, "hi こんにちは 🎉 \"q\"\n! [ref]");
+        assert_eq!(res.content, content);
+
+        // Empty discarded delta must NOT flip `partial`; non-empty discarded delta MUST flip `partial`.
+        for (ev, want_partial) in [
+            ("data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\"}\n\n", false),
+            ("data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"a\\\":1}\"}\n\n", true),
+        ] {
+            let (client, _, job) = endpoint(vec![(200, format!("{ev}{}", ok_sse("ok")))]).await;
+            let resp = reqwest::Client::new().post(format!("{}/responses", client.base_url)).body("{}").send().await.unwrap();
+            let mut p = false;
+            let (_, unf) = read(resp, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut p).await;
+            job.await.unwrap();
+            assert!(unf.is_none() && p == want_partial);
+        }
     }
 }

@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use crate::config::ApprovalMode;
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
-use crate::registry::{self, ToolProtocol, WatchGuard};
+use crate::registry::{self, ToolProtocol, WatchCache, WatchGuard};
 use crate::state::CancelToken;
 use crate::worker::{self, WorkerKind};
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
@@ -80,8 +80,7 @@ pub struct Hooks {
     notices: Vec<HookFailure>,
     auto: bool,
 }
-type HooksCacheMap = HashMap<(PathBuf, PathBuf), (WatchGuard, Hooks, u64)>;
-static HOOKS_CACHE: LazyLock<Mutex<HooksCacheMap>> = LazyLock::new(Default::default);
+static HOOKS_CACHE: WatchCache<(PathBuf, PathBuf), (Hooks, u64)> = WatchCache::new(8);
 pub(crate) fn hook_ext_rank(p: &Path) -> u8 {
     match p.extension().and_then(|e| e.to_str()) { Some("toml") => 0, Some("json") => 1, _ => 2 }
 }
@@ -142,20 +141,9 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
 }
 fn cached_discover(project_root: &Path, data_dir: &Path) -> (Hooks, u64) {
     let key = (project_root.to_path_buf(), data_dir.to_path_buf());
-    if let Ok(mut m) = HOOKS_CACHE.lock() {
-        if m.get(&key).is_some_and(|(g, ..)| g.is_clean()) {
-            let (_, h, fp) = m.get(&key).unwrap();
-            return (h.clone(), *fp);
-        }
-        m.remove(&key);
-    }
+    if let Some(hit) = HOOKS_CACHE.get(&key) { return hit; }
     let (hooks, fp, guard) = discover_and_fingerprint(&hook_dirs(data_dir, project_root), Some(project_root));
-    if guard.is_cacheable() {
-        if let Ok(mut m) = HOOKS_CACHE.lock() {
-            if m.len() >= 8 && !m.contains_key(&key) { m.clear(); }
-            m.insert(key, (guard, hooks.clone(), fp));
-        }
-    }
+    HOOKS_CACHE.insert(key, guard, (hooks.clone(), fp));
     (hooks, fp)
 }
 impl Hooks {
@@ -504,7 +492,7 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         let dp = match ext {
             "py" => ToolProtocol::Python,
             "js" | "mjs" => ToolProtocol::Node,
-            _ if !script && registry::python_script_target(&cmd, &args, false).is_some() => ToolProtocol::PythonScript,
+            _ if !script && registry::python_script_target(&cmd, &args).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
         let proto = if file.isolate {
@@ -537,39 +525,26 @@ fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
 }
 async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
     if cancel.is_cancelled() { return HookRun::Cancelled; }
-    let wkind = match hook.protocol {
-        ToolProtocol::Python => Some((WorkerKind::Python, None)),
-        ToolProtocol::PythonScript => {
-            if let Some((p, argv)) = registry::python_script_target(&hook.command, &hook.args, true) {
-                let explicit = hook.command != "python3";
-                if explicit || registry::python_script_is_warm_safe(cwd, p) {
-                    let k = if explicit { WorkerKind::PythonBin(hook.command.clone()) } else { WorkerKind::Python };
-                    Some((k, Some(argv)))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        ToolProtocol::Node => Some((WorkerKind::Node, None)),
-        ToolProtocol::Ndjson => Some((WorkerKind::Ndjson(hook.command.clone(), hook.args.clone()), None)),
+    let target_default = || {
+        if registry::is_script_ext(&hook.source_path) { hook.source_path.as_path() }
+        else { interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command)) }
+    };
+    let warm = match hook.protocol {
+        ToolProtocol::Python => Some((WorkerKind::Python, target_default(), None, None)),
+        ToolProtocol::PythonScript => registry::resolve_warm_python_script(cwd, &hook.command, &hook.args)
+            .map(|(k, p, argv, m)| (k, p, Some(argv), Some(m))),
+        ToolProtocol::Node => Some((WorkerKind::Node, target_default(), None, None)),
+        ToolProtocol::Ndjson => Some((WorkerKind::Ndjson(hook.command.clone(), hook.args.clone()), target_default(), None, None)),
         _ => None,
     };
-    if let Some((kind, script_argv)) = wkind {
-        let target = if registry::is_script_ext(&hook.source_path) {
-            &hook.source_path
-        } else if hook.protocol == ToolProtocol::PythonScript {
-            registry::python_script_target(&hook.command, &hook.args, true).map(|(p, _)| Path::new(p))
-                .or_else(|| interpreter_script(&hook.command, &hook.args).map(Path::new))
-                .unwrap_or_else(|| Path::new(&hook.command))
-        } else {
-            interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command))
-        };
-        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && !cwd.join(target).exists() {
-            return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display()));
+    if let Some((kind, target, script_argv, mut meta)) = warm {
+        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && meta.is_none() {
+            match std::fs::metadata(cwd.join(target)) {
+                Ok(m) => meta = Some(m),
+                Err(_) => return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display())),
+            }
         }
-        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv).await {
+        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv, meta.as_ref()).await {
             Ok((0, _, _)) => HookRun::Allow,
             Ok((c, so, se)) => block_reason(hook, c, &so, &se),
             Err(_) if cancel.is_cancelled() => HookRun::Cancelled,

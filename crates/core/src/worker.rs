@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{hash_map::DefaultHasher, HashMap},
     env, fs,
     hash::{Hash, Hasher},
@@ -51,7 +52,7 @@ def _restore(img):
  except OSError:
   try: os.chdir(bc)
   except OSError: pass
- if dict(os.environ)!=be: os.environ.clear(); os.environ.update(be)
+ if len(os.environ)!=len(be) or any(os.environ.get(k)!=v for k,v in be.items()): os.environ.clear(); os.environ.update(be)
 for raw in pin:
  raw=raw.strip()
  if not raw: continue
@@ -201,16 +202,25 @@ impl Drop for Worker {
         if let Some(d) = self.image_dir.take() { let _ = fs::remove_dir_all(&d); }
     }
 }
-#[allow(dead_code)]
 pub(crate) fn shutdown_pool() {
     drop(lk(&POOL).drain().collect::<Vec<_>>());
     for pid in std::mem::take(&mut *lk(&PGIDS)) { kill_pgid(pid); }
 }
 fn hash_val(x: impl Hash) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
-fn file_version(path: &Path, cwd: &Path, fallback: &str) -> String {
-    let abs = cwd.join(path);
-    let Ok(m) = fs::metadata(&abs) else { return fallback.into() };
-    tools::stat_stamp(&m).map(|s| format!("s{:x}", hash_val((s.dev, s.ino, s.len, s.mtime, s.ctime)))).or_else(|| fs::read(&abs).ok().map(|b| sha256_hex(&b))).unwrap_or_else(|| fallback.into())
+fn file_version(path: &Path, cwd: &Path, fallback: &str, meta: Option<&fs::Metadata>) -> String {
+    let abs = || if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) };
+    let owned = if meta.is_none() { fs::metadata(abs().as_ref()).ok() } else { None };
+    let Some(m) = meta.or(owned.as_ref()) else { return fallback.into() };
+    #[cfg(unix)]
+    if m.file_type().is_file() {
+        use std::os::unix::fs::MetadataExt;
+        let (mt, mn, ct, cn) = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if mn != 0 || cn != 0 || (mt < now().saturating_sub(1) && ct < now().saturating_sub(1)) {
+            return format!("s{:x}", hash_val((m.dev(), m.ino(), m.len(), (mt, mn), (ct, cn))));
+        }
+    }
+    fs::read(abs().as_ref()).ok().map_or_else(|| fallback.into(), |b| sha256_hex(&b))
 }
 fn create_image_dir(data: &Path) -> Option<PathBuf> {
     static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -238,6 +248,17 @@ pub(crate) fn make_image_dir(data: &Path, on: bool) -> ImageDirGuard {
     ImageDirGuard(on.then(|| create_image_dir(data)).flatten())
 }
 fn hash_env(allow: Option<&[String]>) -> u64 {
+    let scan_all = || {
+        const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+        let (mut xor_acc, mut sum_acc, mut cnt) = (0u64, 0u64, 0u64);
+        for (k, v) in env::vars_os() {
+            let x = hash_val((k, 0xffu8, v));
+            xor_acc ^= x.wrapping_mul(PRIME);
+            sum_acc = sum_acc.wrapping_add(x);
+            cnt += 1;
+        }
+        hash_val((xor_acc, sum_acc, cnt))
+    };
     match allow {
         Some(ns) => {
             let mut h = DefaultHasher::new();
@@ -247,21 +268,13 @@ fn hash_env(allow: Option<&[String]>) -> u64 {
             }
             h.finish()
         }
+        #[cfg(not(test))]
         None => {
-            const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
-            let (mut xor_acc, mut sum_acc, mut cnt) = (0u64, 0u64, 0u64);
-            for (k, v) in env::vars_os() {
-                let mut h = DefaultHasher::new();
-                k.hash(&mut h);
-                0xffu8.hash(&mut h);
-                v.hash(&mut h);
-                let x = h.finish();
-                xor_acc ^= x.wrapping_mul(PRIME);
-                sum_acc = sum_acc.wrapping_add(x);
-                cnt += 1;
-            }
-            hash_val((xor_acc, sum_acc, cnt))
+            static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            hash_val((*BASE.get_or_init(scan_all), env::var_os("OPENMAX_RUN_EXAMPLES"), env::var_os("OPENMAX_CHECK")))
         }
+        #[cfg(test)]
+        None => scan_all(),
     }
 }
 fn pool_key(kind: WorkerKind, cwd: &Path, allow: Option<Vec<String>>) -> PoolKey {
@@ -462,7 +475,7 @@ fn render_mcp(res: &Value, img_dir: Option<&Path>) -> Result<(bool, String), Str
 pub(crate) async fn call_tool(
     kind: WorkerKind, name: &str, script: &Path, sha: &str, args: &Value, env: &[String],
     data: &Path, cwd: &Path, timeout_secs: u64, caps: OutputCaps, cancel: Arc<CancelToken>,
-    script_argv: Option<&[String]>,
+    script_argv: Option<&[String]>, meta: Option<&fs::Metadata>,
 ) -> ToolOutcome {
     let managed = matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node);
     let want_img = (managed && caps.images).then_some(data);
@@ -483,12 +496,12 @@ pub(crate) async fn call_tool(
         WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node => match script_argv {
             Some(argv) => Op::Ndjson(json!({
                 "mode": "script", "path": script.display().to_string(),
-                "sha": file_version(script, cwd, sha), "stdin": format!("{args}\n"),
+                "sha": file_version(script, cwd, sha, meta), "stdin": format!("{args}\n"),
                 "argv": argv, "image_dir": Value::Null,
             })),
             None => Op::Ndjson(json!({
                 "kind": "tool", "path": script.display().to_string(),
-                "sha": file_version(script, cwd, sha), "args": args, "image_dir": Value::Null,
+                "sha": file_version(script, cwd, sha, meta), "args": args, "image_dir": Value::Null,
             })),
         },
         WorkerKind::Ndjson(..) => Op::Ndjson(json!({"tool": name, "args": args, "image_dir": ndjson_img.path().map(|d| d.display().to_string())})),
@@ -529,12 +542,12 @@ fn make_outcome(ok: bool, raw: String, code: i32, cap: usize) -> ToolOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn call_hook(
     kind: WorkerKind, path: &Path, sha: &str, payload: &Value, cwd: &Path, timeout: Duration,
-    cancel: &Arc<CancelToken>, script_argv: Option<&[String]>,
+    cancel: &Arc<CancelToken>, script_argv: Option<&[String]>, meta: Option<&fs::Metadata>,
 ) -> Result<(i32, String, String), String> {
     let req = if let Some(argv) = script_argv {
-        json!({"mode": "script", "path": path.display().to_string(), "sha": file_version(path, cwd, sha), "stdin": format!("{payload}\n"), "argv": argv})
+        json!({"mode": "script", "path": path.display().to_string(), "sha": file_version(path, cwd, sha, meta), "stdin": format!("{payload}\n"), "argv": argv})
     } else if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) {
-        json!({"kind": "hook", "path": path.display().to_string(), "sha": file_version(path, cwd, sha), "event": payload})
+        json!({"kind": "hook", "path": path.display().to_string(), "sha": file_version(path, cwd, sha, meta), "event": payload})
     } else {
         json!({"hook": true, "event": payload})
     };
@@ -544,7 +557,6 @@ pub(crate) async fn call_hook(
         Err((_, e)) => Err(e),
     }
 }
-#[allow(dead_code)]
 pub(crate) async fn syntax_check(kind: WorkerKind, path: &Path, sha: &str) -> Result<(), String> {
     let abs = if path.is_absolute() { path.to_path_buf() } else { env::current_dir().map_or_else(|_| path.to_path_buf(), |c| c.join(path)) };
     #[cfg(unix)]

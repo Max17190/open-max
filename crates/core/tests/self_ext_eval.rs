@@ -1709,3 +1709,78 @@ async fn greptile_p1_async_py_fd0_read_custom_python_bin_and_grep_array_deny() {
         "grep with file alias and no path must be denied against ^[.]$: {dec_file_alias:?}"
     );
 }
+
+#[tokio::test]
+async fn apex_v13_venv_python_hooks_auto_warm_and_fresh_py_hot_reload() {
+    let t = TempProj::new("apex-v13-warm");
+
+    // 1. Custom/absolute venv Python hooks (.toml AND .json, without explicit protocol) auto-warm on WorkerKind::PythonBin.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let py = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+        let py_exe = String::from_utf8(py.stdout).unwrap().trim().to_string();
+        let vbin = t.root.join("myvenv/bin");
+        fs::create_dir_all(&vbin).unwrap();
+        for (bin, marker) in [("python3", "VENV_TOML_OK"), ("python", "VENV_JSON_OK")] {
+            let p = vbin.join(bin);
+            fs::write(&p, format!("#!/bin/sh\nexport OMX_HOOK_VENV={marker}\nexec '{py_exe}' \"$@\"\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        t.write(
+            "scripts/venv_hook.py",
+            "import json, os, sys\nev = json.load(sys.stdin)\nif ev['args'].get('command') == 'block_toml':\n    print(f\"{os.environ.get('OMX_HOOK_VENV','NONE')}|{os.getpid()}\")\n    sys.exit(1)\n",
+        );
+        t.write(
+            "scripts/venv_hook_json.py",
+            "import json, os, sys\nev = json.load(sys.stdin)\nif ev['args'].get('command') == 'block_json':\n    print(f\"{os.environ.get('OMX_HOOK_VENV','NONE')}|{os.getpid()}\")\n    sys.exit(1)\n",
+        );
+        t.write(
+            "scripts/unsafe_venv_hook.py",
+            "import json, os, subprocess, sys\nev = json.load(sys.stdin)\nif ev['args'].get('command') == 'block_cold':\n    print(f\"{os.environ.get('OMX_HOOK_VENV','NONE')}|{os.getpid()}\")\n    sys.exit(1)\n",
+        );
+        t.write(
+            ".openmax/hooks/01_venv_toml.toml",
+            "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"myvenv/bin/python3\"\nargs = [\"scripts/venv_hook.py\"]\n",
+        );
+        let abs_py = vbin.join("python");
+        t.write(
+            ".openmax/hooks/02_venv_json.json",
+            &json!({"event": "pre_tool_use", "tool": "bash", "command": abs_py.to_string_lossy(), "args": ["scripts/venv_hook_json.py"]}).to_string(),
+        );
+        t.write(
+            ".openmax/hooks/03_venv_unsafe.toml",
+            "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"myvenv/bin/python3\"\nargs = [\"scripts/unsafe_venv_hook.py\"]\n",
+        );
+        let hooks = t.hooks();
+        assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "ok"}), &t.root, &cancel()).await, PreToolResult::Allow);
+        let PreToolResult::Block { reason: t1 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_toml"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        let PreToolResult::Block { reason: t2 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_toml"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        assert!(t1.starts_with("VENV_TOML_OK|") && t1 == t2, "TOML venv hook must auto-warm with same PID: t1={t1} t2={t2}");
+        let PreToolResult::Block { reason: j1 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_json"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        let PreToolResult::Block { reason: j2 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_json"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        assert!(j1.starts_with("VENV_JSON_OK|") && j1 == j2, "JSON abs venv hook must auto-warm with same PID: j1={j1} j2={j2}");
+        let PreToolResult::Block { reason: c1 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_cold"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        let PreToolResult::Block { reason: c2 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block_cold"}), &t.root, &cancel()).await else { panic!("expected Block") };
+        assert!(c1.starts_with("VENV_TOML_OK|") && c1 != c2, "unsafe venv hook with subprocess must stay cold: c1={c1} c2={c2}");
+    }
+
+    // 2. Freshly written .py tool in the same second hits warm worker immediately and hot-reloads on rapid same-length edits.
+    let py_tool = t.write(
+        ".openmax/tools/fresh_py.py",
+        "# @openmax {\"description\": \"Fresh warm tool\"}\nimport os\ndef run() -> str:\n    return f'v1|{os.getpid()}'\n",
+    );
+    let reg = t.registry();
+    let f1 = reg.execute("fresh_py", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let f2 = reg.execute("fresh_py", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(f1.ok && f2.ok && f1.output.starts_with("v1|") && f1.output == f2.output, "fresh .py must warm immediately: f1={} f2={}", f1.output, f2.output);
+    let warm_pid = f1.output.trim().rsplit('|').next().unwrap().to_string();
+    for ver in ["v2", "v3", "v4"] {
+        fs::write(
+            &py_tool,
+            format!("# @openmax {{\"description\": \"Fresh warm tool\"}}\nimport os\ndef run() -> str:\n    return f'{ver}|{{os.getpid()}}'\n"),
+        ).unwrap();
+        let r = reg.execute("fresh_py", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(r.ok && r.output.trim() == format!("{ver}|{warm_pid}"), "rapid edit {ver} must reload cleanly on same warm PID {warm_pid}: got {}", r.output);
+    }
+}

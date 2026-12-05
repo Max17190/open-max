@@ -70,8 +70,7 @@ struct RuleFile {
 enum FileLoad { Missing, Ok(Vec<Rule>), Invalid(String) }
 type PermsKey = (PathBuf, PathBuf, u8, Vec<(PathBuf, Option<[u8; 32]>)>);
 static PERMS_CACHE: LazyLock<Mutex<HashMap<PermsKey, Permissions>>> = LazyLock::new(Default::default);
-type PermsStampMap = HashMap<(PathBuf, PathBuf, u8), (crate::registry::WatchGuard, Permissions)>;
-static PERMS_STAMP_CACHE: LazyLock<Mutex<PermsStampMap>> = LazyLock::new(Default::default);
+static PERMS_STAMP_CACHE: crate::registry::WatchCache<(PathBuf, PathBuf, u8), Permissions> = crate::registry::WatchCache::new(12);
 #[cfg(test)]
 thread_local! { static STAT_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn read_perm_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -88,26 +87,14 @@ fn active_perm_in(dir: &Path) -> PathBuf {
     let nf = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     if nf(&t) && !nf(&j) { j } else { t }
 }
-fn cache_stamp(skey: (PathBuf, PathBuf, u8), guard: crate::registry::WatchGuard, perms: &Permissions) {
-    if guard.is_cacheable() {
-        if let Ok(mut sm) = PERMS_STAMP_CACHE.lock() {
-            if sm.len() >= 12 && !sm.contains_key(&skey) { sm.clear(); }
-            sm.insert(skey, (guard, perms.clone()));
-        }
-    }
-}
 impl Permissions {
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self { Self::discover_for_mode(project_root, data_dir, ApprovalMode::Ask) }
     pub fn discover_for_mode(root: &Path, data: &Path, mode: ApprovalMode) -> Self {
         let skey = (root.to_path_buf(), data.to_path_buf(), mode as u8);
-        if let Ok(mut sm) = PERMS_STAMP_CACHE.lock() {
-            if sm.get(&skey).is_some_and(|(g, _)| g.is_clean()) {
-                let hit = sm.get(&skey).unwrap().1.clone();
-                #[cfg(test)]
-                STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
-                return hit;
-            }
-            sm.remove(&skey);
+        if let Some(hit) = PERMS_STAMP_CACHE.get(&skey) {
+            #[cfg(test)]
+            STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            return hit;
         }
         let mut guard = crate::registry::WatchGuard::new();
         for p in [root.join(".openmax/permissions.toml"), root.join(".openmax/permissions.json"), data.join("permissions.toml"), data.join("permissions.json")] {
@@ -124,7 +111,7 @@ impl Permissions {
         if let Some(p) = PERMS_CACHE.lock().ok().and_then(|m| m.get(&key).cloned()) {
             #[cfg(test)]
             STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            cache_stamp(skey, guard, &p);
+            PERMS_STAMP_CACHE.insert(skey, guard, p.clone());
             return p;
         }
         let (mut rules, mut notices) = (Vec::new(), Vec::new());
@@ -139,7 +126,7 @@ impl Permissions {
             if m.len() >= 64 && !m.contains_key(&key) { m.clear(); }
             m.insert(key, perms.clone());
         }
-        cache_stamp(skey, guard, &perms);
+        PERMS_STAMP_CACHE.insert(skey, guard, perms.clone());
         perms
     }
     fn fail_closed(root: &Path, path: &Path, reason: &str) -> Self {
