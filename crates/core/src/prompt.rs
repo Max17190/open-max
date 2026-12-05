@@ -108,7 +108,7 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut prompt = format!(
         "Open Max at {root}.\n\
         Parallel read_file/grep/glob; edit_file/write_file; chain bash. \
-        Simplest fix; stop when verified; script > CoT; terse without repeating file contents."
+        Match exact spec; script over long CoT; concise without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
