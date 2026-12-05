@@ -4717,8 +4717,11 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
 fn replaced_by_a_write(project: &Path, path: &str) -> Option<String> {
     const COUNTED: u64 = 4 << 20;
     let at = project.join(path.trim());
-    let Ok(meta) = std::fs::metadata(&at) else {
-        return Some("new file".into());
+    let meta = match std::fs::metadata(&at) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some("new file".into()),
+        // What cannot be looked at is not described.
+        Err(_) => return None,
     };
     if !meta.is_file() {
         return None;

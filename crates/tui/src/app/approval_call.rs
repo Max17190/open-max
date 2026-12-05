@@ -346,15 +346,17 @@ impl Call {
         self.read |= matches!(self.rows.as_slice(), [(Kind::Runs, row)] if row == line);
     }
 
-    /// Moves the rows in view by `by` rows, a page at most, and says
-    /// whether the card has rows to move through.
+    /// Moves the rows in view by `by` rows, a page at most and never past
+    /// the last row a frame has drawn, and says whether the card has rows to
+    /// move through. Keys that arrive between two frames therefore stop at
+    /// the first row not yet shown, and the next frame shows it.
     pub(super) fn scroll(&mut self, by: isize) -> bool {
         let total = self.wrapped.1.len();
         if self.page == 0 || total <= self.page {
             return false;
         }
         let step = by.unsigned_abs().min(self.page);
-        self.top = if by < 0 { self.top.saturating_sub(step) } else { (self.top + step).min(total - self.page) };
+        self.top = if by < 0 { self.top.saturating_sub(step) } else { (self.top + step).min(total - self.page).min(self.seen) };
         true
     }
 
@@ -470,13 +472,14 @@ mod tests {
             assert!(!call.read);
             call.drew();
             assert_eq!(call.read, allowed, "{name}");
-            // Paging to the end without a frame between the pages leaves the rows passed over unread.
+            // Keys that page on with no frame between them stop at the first row not yet drawn: none is passed over.
             for _ in 0..total {
                 assert!(call.scroll(call.page()));
             }
+            assert_eq!((call.top, call.seen), (15, 15), "{name}");
             call.lines(approval_keys::Step::Choose, name, Vec::new(), 80, 19);
             call.drew();
-            assert_eq!(call.read, allowed, "{name}");
+            assert_eq!((call.read, call.seen), (allowed, 30), "{name}");
             // Each page drawn in turn reads it.
             for _ in 0..total.div_ceil(15) + 1 {
                 call.scroll(-call.page());

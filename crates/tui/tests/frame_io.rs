@@ -1507,8 +1507,9 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     s.write(b"y");
     let held = s.see("the card has not shown all of what this call runs");
     assert!(held.contains("Allow once"), "{held}");
-    // The end of the call is two pages on; a page in between is not skipped.
-    s.write(b"\x1b[6~");
+    // The end of the call is two pages on. Page keys that arrive together
+    // stop at the first row not yet drawn, so none is passed over.
+    s.write(b"\x1b[6~\x1b[6~\x1b[6~");
     let middle = s.see("rows 16-30 of 40");
     assert!(middle.contains("read to the end to allow"), "{middle}");
     s.pump_ms(400);
