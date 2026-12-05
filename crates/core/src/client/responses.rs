@@ -38,30 +38,22 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref()) {
             if let Some(raw) = &m.reasoning_details {
                 let items: Vec<Value> = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Responses reasoning")?;
-                if !items.iter().all(|it| matches!(it["type"].as_str(), Some("reasoning" | "message" | "function_call"))) {
-                    return Err("invalid Responses reasoning item".into());
-                }
-                if items.iter().all(|it| it["type"] == "reasoning") {
-                    input.extend(items);
-                } else {
-                    let (mut t, mut cs, mut ok) = (String::new(), Vec::new(), true);
-                    for it in &items {
-                        match it["type"].as_str() {
-                            Some("message") => match it["content"].as_array().filter(|_| it["role"] == "assistant") {
-                                Some(ps) => t.push_str(&message_text(ps).0),
-                                None => { ok = false; break; }
-                            },
-                            Some("function_call") => cs.push(it),
-                            Some("reasoning") => {}
-                            _ => { ok = false; break; }
-                        }
+                let (mut t, mut cs, mut ok) = (String::new(), Vec::new(), true);
+                for it in &items {
+                    match it["type"].as_str() {
+                        Some("message") => match it["content"].as_array().filter(|_| it["role"] == "assistant") {
+                            Some(ps) => t.push_str(&message_text(ps).0),
+                            None => ok = false,
+                        },
+                        Some("function_call") => cs.push(it),
+                        Some("reasoning") => {}
+                        _ => return Err("invalid Responses reasoning item".into()),
                     }
-                    let exp = m.tool_calls.as_deref().unwrap_or(&[]);
-                    let vis = ok && t == m.content.as_deref().unwrap_or("") && cs.len() == exp.len()
-                        && cs.iter().zip(exp).all(|(it, c)| it["call_id"] == c.id && it["name"] == c.function.name && it["arguments"] == c.function.arguments);
-                    if vis { input.extend(items); replayed = true; }
-                    else { input.extend(items.into_iter().filter(|it| it["type"] == "reasoning")); }
                 }
+                let exp = m.tool_calls.as_deref().unwrap_or(&[]);
+                replayed = ok && t == content && cs.len() == exp.len()
+                    && cs.iter().zip(exp).all(|(it, c)| it["call_id"] == c.id && it["name"] == c.function.name && it["arguments"] == c.function.arguments);
+                if replayed { input.extend(items); } else { input.extend(items.into_iter().filter(|it| it["type"] == "reasoning")); }
             }
         }
         if m.role == "tool" {
@@ -83,7 +75,7 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         let dst = if cache.head.is_empty() && cache.bytes.is_empty() && it["role"] == "developer" { &mut cache.head } else { &mut cache.bytes };
         push_json_elem(dst, &serde_json::to_vec(it).map_err(|_| "cannot serialize Responses request")?);
     }
-    cache.msgs.extend_from_slice(&messages[start..]);
+    cache.fps.extend(messages[start..].iter().map(ChatMessage::wire_fp));
     cache.changes = changes;
     let functions = parse_tools(tools)?;
     let fns = functions.as_ref().as_ref();

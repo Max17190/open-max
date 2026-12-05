@@ -150,7 +150,7 @@ fn chunk(lines: &[Line<'static>]) -> Option<Box<[Chunk]>> {
         }
         let before = bytes;
         for span in &line.spans {
-            chars += span.content.chars().count();
+            chars += str_chars(&span.content);
             bytes += span.content.len();
         }
         chars += 1;
@@ -1930,11 +1930,16 @@ fn push_plain(out: &mut String, lines: &[Line<'static>]) {
     }
 }
 
+#[inline]
+fn str_chars(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().count() }
+}
+
 fn plain_chars(lines: &[Line<'static>]) -> usize {
     let chars: usize = lines
         .iter()
         .flat_map(|line| &line.spans)
-        .map(|span| span.content.chars().count())
+        .map(|span| str_chars(&span.content))
         .sum();
     chars + lines.len().saturating_sub(1)
 }
@@ -2376,7 +2381,7 @@ fn wrap_lines_into(
                         width: cell_width(cluster),
                         space: cluster.chars().all(char::is_whitespace),
                     });
-                    chars += cluster.chars().count();
+                    chars += str_chars(cluster);
                 }
             });
             line_chars = chars;
@@ -2499,7 +2504,7 @@ fn display_column_to_char_offset(text: &str, column: usize) -> usize {
             return chars;
         }
         used += w;
-        chars += grapheme.chars().count();
+        chars += str_chars(grapheme);
     }
     chars
 }
