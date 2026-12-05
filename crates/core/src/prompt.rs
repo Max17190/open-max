@@ -84,7 +84,7 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut prompt = format!(
         "Open Max at {root}.\n\
         Parallel read_file/grep/glob; edit_file/write_file; chain bash. \
-        Match exact spec; script over long CoT; concise without repeating file contents."
+        Match exact spec; script over long CoT; concise without repeating file contents. Silent tool turns."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -495,7 +495,7 @@ fn format_repo_orientation(info: &ManifestInfo, test_dirs: &[(String, usize)]) -
     (!out.is_empty()).then_some(out)
 }
 fn path_bin_hint(path_env: Option<&std::ffi::OsStr>) -> String {
-    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff|git|clang|cmake|curl|sqlite3";
+    const CURATED_BINS: &str = "node|go|cargo|gcc|make|rg|gdb|xxd|ruff";
     let dirs: Vec<_> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     let has = |bin: &str| dirs.iter().any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.is_file() && m.permissions().mode() & 0o111 != 0 }

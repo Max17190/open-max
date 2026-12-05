@@ -531,3 +531,23 @@ async fn anthropic_single_slot_fold_two_places_breakpoint_on_merged_milestone() 
     let ms_block = reqs[2]["messages"][0]["content"].as_array().unwrap().iter().find(|b| b["text"].as_str().is_some_and(|t| t.starts_with("[epoch milestone 1..2 "))).unwrap();
     assert_eq!(ms_block["cache_control"], json!({"type": "ephemeral"}));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpt6_without_declared_prices_shields_272k_tariff_cliff_via_prune_and_fold() {
+    // 1. Without declared prices, gpt-6-luna auto-detects the 272k tariff cliff and folds unprunable unique reads before 272k.
+    let replies = vec![edit_reply("e1", "work.txt", "ok\n", 252_000), text_reply("Changed: work.txt. Open: finish.", 252_500), text_reply("done", 65_000)];
+    let opts = RunOpts { model_id: "gpt-6-luna".into(), window: 1_000_000, prices: None, ..Default::default() };
+    let (reqs, events, transcript, _) = run_turn(opts, &[], seed_read_exchanges(25, 40_000), replies).await;
+    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
+
+    // 2. With stale bash/grep observations on gpt-6.2-sol (no declared prices), cliff shield prunes proactively at 0 LLM cost before 272k.
+    let mut seeded = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
+    for i in 0..25 {
+        seeded.extend(tool_exchange(&format!("s{i}"), "bash", r#"{"command":"pnpm test"}"#, format!("ok-{i} {}", "x".repeat(40_000))));
+    }
+    let replies2 = vec![edit_reply("e1", "work.txt", "ok\n", 246_000), text_reply("done", 160_000)];
+    let opts2 = RunOpts { model_id: "gpt-6.2-sol".into(), window: 1_000_000, prices: None, ..Default::default() };
+    let (reqs2, events2, transcript2, _) = run_turn(opts2, &[], seeded, replies2).await;
+    assert_eq!((reqs2.len(), compacted_count(&events2), milestones(&transcript2).len()), (2, 1, 0));
+    assert!(transcript2.iter().any(|m| m.content.as_deref().is_some_and(|c| c.starts_with("[pruned: bash "))));
+}

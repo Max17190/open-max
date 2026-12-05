@@ -21,10 +21,12 @@ pub(crate) const EOQ_MAX_TOKENS: usize = 768_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
 pub(crate) const OBS_PRUNE_MIN_MSG_TOKENS: usize = 450;
+pub(crate) const OBS_PRUNE_LOW_MIN_TOTAL_TOKENS: usize = 16_000;
 pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 28_000;
 #[cfg(test)]
 pub(crate) const OBS_PRUNE_HORIZON_TURNS: f64 = 25.0;
 pub(crate) const OBS_PRUNE_COOLDOWN_TURNS: u32 = 28;
+pub(crate) const OBS_PRUNE_CLIFF_COOLDOWN_TURNS: u32 = 10;
 pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 14;
 pub(crate) const OBS_PRUNE_KEEP_MIN_TOKENS: usize = 28_000;
 const OBS_PRUNE_ACT_LOW_RATIO: usize = 110_000;
@@ -484,7 +486,7 @@ fn cache_ratio(ep: &ActiveEndpoint) -> f64 {
     ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio())
 }
 fn eoq_cap(win: usize, la: Opt<usize>, def: usize) -> usize {
-    la.filter(|&t| t > 24_000).map_or(def, |t| t - 24_000).min(win.saturating_mul(85) / 100)
+    la.filter(|&t| t > 24_000).map_or(def, |t| def.min(t - 24_000)).min(win.saturating_mul(85) / 100)
 }
 fn eoq_calc([r, ocr, re, em, rd]: [f64; 5], (w, la, lo_cap, hi_cap): (usize, Opt<usize>, usize, usize), pw: f64) -> usize {
     let fin = |v: f64, lo: f64, d: f64| if v.is_finite() { v.max(lo) } else { d };
@@ -560,7 +562,7 @@ impl EpochController {
         let (act, t_tok) = (real_tok(&ms[t1..], f, e), real_tok(&ms[tail..], f, e));
         let (r, ocr) = (cache_ratio(ep), ep.prices.map_or(DEFAULT_OUTPUT_CACHE_RATIO, |p| p.output_cache_ratio()));
         let ema = if self.ema_delta > 0.0 { self.ema_delta } else { 2_000.0 };
-        let (la, past) = (ep.prices.and_then(|p| p.long_above), self.epoch_turns(ms, t1).saturating_sub(24) as f64);
+        let (la, past) = (ep.tariff_cliff_tokens(), self.epoch_turns(ms, t1).saturating_sub(24) as f64);
         let decay = 1.0 - (past / 60.0).clamp(0.0, 1.0);
         let ws_w = if rd >= EOQ_WORKSET_READ_TOKENS { 1.0 - (past / 66.0).clamp(0.0, 1.0) } else { 0.0 };
         let band = |p, lo, hi| (w.saturating_mul(p) / 100).clamp(lo, hi);
@@ -606,16 +608,20 @@ impl EpochController {
         let lim = s.compaction_max_resets.unwrap_or(MAX_AUTO_FOLDS);
         let ep_turns = self.epoch_turns(ms, t1);
         let p_turns = [ep_turns, self.turns_since_prune][usize::from(self.prunes > 0)];
+        let (cliff, pr_ok) = (ep.tariff_cliff_tokens(), elig && ep.context_tokens >= 128_000);
         let can_fold = elig && total <= trig && ep.context_tokens > EPOCH_FRONTIER_WINDOW && self.soft_spent.is_none() && self.folds < lim && ep_turns >= cd;
-        let can_prune = elig && ep.context_tokens >= 128_000 && p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
+        let can_prune = pr_ok && p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
+        let cliff_prune = pr_ok && cliff.is_some() && p_turns >= OBS_PRUNE_CLIFF_COOLDOWN_TURNS;
         let (mut fold, mut prune) = (false, None);
-        if can_fold || can_prune {
+        if can_fold || can_prune || cliff_prune {
             let rd = self.tier2_read_cached(ms, t1, f, est);
             let (tail, act, t_tok, c, cap) = self.metrics_with_rd(ep, (to_real(b, f), ed, keep_min), ms, f, est, (t1, rd));
             let c_eff = if self.verified_clean { c.saturating_add(c / 2).min(cap) } else { c };
+            let c_eff = cliff.map_or(c_eff, |cl| c_eff.min(cl.saturating_sub(16_385)));
             fold = can_fold && act >= c_eff && tail > t1 && act > 0 && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
             let floor = [OBS_PRUNE_ACT_LOW_RATIO, OBS_PRUNE_ACT_HIGH_RATIO][usize::from(cache_ratio(ep) > 12.0)];
-            if can_prune && (fold || (!self.verified_clean && act >= floor) || act >= OBS_PRUNE_ANTI_ROT_ACT) {
+            let wake = fold || (!self.verified_clean && act >= floor) || act >= OBS_PRUNE_ANTI_ROT_ACT;
+            if (can_prune && wake) || (cliff_prune && is_near_tariff_cliff(ep, act)) {
                 let pt = tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est);
                 if let Some(ptail) = (pt > t1).then_some(pt).or(fold.then_some(tail)) {
                     prune = Some((t1, ptail, act, c_eff, ep_turns));
@@ -719,6 +725,13 @@ fn read_or_promoted_paths(name: &str, v: &Value) -> Opt<Vec<String>> {
     }
     None
 }
+fn is_near_tariff_cliff(ep: &ActiveEndpoint, act: usize) -> bool {
+    ep.tariff_cliff_tokens().is_some_and(|cl| act >= cl.saturating_sub(28_000))
+}
+pub(crate) fn obs_prune_min_total(ep: &ActiveEndpoint, act: usize) -> usize {
+    let low = cache_ratio(ep) <= 6.0 || is_near_tariff_cliff(ep, act);
+    [OBS_PRUNE_MIN_TOTAL_TOKENS, OBS_PRUNE_LOW_MIN_TOTAL_TOKENS][usize::from(low)]
+}
 pub(crate) fn obs_prune_horizon(epoch_turns: u32) -> f64 { (f64::from(epoch_turns) * 0.85).clamp(25.0, 65.0) }
 pub(crate) fn rent_or_buy_savings_with_horizon(ep: &ActiveEndpoint, deleted_tok: usize, rewrite_tok: usize, horizon: f64) -> f64 {
     let r = (1.0 / cache_ratio(ep)).clamp(1e-4, 1.0);
@@ -782,8 +795,13 @@ fn plan_stale_observations(
             let clean = !is_obs_prune_stub(tm) && !body.contains(crate::tools::UNCHANGED_READ_PREFIX);
             let mtok = if ti < tail && tm.images.is_none() && clean && body != ARCHIVED_READ_STUB { to_real(est(tm), f) } else { 0 };
             let (tn, lbl, e, is_rd) = if matches!(name, "edit_file" | "write_file") && !err {
-                for p in parsed.as_ref().into_iter().flat_map(crate::tools::edit_target_paths) { last_touch.entry(norm_tool_path(root, &p)).or_insert(idx); }
-                continue;
+                let eps = parsed.as_ref().map(crate::tools::edit_target_paths).unwrap_or_default();
+                let ps: Vec<PathBuf> = eps.iter().map(|p| norm_tool_path(root, p)).collect();
+                let stale = name == "edit_file" && !ps.is_empty() && ps.iter().all(|p| last_touch.get(p).is_some_and(|&l| l > idx));
+                for p in ps { last_touch.entry(p).or_insert(idx); }
+                if !stale { continue; }
+                let l = clip_one_line(&eps.join(", "), 64);
+                ("edit_file", l, false, false)
             } else if let Some(rps) = parsed.as_ref().and_then(|v| read_or_promoted_paths(name, v)) {
                 let ps: Vec<PathBuf> = rps.iter().map(|p| norm_tool_path(root, p)).collect();
                 let stale = !ps.is_empty() && ps.iter().all(|p| last_touch.get(p).is_some_and(|&l| l > idx));
@@ -817,13 +835,15 @@ fn plan_stale_observations(
     if cands.is_empty() { return None; }
     cands.sort_unstable_by_key(|c| c.0);
     let (act, h_rem) = (to_real(suf[t1], f), obs_prune_horizon(ep_turns));
+    let (min_total, near_cliff) = (obs_prune_min_total(ep, act), is_near_tariff_cliff(ep, act));
     let (mut acc, mut best, mut anti) = (0usize, None::<(usize, f64, usize)>, None);
     let upd = |slot: &mut Opt<(usize, f64, usize)>, k, sv, a| if slot.is_none_or(|(_, b, _)| sv > b) { *slot = Some((k, sv, a)); };
     for k in (0..cands.len()).rev() {
         acc = acc.saturating_add(cands[k].1);
         let sv = rent_or_buy_savings_with_horizon(ep, acc, to_real(suf[cands[k].0], f).saturating_sub(acc), h_rem);
-        if sv > 0.0 && (acc >= OBS_PRUNE_MIN_TOTAL_TOKENS || acc * 100 >= act.max(1) * 30) { upd(&mut best, k, sv, acc); }
-        if anti_rot && act >= OBS_PRUNE_ANTI_ROT_ACT && acc >= OBS_PRUNE_ANTI_ROT_MIN_SAVED { upd(&mut anti, k, sv, acc); }
+        if sv > 0.0 && (acc >= min_total || acc * 100 >= act.max(1) * 30) { upd(&mut best, k, sv, acc); }
+        let anti_ok = (near_cliff && acc >= min_total) || (act >= OBS_PRUNE_ANTI_ROT_ACT && acc >= OBS_PRUNE_ANTI_ROT_MIN_SAVED);
+        if anti_rot && anti_ok { upd(&mut anti, k, sv, acc); }
     }
     let (best_k, _, saved_tok) = best.or(anti)?;
     cands.drain(..best_k);
@@ -2764,6 +2784,131 @@ pub(crate) mod tests {
         assert!(is_obs_prune_stub(pf2) && pf2.content.as_deref().unwrap().contains("`pytest -q` resolved err"), "{:?}", pf2.content);
         let bo2 = ms2.iter().find(|m| m.tool_call_id.as_deref() == Some("both_ok")).unwrap();
         assert!(is_obs_prune_stub(bo2) && bo2.content.as_deref().unwrap().contains("`cargo check && pytest -q` exit 0"), "{:?}", bo2.content);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apex_v14b_272k_cliff_shield_and_glm_16k_edit_grep_pruner() {
+        let base = std::env::temp_dir().join(format!("omx-v14b-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+
+        // 1. gpt-6-luna / gpt-6.2-sol auto-detect 272k tariff cliff without declared prices and cap EOQ < 272k - 16_384.
+        let mut luna = frontier_endpoint(1_000_000, None);
+        luna.model = "gpt-6-luna".into();
+        let mut sol = frontier_endpoint(1_000_000, None);
+        sol.model = "gpt-6.2-sol".into();
+        assert_eq!((luna.tariff_cliff_tokens(), sol.tariff_cliff_tokens()), (Some(272_000), Some(272_000)));
+        let glm = frontier_endpoint(200_000, Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }));
+        let ds = frontier_endpoint(1_000_000, Some(crate::providers::Prices { input: 0.27, cached_input: 0.008, output: 1.1, cache_write: None, long_above: None, long_multiplier: None }));
+        assert_eq!(obs_prune_min_total(&glm, 120_000), 16_000);
+        assert_eq!(obs_prune_min_total(&ds, 120_000), 28_000);
+        assert_eq!(obs_prune_min_total(&luna, 120_000), 28_000);
+        assert_eq!(obs_prune_min_total(&luna, 245_000), 16_000);
+
+        let mut near_ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..25 { near_ms.extend(tool_exchange(&format!("n{i}"), "bash", r#"{"command":"cargo test"}"#, &"x".repeat(40_000))); }
+        let ec_m = EpochController { turns_since_fold: 40, verified_clean: true, ..Default::default() };
+        assert!(ec_m.metrics(&luna, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &near_ms, 1.0, est).4 < 272_000 - 16_384);
+        let mut ec_cd9 = EpochController { turns_since_fold: 40, prunes: 1, turns_since_prune: 9, verified_clean: true, ..Default::default() };
+        assert!(ec_cd9.plan(&luna, &settings, 980_000, 1_000, 1.0, None, true, false, &near_ms, est).prune.is_none());
+        ec_cd9.turns_since_prune = 10;
+        assert!(ec_cd9.plan(&luna, &settings, 980_000, 1_000, 1.0, None, true, false, &near_ms, est).prune.is_some());
+
+        // 2. Simulated 150-turn marathon on gpt-6-luna (no declared prices) stays strictly < 260k peak (0 turns >= 272k!).
+        let mut lms = vec![ChatMessage::system("s".repeat(24_000)), ChatMessage::user("luna marathon task")];
+        for i in 0..4 { lms.extend(tool_exchange(&format!("lref{i}"), "read_file", &format!(r#"{{"path":"ref_{i}.rs"}}"#), &format!("1 {}\n", "f".repeat(16_000)))); }
+        let (mut lctrl, mut lrc, mut peak_tok, mut lprunes) = (EpochController::default(), crate::tools::ReadCache::new(&project), 0usize, 0usize);
+        for turn in 1..=150usize {
+            let f = format!("pkg_{}.rs", turn % 6);
+            let ex = match turn % 4 {
+                0 => tool_exchange(&format!("lr{turn}"), "read_file", &format!(r#"{{"path":"{f}"}}"#), &format!("1 {}\n", "r".repeat(18_000))),
+                1 => tool_exchange(&format!("le{turn}"), "edit_file", &format!(r#"{{"path":"{f}","old_string":"a","new_string":"b"}}"#), &format!("edited {f}\n{}", "+diff\n".repeat(1_200))),
+                2 => tool_exchange(&format!("lb{turn}"), "bash", r#"{"command":"pnpm test"}"#, &format!("pass\n{}\n", "b".repeat(20_000))),
+                _ => tool_exchange(&format!("lg{turn}"), "grep", r#"{"pattern":"Table"}"#, &"g".repeat(16_000)),
+            };
+            lms.extend(ex);
+            lctrl.observe_round(&lms, 1.0, est);
+            let plan = lctrl.plan(&luna, &settings, 980_000, 1_000, 1.0, None, true, false, &lms, est);
+            if let Some((t1, ptail, _, _, ep_turns)) = plan.prune {
+                if let Some((picks, _)) = plan_stale_observations(&project, &luna, &lms, (t1, ptail), (ep_turns, true), 1.0, est) {
+                    let (n, _) = apply_stale_observations(&project, &mut lms, t1, picks, &mut lrc);
+                    if n > 0 { (lprunes, lctrl.prunes, lctrl.turns_since_prune, lctrl.rd_cache) = (lprunes + 1, lctrl.prunes + 1, 0, Default::default()); }
+                }
+            }
+            peak_tok = peak_tok.max(1_000 + sum_tok(&lms, est));
+        }
+        assert!(lprunes >= 3 && peak_tok < 260_000, "gpt-6-luna 150-turn marathon: peak_tok={peak_tok} (>=260k!), prunes={lprunes}");
+
+        // 3. GLM-5.3 (5:1) uses 16k prune floor, folds superseded edit_file (>450 tok) + duplicate grep, protects latest edit/user/reasoning/tail.
+        let mut gms = vec![ChatMessage::system("sys"), ChatMessage::user("keep glm prompt")];
+        let mut e_old = tool_exchange("e_old", "edit_file", r#"{"path":"src/a.rs","old_string":"a","new_string":"b"}"#, &format!("edited src/a.rs\n{}", "+line\n".repeat(1_600)));
+        e_old[0].reasoning_content = Some("keep reasoning decision".into());
+        gms.extend(e_old);
+        for i in 0..8 {
+            gms.extend(tool_exchange(&format!("g_dup_{i}"), "grep", r#"{"pattern":"calc"}"#, &format!("src/a.rs:{i}: {}\n", "g".repeat(8_000))));
+        }
+        gms.extend(tool_exchange("e_latest_a", "edit_file", r#"{"path":"src/a.rs","old_string":"b","new_string":"c"}"#, &format!("edited src/a.rs\n{}", "+v2\n".repeat(1_600))));
+        gms.extend(tool_exchange("e_only_b", "edit_file", r#"{"path":"src/b.rs","old_string":"x","new_string":"y"}"#, &format!("edited src/b.rs\n{}", "+b\n".repeat(1_600))));
+        for i in 0..14 {
+            gms.extend(tool_exchange(&format!("gtail_{i}"), "read_file", &format!(r#"{{"path":"t_{i}.rs"}}"#), &"t".repeat(10_000)));
+        }
+        let gtail = tier2_tail_start(&gms, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        assert!(plan_stale_observations(&project, &ds, &gms, (2, gtail), (30, false), 1.0, est).is_none(), "DeepSeek 33:1 must decline below 28k floor");
+        let (gpicks, gsaved) = plan_stale_observations(&project, &glm, &gms, (2, gtail), (30, true), 1.0, est).expect("GLM 5:1 must prune at >=16k");
+        assert!((16_000..28_000).contains(&gsaved), "expected 16k..28k savings, got {gsaved}");
+        let mut grc = crate::tools::ReadCache::new(&project);
+        apply_stale_observations(&project, &mut gms, 2, gpicks, &mut grc);
+        assert_eq!(gms[1].content.as_deref(), Some("keep glm prompt"));
+        assert_eq!(gms[2].reasoning_content.as_deref(), Some("keep reasoning decision"));
+        let eo = gms.iter().find(|m| m.tool_call_id.as_deref() == Some("e_old")).unwrap();
+        assert!(is_obs_prune_stub(eo) && eo.content.as_deref().unwrap().starts_with("[pruned: edit_file "), "{:?}", eo.content);
+        let gd = gms.iter().find(|m| m.tool_call_id.as_deref() == Some("g_dup_0")).unwrap();
+        assert!(is_obs_prune_stub(gd) && gd.content.as_deref().unwrap().starts_with("[pruned: grep "), "{:?}", gd.content);
+        assert!(!is_obs_prune_stub(gms.iter().find(|m| m.tool_call_id.as_deref() == Some("e_latest_a")).unwrap()), "latest edit_file must be protected");
+        assert!(!is_obs_prune_stub(gms.iter().find(|m| m.tool_call_id.as_deref() == Some("e_only_b")).unwrap()), "unsuperseded edit_file must be protected");
+        for i in 0..14 {
+            assert!(!is_obs_prune_stub(gms.iter().find(|m| m.tool_call_id.as_deref() == Some(&format!("gtail_{i}"))).unwrap()));
+        }
+
+        // 4. GLM-5.3 150-turn marathon with superseded edit_file receipts + duplicate greps preserves >=98% KV cache.
+        let mut mm = vec![ChatMessage::system("s".repeat(32_000)), ChatMessage::user("glm marathon")];
+        for i in 0..6 { mm.extend(tool_exchange(&format!("mr{i}"), "read_file", &format!(r#"{{"path":"r_{i}.rs"}}"#), &format!("1 {}\n", "f".repeat(20_000)))); }
+        let (mut mctrl, mut mrc, mut tot_p, mut hit_p) = (EpochController::default(), crate::tools::ReadCache::new(&project), 0usize, 0usize);
+        let (mut prev_t, mut prev_b) = (mm.iter().map(est).collect::<Vec<_>>(), mm.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
+        let (mut edit_stubs, mut grep_stubs) = (0usize, 0usize);
+        for turn in 1..=150usize {
+            let cur: usize = mm.iter().map(est).sum();
+            let hit: usize = mm.iter().enumerate().take_while(|(i, m)| *i < prev_b.len() && m.content == prev_b[*i]).map(|(i, _)| prev_t[i]).sum();
+            (tot_p, hit_p) = (tot_p + cur, hit_p + hit);
+            (prev_t, prev_b) = (mm.iter().map(est).collect(), mm.iter().map(|m| m.content.clone()).collect());
+            let f = format!("mod_{}.rs", (turn / 4) % 6);
+            let ex = match turn % 4 {
+                0 => tool_exchange(&format!("mr_{turn}"), "read_file", &format!(r#"{{"path":"{f}"}}"#), &format!("1 {}\n", "r".repeat(4_000))),
+                1 => tool_exchange(&format!("me_{turn}"), "edit_file", &format!(r#"{{"path":"{f}","old_string":"a","new_string":"b"}}"#), &format!("edited {f}\n{}", "+diff\n".repeat(400))),
+                2 => tool_exchange(&format!("mb_{turn}"), "bash", r#"{"command":"pytest -q"}"#, &format!("passed\n{}\n", "b".repeat(4_400))),
+                _ => tool_exchange(&format!("mg_{turn}"), "grep", r#"{"pattern":"dup_sym"}"#, &"g".repeat(4_400)),
+            };
+            mm.extend(ex);
+            mctrl.observe_round(&mm, 1.0, est);
+            if let Some((t1, ptail, _, _, ep_turns)) = mctrl.plan(&glm, &settings, 190_000, 1_000, 1.0, None, true, false, &mm, est).prune {
+                if let Some((picks, _)) = plan_stale_observations(&project, &glm, &mm, (t1, ptail), (ep_turns, true), 1.0, est) {
+                    let (n, _) = apply_stale_observations(&project, &mut mm, t1, picks, &mut mrc);
+                    if n > 0 { (mctrl.prunes, mctrl.turns_since_prune, mctrl.rd_cache) = (mctrl.prunes + 1, 0, Default::default()); }
+                }
+            }
+        }
+        for m in &mm {
+            if let Some(c) = m.content.as_deref() {
+                if c.starts_with("[pruned: edit_file ") { edit_stubs += 1; }
+                if c.starts_with("[pruned: grep ") { grep_stubs += 1; }
+            }
+        }
+        let kv = hit_p as f64 / tot_p.max(1) as f64;
+        assert!(edit_stubs > 0 && grep_stubs > 0 && kv >= 0.980, "GLM marathon: edit_stubs={edit_stubs} grep_stubs={grep_stubs} kv={kv:.4}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
