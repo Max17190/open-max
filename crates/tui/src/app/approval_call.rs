@@ -18,7 +18,7 @@ use open_max_core::text::one_line;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::approval_keys;
 use crate::theme;
@@ -199,25 +199,27 @@ fn files(rows: &mut Vec<Row>, args: &Value, write: bool) {
 
 /// `row` over rows `width` cells wide with nothing of it dropped: its
 /// indentation and its runs of spaces stay, and a row ends after a space
-/// where one follows a word. One pass over the row, however long it is.
+/// where one follows a word. One pass over the row, however long it is,
+/// by the characters as a terminal draws them: marks that join the one
+/// before them, or widen it, are measured with it.
 fn wrap(row: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
-    // Where the row being filled starts, its cells so far, the last place it may end with the cells up to there, and whether it holds a word yet.
-    let (mut start, mut used, mut space, mut inked) = (0, 0, None::<(usize, usize)>, false);
-    for (at, c) in row.char_indices() {
-        let wide = c.width().unwrap_or(0);
+    // Where the row being filled starts, its cells so far, the last place it may end, and whether it holds a word yet.
+    let (mut start, mut used, mut space, mut inked) = (0, 0, None::<usize>, false);
+    for (at, c) in row.grapheme_indices(true) {
+        let wide = cells(c);
         if used + wide > width && at > start {
-            let cut = space.take().map_or(at, |(cut, _)| cut);
+            let cut = space.take().unwrap_or(at);
             used = cells(&row[cut..at]);
             rows.push(row[start..cut].to_owned());
             (start, inked) = (cut, cut < at);
         }
         used += wide;
-        if c != ' ' {
+        if c != " " {
             inked = true;
         } else if inked {
-            space = Some((at + 1, used));
+            space = Some(at + 1);
         }
     }
     if start < row.len() || rows.is_empty() {
@@ -290,7 +292,8 @@ impl Call {
         let mut lines = vec![Line::from(Span::styled(tool_card::human_name(name), theme::WARN_BOLD))];
         lines.extend(granted);
         lines.extend(rows[..shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
-        let all_runs = rows[shown..].iter().all(|(kind, _)| *kind != Kind::Runs);
+        // A row the card cannot hold whole counts as one it does not show.
+        let all_runs = rows[shown..].iter().all(|(kind, _)| *kind != Kind::Runs) && rows[..shown].iter().all(|(kind, row)| *kind != Kind::Runs || cells(row) <= usize::from(width));
         let cut = shown < rows.len();
         if cut {
             let how = if in_transcript { "the whole call is in the transcript" } else { "ctrl+o shows the whole call" };
@@ -392,6 +395,12 @@ mod tests {
             assert!(wrapped.iter().all(|row| cells(row) <= width.max(1)), "{width}");
         }
         assert_eq!(wrap("宽宽宽", 1), ["宽", "宽", "宽"]);
+        // A character made wide by the mark after it is measured as it is drawn, so the end of a row is never past the card's edge.
+        let hearts = format!("echo {} && rm -rf build", "\u{2764}\u{fe0f}".repeat(30));
+        for width in [10, 37, 60] {
+            let wrapped = wrap(&hearts, width);
+            assert!(wrapped.concat() == hearts && wrapped.iter().all(|row| cells(row) <= width), "{width}: {wrapped:?}");
+        }
         assert_eq!(wrap("    indented words here", 13), ["    indented ", "words here"]);
         // One line of a megabyte wraps in one pass.
         let line = "{\"key\":1},".repeat(100_000);
