@@ -1,6 +1,6 @@
 # Usage
 
-Run `openmax` inside your project directory (`openmax "prompt"` sends an initial prompt interactively). On first interactive run, answer the trust prompt (`y` = `auto`, `a` = `ask`, `r` = `readonly`). See [Getting started](getting-started.md), [Unattended runs](unattended.md), and [Project trust](configuration.md#project-trust).
+Run `openmax` inside your project directory (`openmax "prompt"` sends an initial prompt interactively). On first interactive run, answer the trust question (`y` = `auto`, `a` = `ask`, `r` = `readonly`, then Enter; the selection starts on No), then connect a provider in the wizard that opens when none is configured. See [Getting started](getting-started.md), [Unattended runs](unattended.md), and [Project trust](configuration.md#project-trust).
 
 ## Keys
 

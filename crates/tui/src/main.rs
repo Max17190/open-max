@@ -746,15 +746,16 @@ fn session(cli: CliArgs) -> io::Result<ExitCode> {
     if let Some(reason) = settings_conflict(&cli, &data_dir) {
         refuse(2, &reason, None);
     }
+    // The question is a frame of the app's own screen: nothing of the project
+    // has loaded yet, and the terminal stays where the first frame put it.
     let ask = || {
-        on_the_shell(&mut terminal, || {
-            prompt_trust(
-                &mut io::stdin().lock(),
-                &mut io::stderr(),
-                &data_dir,
-                &project,
-            )
-        })
+        // Pasted text reaches the card as a paste, which answers nothing.
+        enable_mode(MODE_PASTE, crossterm::event::EnableBracketedPaste);
+        let mode = ui::trust_card::ask(&mut terminal, &project, crossterm::event::read)
+            .unwrap_or_else(|e| refuse(1, &format!("failed to ask on the terminal: {e}"), None))
+            .ok_or("project remains untrusted; run openmax again to choose a mode")?;
+        trust::grant_trust(&data_dir, &project, mode)?;
+        app::draw_shell(&mut terminal, &project).map_err(|e| format!("failed to draw the first frame: {e}"))
     };
     let granted = ensure_project_trust(&cli, &data_dir, &project, ask)
         .unwrap_or_else(|e| refuse(3, &e, None));
@@ -835,42 +836,6 @@ fn signal_keys(on: bool) {
 #[cfg(not(unix))]
 fn signal_keys(_: bool) {}
 
-fn reenter_terminal(terminal: &mut ui::transcript::Term) -> io::Result<()> {
-    enter_terminal()?;
-    *terminal = frame_terminal()?;
-    Ok(())
-}
-
-fn on_the_shell<E>(
-    terminal: &mut ui::transcript::Term,
-    ask: impl FnOnce() -> Result<(), E>,
-) -> Result<(), E> {
-    restore_terminal();
-    ask()?;
-    if let Err(e) = reenter_terminal(terminal) {
-        refuse(1, &format!("failed to initialize terminal: {e}"), None);
-    }
-    signal_keys(true);
-    Ok(())
-}
-
-async fn setup_on_shell(
-    terminal: &mut ui::transcript::Term,
-    dir: &Path,
-    action: setup::Action,
-    target: Option<&str>,
-    keys: &mut tokio::sync::mpsc::UnboundedReceiver<crossterm::event::Event>,
-) -> io::Result<Result<Option<setup::Selection>, String>> {
-    restore_terminal();
-    let keys = futures_util::stream::poll_fn(|cx| keys.poll_recv(cx).map(|key| key.map(Ok)));
-    let result = setup::run(dir, action, target, Some(Box::new(keys))).await;
-    reenter_terminal(terminal)?;
-    start_input();
-    signal_keys(false);
-    enable_keyboard_enhancement();
-    Ok(result)
-}
-
 async fn authenticate<F: std::future::Future<Output = Result<(), String>>>(
     run: impl FnOnce(PathBuf) -> F,
 ) -> ExitCode {
@@ -930,7 +895,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
             return Ok(ExitCode::from(3));
         }
         return Ok(authenticate(|dir| async move {
-            match Box::pin(setup::run(&dir, action, target, None)).await? {
+            match Box::pin(setup::run(&dir, action, target)).await? {
                 Some((provider, model)) => setup::select_unless_chosen(&dir, &provider, &model),
                 None => Ok(()),
             }
@@ -954,7 +919,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
         }
         let account = cli.account.as_deref().unwrap_or("main");
         return Ok(
-            authenticate(|dir| async move { chatgpt::run(&dir, action, account).await }).await,
+            authenticate(|dir| async move { chatgpt::run(&dir, action, account, &mut chatgpt::print, &mut std::future::pending()).await }).await,
         );
     }
     if let Some(surface) = &cli.spec {
