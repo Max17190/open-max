@@ -344,12 +344,13 @@ impl ToolRoundCtx<'_, '_> {
         }
         let me = &*self;
         let futs: Vec<_> = group.iter().enumerate().map(|(pos, &idx)| {
-            let (n, args, blk) = (calls[idx].function.name.as_str(), &parsed[pos], blocked[pos].clone());
+            let (id, n, args, blk) = (calls[idx].id.clone(), calls[idx].function.name.as_str(), &parsed[pos], blocked[pos].clone());
             let pre = blk.is_none().then(|| me.cl.before_bash(n, args)).flatten();
             async move {
                 if let Some(o) = blk { return (o, None); }
                 let t0 = Instant::now();
-                (me.rc.run(me.reg, n, args, me.core, me.caps, me.cancel).await, Some((pre, t0.elapsed())))
+                let out = crate::state::CALL_ID.scope(id, me.rc.run(me.reg, n, args, me.core, me.caps, me.cancel)).await;
+                (out, Some((pre, t0.elapsed())))
             }
         }).collect();
         let outs = collect_bounded(futs, me.par).await;
@@ -624,5 +625,21 @@ mod tests {
         h.core.set_project_approval_mode(&h.root, ApprovalMode::Ask).unwrap();
         let blk_ask = ctx.check_approval("write_file", &json!({"path": "a.txt", "content": "x"}), &PermissionDecision::Default, true).await;
         assert!(blk_ask.is_some_and(|(m, c)| m.contains("approval") && !c));
+    }
+
+    #[tokio::test]
+    async fn parallel_group_isolates_bash_progress_call_ids() {
+        let h = RoundHarness::new("par-prog", ApprovalMode::Auto);
+        let tok = Arc::new(CancelToken::default());
+        h.core.cancel_flags.lock().unwrap().insert("s-pp".into(), tok.clone());
+        h.core.send_agent("s-pp", AgentEvent::ToolStart { call_id: "b1".into(), name: "bash".into(), args: json!({}) });
+        h.core.send_agent("s-pp", AgentEvent::ToolStart { call_id: "r1".into(), name: "read_file".into(), args: json!({}) });
+        h.core.send_agent("s-pp", AgentEvent::ToolStart { call_id: "b2".into(), name: "bash".into(), args: json!({}) });
+        let (p2, p1) = tokio::join!(
+            crate::state::CALL_ID.scope("b2".into(), async { tok.take_progress() }),
+            crate::state::CALL_ID.scope("b1".into(), async { tok.take_progress() }),
+        );
+        assert_eq!(p1.unwrap().ids.1, "b1");
+        assert_eq!(p2.unwrap().ids.1, "b2");
     }
 }

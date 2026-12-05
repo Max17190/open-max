@@ -1018,9 +1018,7 @@ impl ReadCache {
     }
     pub(crate) fn lookup_stamped_all(&self, name: &str, args: &Value) -> Option<StampedReadHit> {
         let entries = if name == "bash" {
-            let ra = args["command"].as_str().and_then(try_promote_pure_read_bash)?;
-            resolve(&self.root, file_path_arg(&ra)?).ok()?;
-            vec![ra]
+            vec![args["command"].as_str().and_then(|c| promoted_read_args(&self.root, c))?]
         } else if name == "read_file" {
             args["files"].is_null().then(|| vec![args.clone()]).or_else(|| parse_read_file_entries(args).ok())?
         } else { return None; };
@@ -4467,7 +4465,7 @@ async fn run_bash_process(
     let policy = if watched.is_empty() { SleepWake::Off } else { sleep_wake_policy(command) };
     let wake = if policy != SleepWake::Off { watched } else { Default::default() };
     if let Some((_, n)) = execution::memory_kill_counter() { let _ = OOM_KILLS.compare_exchange(0, n + 1, Relaxed, Relaxed); }
-    let progress = std::mem::take(&mut *cancel.progress.lock().unwrap());
+    let progress = cancel.take_progress();
     let result = execution::run_process_watching(request, cancel, wake, progress).await;
     let mem_stop = result.as_ref().is_ok_and(|p| matches!(p.termination, Termination::Stuck { after_memory_kill: true, .. }));
     let (setsid_started, setsid_uncond) = cfg!(target_os = "linux").then(|| command_starts_detached_setsid(command)).unwrap_or((false, false));
@@ -4557,14 +4555,15 @@ pub(crate) fn try_promote_pure_read_bash(cmd: &str) -> Option<Value> {
 }
 fn promoted_read_args(root: &Path, cmd: &str) -> Option<Value> {
     let args = try_promote_pure_read_bash(cmd)?;
-    let (mut f, m) = open_regular(&resolve(root, file_path_arg(&args)?).ok()?).ok()?;
+    let (f, m) = open_regular(&resolve(root, file_path_arg(&args)?).ok()?).ok()?;
     if m.len() > MAX_FILE_BYTES { return None; }
-    let mut buf = [0u8; 4096];
-    let n = f.read(&mut buf).ok()?;
-    let h = &buf[..n];
-    let utf8 = std::str::from_utf8(h).map_or_else(|e| e.error_len().is_none() && (n as u64) < m.len(), |_| true);
-    let long_line = h.split(|&b| b == b'\n').any(|l| l.len() > MAX_LINE_CHARS);
-    (!h.contains(&0) && (n < 12 || image_mime(h).is_none()) && utf8 && !long_line).then_some(args)
+    let mut all = Vec::with_capacity(m.len() as usize);
+    f.take(MAX_FILE_BYTES + 1).read_to_end(&mut all).ok()?;
+    if all.len() as u64 > MAX_FILE_BYTES || all.contains(&0) { return None; }
+    if all.len() >= 12 && image_mime(&all[..12]).is_some() { return None; }
+    let txt = std::str::from_utf8(&all).ok()?;
+    let oob = args["offset"].as_u64().is_some_and(|o| o > 1 && o as usize > txt.lines().count());
+    (!oob && !txt.lines().any(|l| l.len() > MAX_LINE_CHARS)).then_some(args)
 }
 fn is_bash_file_dump(cmd: &str) -> bool {
     if cmd.contains('>') || cmd.contains("<<") { return false; }
@@ -6107,6 +6106,12 @@ mod tests {
         for no_p in ["cat /etc/hosts", "cat ../outside", "cat esc.txt", "cat bin.dat", "cat img.png", "cat src", "cat missing.txt"] {
             assert_eq!(promoted_read_args(&root, no_p), None, "must not resolve-promote: {no_p}");
         }
+        // Out-of-range sed must fall back to shell (empty output), never read_file EOF tail fallback!
+        std::fs::write(root.join("short3.txt"), "a\nb\nc\n").unwrap();
+        assert!(promoted_read_args(&root, "sed -n '3p' short3.txt").is_some());
+        assert_eq!(promoted_read_args(&root, "sed -n '10p' short3.txt"), None);
+        let sed_oob = bash_tool(&data, &root, &json!({"command": "sed -n '10p' short3.txt"}), OutputCaps::default(), cancel.clone()).await;
+        assert!(sed_oob.ok && sed_oob.output.trim().is_empty(), "out-of-range sed must stay empty: {}", sed_oob.output);
         // End-to-end promotion inside run_bash + ReadCache dedup + post-edit diff collapse!
         let big_body: String = (1..=220).map(|i| format!("line_{i:03} = value_{i:03} // padding text for 10kb file\n")).collect();
         assert!(big_body.len() > 10_000);

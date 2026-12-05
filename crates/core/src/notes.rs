@@ -863,7 +863,7 @@ pub(crate) struct ClosingState {
     had_passing_bash: bool,
     had_non_triv_bash: bool,
     had_streak_failure: bool,
-    pub(crate) failed_test_cmd: Option<String>,
+    pub(crate) failed_test_cmds: Vec<(&'static str, bool, String)>,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     last_ws: Opt<Stamps>,
     single_ro: (u8, usize),
@@ -1006,7 +1006,7 @@ impl<'a> ClosingCheck<'a> {
         let (clean, ws_ed) = (!self.is_dirty(), self.has_ws_edit());
         let s = &mut self.st;
         let (rf, cyc) = (std::mem::take(&mut s.asked[4]), Some(s.edit_cycle));
-        let ok_r = !rf && s.failed_test_cmd.is_none() && s.had_passing_bash && !s.last_bash_failed;
+        let ok_r = !rf && s.failed_test_cmds.is_empty() && s.had_passing_bash && !s.last_bash_failed;
         let post = all_ro && clean && ws_ed && s.edit_cycle > 0 && ok_r;
         let post_aud = !mut_flag && !calls.is_empty() && s.audit_turns.0 == cyc && clean && ok_r;
         s.single_ro.0 = u8::from(micro) * s.single_ro.0.saturating_add(1);
@@ -1116,14 +1116,17 @@ impl<'a> ClosingCheck<'a> {
         s.edited_after_bash &= !clear_edited;
     }
     fn observe_test_cmd(&mut self, cmd: &str, ok: bool, clean_pass: bool) {
-        let Some((runner, narrow)) = test_runner_kind(cmd) else { return };
-        let s = &mut self.st;
-        let prev = s.failed_test_cmd.as_deref().and_then(test_runner_kind);
+        let Some((rn, nr)) = test_runner_kind(cmd) else { return };
+        let (fs, dig) = (&mut self.st.failed_test_cmds, ws_digest(cmd, true));
+        let hit = |e: &(&str, bool, String)| e.0 == rn && (!e.1 || ws_digest(&e.2, true) == dig);
         if !ok {
-            if !matches!(prev, Some((pr, false)) if pr == runner && narrow) { s.failed_test_cmd = Some(cmd.trim().into()); }
-            s.asked[3] = false;
-        } else if clean_pass && matches!(prev, Some((pr, orig)) if pr == runner && (!narrow || (orig && s.failed_test_cmd.as_deref().is_some_and(|fc| ws_digest(fc, true) == ws_digest(cmd, true))))) {
-            (s.failed_test_cmd, s.asked[3]) = (None, false);
+            if !nr { fs.retain(|e| e.0 != rn); }
+            if !fs.iter().any(hit) && fs.len() < 8 { fs.push((rn, nr, cmd.trim().into())); }
+            self.st.asked[3] = false;
+        } else if clean_pass {
+            let n = fs.len();
+            fs.retain(|e| e.0 != rn || (nr && (!e.1 || ws_digest(&e.2, true) != dig)));
+            if fs.len() != n { self.st.asked[3] = false; }
         }
     }
     fn add_daemons(&mut self, found: Vec<Daemon>, cmd: &str) {
@@ -1296,7 +1299,7 @@ impl<'a> ClosingCheck<'a> {
         let pre = s.emitted_count.saturating_sub(u8::from(s.spec_audited)) < 2;
         let unv = pre && r >= 3 && dirty && s.unverified_asked_cycle != cyc;
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
-        let debt = pre && !s.asked[3] && s.failed_test_cmd.is_some();
+        let debt = pre && !s.asked[3] && !s.failed_test_cmds.is_empty();
         let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && r >= 5;
         let mut note = if unv && (s.edited_after_bash || !fail) {
             s.unverified_asked_cycle = cyc;
@@ -1306,7 +1309,7 @@ impl<'a> ClosingCheck<'a> {
             Some(FAILING_BASH_NOTE.into())
         } else if debt {
             s.asked[3] = true;
-            let c = crate::text::one_line(s.failed_test_cmd.as_deref().unwrap_or(""));
+            let c = crate::text::one_line(s.failed_test_cmds.first().map_or("", |e| e.2.as_str()));
             Some(format!("[harness: earlier failing test suite (`{}`) has not been re-run to green yet; run the full failing test command before finishing.]", crate::compaction::take_note_bytes(&c, 120)))
         } else if pre && r >= 3 && !s.asked[1] {
             let dead = |d: &Daemon| (proc_watch::alive_start(d.0) != Some(d.1)).then(|| format!("{} (pid {})", d.2, d.0));
@@ -2316,27 +2319,33 @@ mod tests {
         for _ in 0..3 { lb3.observe_bash_time(std::time::Duration::from_secs(20), "command timed out after 20s"); }
         assert_eq!(lb3.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
 
-        // Bug 4: failed_test_cmd debt survives narrow -k / single test path / python -c, clears on full pass.
+        // Bug 4: failed_test_cmds debt survives narrow -k / single test path / python -c / other-suite failures, clears only matching suite on pass.
         let mut cc4 = ClosingCheck::new(&dir);
         cc4.st.executed_rounds = 4;
         rec_edit(&mut cc4, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc4, "pytest -q", false, "1 failed", || {});
-        assert_eq!(cc4.st.failed_test_cmd.as_deref(), Some("pytest -q"));
+        assert_eq!(cc4.st.failed_test_cmds.first().map(|e| e.2.as_str()), Some("pytest -q"));
         // Narrow filter / single file / python -c smoke / different runner MUST NOT clear debt!
         for narrow in ["pytest -k test_foo", "pytest tests/test_a.py", "python3 -c 'assert 1==1'", "cargo test"] {
             rec_bash(&mut cc4, narrow, true, "ok", || {});
-            assert_eq!(cc4.st.failed_test_cmd.as_deref(), Some("pytest -q"), "debt falsely cleared by `{narrow}`");
+            assert_eq!(cc4.st.failed_test_cmds.first().map(|e| e.2.as_str()), Some("pytest -q"), "debt falsely cleared by `{narrow}`");
         }
+        // A failing second suite must NOT overwrite pytest debt, and passing it clears only go test.
+        rec_bash(&mut cc4, "go test ./pkg", false, "FAIL", || {});
+        assert_eq!(cc4.st.failed_test_cmds.len(), 2);
+        rec_bash(&mut cc4, "go test ./pkg", true, "ok  \tpkg\t0.1s", || {});
+        assert_eq!(cc4.st.failed_test_cmds.len(), 1);
+        assert_eq!(cc4.st.failed_test_cmds[0].2, "pytest -q");
         let debt_note = cc4.note_if_due_with_env(4, 20, false, None).unwrap();
         assert!(debt_note.contains("pytest -q") && debt_note.contains("not been re-run to green"));
         // Full suite pass clears debt!
         rec_bash(&mut cc4, "pytest -q", true, "5 passed", || {});
-        assert_eq!(cc4.st.failed_test_cmd, None);
+        assert!(cc4.st.failed_test_cmds.is_empty());
         // Original narrow failing command clears on narrow pass of same runner.
         rec_bash(&mut cc4, "pytest -k test_edge", false, "1 failed", || {});
-        assert_eq!(cc4.st.failed_test_cmd.as_deref(), Some("pytest -k test_edge"));
+        assert_eq!(cc4.st.failed_test_cmds.first().map(|e| e.2.as_str()), Some("pytest -k test_edge"));
         rec_bash(&mut cc4, "pytest -k test_edge", true, "1 passed", || {});
-        assert_eq!(cc4.st.failed_test_cmd, None);
+        assert!(cc4.st.failed_test_cmds.is_empty());
 
         // Bug 5: broadened crash signatures + no trailing `passed` short-circuit.
         for crash in [
@@ -2434,9 +2443,9 @@ mod tests {
         let mut debt_cc = ClosingCheck::new(&dir);
         debt_cc.observe_test_cmd("pytest tests/test_a.py", false, false);
         debt_cc.observe_test_cmd("pytest tests/test_b.py", true, true);
-        assert!(debt_cc.st.failed_test_cmd.is_some(), "unrelated narrow pass must not wipe test_a debt");
+        assert!(!debt_cc.st.failed_test_cmds.is_empty(), "unrelated narrow pass must not wipe test_a debt");
         debt_cc.observe_test_cmd("pytest tests/test_a.py", true, true);
-        assert!(debt_cc.st.failed_test_cmd.is_none());
+        assert!(debt_cc.st.failed_test_cmds.is_empty());
         // L2: is_spec_audited resets on subsequent workspace edit cycle.
         assert!(cc7.is_spec_audited());
         cc7.advance_edit_cycle(true);

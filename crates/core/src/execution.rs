@@ -421,7 +421,7 @@ impl SpamWatch {
         let (bytes, lno) = (s.total_bytes, s.total_lines);
         let has_k = |k: &str| b.windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
         if has_k("passed") || has_k("--- pass:") || b.ends_with(b" ok") || b.ends_with(b"... ok") {
-            s.plain_win.3 = 0;
+            (s.plain_win.3, s.err_lines) = (0, Default::default());
             return;
         }
         if KW.split('|').any(has_k) {
@@ -2309,6 +2309,17 @@ mod tests {
             psc.push(format!("tests/test_retry.py::test_case[{i}] PASSED\n").as_bytes());
         }
         assert!(pass_w.info().is_none(), "passing test_retry lines must never trigger SpamWatch");
+        // Interleaved retry warnings followed by passing test results must clear err_lines and never kill a passing suite.
+        let inter_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(30), false,
+        ));
+        let mut ic = SpamChunker::new(inter_w.clone());
+        for i in 1..=15 {
+            if i == 8 { tokio::time::sleep(Duration::from_millis(40)).await; }
+            ic.push(b"WARN connection refused, retry in 10ms\n");
+            ic.push(format!("tests/test_net.py::test_{i} PASSED\n").as_bytes());
+        }
+        assert!(inter_w.info().is_none(), "passing tests interleaved with retry warnings must not trigger SpamWatch");
 
         // 3. cmd_may_detach skips normal commands and matches detach/bg primitives via OPENMAX_COMMAND env or args.
         let mk_env = |c: &str| {
