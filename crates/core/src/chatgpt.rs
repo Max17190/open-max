@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -48,7 +49,7 @@ pub async fn finish_refreshes() {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Store { host: String, accounts: BTreeMap<String, Account> }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Account {
@@ -87,6 +88,85 @@ fn http() -> Result<reqwest::Client, String> {
     Ok(client)
 }
 
+type ChatGptCache = HashMap<PathBuf, (crate::tools::StatStamp, Arc<Store>)>;
+static CHATGPT_CACHE: OnceLock<Mutex<ChatGptCache>> = OnceLock::new();
+static EMPTY_STORE: OnceLock<Arc<Store>> = OnceLock::new();
+
+fn empty_store() -> Arc<Store> {
+    Arc::clone(EMPTY_STORE.get_or_init(|| Arc::new(Store::default())))
+}
+
+fn invalidate_cache(dir: &Path) {
+    if let Some(m) = CHATGPT_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).remove(&dir.join("chatgpt.json"));
+    }
+}
+
+fn check_meta(meta: &std::fs::Metadata) -> Result<(), String> {
+    if !meta.file_type().is_file() { return Err("ChatGPT credentials must be a regular file".into()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.permissions().mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("ChatGPT credentials must be owned by this user with mode 600".into());
+        }
+    }
+    Ok(())
+}
+
+fn load_cached(dir: &Path) -> Result<Arc<Store>, String> {
+    let path = dir.join("chatgpt.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(m) = CHATGPT_CACHE.get() {
+                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                if g.contains_key(&path) { g.remove(&path); }
+            }
+            return Ok(empty_store());
+        }
+        Ok(meta) => {
+            check_meta(&meta)?;
+            if let Some(cur) = crate::tools::stat_stamp(&meta) {
+                let g = CHATGPT_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, store)) = g.get(&path).filter(|(st, _)| *st == cur) {
+                    return Ok(Arc::clone(store));
+                }
+            }
+        }
+        Err(_) => return Err("cannot read ChatGPT credential file".into()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(empty_store()),
+        Err(_) => return Err("cannot read ChatGPT credential file".into()),
+    };
+    let meta = file.metadata().map_err(|_| "cannot inspect ChatGPT credential file")?;
+    check_meta(&meta)?;
+    let pre = crate::tools::stat_stamp(&meta);
+    let mut bytes = Vec::new();
+    let mut reader = file.take(LIMIT as u64 + 1);
+    reader.read_to_end(&mut bytes).map_err(|_| "cannot read ChatGPT credentials")?;
+    let file = reader.into_inner();
+    if bytes.len() > LIMIT { return Err("ChatGPT credential file exceeds its size limit".into()); }
+    let store: Arc<Store> = Arc::new(serde_json::from_slice(&bytes).map_err(|_| "invalid ChatGPT credential file")?);
+    let post = pre.filter(|s| file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
+    let mut g = CHATGPT_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = post {
+        if g.len() >= 32 && !g.contains_key(&path) { g.clear(); }
+        g.insert(path, (st, Arc::clone(&store)));
+    } else {
+        g.remove(&path);
+    }
+    Ok(store)
+}
+
 fn load(dir: &Path) -> Result<Store, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -101,14 +181,7 @@ fn load(dir: &Path) -> Result<Store, String> {
         Err(_) => return Err("cannot read ChatGPT credential file".into()),
     };
     let meta = file.metadata().map_err(|_| "cannot inspect ChatGPT credential file")?;
-    if !meta.is_file() { return Err("ChatGPT credentials must be a regular file".into()); }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.permissions().mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-            return Err("ChatGPT credentials must be owned by this user with mode 600".into());
-        }
-    }
+    check_meta(&meta)?;
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes).map_err(|_| "cannot read ChatGPT credentials")?;
     if bytes.len() > LIMIT { return Err("ChatGPT credential file exceeds its size limit".into()); }
@@ -120,6 +193,7 @@ fn save(dir: &Path, store: &Store) -> Result<(), String> {
     if bytes.len() > LIMIT { return Err("ChatGPT credentials exceed their size limit".into()); }
     crate::sessions::replace_atomic(&dir.join("chatgpt.json"), &bytes, 0o600, |_| Ok(()))
         .map_err(|_| "cannot save ChatGPT credentials")?;
+    invalidate_cache(dir);
     if let Ok(d) = File::open(dir) { let _ = d.sync_all(); }
     Ok(())
 }
@@ -148,7 +222,7 @@ async fn lock(dir: &Path) -> Result<File, String> {
 
 pub fn connection(dir: &Path, account: &str) -> Result<Connection, String> {
     label(account)?;
-    let store = load(dir)?;
+    let store = load_cached(dir)?;
     let entry = store.accounts.get(account).filter(|a| a.tokens.is_some()).ok_or_else(|| {
         format!("ChatGPT account '{account}' is signed out; run openmax --chatgpt login --account {account}")
     })?;
@@ -429,14 +503,15 @@ async fn login_at(dir: &Path, name: &str, announce: impl FnOnce(&str), token_url
 }
 
 pub(crate) fn stored_tokens(dir: &Path) -> Vec<(String, String)> {
-    load(dir).map(|s| s.accounts).unwrap_or_default().into_iter()
-        .filter_map(|(name, a)| Some((format!("ChatGPT {name} token"), a.tokens?)))
-        .flat_map(|(label, t)| [t.access, t.refresh, t.id].map(|tok| (label.clone(), tok)))
+    let Ok(store) = load_cached(dir) else { return Vec::new() };
+    store.accounts.iter()
+        .filter_map(|(name, a)| Some((format!("ChatGPT {name} token"), a.tokens.as_ref()?)))
+        .flat_map(|(label, t)| [&t.access, &t.refresh, &t.id].into_iter().map(move |tok| (label.clone(), tok.clone())))
         .collect()
 }
 
 pub fn status(dir: &Path) -> Result<Vec<String>, String> {
-    Ok(load(dir)?.accounts.iter().map(|(name, a)| {
+    Ok(load_cached(dir)?.accounts.iter().map(|(name, a)| {
         let state = match &a.tokens {
             Some(t) if plan_enabled(t) => "signed in",
             Some(_) => "signed in; ChatGPT plan disabled",

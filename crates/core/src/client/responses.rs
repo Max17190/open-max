@@ -25,9 +25,9 @@ fn parse_tools(tools: &str) -> Result<Arc<ParsedRespTools>, String> {
     })
 }
 pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
-    let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
+    let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
     let mut cache = client.responses_prefix.lock().unwrap_or_else(|e| e.into_inner());
-    let start = cache.prepare((origin.clone(), u8::from(client.images)), messages, &changes);
+    let start = cache.prepare(&origin, u8::from(client.images), messages, &changes);
     let mut input = Vec::new();
     for (i, m) in messages.iter().enumerate().skip(start) {
         let content = m.content.as_deref().unwrap_or_default();
@@ -35,7 +35,7 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
             input.push(json!({"type":"configuration_update","reasoning":{"effort":level}}));
         }
         let mut replayed = false;
-        if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(&origin) {
+        if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref()) {
             if let Some(raw) = &m.reasoning_details {
                 let items: Vec<Value> = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Responses reasoning")?;
                 if !items.iter().all(|it| matches!(it["type"].as_str(), Some("reasoning" | "message" | "function_call"))) {
@@ -92,6 +92,7 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
     let in_item = fns.is_some() && openai
         && !providers::TOOLS_FIELD.iter().any(|(h, p)| providers::serves(&client.base_url, &client.model, h, p));
     let mut body = json!({"model":client.model,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
+    if fns.is_some() { body["parallel_tool_calls"] = json!(true); }
     if let Some(e) = effort { body["reasoning"] = json!({"effort": e}); }
     if providers::route_supports_text_verbosity(&client.model) { body["text"] = json!({"verbosity": "low"}); }
     if let Some(key) = &client.cache_key { body["prompt_cache_key"] = json!(key); }
@@ -239,6 +240,7 @@ pub(super) async fn read(
         Some(Unfinished::Failed(f))
     };
     let mut stream = resp.bytes_stream();
+    let delta_finder = memchr::memmem::Finder::new(b".delta\"");
     let (mut events, mut output, mut received) = (SseEvents::default(), std::collections::BTreeMap::new(), 0);
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Responses stream ended before response.completed").await {
@@ -248,7 +250,7 @@ pub(super) async fn read(
             SseFeed::Ended(u) => return (result, Some(u)),
         }
         while let Some(data) = events.next_event() {
-            if data.windows(7).any(|w| w == b".delta\"") {
+            if delta_finder.find(data).is_some() {
                 if let Ok(ev) = serde_json::from_slice::<RespDelta>(data) {
                     if let Some(t) = ev.delta {
                         match ev.kind.as_ref() {
@@ -436,7 +438,8 @@ mod tests {
             ser(&c, &msgs, tools)
         };
         let oai = body_for("https://api.openai.com/v1", "gpt-5.6", &fixture);
-        assert_eq!((&oai["input"][1]["type"], &oai["input"][1]["tools"][0]["strict"]), (&json!("additional_tools"), &json!(false)));
+        assert_eq!((&oai["input"][1]["type"], &oai["input"][1]["tools"][0]["strict"], &oai["parallel_tool_calls"]), (&json!("additional_tools"), &json!(false), &json!(true)));
+        assert!(body_for("https://api.openai.com/v1", "gpt-5.6", "[]").get("parallel_tool_calls").is_none());
         let funcs = &oai["input"][1]["tools"];
         for (url, model, in_item) in [
             ("https://api.openai.com/v1", "gpt-5.6", true), ("http://localhost:8080/v1", "m", true),

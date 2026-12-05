@@ -155,7 +155,7 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     (limit, limit.min((context / 8).max(4096)))
 }
 pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 49_152;
-pub(crate) const THOUGHT_MAX_ASK: usize = 65_536;
+pub(crate) const THOUGHT_MAX_ASK: usize = 131_072;
 pub(crate) fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
@@ -171,7 +171,7 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     } else {
         reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let ask = if !pinned && soft { if entry.is_some() { ceiling } else { ceiling.min(16_384) } } else { base_ask };
+    let ask = if !pinned && soft { ceiling } else { base_ask };
     let mult = if !pinned && soft { 2 } else { 4 };
     (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
 }
@@ -229,7 +229,7 @@ impl CutState {
         } else {
             u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2)
         };
-        let base_raise = if no_room { 0 } else { self.base_raise.max(next) };
+        let base_raise = if no_room { 0 } else { self.base_raise.max(self.raise).max(next) };
         *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
     pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept_thought: bool) -> Option<u32> {
@@ -270,7 +270,8 @@ pub fn providers_path(data_dir: &Path) -> PathBuf { data_dir.join("providers.jso
 use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Default)]
 struct ProvidersCache {
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    stat: Option<crate::tools::StatStamp>,
     content_hash: Option<u64>,
     map: Arc<BTreeMap<String, ProviderConfig>>,
     parse_error: Option<String>,
@@ -368,9 +369,41 @@ fn load_snapshot(data_dir: &Path) -> (Arc<BTreeMap<String, ProviderConfig>>, Opt
 }
 fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersCache> {
     let mut cache = PROVIDERS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = std::fs::read(providers_path(data_dir)).ok();
+    let path = providers_path(data_dir);
+    let meta = std::fs::metadata(&path);
+    let cur_stat = meta.as_ref().ok().and_then(crate::tools::stat_stamp);
+    if cache.data_dir.as_deref() == Some(data_dir) {
+        if let Some(st) = cur_stat {
+            if cache.stat == Some(st) { return cache; }
+        } else if matches!(&meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && cache.stat.is_none()
+            && cache.content_hash.is_none()
+            && cache.parse_error.is_none()
+        {
+            return cache;
+        }
+    }
+    let (bytes, post_stat) = match meta {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        _ => match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                let pre = f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
+                let mut b = Vec::new();
+                if std::io::Read::read_to_end(&mut f, &mut b).is_ok() {
+                    let st = pre.filter(|s| f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
+                    (Some(b), st)
+                } else {
+                    (None, None)
+                }
+            }
+            Err(_) => (None, None),
+        },
+    };
     let hash = bytes.as_deref().map(content_hash);
-    if cache.data_dir == data_dir && cache.content_hash == hash { return cache; }
+    if cache.data_dir.as_deref() == Some(data_dir) && cache.content_hash == hash {
+        cache.stat = post_stat;
+        return cache;
+    }
     let (map, parse_error) = match bytes {
         None => (BTreeMap::new(), None),
         Some(b) => match std::str::from_utf8(&b).map_err(|e| e.to_string()).and_then(parse_providers_file) {
@@ -378,7 +411,8 @@ fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersC
             Err(e) => (BTreeMap::new(), Some(e)),
         },
     };
-    (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, Arc::new(map), parse_error);
+    (cache.data_dir, cache.stat, cache.content_hash, cache.map, cache.parse_error) =
+        (Some(data_dir.to_path_buf()), post_stat, hash, Arc::new(map), parse_error);
     cache
 }
 pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
@@ -501,6 +535,23 @@ pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
     ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key"),
 ];
+pub(crate) fn is_modal_or_deepseek_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(h.as_str(), "modal.run" | "modal.direct" | "modal.com" | "deepseek.com")
+        || h.ends_with(".modal.run")
+        || h.ends_with(".modal.direct")
+        || h.ends_with(".modal.com")
+        || h.ends_with(".deepseek.com")
+}
+pub(crate) fn cache_route_header(base: &str, model: &str) -> Option<&'static str> {
+    if let Some((.., name)) = CACHE_ROUTES.iter().find(|(h, p, _)| serves(base, model, h, p)) {
+        return Some(*name);
+    }
+    let m = model.to_ascii_lowercase();
+    let is_ds = m.starts_with("deepseek/deepseek-") || m.starts_with("deepseek-");
+    (is_ds && url_host(base).is_some_and(|h| is_modal_or_deepseek_host(&h)))
+        .then_some("modal-routing-affinity-key")
+}
 pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
 pub(crate) fn url_host(url: &str) -> Option<String> { reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned) }
@@ -754,18 +805,25 @@ mod tests {
             let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, dir.path()).unwrap();
             assert_eq!((ep.max_tokens, ep.reply_ceiling, ep.keeps_base_ask()), (393_216, 393_216, false));
         }
+        // L0.1: undeclared soft-effort endpoints start at full ceiling (131_072 / validated context/4) instead of 16_384.
         let undecl = resolve(&Settings { base_url: "http://t/v1".into(), model: "unknown".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
-        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (16_384, 4096, 65_536, true));
-        // Undeclared official Anthropic/Responses models also start safely at 16_384 instead of 262_144.
+        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (131_072, 4096, 131_072, false));
         dir.write_providers(r#"{"providers":{"ant":{"base_url":"https://api.anthropic.com/v1","wire_api":"anthropic"}}}"#);
         let ant_u = resolve(&Settings { provider: Some("ant".into()), model: "claude-x".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
-        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (16_384, 262_144, true));
+        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (262_144, 262_144, false));
         assert_eq!((tiny.headroom(), ant_u.headroom()), (1024, 8192));
         dir.write_providers(r#"{"providers":{"p":{"base_url":"http://t/v1","models":[{"id":"m","context_tokens":1048576,"max_tokens":393216},{"id":"tiny","context_tokens":4096,"max_tokens":100000}]}}}"#);
-        // Synthetic keeps_base_ask endpoint still exercises CutState step-up and sticky base_raise logic.
+        // Synthetic keeps_base_ask endpoint still exercises CutState step-up up to THOUGHT_MAX_ASK (131_072) and sticky base_raise latch.
         let mut ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
         ep.max_tokens = 16_384;
         ep.reply_room = 32_768;
+        let mut single = CutState::default();
+        single.on_cut();
+        single.cuts = 1;
+        assert_eq!(single.advance(&ep, 1_000, true, true, false, true), Some(1));
+        single.on_uncut(false, ep.keeps_base_ask());
+        assert_eq!((single.base_raise, single.raise), (1, 1));
+
         let mut cs = CutState::default();
         assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.on_cut();
@@ -778,10 +836,10 @@ mod tests {
         assert!(cs.note_thought_cut(true, 65_536, ep.reply_ceiling));
         cs.on_cut();
         cs.cuts = 3;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 1));
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (131_072, 1));
         cs.on_uncut(false, ep.keeps_base_ask());
-        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (1, 1, 0));
+        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (3, 3, 0));
         cs.on_uncut(true, ep.keeps_base_ask());
         assert_eq!((cs.base_raise, cs.raise, cs.stalled), (0, 0, 0));
 

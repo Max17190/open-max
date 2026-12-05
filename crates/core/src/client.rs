@@ -20,11 +20,11 @@ pub(super) struct WirePrefix {
     pub bytes: Vec<u8>,
 }
 impl WirePrefix {
-    pub(super) fn prepare(&mut self, key: (String, u8), msgs: &[ChatMessage], ch: &[(usize, ReasoningEffort)]) -> usize {
+    pub(super) fn prepare(&mut self, origin: &str, flags: u8, msgs: &[ChatMessage], ch: &[(usize, ReasoningEffort)]) -> usize {
         let n = self.msgs.len();
-        let ok = self.key == key && ch.iter().take_while(|(a, _)| *a < n).eq(&self.changes);
-        if ok && prefix_hit(&self.msgs, msgs, key.1 & 1 != 0, key.1 & 2 != 0) { return n; }
-        (self.key, self.msgs, self.head, self.bytes) = (key, Vec::new(), Vec::new(), Vec::new());
+        let ok = self.key.0 == origin && self.key.1 == flags && ch.iter().take_while(|(a, _)| *a < n).eq(&self.changes);
+        if ok && prefix_hit(&self.msgs, msgs, flags & 1 != 0, flags & 2 != 0) { return n; }
+        (self.key, self.msgs, self.head, self.bytes) = ((origin.to_owned(), flags), Vec::new(), Vec::new(), Vec::new());
         0
     }
 }
@@ -32,6 +32,11 @@ pub(super) fn push_json_elem(dst: &mut Vec<u8>, s: &[u8]) {
     if !s.is_empty() { if !dst.is_empty() { dst.push(b','); } dst.extend_from_slice(s); }
 }
 pub(super) fn splice_array(out: &mut Vec<u8>, pfx: &[u8], segs: &[&[u8]], tools: Option<&[u8]>) {
+    let extra = pfx.len()
+        + segs.iter().map(|s| s.len() + 1).sum::<usize>()
+        + tools.map_or(0, |t| 9 + t.len())
+        + 2;
+    out.reserve(extra);
     out.pop();
     out.extend_from_slice(pfx);
     let at = out.len();
@@ -86,7 +91,9 @@ fn chat_replay(m: &ChatMessage, origin: &str, prefer_details: bool) -> (bool, bo
         && prefer_details
         && pt.next().is_some_and(|t| {
             pt.all(|o| o == t)
-                && m.reasoning_details.as_deref().is_some_and(|r| details_repeat_plaintext(r, t, true))
+                && m.reasoning_details.as_deref().is_some_and(|r| {
+                    m.cached_details_repeat_plaintext(r, t, true, details_repeat_plaintext)
+                })
         });
     (replay, replay && !repeated)
 }
@@ -201,6 +208,12 @@ struct WireToolCall<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_content: Option<&'a RawValue>,
 }
+fn is_openrouter_host(url: &str) -> bool {
+    providers::url_host(url).is_some_and(|h| {
+        let h = h.to_ascii_lowercase();
+        h == "openrouter.ai" || h.ends_with(".openrouter.ai")
+    })
+}
 fn serialize_chat_request_body(
     client: &ChatClient,
     messages: &[ChatMessage],
@@ -213,14 +226,14 @@ fn serialize_chat_request_body(
         .transpose()
         .map_err(|e| format!("invalid tools wire JSON: {e}"))?;
     let err = |e| format!("failed to serialize chat request: {e}");
-    let (origin, comp, i) = (client.origin(), client.use_max_completion_tokens, client.images);
+    let (origin, comp, i) = (client.origin_arc(), client.use_max_completion_tokens, client.images);
     let (m, p) = (client.cache_marks(), client.prefers_reasoning_details());
     let flags = u8::from(i) | 2 | (u8::from(m) << 2) | (u8::from(p) << 3);
-    let is_blank = |x: &ChatMessage| blank_on_wire(x, x.reasoning_origin.as_deref() == Some(&origin));
+    let is_blank = |x: &ChatMessage| blank_on_wire(x, x.reasoning_origin.as_deref() == Some(origin.as_ref()));
     let mut freeze = messages.iter().rposition(|x| !is_blank(x)).unwrap_or(0);
     while freeze > 0 && (messages[freeze - 1].role == "tool" || is_blank(&messages[freeze - 1])) { freeze -= 1; }
     let mut cache = client.chat_prefix.lock().unwrap_or_else(|e| e.into_inner());
-    let start = cache.prepare((origin.clone(), flags), &messages[..freeze], &[]);
+    let start = cache.prepare(&origin, flags, &messages[..freeze], &[]);
     if freeze > start {
         let part = serde_json::to_vec(&WireMessages(&messages[start..freeze], &origin, m, p, i, true)).map_err(err)?;
         push_json_elem(&mut cache.bytes, &part[1..part.len() - 1]);
@@ -230,7 +243,17 @@ fn serialize_chat_request_body(
     let mut body = json!({"model": client.model, "stream": true});
     body[if comp { "max_completion_tokens" } else { "max_tokens" }] = json!(limit);
     if let Some(t) = client.temperature { body["temperature"] = json!(t); }
-    if let Some(e) = client.wire_reasoning_effort() { body["reasoning_effort"] = json!(e); }
+    if let Some(e) = client.wire_reasoning_effort() {
+        if is_openrouter_host(&client.base_url) {
+            body["reasoning"] = if e == ReasoningEffort::None {
+                json!({"enabled": false})
+            } else {
+                json!({"effort": e})
+            };
+        } else {
+            body["reasoning_effort"] = json!(e);
+        }
+    }
     if client.send_stream_options { body["stream_options"] = json!({"include_usage": true}); }
     if include_tools { body["tool_choice"] = json!("auto"); }
     let mut out = serde_json::to_vec(&body).map_err(err)?;
@@ -312,6 +335,23 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
 }
 #[derive(Clone)]
+struct OriginCache {
+    wire_api: WireApi,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    chatgpt_id: Option<String>,
+    headers: Vec<(String, String)>,
+    origin: Arc<str>,
+}
+#[derive(Default)]
+struct OriginSlot(std::sync::Mutex<Option<OriginCache>>);
+impl Clone for OriginSlot {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+    }
+}
+#[derive(Clone)]
 pub struct ChatClient {
     wire_api: WireApi,
     chatgpt: Option<crate::chatgpt::Connection>,
@@ -331,6 +371,7 @@ pub struct ChatClient {
     cache_key: Option<String>,
     pub(crate) reply_bounds: (usize, usize),
     http: reqwest::Client,
+    origin_cache: OriginSlot,
     anthropic_prefix: Arc<std::sync::Mutex<anthropic::PrefixCache>>,
     responses_prefix: Arc<std::sync::Mutex<WirePrefix>>,
     chat_prefix: Arc<std::sync::Mutex<WirePrefix>>,
@@ -435,6 +476,7 @@ impl ChatClient {
             cache_key: None,
             reply_bounds: (usize::MAX, usize::MAX),
             http,
+            origin_cache: OriginSlot::default(),
             anthropic_prefix: Arc::default(),
             responses_prefix: Arc::default(),
             chat_prefix: Arc::default(),
@@ -464,7 +506,7 @@ impl ChatClient {
     }
     fn prefers_reasoning_details(&self) -> bool {
         self.wire_api == WireApi::ChatCompletions
-            && (self.prefer_reasoning_details || providers::url_host(&self.base_url).as_deref() == Some("openrouter.ai"))
+            && (self.prefer_reasoning_details || is_openrouter_host(&self.base_url))
     }
     pub(crate) fn message_estimator<'a>(&self, origin: &'a str) -> (String, impl Fn(&ChatMessage) -> usize + 'a) {
         let (chat, prefer, images) = (self.wire_api == WireApi::ChatCompletions, self.prefers_reasoning_details(), self.images);
@@ -476,9 +518,9 @@ impl ChatClient {
         (ratio_origin, estimate)
     }
     fn cache_route(&self) -> Option<(&'static str, &str)> {
-        let (.., name) = providers::CACHE_ROUTES.iter().find(|(h, p, _)| providers::serves(&self.base_url, &self.model, h, p))?;
+        let name = providers::cache_route_header(&self.base_url, &self.model)?;
         let own = self.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name));
-        (self.wire_api == WireApi::ChatCompletions && !own).then_some((*name, self.cache_key.as_deref()?))
+        (self.wire_api == WireApi::ChatCompletions && !own).then_some((name, self.cache_key.as_deref()?))
     }
     fn request_headers(&self, key: Option<&str>, beta: Option<&str>) -> Vec<(String, String)> {
         let (mut out, mut betas, eq) = (Vec::<(String, String)>::new(), Vec::<&str>::new(), str::eq_ignore_ascii_case);
@@ -521,11 +563,11 @@ impl ChatClient {
         {
             return current;
         }
-        let origin = self.origin();
+        let origin = self.origin_arc();
         let mut chosen = messages.iter().enumerate().filter_map(|(i, m)| {
             let (level, route) = m.effort.as_deref()?.split_once(' ')?;
             let answered = messages[i + 1..].iter().find(|m| m.effort.is_some() || m.role == "assistant").is_none_or(|m| m.role == "assistant");
-            Some((i, ReasoningEffort::parse(level).ok().filter(|_| route == origin && answered)?))
+            Some((i, ReasoningEffort::parse(level).ok().filter(|_| route == origin.as_ref() && answered)?))
         });
         let Some((_, opening)) = chosen.next() else { return current };
         let (mut running, mut changes) = (opening, Vec::new());
@@ -544,7 +586,7 @@ impl ChatClient {
             || reqwest::Url::parse(self.base_url.trim()).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
     }
     pub(crate) fn effort_stamp(&self) -> String {
-        format!("{} {}", self.reasoning_effort.map_or("default", ReasoningEffort::as_str), self.origin())
+        format!("{} {}", self.reasoning_effort.map_or("default", ReasoningEffort::as_str), self.origin_arc())
     }
     pub(crate) fn supports_effort_updates(&self) -> bool {
         providers::route_supports_effort_updates(self.wire_api, &self.model, self.chatgpt.is_some())
@@ -562,15 +604,38 @@ impl ChatClient {
         let n = sent.len();
         (lp.0 == orig.0 && lp.1.iter().filter(|(i, _)| *i < n).eq(orig.1.iter().filter(|(i, _)| *i < n))).then_some((low, notes))
     }
-    pub fn origin(&self) -> String {
+    pub(crate) fn origin_arc(&self) -> Arc<str> {
+        let chatgpt_id = self.chatgpt.as_ref().map(|a| a.identity.as_str());
+        let mut slot = self.origin_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = slot.as_ref().filter(|c| {
+            c.wire_api == self.wire_api
+                && c.base_url == self.base_url
+                && c.model == self.model
+                && c.api_key == self.api_key
+                && c.chatgpt_id.as_deref() == chatgpt_id
+                && c.headers == self.headers
+        }) {
+            return Arc::clone(&c.origin);
+        }
         let tag = match self.wire_api { WireApi::Responses => "\nresponses", WireApi::Anthropic => "\nanthropic", WireApi::ChatCompletions => "" };
         let mut key = format!("{}\n{}\n{}{tag}", self.base_url.trim_end_matches('/'), self.model, self.api_key.as_deref().unwrap_or(""));
-        if let Some(auth) = &self.chatgpt { key.push_str(&format!("\n{}", auth.identity)); }
+        if let Some(id) = chatgpt_id { key.push_str(&format!("\n{id}")); }
         for (n, v) in &self.headers { key.push_str(&format!("\n{}:{v}", n.to_ascii_lowercase())); }
         let mut origin = crate::text::sha256_hex(key.as_bytes());
         origin.truncate(16);
-        origin
+        let arc: Arc<str> = Arc::from(origin);
+        *slot = Some(OriginCache {
+            wire_api: self.wire_api,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: self.api_key.clone(),
+            chatgpt_id: chatgpt_id.map(str::to_owned),
+            headers: self.headers.clone(),
+            origin: Arc::clone(&arc),
+        });
+        arc
     }
+    pub fn origin(&self) -> String { self.origin_arc().to_string() }
     pub async fn stream_chat(
         &self,
         messages: &[ChatMessage],
@@ -656,8 +721,8 @@ impl ChatClient {
                     && (thought_requires_text(&message)
                         || serde_json::from_str::<Value>(&text).ok().is_some_and(|b| b["error"]["metadata"]["raw"].as_str().is_some_and(thought_requires_text)))
                 {
-                    let origin = self.origin();
-                    if messages.iter().any(|m| m.reasoning_origin.as_deref() == Some(&origin) && blank_on_wire(m, false) && !blank_on_wire(m, true)) {
+                    let origin = self.origin_arc();
+                    if messages.iter().any(|m| m.reasoning_origin.as_deref() == Some(origin.as_ref()) && blank_on_wire(m, false) && !blank_on_wire(m, true)) {
                         on_delta(StreamDelta::ThoughtRepresentationRefused);
                     }
                 }
@@ -737,6 +802,17 @@ pub(super) fn cached_tools<T>(c: &ToolCache<T>, tools: &str, f: impl FnOnce(&str
 pub(super) fn make_tool_call(id: String, name: String, arguments: String, extra_content: Option<Box<RawValue>>) -> ToolCall {
     ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments }, extra_content }
 }
+/// L2.1 prep helper: returns a ready `ToolCall` once streamed arguments form a
+/// complete JSON object (for speculative dispatch once `StreamDelta::ToolCallReady`
+/// is wired into `stream.rs` + `agent.rs` post-merge).
+#[allow(dead_code)]
+pub(crate) fn try_ready_tool_call(id: &str, name: &str, arguments: &str) -> Option<ToolCall> {
+    if id.is_empty() || name.is_empty() { return None; }
+    let trimmed = arguments.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') { return None; }
+    serde_json::from_str::<serde::de::IgnoredAny>(trimmed).ok()?;
+    Some(make_tool_call(id.to_owned(), name.to_owned(), arguments.to_owned(), None))
+}
 pub(super) enum SseFeed { Fed, Cancelled, OverLimit, Ended(Unfinished) }
 pub(super) async fn feed_sse<S, B, E>(
     stream: &mut S, events: &mut SseEvents, cancelled: &CancelToken, idle: Duration, received: &mut usize, eof_msg: &str,
@@ -749,7 +825,13 @@ where S: futures_util::Stream<Item = Result<B, E>> + Unpin, B: AsRef<[u8]> {
     let bytes = chunk.as_ref();
     if bytes.len() > MAX_RESPONSE_BYTES - *received { return SseFeed::OverLimit; }
     *received += bytes.len();
-    if events.cursor == events.buffer.len() { events.buffer.clear(); } else if events.cursor > 0 { events.buffer.drain(..events.cursor); }
+    if events.cursor == events.buffer.len() {
+        events.buffer.clear();
+        events.scanned = 0;
+    } else if events.cursor > 0 {
+        events.buffer.drain(..events.cursor);
+        events.scanned = events.scanned.saturating_sub(events.cursor);
+    }
     events.cursor = 0;
     events.buffer.extend_from_slice(bytes);
     SseFeed::Fed
@@ -808,7 +890,7 @@ async fn read_sse(
         received += chunk.len();
         buf.extend_from_slice(&chunk);
         let mut cursor = 0usize;
-        while let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
+        while let Some(rel) = memchr::memchr(b'\n', &buf[scanned..]) {
             let pos = scanned + rel;
             let line = buf[cursor..pos].trim_ascii();
             (cursor, scanned) = (pos + 1, pos + 1);
@@ -984,6 +1066,7 @@ fn data_line(line: &[u8]) -> Option<&[u8]> {
 pub(super) struct SseEvents {
     buffer: Vec<u8>,
     cursor: usize,
+    scanned: usize,
     data: Vec<u8>,
     single: Option<(usize, usize)>,
     clear_data: bool,
@@ -991,9 +1074,9 @@ pub(super) struct SseEvents {
 impl SseEvents {
     pub(super) fn next_event(&mut self) -> Option<&[u8]> {
         if std::mem::take(&mut self.clear_data) { self.data.clear(); }
-        while let Some(rel) = self.buffer[self.cursor..].iter().position(|&b| b == b'\n') {
-            let (start, pos) = (self.cursor, self.cursor + rel);
-            self.cursor = pos + 1;
+        while let Some(rel) = memchr::memchr(b'\n', &self.buffer[self.scanned..]) {
+            let (start, pos) = (self.cursor, self.scanned + rel);
+            (self.cursor, self.scanned) = (pos + 1, pos + 1);
             let line = self.buffer[start..pos].trim_ascii();
             if let Some(bytes) = data_line(line) {
                 let lo = bytes.as_ptr() as usize - self.buffer.as_ptr() as usize;
@@ -1010,6 +1093,7 @@ impl SseEvents {
                 if !self.data.is_empty() { self.clear_data = true; return Some(&self.data); }
             }
         }
+        self.scanned = self.buffer.len();
         if let Some((a, b)) = self.single.take() { self.data.extend_from_slice(&self.buffer[a..b]); }
         None
     }
@@ -1633,6 +1717,9 @@ pub(crate) mod tests {
         assert_eq!(crate::providers::CACHE_ROUTES, [("api.x.ai", "grok-", "x-grok-conv-id"), ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key")]);
         assert_eq!(ChatClient::new("http://127.0.0.1/v1".into(), None, "grok-4.7".into(), None, 64).for_conversation("r").cache_route().map(|(h, _)| h), Some("x-grok-conv-id"));
         assert_eq!(ChatClient::new("http://127.0.0.1/v1".into(), None, "deepseek-ai/DeepSeek-V4.1-Flash".into(), None, 64).for_conversation("r").cache_route().map(|(h, _)| h), Some("modal-routing-affinity-key"));
+        assert_eq!(ChatClient::new("https://api.us-west-2.modal.direct/v1".into(), None, "deepseek/deepseek-v4.1-flash".into(), None, 64).for_conversation("r").cache_route().map(|(h, _)| h), Some("modal-routing-affinity-key"));
+        assert_eq!(ChatClient::new("https://api.deepseek.com/v1".into(), None, "deepseek-reasoner".into(), None, 64).for_conversation("r").cache_route().map(|(h, _)| h), Some("modal-routing-affinity-key"));
+        assert_eq!(ChatClient::new("https://openrouter.ai/api/v1".into(), None, "deepseek/deepseek-r1".into(), None, 64).for_conversation("r").cache_route(), None);
         assert_eq!(ChatClient::new("http://127.0.0.1/v1".into(), None, "nvidia/GLM-5.3-Flash-NVFP4".into(), None, 64).for_conversation("r").cache_route(), None);
 
         let mut ah = ChatClient::new("https://api.anthropic.com/v1".into(), Some("sk".into()), "claude".into(), None, 64);
@@ -1642,11 +1729,55 @@ pub(crate) mod tests {
         assert_eq!(hdrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta")).count(), 1);
         assert_eq!(hdrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).count(), 1);
 
+        // L4.1: OpenRouter emits native `reasoning` object (`{"effort": ...}` or `{"enabled": false}` for `none`);
+        // non-OpenRouter Chat Completions hosts preserve `reasoning_effort`.
         let mut ergo = ChatClient::new("https://openrouter.ai/api/v1".into(), None, "amazon/ergo-1.0".into(), None, 64);
         ergo.reasoning_effort = Some(ReasoningEffort::None);
-        assert!(serde_json::from_slice::<Value>(&serialize_chat_request_body(&ergo, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap().get("reasoning_effort").is_none());
+        let ergo_none: Value = serde_json::from_slice(&serialize_chat_request_body(&ergo, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap();
+        assert!(ergo_none.get("reasoning_effort").is_none() && ergo_none.get("reasoning").is_none());
         ergo.reasoning_effort = Some(ReasoningEffort::High);
-        assert_eq!(serde_json::from_slice::<Value>(&serialize_chat_request_body(&ergo, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap()["reasoning_effort"], "high");
+        let ergo_hi: Value = serde_json::from_slice(&serialize_chat_request_body(&ergo, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap();
+        assert_eq!(ergo_hi["reasoning"], json!({"effort": "high"}));
+        assert!(ergo_hi.get("reasoning_effort").is_none());
+
+        let mut or_std = ChatClient::new("https://api.openrouter.ai/api/v1".into(), None, "anthropic/claude-sonnet-5.5".into(), None, 64);
+        or_std.reasoning_effort = Some(ReasoningEffort::None);
+        let or_none: Value = serde_json::from_slice(&serialize_chat_request_body(&or_std, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap();
+        assert_eq!(or_none["reasoning"], json!({"enabled": false}));
+        assert!(or_none.get("reasoning_effort").is_none());
+
+        let mut direct = ChatClient::new("https://api.example.com/v1".into(), None, "deepseek-reasoner".into(), None, 64);
+        direct.reasoning_effort = Some(ReasoningEffort::High);
+        let direct_hi: Value = serde_json::from_slice(&serialize_chat_request_body(&direct, &[ChatMessage::user("hi")], 64, "[]").unwrap()).unwrap();
+        assert_eq!(direct_hi["reasoning_effort"], "high");
+        assert!(direct_hi.get("reasoning").is_none());
+
+        // origin_arc caches across repeated calls and invalidates on field mutation.
+        let o1 = direct.origin_arc();
+        let o2 = direct.origin_arc();
+        assert!(Arc::ptr_eq(&o1, &o2));
+        direct.model = "other-model".into();
+        let o3 = direct.origin_arc();
+        assert_ne!(o1.as_ref(), o3.as_ref());
+
+        // L2.1 prep helper: complete JSON object arguments produce a ready ToolCall; partial/empty reject.
+        assert!(try_ready_tool_call("c1", "read_file", r#"{"path":"a.rs"}"#).is_some());
+        assert!(try_ready_tool_call("c1", "read_file", r#"{"path":"a.rs""#).is_none());
+        assert!(try_ready_tool_call("", "read_file", "{}").is_none());
+        assert!(try_ready_tool_call("c1", "read_file", "").is_none());
+
+        // O(N) SseEvents scanning across many chunks of a single large line.
+        let big_payload = format!("data: {{\"blob\":\"{}\"}}\n\n", "a".repeat(200_000));
+        let mut evs = SseEvents::default();
+        let mut got = None;
+        for chunk in big_payload.as_bytes().chunks(1_024) {
+            if evs.cursor == evs.buffer.len() { evs.buffer.clear(); evs.scanned = 0; }
+            else if evs.cursor > 0 { evs.buffer.drain(..evs.cursor); evs.scanned = evs.scanned.saturating_sub(evs.cursor); }
+            evs.cursor = 0;
+            evs.buffer.extend_from_slice(chunk);
+            if let Some(e) = evs.next_event() { got = Some(e.to_vec()); }
+        }
+        assert_eq!(got.unwrap().len(), 200_011);
 
         let reg = crate::registry::Registry::builtin_only();
         let body = String::from_utf8(serialize_chat_request_body(&ChatClient::new("http://127.0.0.1/v1".into(), None, "m".into(), None, 64), &[ChatMessage::user("hi")], 64, reg.tool_schemas_wire()).unwrap()).unwrap();

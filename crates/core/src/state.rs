@@ -86,6 +86,13 @@ fn tightened(
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingsFingerprint { Missing, Unreadable, Bytes(u64) }
+type SettingsFpCache = HashMap<PathBuf, (crate::tools::StatStamp, u64)>;
+static SETTINGS_FP_CACHE: std::sync::OnceLock<Mutex<SettingsFpCache>> = std::sync::OnceLock::new();
+fn invalidate_settings_fp_cache(data_dir: &Path) {
+    if let Some(m) = SETTINGS_FP_CACHE.get() {
+        lock(m).remove(&crate::config::settings_path(data_dir));
+    }
+}
 fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -93,11 +100,39 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     h.finish()
 }
 fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
-    match std::fs::read(crate::config::settings_path(data_dir)) {
-        Ok(bytes) => SettingsFingerprint::Bytes(hash_bytes(&bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsFingerprint::Missing,
-        Err(_) => SettingsFingerprint::Unreadable,
+    let path = crate::config::settings_path(data_dir);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SettingsFingerprint::Missing,
+        Err(_) => return SettingsFingerprint::Unreadable,
+    };
+    if let Some(cur) = crate::tools::stat_stamp(&meta) {
+        let g = lock(SETTINGS_FP_CACHE.get_or_init(Default::default));
+        if let Some(&(_, h)) = g.get(&path).filter(|&&(st, _)| st == cur) {
+            return SettingsFingerprint::Bytes(h);
+        }
     }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsFingerprint::Missing,
+            _ => SettingsFingerprint::Unreadable,
+        };
+    };
+    let pre = file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+        return SettingsFingerprint::Unreadable;
+    }
+    let h = hash_bytes(&bytes);
+    let post = pre.filter(|s| file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
+    let mut g = lock(SETTINGS_FP_CACHE.get_or_init(Default::default));
+    if let Some(st) = post {
+        if g.len() >= 64 && !g.contains_key(&path) { g.clear(); }
+        g.insert(path, (st, h));
+    } else {
+        g.remove(&path);
+    }
+    SettingsFingerprint::Bytes(h)
 }
 pub fn canonical_root(project_root: &Path) -> PathBuf {
     std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
@@ -220,6 +255,7 @@ impl Core {
         // Hold fingerprint lock across write so concurrent drift checks cannot observe unclaimed bytes.
         let mut seen = lock(&self.settings_disk_fingerprint);
         let written = crate::config::save_bytes(&self.data_dir, settings)?;
+        invalidate_settings_fp_cache(&self.data_dir);
         *seen = SettingsFingerprint::Bytes(hash_bytes(&written));
         if let Some((_, next)) = held {
             *run_only = Some(next);

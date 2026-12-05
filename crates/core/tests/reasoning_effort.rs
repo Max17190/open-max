@@ -278,3 +278,23 @@ async fn high_effort_unkept_thought_keeps_full_ceiling_with_honest_note() {
     ]);
     assert_eq!(stop_reason(&events), "stop");
 }
+
+#[tokio::test]
+async fn undeclared_soft_effort_starts_at_131k_ceiling_and_steps_down_on_400() {
+    let refused = (400, "application/json", json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string());
+    let (url, requests) = recording_http_script(vec![refused, chat_sse_answer("done")]).await;
+    let ws = TempWorkspace::new("effort-undeclared-131k");
+    ws.write_settings(json!({
+        "base_url": url,
+        "model": "undeclared-thinker",
+        "context_tokens": 1_048_576,
+        "reasoning_effort": "high"
+    }));
+    ws.trust(ApprovalMode::Auto);
+    let (core, mut rx, id) = ws.core_session();
+    let events = drive_turn(&core, &mut rx, &id, &ws.project, "solve").await;
+    close(&core, &id).await;
+    let limits: Vec<u64> = parse_bodies(&requests).iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(limits, vec![131_072, 65_536]);
+    assert_eq!(stop_reason(&events), "stop");
+}

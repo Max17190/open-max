@@ -35,16 +35,19 @@ pub(crate) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
 pub(super) fn serialize_with_prefix(
     client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str,
 ) -> Result<(Vec<u8>, ring::digest::Digest, bool), String> {
-    let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
+    let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
     let parsed_tools = parse_tools(tools)?;
     let (fn_bytes, fn_raw) = (&parsed_tools.0, parsed_tools.1.as_deref());
     let mut system: Vec<Value> = messages.iter().filter(|m| m.role == "system")
         .filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty())).map(|text| json!({"type":"text","text":text})).collect();
     let mut cache = client.anthropic_prefix.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (origin.clone(), client.images, tools.to_owned(), system.clone());
     let n = cache.msgs.len();
     let ch_ok = changes.iter().take_while(|(at, _)| *at < n).eq(&cache.changes);
-    let start = if cache.state.is_some() && cache.key == key && ch_ok && prefix_hit(&cache.msgs, messages, client.images, false) {
+    let key_hit = cache.key.0 == origin.as_ref()
+        && cache.key.1 == client.images
+        && cache.key.2 == tools
+        && cache.key.3 == system;
+    let start = if cache.state.is_some() && key_hit && ch_ok && prefix_hit(&cache.msgs, messages, client.images, false) {
         n
     } else {
         let mut p = Context::new(&SHA256);
@@ -52,6 +55,7 @@ pub(super) fn serialize_with_prefix(
         let _ = serde_json::to_writer(HashWriter(&mut p), &system);
         p.update(b"\n");
         p.update(fn_bytes);
+        let key = (origin.to_string(), client.images, tools.to_owned(), system.clone());
         (cache.key, cache.msgs, cache.state) = (key, Vec::new(), Some((p, Vec::new(), Vec::new())));
         0
     };
@@ -68,7 +72,7 @@ pub(super) fn serialize_with_prefix(
             let role = if m.role == "tool" { "user" } else { &m.role };
             if !matches!(role, "user" | "assistant") { return Err("unsupported Messages role".into()); }
             let mut blocks = Vec::new();
-            if let Some(raw) = m.reasoning_details.as_deref().filter(|_| role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_str())) {
+            if let Some(raw) = m.reasoning_details.as_deref().filter(|_| role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref())) {
                 let stored: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Messages content")?;
                 let mut at = prefix.clone();
                 if let Some(last) = input.last() { hash_message(&mut at, last); }
@@ -142,6 +146,9 @@ pub(super) fn serialize_with_prefix(
     if let Some(t) = client.temperature { body["temperature"] = json!(t); }
     if fn_raw.is_some() { body["tool_choice"] = json!({"type": "auto"}); }
     let wire = serde_json::to_vec(&body).and_then(|mut buf| {
+        let est_msgs: usize = wire_items.iter().map(|b| b.len() + 1).sum::<usize>() + 4_096;
+        let extra = 14 + est_msgs + fn_raw.map_or(0, |t| 9 + t.len());
+        buf.reserve(extra);
         buf.pop();
         buf.extend_from_slice(b",\"messages\":[");
         let (mi, ti) = (ms.map(|m| m.0), tail.map(|t| t.0));
@@ -262,8 +269,8 @@ struct AnthD<'a> {
     #[serde(default, borrow)] partial_json: Option<Cow<'a, str>>,
 }
 impl StreamState {
-    fn try_delta(&mut self, data: &[u8], r: &mut CompletionResult, on: &mut impl FnMut(StreamDelta), p: &mut bool) -> Result<bool, String> {
-        let Some(ev) = data.windows(21).any(|w| w == b"\"content_block_delta\"").then(|| serde_json::from_slice::<AnthDelta>(data).ok()).flatten() else { return Ok(false); };
+    fn try_delta(&mut self, data: &[u8], finder: &memchr::memmem::Finder<'_>, r: &mut CompletionResult, on: &mut impl FnMut(StreamDelta), p: &mut bool) -> Result<bool, String> {
+        let Some(ev) = finder.find(data).and_then(|_| serde_json::from_slice::<AnthDelta>(data).ok()) else { return Ok(false); };
         if ev.kind != "content_block_delta" { return Ok(false); }
         if is_cut(self.reason.as_deref()) { return Ok(true); }
         let b = self.blocks.get_mut(ev.index).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
@@ -380,6 +387,7 @@ pub(super) async fn read(
             Err(e) => (reply, fatal(e)),
         };
     }
+    let delta_finder = memchr::memmem::Finder::new(b"\"content_block_delta\"");
     let (mut stream, mut events, mut received, mut st) = (resp.bytes_stream(), SseEvents::default(), 0usize, StreamState::default());
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Messages stream ended before message_stop").await {
@@ -389,7 +397,7 @@ pub(super) async fn read(
             SseFeed::Ended(u) => { reply.usage = parse_usage(&st.usage).filter(|_| st.started); return (reply, Some(u)); }
         }
         while let Some(data) = events.next_event() {
-            match st.try_delta(data, &mut reply, on_delta, partial) {
+            match st.try_delta(data, &delta_finder, &mut reply, on_delta, partial) {
                 Ok(true) => {
                     if cancelled.is_cancelled() { reply.finish_reason = "cancelled".into(); return (reply, None); }
                     continue;
