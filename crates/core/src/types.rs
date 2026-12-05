@@ -39,8 +39,6 @@ impl Image {
 pub struct TokCache {
     details: AtomicU64,
     repeat: AtomicU64,
-    wire_tag: AtomicU64,
-    wire_fp: AtomicU64,
 }
 impl Clone for TokCache { fn clone(&self) -> Self { Self::default() } }
 
@@ -55,8 +53,8 @@ fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
     h
 }
 #[inline]
-fn hash_opt(h: u64, s: Option<&str>, f: fn(u64, &[u8]) -> u64) -> u64 {
-    match s { Some(v) => f(mix(h, 1), v.as_bytes()), None => mix(h, 0) }
+fn hash_opt(h: u64, s: Option<&str>) -> u64 {
+    match s { Some(v) => hash_bytes(mix(h, 1), v.as_bytes()), None => mix(h, 0) }
 }
 fn sample_bytes_hash(b: &[u8]) -> u64 {
     let n = b.len();
@@ -161,8 +159,8 @@ impl ChatMessage {
         v
     }
     pub(crate) fn image_tokens(&self) -> usize { self.images.iter().flatten().map(Image::tokens).sum() }
-    fn wire_hash(&self, f: fn(u64, &[u8]) -> u64) -> u64 {
-        let mut h = f(0x517c_c1b7_2722_0a95, self.role.as_bytes());
+    pub(crate) fn wire_fp(&self) -> u64 {
+        let mut h = hash_bytes(0x517c_c1b7_2722_0a95, self.role.as_bytes());
         for s in [
             self.content.as_deref(),
             self.tool_call_id.as_deref(),
@@ -171,20 +169,20 @@ impl ChatMessage {
             self.reasoning.as_deref(),
             self.reasoning_details.as_deref().map(RawValue::get),
         ] {
-            h = hash_opt(h, s, f);
+            h = hash_opt(h, s);
         }
         if let Some(cs) = self.tool_calls.as_deref() {
             h = mix(h, cs.len() as u64 + 1);
             for c in cs {
-                for s in [&c.id, &c.kind, &c.function.name, &c.function.arguments] { h = f(h, s.as_bytes()); }
-                h = hash_opt(h, c.extra_content.as_deref().map(RawValue::get), f);
+                for s in [&c.id, &c.kind, &c.function.name, &c.function.arguments] { h = hash_bytes(h, s.as_bytes()); }
+                h = hash_opt(h, c.extra_content.as_deref().map(RawValue::get));
             }
         } else { h = mix(h, 0); }
         if let Some(imgs) = self.images.as_deref() {
             h = mix(h, imgs.len() as u64 + 1);
             for i in imgs {
-                h = mix(f(f(h, i.mime.as_bytes()), i.data.as_bytes()), (u64::from(i.width) << 32) | u64::from(i.height));
-                h = hash_opt(h, i.label.as_deref(), f);
+                h = mix(hash_bytes(hash_bytes(h, i.mime.as_bytes()), i.data.as_bytes()), (u64::from(i.width) << 32) | u64::from(i.height));
+                h = hash_opt(h, i.label.as_deref());
             }
         } else { h = mix(h, 0); }
         h ^= h >> 30;
@@ -192,17 +190,6 @@ impl ChatMessage {
         h ^= h >> 27;
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         (h ^ (h >> 31)) | 1
-    }
-    pub(crate) fn wire_fp(&self) -> u64 {
-        let tag = self.wire_hash(|h, b| mix(h, sample_bytes_hash(b)));
-        if self.tok_cache.wire_tag.load(Ordering::Acquire) == tag {
-            let fp = self.tok_cache.wire_fp.load(Ordering::Relaxed);
-            if fp != 0 { return fp; }
-        }
-        let fp = self.wire_hash(hash_bytes);
-        self.tok_cache.wire_fp.store(fp, Ordering::Relaxed);
-        self.tok_cache.wire_tag.store(tag, Ordering::Release);
-        fp
     }
 }
 

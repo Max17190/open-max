@@ -648,7 +648,9 @@ impl ChatClient {
                 let message = if self.wire_api == WireApi::Responses { responses::http_failure(&text, req_id.as_deref()) } else { describe_backend(&text) };
                 if self.wire_api == WireApi::ChatCompletions
                     && matches!(code, 400 | 422)
-                    && message.to_ascii_lowercase().contains("parallel_tool_calls")
+                    && !tools_wire.is_empty() && tools_wire != "[]"
+                    && (message.to_ascii_lowercase().contains("parallel_tool_calls")
+                        || text.to_ascii_lowercase().contains("parallel_tool_calls"))
                     && self.parallel_tool_calls.swap(false, std::sync::atomic::Ordering::Relaxed)
                 {
                     base_req = shared_http().post(url.clone()).body(serialize_chat_request_body(self, messages, limit, tools_wire)?);
@@ -1887,6 +1889,33 @@ pub(crate) mod tests {
         let mut m_img = msgs.clone();
         m_img[50].images.as_mut().unwrap()[0].data.push('Z');
         check_invalidation(m_img, "images");
+
+        // C5 regression: in-place same-length, same-pointer mutation at byte 80 inside a 1,024-byte
+        // content must immediately change wire_fp() and invalidate WirePrefix::prefix_hit without cloning.
+        let mut inplace = msgs.clone();
+        inplace[50].content = Some("a".repeat(1_024));
+        let orig_fp = inplace[50].wire_fp();
+        let mut c = WirePrefix {
+            key: ("orig-1".into(), 1),
+            changes: Vec::new(),
+            fps: inplace.iter().map(ChatMessage::wire_fp).collect(),
+            head: Vec::new(),
+            bytes: Vec::new(),
+        };
+        assert_eq!(c.fps[50], orig_fp);
+        assert!(prefix_hit(&c.fps, &inplace));
+        let (ptr_before, len_before) = {
+            let s = inplace[50].content.as_ref().unwrap();
+            (s.as_ptr(), s.len())
+        };
+        assert_eq!(len_before, 1_024);
+        inplace[50].content.as_mut().unwrap().replace_range(80..81, "X");
+        let s_after = inplace[50].content.as_ref().unwrap();
+        assert_eq!((s_after.as_ptr(), s_after.len()), (ptr_before, 1_024));
+        assert_ne!(inplace[50].wire_fp(), orig_fp, "in-place byte-80 mutation must immediately change wire_fp");
+        assert!(prefix_hit(&c.fps[..50], &inplace[..50]));
+        assert!(!prefix_hit(&c.fps, &inplace), "in-place byte-80 mutation must invalidate prefix_hit");
+        assert_eq!(c.prepare("orig-1", 1, &inplace, &[]), 0);
     }
 
     #[tokio::test]
@@ -1899,50 +1928,68 @@ pub(crate) mod tests {
         let no_tools: Value = serde_json::from_slice(&serialize_chat_request_body(&c0, &msgs, 64, "[]").unwrap()).unwrap();
         assert!(no_tools.get("parallel_tool_calls").is_none());
 
-        // Strict endpoint rejecting parallel_tool_calls with 400 triggers automatic strip + retry and latches off.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let rec = seen.clone();
-        let srv = tokio::spawn(async move {
-            let err_body = r#"{"error":{"message":"Unknown parameter: 'parallel_tool_calls'"}}"#;
-            let replies = [
-                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}", err_body.len()),
-                finished_response(),
-                finished_response(),
-            ];
-            for resp in replies {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
-                    if n == 0 { break; }
-                    raw.extend_from_slice(&buf[..n]);
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let cl: usize = String::from_utf8_lossy(&raw[..end]).lines().find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
-                        }).unwrap_or(0);
-                        if raw.len() >= end + 4 + cl {
-                            rec.lock().unwrap().push(serde_json::from_slice(&raw[end + 4..end + 4 + cl]).unwrap());
-                            break;
+        async fn run_fallback(status_line: &str, err_body: &str, tools_wire: &str) -> (ChatClient, Result<CompletionResult, String>, Vec<Value>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let rec = seen.clone();
+            let err_resp = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}", err_body.len());
+            let expect_retry = !tools_wire.is_empty() && tools_wire != "[]";
+            let replies = if expect_retry { vec![err_resp, finished_response(), finished_response()] } else { vec![err_resp] };
+            let srv = tokio::spawn(async move {
+                for resp in replies {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let cl: usize = String::from_utf8_lossy(&raw[..end]).lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                            }).unwrap_or(0);
+                            if raw.len() >= end + 4 + cl {
+                                rec.lock().unwrap().push(serde_json::from_slice(&raw[end + 4..end + 4 + cl]).unwrap());
+                                break;
+                            }
                         }
                     }
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
                 }
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            });
+            let client = ChatClient::new(format!("http://{addr}/v1"), None, "m".into(), None, 64);
+            let msgs = [ChatMessage::user("hi")];
+            let r1 = client.stream_chat(&msgs, 64, tools_wire, Arc::new(CancelToken::default()), |_| {}).await;
+            if expect_retry {
+                let r2 = client.stream_chat(&msgs, 64, tools_wire, Arc::new(CancelToken::default()), |_| {}).await.unwrap();
+                assert_eq!(r2.content, "all of it");
             }
-        });
-        let client = ChatClient::new(format!("http://{addr}/v1"), None, "m".into(), None, 64);
-        let r1 = client.stream_chat(&msgs, 64, &tools_json, Arc::new(CancelToken::default()), |_| {}).await.unwrap();
-        assert_eq!(r1.content, "all of it");
-        let r2 = client.stream_chat(&msgs, 64, &tools_json, Arc::new(CancelToken::default()), |_| {}).await.unwrap();
-        assert_eq!(r2.content, "all of it");
-        srv.await.unwrap();
-        let reqs = seen.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
-        assert_eq!(reqs[0]["parallel_tool_calls"], json!(true));
-        assert!(reqs[1].get("parallel_tool_calls").is_none());
-        assert!(reqs[2].get("parallel_tool_calls").is_none());
+            srv.await.unwrap();
+            let reqs = seen.lock().unwrap().clone();
+            (client, r1, reqs)
+        }
+
+        // Strict endpoint rejecting parallel_tool_calls via error.message, error.param, or OpenRouter error.metadata.raw.
+        for (status, body) in [
+            ("400 Bad Request", r#"{"error":{"message":"Unknown parameter: 'parallel_tool_calls'"}}"#),
+            ("400 Bad Request", r#"{"error":{"message":"Invalid request","param":"parallel_tool_calls"}}"#),
+            ("422 Unprocessable Entity", r#"{"error":{"message":"Provider returned error","code":422,"metadata":{"raw":"{\"error\":{\"message\":\"Extra inputs are not permitted: parallel_tool_calls\"}}"}}}"#),
+        ] {
+            let (_, r1, reqs) = run_fallback(status, body, &tools_json).await;
+            assert_eq!(r1.unwrap().content, "all of it", "{body}");
+            assert_eq!(reqs.len(), 3, "{body}");
+            assert_eq!(reqs[0]["parallel_tool_calls"], json!(true));
+            assert!(reqs[1].get("parallel_tool_calls").is_none());
+            assert!(reqs[2].get("parallel_tool_calls").is_none());
+        }
+
+        // Guard: when no tools were sent, a 400 mentioning parallel_tool_calls does not retry or disable the flag.
+        let (no_tool_client, res, reqs) = run_fallback("400 Bad Request", r#"{"error":{"message":"parallel_tool_calls"}}"#, "[]").await;
+        assert!(res.is_err());
+        assert_eq!(reqs.len(), 1);
+        let next_with_tools: Value = serde_json::from_slice(&serialize_chat_request_body(&no_tool_client, &msgs, 64, &tools_json).unwrap()).unwrap();
+        assert_eq!(next_with_tools["parallel_tool_calls"], json!(true));
     }
 }

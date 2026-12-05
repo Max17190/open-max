@@ -376,18 +376,26 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> { inspect_manifests(roo
 fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Option<&'static str>, ManifestInfo) {
     use std::io::Read;
     let f = |n: &str| scan.map_or_else(|| root.join(n).is_file(), |s| s.has_file(root, n));
-    let head = |n: &str| {
-        let mut s = f(n).then(String::new)?;
-        std::fs::File::open(root.join(n)).ok()?.take(64 * 1024).read_to_string(&mut s).ok()?;
-        Some(s)
+    let safe = |n: &str| f(n).then(|| crate::tools::resolve(root, n).ok()).flatten().filter(|p| p.is_file());
+    let read_head = |path: &Path| {
+        let mut buf = Vec::new();
+        std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+        let valid = match std::str::from_utf8(&buf) {
+            Ok(_) => buf.len(),
+            Err(e) if e.error_len().is_none() && buf.len() - e.valid_up_to() <= 3 => e.valid_up_to(),
+            Err(_) => return None,
+        };
+        buf.truncate(valid);
+        String::from_utf8(buf).ok()
     };
+    let head = |n: &str| safe(n).and_then(|p| read_head(&p));
     fn tget<'a>(v: &'a toml::Value, ks: &[&str]) -> Option<&'a toml::Value> { ks.iter().try_fold(v, |c, k| c.get(*k)) }
     fn tarr(v: Option<&toml::Value>) -> Vec<&str> {
         v.and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default()
     }
     let cap = MAX_WS_BYTES - 3;
-    if f("Cargo.toml") {
-        let Some(v) = head("Cargo.toml").and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else {
+    if let Some(p) = safe("Cargo.toml") {
+        let Some(v) = read_head(&p).and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else {
             return (Some("cargo test"), (None, None));
         };
         let name = tget(&v, &["package", "name"]).and_then(|x| x.as_str());
@@ -397,15 +405,15 @@ fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Optio
         let run = (name.is_some() || !ms.is_empty()).then_some(cmd);
         return (Some("cargo test"), ((!ws.is_empty()).then_some(ws), run));
     }
-    if f("go.mod") {
-        let ws = head("go.mod")
+    if let Some(p) = safe("go.mod") {
+        let ws = read_head(&p)
             .and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| cap_inline(m.trim(), cap))))
             .filter(|m| !m.is_empty());
         return (Some("go test"), (ws.clone(), ws.map(|_| "go test ./<pkg> -run <Name>")));
     }
     let (pyproj, setup) = (head("pyproject.toml"), head("setup.cfg"));
     let ini = |t: Option<&str>| t.is_some_and(|s| s.contains("[pytest]") || s.contains("[tool:pytest]"));
-    let pytest = f("pytest.ini") || f("conftest.py") || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest")) || ini(setup.as_deref()) || ini(head("tox.ini").as_deref());
+    let pytest = safe("pytest.ini").is_some() || safe("conftest.py").is_some() || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest")) || ini(setup.as_deref()) || ini(head("tox.ini").as_deref());
     let mut py_ws = pyproj.as_deref().and_then(|s| toml::from_str::<toml::Value>(s).ok()).and_then(|v| {
         let n = tget(&v, &["project", "name"]).or_else(|| tget(&v, &["tool", "poetry", "name"])).and_then(|x| x.as_str());
         let w = build_ws(n, tarr(tget(&v, &["tool", "uv", "workspace", "members"])), cap);
@@ -1073,5 +1081,78 @@ mod tests {
         assert!(line.len() <= MAX_REPO_BYTES, "Repo cap violated: {}", line.len());
         let ws_seg = line.strip_prefix("Repo: ").unwrap().split(" | ").next().unwrap();
         assert!(ws_seg.len() <= MAX_WS_BYTES, "ws cap violated: {} ({ws_seg})", ws_seg.len());
+    }
+
+    #[test]
+    fn inspect_manifests_rejects_external_symlinks_and_handles_64k_utf8_split() {
+        let reg = Registry::builtin_only();
+        #[cfg(unix)]
+        {
+            let outside = TempProj::bare("outside-manifests");
+            let cases = [
+                ("Cargo.toml", "[package]\nname = \"leaked-cargo\"\nversion = \"0.1.0\"\n"),
+                ("package.json", r#"{"name":"leaked-pkg","scripts":{"test":"vitest"}}"#),
+                ("pnpm-workspace.yaml", "packages:\n  - 'leaked-ws/*'\n"),
+                ("pyproject.toml", "[project]\nname = \"leaked-py\"\n[tool.pytest.ini_options]\n"),
+                ("setup.cfg", "[metadata]\nname = leaked-cfg\n[pytest]\n"),
+                ("go.mod", "module github.com/leaked/mod\n\ngo 1.23\n"),
+                ("Makefile", "test:\n\t@echo leaked-make\n"),
+            ];
+            for (name, body) in cases {
+                std::fs::write(outside.join(name), body).unwrap();
+                let ws = TempProj::bare("ext-link");
+                if name == "pnpm-workspace.yaml" {
+                    std::fs::write(ws.join("package.json"), r#"{"name":"safe-js","scripts":{"test":"vitest"}}"#).unwrap();
+                }
+                std::os::unix::fs::symlink(outside.join(name), ws.join(name)).unwrap();
+                let prompt = system_prompt(ws.path(), &reg);
+                assert!(!prompt.contains("leaked"), "external symlink {name} leaked into prompt: {prompt}");
+                if name != "pnpm-workspace.yaml" {
+                    assert_eq!(inspect_manifests(ws.path(), None, false), (None, (None, None)), "external symlink {name} must be rejected");
+                }
+            }
+
+            // Internal symlink pointing inside project_root stays allowed.
+            let internal = TempProj::bare("int-link");
+            std::fs::create_dir_all(internal.join("sub")).unwrap();
+            std::fs::write(internal.join("sub/Cargo.toml"), "[package]\nname = \"internal-ok\"\n").unwrap();
+            std::os::unix::fs::symlink(internal.join("sub/Cargo.toml"), internal.join("Cargo.toml")).unwrap();
+            let (runner, (ws, run)) = inspect_manifests(internal.path(), None, false);
+            assert_eq!((runner, ws.as_deref(), run), (Some("cargo test"), Some("internal-ok"), Some("cargo test <name>")));
+        }
+
+        // 64 KiB boundary splitting 2-, 3-, and 4-byte UTF-8 chars never fails manifest parsing.
+        for (ch, keep_bytes) in [('é', 1usize), ('—', 1), ('—', 2), ('🦀', 1), ('🦀', 2), ('🦀', 3)] {
+            let p = TempProj::bare("utf8-cargo");
+            let prefix = "[package]\nname = \"utf8-crate\"\n# ";
+            let pad = 64 * 1024 - prefix.len() - keep_bytes;
+            let body = format!("{prefix}{}{ch}tail\n", "a".repeat(pad));
+            assert!(body.len() > 64 * 1024);
+            std::fs::write(p.join("Cargo.toml"), &body).unwrap();
+            let (runner, (ws, run)) = inspect_manifests(p.path(), None, false);
+            assert_eq!(
+                (runner, ws.as_deref(), run),
+                (Some("cargo test"), Some("utf8-crate"), Some("cargo test <name>")),
+                "Cargo.toml failed for char {ch:?} split after {keep_bytes} bytes"
+            );
+        }
+
+        // go.mod and Makefile with 4-byte / 3-byte UTF-8 char straddling byte 65,536.
+        let go = TempProj::bare("utf8-go");
+        let go_pfx = "module github.com/acme/utf8mod\n// ";
+        std::fs::write(go.join("go.mod"), format!("{go_pfx}{}🦀end\n", "x".repeat(64 * 1024 - go_pfx.len() - 3))).unwrap();
+        assert_eq!(
+            inspect_manifests(go.path(), None, false),
+            (Some("go test"), (Some("github.com/acme/utf8mod".into()), Some("go test ./<pkg> -run <Name>")))
+        );
+        let mk = TempProj::bare("utf8-make");
+        let mk_pfx = "test:\n\t@true\n# ";
+        std::fs::write(mk.join("Makefile"), format!("{mk_pfx}{}—end\n", "x".repeat(64 * 1024 - mk_pfx.len() - 2))).unwrap();
+        assert_eq!(inspect_manifests(mk.path(), None, false), (Some("make test"), (None, Some("make test"))));
+
+        // Genuinely invalid UTF-8 in the middle still fails decoding cleanly.
+        let bad = TempProj::bare("bad-utf8");
+        std::fs::write(bad.join("go.mod"), b"module bad/\xff/mod\n").unwrap();
+        assert_eq!(inspect_manifests(bad.path(), None, false), (Some("go test"), (None, None)));
     }
 }
