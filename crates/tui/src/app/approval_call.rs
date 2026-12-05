@@ -313,7 +313,7 @@ impl Call {
             // Looked for only until the call is read: a frame then costs the rows in view.
             let held_below = !read && rows[(top + shown).max(self.seen)..].iter().any(|(kind, _)| hold_all || *kind == Kind::Runs);
             let (how, style) = if held_below {
-                ("pgdn shows the rest: read to the end to allow", theme::WARN_BOLD)
+                ("pgdn: read to the end to allow", theme::WARN_BOLD)
             } else {
                 ("pgup/pgdn scroll", Style::default().fg(theme::DIM))
             };
