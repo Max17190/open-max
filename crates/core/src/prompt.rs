@@ -107,7 +107,8 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file/grep/glob; edit_file/write_file; chain bash; without repeating file contents."
+        Parallel read_file/grep/glob; edit_file/write_file; chain bash. \
+        Match exact spec; script over long CoT; concise without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -125,7 +126,11 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     };
     if let Some((idx, rows)) = memory { push("memory index", MEMORY_SECTION_HEADER, &idx); breakdown.memory = rows; }
     if let Some(g) = project_grounding_in(project_root, Some(&scan)) { push("project grounding", "\n\nEnv: ", &g); }
-    if let Some(m) = project_map_in(project_root, Some(&scan)) { push("project layout map", "\nFiles:\n", &m); }
+    match project_map_in(project_root, Some(&scan)) {
+        Some(m) => push("project layout map", "\nFiles:\n", &m),
+        None if scan.ok => push("project layout map", "\nFiles: ", "(empty)"),
+        None => {}
+    }
     if !registry.skills.is_empty() {
         let (mut out, mut omitted) = (String::new(), registry.skills_omitted);
         for (line, ok) in skill_index_lines(project_root, &registry.skills) {
@@ -347,7 +352,7 @@ fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> Option<
     type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
     let key = std::env::var_os("PATH");
-    let mut g = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = crate::lock(CACHE.get_or_init(|| std::sync::Mutex::new(None)));
     let bin = match &*g {
         Some((k, v)) if *k == key => v.clone(),
         _ => g.insert((key.clone(), path_bin_hint(key.as_deref()))).1.clone(),
@@ -710,9 +715,9 @@ fn project_map_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String
                     let (fc, _) = collapse_single_child_chain(full.clone(), in_git, &mut ch, glob, false);
                     if fc != *full { loc.push((idx, fc.strip_prefix(&root_c).ok().map(|r| (r.to_path_buf(), ch)))); }
                 }
-                if !loc.is_empty() { rc.lock().unwrap_or_else(|e| e.into_inner()).extend(loc); }
+                if !loc.is_empty() { crate::lock(&rc).extend(loc); }
             }));
-            for (idx, hit) in std::mem::take(&mut *res.lock().unwrap_or_else(|e| e.into_inner())) { pre_col.insert(idx, hit); }
+            for (idx, hit) in std::mem::take(&mut *crate::lock(&res)) { pre_col.insert(idx, hit); }
         }
         for (idx, (is_file, mut path, parent_idx, rel_opt, nd, chain_opt, collapsed)) in tier_entries.into_iter().enumerate() {
             if parent_idx.is_some_and(|i| !shown.contains(parents[i].as_str())) { omitted += 1; continue; }
@@ -988,5 +993,31 @@ mod tests {
         }
         let big_map = project_map(big.path()).unwrap();
         assert!(big_map.contains("more entries"), "{big_map}");
+    }
+
+    #[test]
+    fn apex_v13_universal_prompt_budget_all_fixtures_and_empty_workspace_map() {
+        let empty = TempProj::bare("empty-ws");
+        let p_empty = system_prompt(empty.path(), &Registry::builtin_only());
+        assert!(p_empty.contains("\nFiles: (empty)"), "empty workspace must emit Files: (empty): {p_empty}");
+
+        // Dotfile-only workspace (zero visible entries) also emits Files: (empty).
+        std::fs::create_dir_all(empty.join(".git")).unwrap();
+        std::fs::write(empty.join(".gitignore"), "*.tmp\n").unwrap();
+        let p_dot = system_prompt(empty.path(), &Registry::builtin_only());
+        assert!(p_dot.contains("\nFiles: (empty)"), "dotfile-only workspace must emit Files: (empty): {p_dot}");
+
+        // Nonexistent workspace root does not emit Files: (empty).
+        let missing = empty.join("does-not-exist");
+        assert!(!system_prompt(&missing, &Registry::builtin_only()).contains("Files:"));
+
+        // Path-free base prompt + every committed tools fixture stays <= CAP (2,850).
+        let (_, bd) = system_prompt_with_breakdown(empty.path(), &Registry::builtin_only(), MIN_AGENTS_MD_BYTES);
+        let path_free = bd.components[0].1 - empty.path().to_string_lossy().len();
+        let fdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built-in-prompt");
+        for name in ["tools-linux.json", "tools-linux-image-input.json", "tools-macos.json", "tools-macos-image-input.json"] {
+            let tools_len = std::fs::read_to_string(fdir.join(name)).unwrap().len();
+            assert!(path_free + tools_len <= 2_850, "{name}: {path_free} + {tools_len} > 2850");
+        }
     }
 }

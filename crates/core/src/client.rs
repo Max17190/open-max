@@ -815,10 +815,7 @@ pub(super) fn cached_tools<T>(c: &ToolCache<T>, tools: &str, f: impl FnOnce(&str
 pub(super) fn make_tool_call(id: String, name: String, arguments: String, extra_content: Option<Box<RawValue>>) -> ToolCall {
     ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments }, extra_content }
 }
-/// L2.1 prep helper: returns a ready `ToolCall` once streamed arguments form a
-/// complete JSON object (for speculative dispatch once `StreamDelta::ToolCallReady`
-/// is wired into `stream.rs` + `agent.rs` post-merge).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn try_ready_tool_call(id: &str, name: &str, arguments: &str) -> Option<ToolCall> {
     if id.is_empty() || name.is_empty() { return None; }
     let trimmed = arguments.trim();

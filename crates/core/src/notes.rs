@@ -78,7 +78,7 @@ pub(crate) fn store_note(msgs: &mut Msgs, note: Option<&str>) {
 pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     Some(match core.settings_disk_changed()? {
         Ok(()) => {
-            let s = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let s = crate::lock(&core.settings);
             let ep = s.provider.as_deref().filter(|p| !p.trim().is_empty()).unwrap_or(&s.base_url);
             format!("[settings.json changed on disk. Settings are read at launch: this session still runs {} via {ep}, and the new values apply from the next openmax launch. Switching this session's model is /model, which the user runs; the TUI rewrites settings.json on /model and settings changes, overwriting manual edits.]", s.model)
         }
@@ -233,15 +233,16 @@ pub(crate) fn git_top(root: &Path) -> Opt<PathBuf> {
     let t = s.trim();
     (!t.is_empty()).then(|| fs::canonicalize(t).unwrap_or_else(|_| PathBuf::from(t)))
 }
-pub(crate) fn parse_porcelain_z(raw: &str, top: &Path) -> Vec<(bool, PathBuf)> {
-    let (mut out, mut it) = (Vec::new(), raw.split('\0'));
+fn parse_porcelain_z(raw: &str, top: &Path) -> (Vec<PathBuf>, bool) {
+    let (mut out, mut staged, mut it) = (Vec::new(), false, raw.split('\0'));
     while let Some(e) = it.next() {
         let b = e.as_bytes();
         if b.len() < 4 || b[2] != b' ' { continue; }
+        staged |= b[0] != b' ' && b[0] != b'?';
         if matches!(b[0], b'R' | b'C') || matches!(b[1], b'R' | b'C') { let _ = it.next(); }
-        if !e[3..].is_empty() { out.push((&b[..2] != b"??", top.join(&e[3..]))); }
+        if !e[3..].is_empty() { out.push(top.join(&e[3..])); }
     }
-    out
+    (out, staged)
 }
 fn stamp_lim(p: &Path, lim: u64) -> Stamp {
     let m = fs::metadata(p).ok().filter(|m| m.is_file())?;
@@ -312,6 +313,9 @@ fn is_compiled_binary(p: &Path) -> bool {
     let mut b = [0u8; 4];
     fs::File::open(p).ok().and_then(|mut f| f.read_exact(&mut b).ok()).is_some()
         && (b == *b"\x7fELF" || matches!(b, [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xca, 0xfe, 0xba, 0xbe]))
+}
+fn is_build_artifact_path(p: &Path) -> bool {
+    has_ext(p, "o|a|so|dylib|dll") || is_compiled_binary(p)
 }
 fn is_artifact_path(p: &Path) -> bool {
     const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|gcov|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
@@ -502,26 +506,14 @@ fn snapshot_ws(root: &Path, is_git: bool, top: Opt<&Path>, tracked: &Stamps, idx
     }
     let cur_sig = read_git_idx_sig(root);
     let can_fast = cur_sig.as_ref().is_some_and(|(im, hd)| {
-        idx_sig.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(pm, phd, clean_idx)| *clean_idx && pm == im && phd == hd)
+        crate::lock(idx_sig).as_ref().is_some_and(|(pm, phd, clean_idx)| *clean_idx && pm == im && phd == hd)
     });
     if can_fast && fast_git_snap(root, tracked, &mut snap) { return snap; }
     let top = top.unwrap_or(root);
     let raw = git_out(root, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-unormal", "--", "."]);
-    let mut has_staged = false;
-    {
-        let mut it = raw.split('\0');
-        while let Some(e) = it.next() {
-            let b = e.as_bytes();
-            if b.len() >= 4 && b[2] == b' ' {
-                if b[0] != b' ' && b[0] != b'?' { has_staged = true; }
-                if matches!(b[0], b'R' | b'C') || matches!(b[1], b'R' | b'C') { let _ = it.next(); }
-            }
-        }
-    }
-    if let Some((im, hd)) = cur_sig {
-        *idx_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some((im, hd, !has_staged));
-    }
-    for (_, p) in parse_porcelain_z(&raw, top) {
+    let (paths, has_staged) = parse_porcelain_z(&raw, top);
+    if let Some((im, hd)) = cur_sig { *crate::lock(idx_sig) = Some((im, hd, !has_staged)); }
+    for p in paths {
         if !is_meta(&p.strip_prefix(root).unwrap_or(&p).to_string_lossy()) {
             snap.entry(p.clone()).or_insert_with(|| snap_stamp(&p));
             if snap.len() >= tracked.len() + 64 { break; }
@@ -609,25 +601,40 @@ pub(crate) fn is_inplace_flag(f: &str) -> bool {
     let ok = |r: &str| !r.starts_with('-') && r.chars().take_while(|&c| !"MmIefFdDVCxv".contains(c)).any(|c| c == 'i');
     f.starts_with("--in-place") || f.strip_prefix('-').is_some_and(ok)
 }
-pub(crate) fn has_file_redir(s: &str) -> bool {
-    let (b, mut i, mut q) = (s.as_bytes(), 0, 0u8);
-    let end = |c: Option<&u8>| c.is_none_or(|&x| matches!(x, b' ' | b'\t' | b';' | b'|' | b'&' | b'\n' | b')' | b'\'' | b'"'));
+fn file_redir_state(s: &str) -> (bool, bool) {
+    let (b, mut i, mut q, mut any, mut art) = (s.as_bytes(), 0, 0u8, false, true);
+    let end = |c: Opt<&u8>| c.is_none_or(|&x| b" \t;|&)\n'\"".contains(&x));
     while i < b.len() {
         match (q, b[i]) {
             (0 | b'"', b'\\') => i += 1,
             (0, b'\'' | b'"') => q = b[i],
             (0, b'>') => {
-                let r = s[i + 1..].trim_start_matches(['>', ' ', '\t', '\'', '"']);
-                let fd = (r.starts_with("&1") || r.starts_with("&2") || r.starts_with("&-")) && end(r.as_bytes().get(2));
-                let null = r.starts_with("/dev/null") && end(r.as_bytes().get(9));
-                if !fd && !null { return true; }
+                let after = s[i + 1..].strip_prefix('|').or_else(|| s[i + 1..].strip_prefix('>')).unwrap_or(&s[i + 1..]);
+                let raw = after.trim_start_matches([' ', '\t']);
+                let r = raw.trim_start_matches(['\'', '"']);
+                let fd = ["&1", "&2", "&-"].iter().any(|p| r.starts_with(p)) && end(r.as_bytes().get(2));
+                if !fd && !(r.starts_with("/dev/null") && end(r.as_bytes().get(9))) {
+                    any = true;
+                    let w = shell_words(raw).into_iter().next().unwrap_or("");
+                    let tok = w.split([';', '|', '&', '\n', ')']).next().unwrap_or("").trim_matches(['\'', '"']);
+                    art &= !tok.is_empty() && !tok.starts_with(['&', '$', '(']) && is_artifact_path(Path::new(tok));
+                }
             }
             (x, c) if x == c => q = 0,
             _ => {}
         }
         i += 1;
     }
-    false
+    (any, any && art)
+}
+pub(crate) fn has_file_redir(s: &str) -> bool { file_redir_state(s).0 }
+fn is_art_redir_v(t: &str) -> bool {
+    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf|gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as";
+    let ws = shell_words(clean_seg(t));
+    let (w, a) = seg_cmd_slice(&ws);
+    !t.contains("<<") && !is_pure_file_write_cmd(t) && !is_bash_file_edit(t)
+        && !is_recall_only_cmd(t) && !has_tok(RO, w) && !a.iter().any(|&x| matches!(x, "-V" | "--version" | "--help" | "-h"))
+        && file_redir_state(t).1
 }
 fn strip_spill_log_paths(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains("; bounded output log saved to ") { return std::borrow::Cow::Borrowed(s); }
@@ -1704,10 +1711,12 @@ impl<'a> ClosingCheck<'a> {
             c.is_empty() || matches!(cmd_head(c).0, "perl" | "awk") || is_pure_file_write_cmd(c)
         };
         let pure_wr = is_pure_file_write_cmd(&cmd) || (changed && segs.iter().all(pa_seg));
-        let (trv, rec, redir) = (triv(&cmd), is_recall_only_cmd(&cmd), cmd.contains('>') || cmd.contains("<<"));
-        let all_art = chg.iter().all(|(p, _)| is_artifact_path(p));
-        let ok_a = clean_pass && !del && !chg.is_empty() && all_art;
-        let art = ok_a && !trv && !pure_wr && !(was_dirty && redir);
+        let (trv, rec) = (triv(&cmd), is_recall_only_cmd(&cmd));
+        let all_art = chg.iter().all(|(p, _)| is_artifact_path(p) && !self.st.tool_edited.contains(p));
+        let build_only = was_dirty && (chg.iter().any(|(p, _)| is_build_artifact_path(p))
+            || segs.iter().all(|(s, _)| { let w = cmd_head(clean_seg(s)).0; w.is_empty() || has_tok("gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as|cd|export|set|mkdir", w) }));
+        let pure_redir = cmd.contains("<<") || segs.iter().any(|(s, _)| has_file_redir(s) && !is_art_redir_v(s.trim()));
+        let art = clean_pass && !del && !chg.is_empty() && all_art && !build_only && !trv && !pure_wr && !rec && !(was_dirty && pure_redir);
         let already_asked = self.st.unverified_asked_cycle == Some(self.st.edit_cycle);
         let verify_art_only = already_asked && !trv && !pure_wr && !rec && !del_tr && !chg.is_empty()
             && chg.iter().all(|(p, _)| is_verify_artifact_path(p) && !self.st.tool_edited.contains(p));
@@ -1759,11 +1768,14 @@ impl<'a> ClosingCheck<'a> {
                 match seg_cmd_slice(&ws) {
                     ("cargo", a) => a.first() == Some(&"fmt"),
                     ("git", a) => matches!(a.first().copied(), Some("checkout" | "restore" | "reset" | "apply" | "stash")),
+                    ("gcc" | "g++" | "clang" | "clang++" | "cc" | "c++" | "rustc" | "ar" | "ld" | "as", _) => true,
                     _ => is_bash_file_edit(t),
                 }
             };
             let v = |t: &str| !t.is_empty() && !triv(t) && !is_pure_file_write_cmd(t) && !is_recall_only_cmd(t) && !is_mut_tail(t);
-            has_work && !r.is_empty() && r.iter().all(|(s, _)| !has_file_redir(s) && !s.contains("<<") && !is_mut_tail(s.trim())) && r.iter().any(|(s, _)| v(s.trim()))
+            has_work && !r.is_empty()
+                && r.iter().all(|(s, _)| (!has_file_redir(s) || is_art_redir_v(s.trim())) && !s.contains("<<") && !is_mut_tail(s.trim()))
+                && r.iter().any(|(s, _)| v(s.trim()))
         });
         let q_assert = segs.iter().any(|(s, _)| {
             let ws = shell_words(s);
@@ -1787,11 +1799,12 @@ impl<'a> ClosingCheck<'a> {
         } else {
             self.st.had_non_triv_bash |= non_triv;
             let unb = !changed && non_triv && !crash && !self.st.last_bash_failed;
+            let verified = art || verify_art_only || (changed && trailing_v) || (!changed && non_triv);
             if clean_pass {
-                if !changed && non_triv && self.st.clean_verify_digests.len() < 8 {
+                if verified && non_triv && self.st.clean_verify_digests.len() < 8 {
                     self.st.clean_verify_digests.insert(u64::from_le_bytes(ws_digest(&cmd, false)[..8].try_into().unwrap()));
                 }
-                if (art && !was_dirty) || verify_art_only || (changed && trailing_v) || (!changed && non_triv) { self.mark_verified(); }
+                if verified { self.mark_verified(); }
                 else if self.st.mutated.is_empty() && !trv && !rec { self.st.last_bash_failed = false; }
             } else if unb && self.st.unverified_asked_cycle == Some(self.st.edit_cycle) { self.st.audit_turns.3 = Some(self.st.edit_cycle); }
         }
@@ -1822,7 +1835,8 @@ impl<'a> ClosingCheck<'a> {
         let unv = pre && r >= 3 && dirty && s.unverified_asked_cycle != cyc;
         let fail = pre && (!s.mutated.is_empty() || s.had_non_triv_bash) && s.last_bash_failed && !s.edited_after_bash && !s.asked[0];
         let debt = pre && !s.asked[3] && !s.failed_test_cmds.is_empty();
-        let audit = (!dirty || s.audit_turns.3 == cyc) && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && s.clean_verify_digests.len() < 2 && r >= 5;
+        let audit = ((!dirty && s.unverified_asked_cycle != cyc) || s.audit_turns.3 == cyc)
+            && ws_ed && !s.last_bash_failed && !s.spec_audited && !s.had_full_suite_pass && s.clean_verify_digests.len() < 2 && r >= 6;
         let mut note = if unv && (s.edited_after_bash || !fail) {
             s.unverified_asked_cycle = cyc;
             Some(UNVERIFIED_EDIT_NOTE.into())
@@ -2039,6 +2053,27 @@ pub(crate) fn cut_kind(max: usize, r: &crate::client::CompletionResult) -> CutKi
         _ if txt > margin => CutKind::Text,
         _ => CutKind::Thought,
     }
+}
+pub(crate) fn classify_cut(
+    ep: &crate::providers::ActiveEndpoint, r: &crate::client::CompletionResult, content: &str,
+    limit: usize, rounds: usize, stops: &mut Vec<u64>, cs: &mut crate::providers::CutState,
+) -> (bool, bool, CutKind, bool, bool, bool) {
+    let (trim, empty_tc) = (content.trim(), r.tool_calls.is_empty());
+    let (silent, rep) = (trim.is_empty() && empty_tc, r.repeats_a_stop(stops, limit));
+    let hit = r.hit_output_cap(if ep.reports_cuts { usize::MAX } else { limit });
+    let fr = r.finish_reason.as_str();
+    let short_ok = !(fr == "stop" && !trim.is_empty() && (rounds > 0 || trim.len() >= 128));
+    let cap_u = (limit.min(crate::providers::THOUGHT_MAX_ASK) as u64).saturating_mul(7);
+    let est_txt = 2 * estimate_tokens(content.len()) as u64;
+    let hi_r = r.usage.is_some_and(|u| u.reasoning_tokens.unwrap_or_else(|| u.completion_tokens.saturating_sub(est_txt)).saturating_mul(10) >= cap_u);
+    let near = !ep.reports_cuts && ep.chatgpt.is_none() && empty_tc && !hit && trim.len() < 256
+        && short_ok && !matches!(fr, "cancelled" | crate::client::TRUNCATED) && hi_r;
+    let capped = fr != "refusal" && (hit || (silent && rep) || near);
+    let kind = if near { CutKind::Thought } else { cut_kind(limit, r) };
+    let has_r = r.reasoning_content.is_some() || r.reasoning.is_some() || r.reasoning_details.is_some();
+    let (ct, is_th) = (capped && has_r, kind == CutKind::Thought);
+    let tl = cs.note_thought_cut((ct || r.dropped_cut_thinking) && silent && is_th, limit, ep.reply_ceiling);
+    (silent, capped, kind, ct, tl, !tl && (ct || !trim.is_empty()))
 }
 #[cold]
 pub(crate) fn written_call_recovery(text: &str, schemas: &serde_json::Value) -> Opt<String> {
@@ -2374,19 +2409,16 @@ mod tests {
         rec_bash(&mut cc_spec, "python3 check.py", true, "ok", || {});
         assert!(cc_spec.note_if_due_with_env(4, 20, false, None).is_none());
         cc_spec.st.executed_rounds = 5;
-        assert_eq!(cc_spec.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert!(cc_spec.note_if_due_with_env(6, 20, false, None).is_none());
+        assert!(cc_spec.note_if_due_with_env(5, 20, false, None).is_none());
+        cc_spec.st.executed_rounds = 6;
+        assert_eq!(cc_spec.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert!(cc_spec.note_if_due_with_env(7, 20, false, None).is_none());
         // is_bash_file_edit flags inline patching (`python -c`, `-uc`, heredoc, `sed -i`) but not `.py` scripts (even with `-c` script args).
         assert!(!is_bash_file_edit("python3 eval_check.py && python scripts/gen.py -c config.yaml"));
         assert!(is_bash_file_edit("python3 -c \"open('a.txt','w').write('x')\""));
         assert!(is_bash_file_edit("python3 -uc \"open('a.txt','w').write('x')\""));
         assert!(is_bash_file_edit("python3 <<'EOF'\nopen('a.txt','w').write('x')\nEOF"));
         assert!(is_bash_file_edit("sed -i 's/a/b/' a.txt"));
-        fs::write(dir.join("a.txt"), "v2\n").unwrap();
-        rec_edit(&mut cc_spec, "edit_file", "a.txt", None, "ok");
-        fs::write(dir.join("a.txt"), "v1\n").unwrap();
-        rec_edit(&mut cc_spec, "edit_file", "a.txt", None, "ok");
-        assert!(!cc_spec.is_dirty() && cc_spec.note_if_due_with_env(6, 20, false, None).is_none());
 
         cc.st.emitted_count = 0;
         fs::write(dir.join("a.txt"), "v2\n").unwrap();
@@ -2603,7 +2635,7 @@ mod tests {
         fs::write(&app, "print(1)\n").unwrap();
         let mk_tc = |n: &str, a: serde_json::Value| ToolCall { id: "c".into(), kind: "function".into(), function: ToolCallFunction { name: n.into(), arguments: a.to_string() }, extra_content: None };
 
-        // 1. UNVERIFIED_EDIT_NOTE never suppresses SPEC_AUDIT_NOTE on the next clean stop!
+        // 1. UNVERIFIED_EDIT_NOTE followed by a clean verification does NOT cascade SPEC_AUDIT_NOTE!
         let mut cc = ClosingCheck::new(&dir);
         fs::write(&app, "print(2)\n").unwrap();
         cc.record("write_file", &serde_json::json!({"path": "app.py", "content": "print(2)\n"}), true, true, "ok", None);
@@ -2616,14 +2648,13 @@ mod tests {
         }
         assert!(!is_recall_only_cmd("openmax --recall foo && pytest -q"));
         assert_eq!(cc.note_if_due_with_env(4, 30, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
-        // Now run a real passing verification -> next clean stop MUST emit SPEC_AUDIT_NOTE!
+        // Now run a real passing verification -> next clean stop exits immediately with ZERO redundant SPEC_AUDIT_NOTE!
         cc.record("bash", &serde_json::json!({"command": "python3 app.py"}), true, true, "2\n", None);
         cc.end_round(true);
         assert!(!cc.is_dirty());
-        assert_eq!(cc.note_if_due_with_env(6, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert_eq!(cc.note_if_due_with_env(7, 30, false, None), None);
+        assert_eq!(cc.note_if_due_with_env(6, 30, false, None), None);
 
-        // 2. CLEAN_PASS_CONVERGE_NOTE never suppresses SPEC_AUDIT_NOTE!
+        // 2. CLEAN_PASS_CONVERGE_NOTE after 6 RO rounds; zero-clean-verify revert still triggers SPEC_AUDIT_NOTE without stamping unverified_asked_cycle!
         let mut cc2 = ClosingCheck::new(&dir);
         fs::write(&app, "print(3)\n").unwrap();
         cc2.record("write_file", &serde_json::json!({"path": "app.py", "content": "print(3)\n"}), true, true, "ok", None);
@@ -2638,6 +2669,7 @@ mod tests {
         }
         assert_eq!(cc2.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
         assert_eq!(cc2.note_if_due_with_env(8, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc2.note_if_due_with_env(9, 30, false, None), None);
 
         // 3. All 6 coaching nudges cap strictly at 3 per category per turn, while LONG_BASH_PACE_NOTE stays uncapped across cycles.
         let mut nc = ClosingCheck::new(&dir);
@@ -2761,10 +2793,10 @@ mod tests {
         // perl that mutates a file on disk (changed == true) must NOT mark verified.
         rec_bash(&mut cc1, "perl -e 'open F, \">\", \"app.py\"'", true, "", || fs::write(&app, "x = 3\n").unwrap());
         assert!(cc1.is_dirty());
-        // Exit-0 read-only perl validation clears dirty & unlocks SPEC_AUDIT_NOTE!
+        // Exit-0 read-only perl validation clears dirty & suppresses redundant SPEC_AUDIT_NOTE!
         rec_bash(&mut cc1, "perl -ne 'die unless /x/' app.py", true, "", || {});
         assert!(!cc1.is_dirty());
-        assert_eq!(cc1.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc1.note_if_due_with_env(5, 20, false, None), None);
         assert!(SPEC_AUDIT_NOTE.contains("verbatim") && SPEC_AUDIT_NOTE.contains("non-destructive check") && !SPEC_AUDIT_NOTE.contains("perturbed/unseen") && !SPEC_AUDIT_NOTE.contains("independent reference") && SPEC_AUDIT_NOTE.contains("reply concisely"));
 
         // Bug 2: asked_failure & asked_daemon independence.
@@ -2782,10 +2814,16 @@ mod tests {
             rec_bash(&mut cc2, "python3 app.py", false, "Error: exit code 1\nboom", || {});
             assert_eq!(cc2.note_if_due_with_env(4, 20, false, None).as_deref(), Some(FAILING_BASH_NOTE));
             assert!(cc2.st.asked[0] && !cc2.st.asked[1]);
-            // Bug 3: Even after 2 pre-spec closing notes (emitted_count == 2), clean pass STILL emits SPEC_AUDIT_NOTE (total 3)!
+            // Bug 3: Even after 2 pre-spec closing notes (emitted_count == 2), masked-verify stop STILL emits SPEC_AUDIT_NOTE (total 3),
+            // whereas clean verify stops cleanly without cascading!
             rec_bash(&mut cc2, "python3 app.py", true, "ok", || {});
-            cc2.st.executed_rounds = 5;
-            assert_eq!(cc2.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        cc2.st.executed_rounds = 6;
+        assert_eq!(cc2.note_if_due_with_env(6, 20, false, None), None);
+        fs::write(&app, "x = 41\n").unwrap();
+        rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
+        fs::write(&app, "x = 4\n").unwrap();
+        rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
+        assert_eq!(cc2.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
             assert_eq!(cc2.st.emitted_count, 3);
             assert!(cc2.note_if_due_with_env(6, 20, false, None).is_none());
 
@@ -2818,10 +2856,10 @@ mod tests {
         // Residual masked-verify dirty state after UNVERIFIED_EDIT_NOTE must not starve SPEC_AUDIT_NOTE,
         // while subsequent unhandled crash clears unblock and is_spec_audited stays false while dirty.
         let mut cc_unb = ClosingCheck::new(&dir);
-        cc_unb.st.executed_rounds = 5;
+        cc_unb.st.executed_rounds = 6;
         rec_edit(&mut cc_unb, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc_unb, "python3 app.py; echo done", true, "done", || {});
-        assert_eq!(cc_unb.note_if_due_with_env(5, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+        assert_eq!(cc_unb.note_if_due_with_env(6, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
         rec_bash(&mut cc_unb, "python3 app.py; echo exit=$?; cmp a b && echo OK", true, "OK", || {});
         rec_bash(&mut cc_unb, "python3 app.py | head -5", true, "Traceback (most recent call last):\nRuntimeError: x", || {});
         assert_eq!(cc_unb.note_if_due_with_env(6, 20, false, None), None);
@@ -2890,24 +2928,25 @@ mod tests {
             assert!(has_unhandled_crash_output(crash), "crash missed: {crash:?}");
         }
 
-        // Bug 6: outside-root real edit counts in has_ws_edit & triggers SPEC_AUDIT_NOTE; scratch does not.
+        // Bug 6: outside-root real edit counts in has_ws_edit; clean verify skips SPEC_AUDIT_NOTE, zero-clean-verify revert triggers it.
         let outside = temp_ws("v11-out");
         let out_py = outside.join("sol.py");
         fs::write(&out_py, "print(1)\n").unwrap();
         let mut cc6 = ClosingCheck::new(&dir);
-        cc6.st.executed_rounds = 5;
+        cc6.st.executed_rounds = 6;
         rec_edit(&mut cc6, "write_file", &out_py.to_string_lossy(), None, "ok");
         rec_bash(&mut cc6, "python3 /app/check.py", true, "ok", || {});
         assert!(cc6.has_ws_edit());
-        assert_eq!(cc6.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc6.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         let _ = fs::remove_dir_all(&outside);
 
         // Bug 7: post_spec_audit_turns >= 1 triggers CLEAN_PASS_CONVERGE_NOTE immediately after the 1 audit check passes with no edits.
         let mut cc7 = ClosingCheck::new(&dir);
-        cc7.st.executed_rounds = 5;
+        cc7.st.executed_rounds = 6;
+        fs::write(&app, "x = 7\n").unwrap();
         rec_edit(&mut cc7, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7, "python3 app.py", true, "ok", || {});
-        assert_eq!(cc7.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc7.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         cc7.end_round(true);
         cc7.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
         assert_eq!(cc7.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
@@ -2930,10 +2969,11 @@ mod tests {
 
         // Post-audit failure (silent exit-1, failed edit, masked crash, or unpaid test debt) suppresses CLEAN_PASS_CONVERGE_NOTE.
         let mut cc7f = ClosingCheck::new(&dir);
-        cc7f.st.executed_rounds = 5;
+        cc7f.st.executed_rounds = 6;
+        fs::write(&app, "x = 9\n").unwrap();
         rec_edit(&mut cc7f, "edit_file", "app.py", None, "ok");
         rec_bash(&mut cc7f, "python3 app.py", true, "ok", || {});
-        assert_eq!(cc7f.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc7f.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
         for _ in 0..2 {
             cc7f.end_round(true);
             cc7f.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 -c 'print(1)'"}))]);
@@ -2979,7 +3019,8 @@ mod tests {
         assert!(!debt_cc.st.had_full_suite_pass, "unverified edit during test must not set had_full_suite_pass");
         debt_cc.observe_test_cmd("cargo test", true, true, true);
         assert!(debt_cc.st.failed_test_cmds.is_empty() && debt_cc.st.had_full_suite_pass);
-        // Full repo suite pass skips SPEC_AUDIT_NOTE; subsequent edit clears it and ad-hoc check still triggers SPEC_AUDIT_NOTE.
+        // Full repo suite pass skips SPEC_AUDIT_NOTE; subsequent edit + 1 clean ad-hoc verify also skips SPEC_AUDIT_NOTE,
+        // while a zero-clean-verify revert triggers it once.
         let suite_f = dir.join("suite.rs");
         fs::write(&suite_f, "fn v1() {}\n").unwrap();
         let mut scc = ClosingCheck::new(&dir);
@@ -2989,7 +3030,7 @@ mod tests {
         assert!(scc.note_if_due_with_env(6, 20, false, None).is_none(), "clean full suite pass must skip SPEC_AUDIT_NOTE");
         scc.record("edit_file", &serde_json::json!({"path": "suite.rs"}), true, true, "ok", None);
         scc.record("bash", &serde_json::json!({"command": "python3 check.py"}), true, true, "ok", None);
-        assert_eq!(scc.note_if_due_with_env(8, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE), "ad-hoc verify after new edit must still emit SPEC_AUDIT_NOTE");
+        assert_eq!(scc.note_if_due_with_env(8, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE), "single ad-hoc check after new edit triggers SPEC_AUDIT_NOTE once");
         // L2: is_spec_audited resets on subsequent workspace edit cycle.
         assert!(cc7.is_spec_audited());
         cc7.advance_edit_cycle(true);
@@ -3244,7 +3285,7 @@ mod tests {
             assert_eq!(!cc3.is_dirty(), want_clean, "trailing_v mismatch for `{cmd}`");
         }
 
-        // Bug 4: 2 distinct clean non-mutating verify cmds suppress SPEC_AUDIT_NOTE; 1 cmd or duplicate cmd still fires it; edit_cycle clears it.
+        // Bug 4 (Apex v13.1): >=2 distinct clean non-trivial verifies suppress SPEC_AUDIT_NOTE; 1 ad-hoc check at r>=6 still audits once.
         let mut cc4 = ClosingCheck::new(&dir);
         cc4.st.executed_rounds = 6;
         fs::write(&app, "x = 4\n").unwrap();
@@ -3261,13 +3302,149 @@ mod tests {
         rec_bash(&mut cc4b, "python3 check_a.py", true, "ok", || {});
         rec_bash(&mut cc4b, "python3 check_b.py", true, "ok", || {});
         assert_eq!(cc4b.st.clean_verify_digests.len(), 2);
-        assert_eq!(cc4b.note_if_due_with_env(6, 20, false, None), None, "2 distinct clean verify cmds must suppress SPEC_AUDIT_NOTE");
-        // New edit clears clean_verify_digests; 1 verify triggers SPEC_AUDIT_NOTE again!
+        assert_eq!(cc4b.note_if_due_with_env(6, 20, false, None), None);
+        // New edit clears clean_verify_digests; 1 ad-hoc check audits once, 2 suppresses!
         fs::write(&app, "x = 6\n").unwrap();
         rec_edit(&mut cc4b, "edit_file", "app.py", None, "ok");
         assert!(cc4b.st.clean_verify_digests.is_empty());
         rec_bash(&mut cc4b, "python3 check_a.py", true, "ok", || {});
         assert_eq!(cc4b.note_if_due_with_env(7, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apex_v13_zero_fp_closing_check_regressions() {
+        let dir = temp_ws("v13-zero-fp");
+
+        // Bug A.1: write_file("steal.py") -> bash("python3 steal.py") creating stolen_A1.npy
+        // MUST mark verified (even though was_dirty==true!) and record clean_verify_digests (no SPEC_AUDIT_NOTE).
+        let steal_py = dir.join("steal.py");
+        fs::write(&steal_py, "print('stealing')\n").unwrap();
+        let mut cc_a = ClosingCheck::new(&dir);
+        cc_a.st.executed_rounds = 5;
+        rec_edit(&mut cc_a, "write_file", "steal.py", None, "wrote steal.py");
+        assert!(cc_a.is_dirty());
+        rec_bash(&mut cc_a, "python3 steal.py", true, "done", || {
+            fs::write(dir.join("stolen_A1.npy"), b"\x93NUMPY").unwrap();
+        });
+        assert!(!cc_a.is_dirty(), "steal.py creating stolen_A1.npy must mark verified");
+        assert_eq!(cc_a.st.clean_verify_digests.len(), 1, "artifact-emitting clean verify must record digest");
+        assert_eq!(cc_a.note_if_due_with_env(5, 20, false, None), None);
+
+        // Bug A.2: sqlite3 creating/updating .gcda coverage data right after write_file MUST mark verified!
+        let sql_c = dir.join("query.c");
+        fs::write(&sql_c, "int main(){return 0;}\n").unwrap();
+        let mut cc_gcda = ClosingCheck::new(&dir);
+        cc_gcda.st.executed_rounds = 5;
+        rec_edit(&mut cc_gcda, "write_file", "query.c", None, "wrote query.c");
+        assert!(cc_gcda.is_dirty());
+        // Tracked/existing .gcda updated in chg + new untracked .gcda both clear dirty cleanly!
+        let gcda = dir.join("sqlite3.gcda");
+        fs::write(&gcda, b"old").unwrap();
+        cc_gcda.st.mutated.insert(fs::canonicalize(&gcda).unwrap(), file_stamp(&gcda, true));
+        rec_bash(&mut cc_gcda, "sqlite3 :memory: 'SELECT 1;'", true, "1\n", || {
+            fs::write(&gcda, b"updated-gcda").unwrap();
+            fs::write(dir.join("new.gcda"), b"new-gcda").unwrap();
+        });
+        assert!(!cc_gcda.is_dirty(), "sqlite3 updating .gcda must mark verified");
+        assert_eq!(cc_gcda.st.clean_verify_digests.len(), 1);
+        assert_eq!(cc_gcda.note_if_due_with_env(5, 20, false, None), None);
+
+        // Bug A.3: pure redirect write (`echo ok > result.txt`) right after write_file MUST stay dirty!
+        let mut cc_pr = ClosingCheck::new(&dir);
+        cc_pr.st.executed_rounds = 6;
+        fs::write(&steal_py, "print('v2')\n").unwrap();
+        rec_edit(&mut cc_pr, "write_file", "steal.py", None, "wrote steal.py");
+        rec_bash(&mut cc_pr, "echo ok > result.txt", true, "", || {
+            fs::write(dir.join("result.txt"), "ok\n").unwrap();
+        });
+        assert!(cc_pr.is_dirty(), "echo ok > result.txt must NOT mark code verified");
+        assert_eq!(cc_pr.note_if_due_with_env(6, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+
+        // Bug A.4: mutating a tool_edited artifact (e.g. write_file("notes.txt") then bash overwrites notes.txt) stays dirty!
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "v1\n").unwrap();
+        let mut cc_te = ClosingCheck::new(&dir);
+        cc_te.st.executed_rounds = 6;
+        rec_edit(&mut cc_te, "write_file", "notes.txt", None, "wrote notes.txt");
+        rec_bash(&mut cc_te, "python3 steal.py", true, "ok", || {
+            fs::write(&notes, "v2\n").unwrap();
+        });
+        assert!(cc_te.is_dirty(), "bash modifying a tool_edited .txt file must NOT auto-verify as artifact");
+
+        // Bug B.1: `cat > s.py && python3 s.py > out.txt && cat out.txt` (write + run > artifact + inspect) MUST verify!
+        let mut cc_b1 = ClosingCheck::new(&dir);
+        cc_b1.st.executed_rounds = 5;
+        rec_bash(&mut cc_b1, "cat > s.py && python3 s.py > out.txt && cat out.txt", true, "42\n", || {
+            fs::write(dir.join("s.py"), "print(42)\n").unwrap();
+            fs::write(dir.join("out.txt"), "42\n").unwrap();
+        });
+        assert!(!cc_b1.is_dirty(), "cat > s.py && python3 s.py > out.txt && cat out.txt must count as verified");
+        assert_eq!(cc_b1.st.clean_verify_digests.len(), 1);
+        assert_eq!(cc_b1.note_if_due_with_env(5, 20, false, None), None);
+
+        // Bug B.2: write_file("solution.py") then `python3 solution.py > output.txt && cat output.txt` MUST verify!
+        let sol = dir.join("solution.py");
+        fs::write(&sol, "print(99)\n").unwrap();
+        let mut cc_b2 = ClosingCheck::new(&dir);
+        cc_b2.st.executed_rounds = 5;
+        rec_edit(&mut cc_b2, "write_file", "solution.py", None, "wrote solution.py");
+        rec_bash(&mut cc_b2, "python3 solution.py > output.txt && cat output.txt", true, "99\n", || {
+            fs::write(dir.join("output.txt"), "99\n").unwrap();
+        });
+        assert!(!cc_b2.is_dirty(), "python3 solution.py > output.txt && cat output.txt must count as verified");
+        assert_eq!(cc_b2.st.clean_verify_digests.len(), 1);
+        assert_eq!(cc_b2.note_if_due_with_env(5, 20, false, None), None);
+
+        // Bug B.3 (negative): redirecting to CODE file (`s2.py`) or pure write (`echo ok > out.txt`) MUST stay dirty!
+        let mut cc_b3 = ClosingCheck::new(&dir);
+        cc_b3.st.executed_rounds = 6;
+        rec_bash(&mut cc_b3, "cat > s.py && python3 s.py > s2.py && cat s2.py", true, "x=1\n", || {
+            fs::write(dir.join("s.py"), "print('x=1')\n").unwrap();
+            fs::write(dir.join("s2.py"), "x=1\n").unwrap();
+        });
+        assert!(cc_b3.is_dirty(), "redirecting to code file s2.py must stay dirty");
+
+        // Bug C: short (r<=5) & 2-verify stops suppress SPEC_AUDIT_NOTE; r>=6 single ad-hoc check audits once; UNVERIFIED never cascades!
+        let mut cc_c = ClosingCheck::new(&dir);
+        cc_c.st.executed_rounds = 6;
+        fs::write(&sol, "print(100)\n").unwrap();
+        rec_edit(&mut cc_c, "write_file", "solution.py", None, "ok");
+        rec_bash(&mut cc_c, "python3 solution.py", true, "100\n", || {});
+        assert_eq!(cc_c.st.clean_verify_digests.len(), 1);
+        assert_eq!(cc_c.note_if_due_with_env(6, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc_c.note_if_due_with_env(7, 20, false, None), None);
+
+        // H6: compile-only command producing ELF/.o must stay dirty; `gcc && ./app` verifies; `echo > a && python3 -V > b` stays dirty.
+        let main_c = dir.join("main.c");
+        fs::write(&main_c, "int main(){return 0;}\n").unwrap();
+        let mut cc_h6 = ClosingCheck::new(&dir);
+        cc_h6.st.executed_rounds = 6;
+        rec_edit(&mut cc_h6, "write_file", "main.c", None, "ok");
+        rec_bash(&mut cc_h6, "gcc main.c -o app", true, "", || { fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x00").unwrap(); });
+        assert!(cc_h6.is_dirty(), "H6: compile-only gcc emitting ELF binary must stay dirty");
+        rec_bash(&mut cc_h6, "echo fake > out.txt && python3 -V > ver.txt", true, "", || {
+            fs::write(dir.join("out.txt"), "fake\n").unwrap();
+            fs::write(dir.join("ver.txt"), "Python 3\n").unwrap();
+        });
+        assert!(cc_h6.is_dirty(), "H6: pure redirect segment chained with artifact redirect must stay dirty");
+        rec_bash(&mut cc_h6, "gcc main.c -o app && ./app", true, "ok\n", || { fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x01").unwrap(); });
+        assert!(!cc_h6.is_dirty(), "H6: compile && run must mark verified");
+        // Greptile P2: `cat > main.c && gcc main.c -o app > build.log` must stay dirty (compilation != run).
+        let mut cc_p2 = ClosingCheck::new(&dir);
+        cc_p2.st.executed_rounds = 6;
+        rec_bash(&mut cc_p2, "cat > main.c && gcc main.c -o app > build.log", true, "", || {
+            fs::write(&main_c, "int main(){return 1;}\n").unwrap();
+            fs::write(dir.join("app"), b"\x7fELF\x02\x01\x01\x02").unwrap();
+            fs::write(dir.join("build.log"), "ok\n").unwrap();
+        });
+        assert!(cc_p2.is_dirty(), "Greptile P2: compile redirected to build.log must stay dirty");
+
+        let (paths, staged) = parse_porcelain_z("M  staged.rs\0?? new.txt\0R  new_name.rs\0old_name.rs\0", &dir);
+        assert!(staged && paths == vec![dir.join("staged.rs"), dir.join("new.txt"), dir.join("new_name.rs")]);
+        let (paths2, staged2) = parse_porcelain_z(" M unstaged.rs\0?? u.txt\0", &dir);
+        assert!(!staged2 && paths2 == vec![dir.join("unstaged.rs"), dir.join("u.txt")]);
 
         let _ = fs::remove_dir_all(&dir);
     }

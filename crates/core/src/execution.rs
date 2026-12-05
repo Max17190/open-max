@@ -560,6 +560,7 @@ struct SelfLinkCache {
     exe: PathBuf,
     dir: PathBuf,
     link: PathBuf,
+    uid: u32,
     dir_stamp: Option<(u64, u64, i64, i64, i64, i64)>,
     path_pair: Option<(OsString, OsString)>,
 }
@@ -580,15 +581,14 @@ fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> O
             let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
             let dir = base.join(format!("openmax-{uid}-{}", &dig[..16]));
             let link = dir.join("openmax");
-            Some(SelfLinkCache { exe, dir, link, dir_stamp: None, path_pair: None })
+            Some(SelfLinkCache { exe, dir, link, uid, dir_stamp: None, path_pair: None })
         })();
         Mutex::new(init)
     }));
     let c = guard.as_mut()?;
-    let euid = unsafe { libc::geteuid() };
     let fast_ok = c.dir_stamp.is_some_and(|stamp| {
         fs::symlink_metadata(&c.dir).is_ok_and(|m| {
-            m.is_dir() && m.uid() == euid && m.mode() & 0o022 == 0 && self_link_stamp(&m) == stamp
+            m.is_dir() && m.uid() == c.uid && m.mode() & 0o022 == 0 && self_link_stamp(&m) == stamp
         }) && fs::read_link(&c.link).ok().as_deref() == Some(c.exe.as_path())
     });
     if !fast_ok {
@@ -597,13 +597,14 @@ fn with_self_link_cache<R>(f: impl FnOnce(&mut SelfLinkCache) -> Option<R>) -> O
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         if now > 10 {
             if let Ok(c_dir) = std::ffi::CString::new(c.dir.as_os_str().as_encoded_bytes()) {
-                let past = (now - 10) as libc::time_t;
-                let times = [libc::timespec { tv_sec: past, tv_nsec: 0 }; 2];
+                let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+                ts.tv_sec = (now - 10) as _;
+                let times = [ts; 2];
                 unsafe { libc::utimensat(libc::AT_FDCWD, c_dir.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
             }
         }
         if let Ok(m) = fs::symlink_metadata(&c.dir) {
-            if m.is_dir() && m.uid() == euid && m.mode() & 0o022 == 0 && m.mtime() <= now.saturating_sub(2) {
+            if m.is_dir() && m.uid() == c.uid && m.mode() & 0o022 == 0 && m.mtime() <= now.saturating_sub(2) {
                 c.dir_stamp = Some(self_link_stamp(&m));
             }
         }
@@ -956,13 +957,14 @@ async fn supervise_child_inner(
         res = child.wait() => {
             let status = res.map_err(ProcessError::Wait)?;
             let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, s => Some(s) };
-            let zero_fork = forks_before.zip(proc_forks_count()).is_some_and(|(a, b)| b >= a && b - a <= 1);
-            let (left, detached, scanned) = if zero_fork && !process_group_exists(pid) {
+            let pg_gone = !process_group_exists(pid);
+            let zero_fork = pg_gone && forks_before.is_some_and(|a| proc_forks_count().is_some_and(|b| b >= a && b - a <= 1));
+            let (left, detached, scanned) = if zero_fork {
                 (None, Vec::new(), true)
             } else {
                 #[cfg(target_os = "linux")]
                 {
-                    if let Some(leader) = pid.filter(|_| !process_group_exists(pid)) {
+                    if let Some(leader) = pid.filter(|_| pg_gone) {
                         let (has_session, tagged) = scan_session_and_detached(Path::new("/proc"), leader, detach_probe);
                         if !has_session {
                             return Ok((Termination::Exited(status), None, tagged, woke, None, zero_fork, true));

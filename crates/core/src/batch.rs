@@ -291,7 +291,7 @@ struct RoundState {
     edited: bool,
     ran: bool,
     ext: bool,
-    pending_ext_targets: Vec<String>,
+    pending_ext_targets: Vec<(String, bool, bool)>,
     wave_last_ran: Option<usize>,
 }
 impl ToolRoundCtx<'_, '_> {
@@ -300,7 +300,7 @@ impl ToolRoundCtx<'_, '_> {
         self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
     }
     fn refresh_creds(&mut self) {
-        for c in crate::providers::credentials(self.core.settings.lock().unwrap().api_key.as_deref(), &self.core.data_dir) {
+        for c in crate::providers::credentials(crate::lock(&self.core.settings).api_key.as_deref(), &self.core.data_dir) {
             if !self.creds.contains(&c) { self.creds.push(c); }
         }
     }
@@ -343,17 +343,17 @@ impl ToolRoundCtx<'_, '_> {
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
-    async fn validate_written_extensions(&self, targets: &[String], o: &mut ToolOutcome) {
-        let ext_targets: Vec<(String, PathBuf)> = targets.iter().filter_map(|raw| {
-            let p = Path::new(raw);
-            let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
-            let rel = rel.strip_prefix("./").unwrap_or(&rel);
-            (rel.starts_with(".openmax/") || rel.starts_with(".agents/")).then(|| (rel.to_string(), self.root.join(rel)))
-        }).collect();
+    async fn validate_written_extensions(&self, targets: &[(String, bool, bool)], o: &mut ToolOutcome) {
+        let ext_targets: Vec<(String, PathBuf, bool, bool)> = targets.iter()
+            .filter(|(rel, _, _)| rel.starts_with(".openmax/") || rel.starts_with(".agents/"))
+            .map(|(rel, checked, has_diag)| (rel.clone(), self.root.join(rel), *checked, *has_diag))
+            .collect();
         if ext_targets.is_empty() { return; }
-        let mut notes = crate::doctor::validate_written_paths(targets, self.root, &self.core.data_dir, *self.mode);
-        for (rel, abs) in &ext_targets {
-            if notes.iter().any(|m| m.starts_with(&format!("{rel}:"))) { continue; }
+        let raw_paths: Vec<String> = targets.iter().map(|(r, _, _)| r.clone()).collect();
+        let mut notes = crate::doctor::validate_written_paths(&raw_paths, self.root, &self.core.data_dir, *self.mode);
+        let any_diag = ext_targets.iter().any(|(_, _, _, d)| *d);
+        for (rel, abs, checked, _) in &ext_targets {
+            if *checked || notes.iter().any(|m| m.starts_with(&format!("{rel}:"))) { continue; }
             if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) || !abs.is_file() { continue; }
             let kind = match abs.extension().and_then(|e| e.to_str()) {
                 Some("py") => Some(crate::worker::WorkerKind::Python),
@@ -361,18 +361,17 @@ impl ToolRoundCtx<'_, '_> {
                 _ => None,
             };
             if let Some(k) = kind {
-                let sha = std::fs::read(abs).map(|b| crate::text::sha256_hex(&b)).unwrap_or_default();
-                if let Err(e) = crate::worker::syntax_check(k, abs, &sha).await {
+                if let Err(e) = crate::worker::syntax_check(k, abs, "").await {
                     notes.push(format!("{rel}: syntax error: {e}"));
                 }
             }
         }
-        if notes.is_empty() && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
+        if notes.is_empty() && !any_diag && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
             let fresh = Registry::build(&self.core.data_dir, self.root);
             let fresh_perms = crate::permissions::Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             let fresh_hooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             if fresh_hooks.fail_closed_reason().is_none() {
-                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a, _, _)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
                 let mut ex_caps = self.caps;
                 ex_caps.images = false;
                 for spec in &fresh.tools {
@@ -410,14 +409,14 @@ impl ToolRoundCtx<'_, '_> {
     async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState, has_later_write: bool) {
         let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
         if ran_info.is_some() && o.ok && matches!(n, "write_file" | "edit_file") {
+            let (checked, has_diag) = (tools::verify_command(&args).is_none(), o.output.contains("\n[diag:"));
             for raw in tools::edit_target_paths(&args) {
                 let p = Path::new(&raw);
                 let rel = p.strip_prefix(self.root).unwrap_or(p).to_string_lossy();
                 let rel = rel.strip_prefix("./").unwrap_or(&rel);
-                if (rel.starts_with(".openmax/") || rel.starts_with(".agents/"))
-                    && !st.pending_ext_targets.contains(&raw)
-                {
-                    st.pending_ext_targets.push(raw);
+                if rel.starts_with(".openmax/") || rel.starts_with(".agents/") {
+                    if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, _, _)| r == rel) { (e.1, e.2) = (checked, has_diag); }
+                    else { st.pending_ext_targets.push((rel.to_string(), checked, has_diag)); }
                 }
             }
         }
@@ -483,7 +482,7 @@ impl ToolRoundCtx<'_, '_> {
         }
         let env = match self.reg.get(n).map(|s| &s.kind) { Some(crate::registry::ToolKind::External(e)) => e.env.clone(), _ => Vec::new() };
         let (id, (tx, rx)) = (uuid::Uuid::new_v4().to_string(), oneshot::channel::<bool>());
-        self.core.approvals.lock().unwrap().insert(id.clone(), tx);
+        crate::lock(&self.core.approvals).insert(id.clone(), tx);
         self.send(AgentEvent::ApprovalRequest {
             approval_id: id.clone(), name: n.into(), summary: crate::registry::summarize_call(n, args),
             detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
@@ -493,7 +492,7 @@ impl ToolRoundCtx<'_, '_> {
             _ = self.cancel.cancelled() => ("cancelled", Some((USER_CANCELLED, true))),
             _ = tokio::time::sleep(APPROVAL_TIMEOUT) => ("timed_out", Some((APPROVAL_TIMEOUT_MESSAGE, false))),
         };
-        self.core.approvals.lock().unwrap().remove(&id);
+        crate::lock(&self.core.approvals).remove(&id);
         self.send(AgentEvent::ApprovalSettled { approval_id: id, outcome: lbl.into() });
         self.core.refresh_saved_approval_modes();
         if out.is_none() && self.core.approval_mode_canonical(self.canon) == ApprovalMode::Readonly {
@@ -575,7 +574,7 @@ impl ToolRoundCtx<'_, '_> {
             async move {
                 if let Some(o) = blk { return (o, None); }
                 let t0 = Instant::now();
-                let out = crate::state::CALL_ID.scope(id, me.rc.run(me.reg, n, args, me.core, me.caps, me.cancel)).await;
+                let out = crate::state::CALL_ID.scope(id, me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty())).await;
                 (out, Some((pre, t0.elapsed())))
             }
         }).collect();
@@ -1000,5 +999,63 @@ mod tests {
             assert!(!body.contains("does not exist"), "mid-batch false positive: {body}");
             assert!(!body.contains("[ext check:"), "valid batch ext write should have zero ext check errors: {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn apex_v13_wave_fail_fast_and_no_double_syntax_check() {
+        let mut h = RoundHarness::new("v13-ff-ext", ApprovalMode::Auto);
+        std::fs::write(h.root.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(h.root.join("b.txt"), "world\n").unwrap();
+        let marker = h.root.join("wave2_ran.txt");
+
+        // 1. Wave 1 parallel edits [edit a.txt (ok), edit b.txt (fail)] -> Wave 2 ParallelBash & mutating Barrier bash
+        //    both fail fast with EDIT_FAIL_SKIP_BASH without spawning bash!
+        let calls = vec![
+            mk_call("e_ok", "edit_file", json!({"path": "a.txt", "old_string": "hello", "new_string": "HELLO"})),
+            mk_call("e_bad", "edit_file", json!({"path": "b.txt", "old_string": "MISSING", "new_string": "X"})),
+            mk_call("b_par", "bash", json!({"command": "python3 -m unittest"})),
+            mk_call("b_mut", "bash", json!({"command": format!("touch {}", marker.display())})),
+        ];
+        let closing = ClosingCheck::new(&h.root);
+        let keys: Vec<_> = calls.iter().map(|c| {
+            classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
+        }).collect();
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1], vec![2], vec![3]]);
+        let mut msgs = Vec::new();
+        assert!(!h.run(&calls, &mut msgs).await);
+        assert_eq!(std::fs::read_to_string(h.root.join("a.txt")).unwrap(), "HELLO\n");
+        assert!(!marker.exists(), "dependent Wave 2 mutating bash must not spawn after Wave 1 edit failure");
+        assert_eq!(msgs[2].content.as_deref(), Some(format!("Error: {}", notes::EDIT_FAIL_SKIP_BASH).as_str()));
+        assert_eq!(msgs[3].content.as_deref(), Some(format!("Error: {}", notes::EDIT_FAIL_SKIP_BASH).as_str()));
+
+        // 2. write_file on .openmax/tools/bad.py without verify already ran Tier-1 syntax check ([diag:]),
+        //    so validate_written_extensions skips the redundant second worker::syntax_check!
+        let bad_py = "# @openmax {\"name\":\"bad\",\"description\":\"d\"}\ndef broken(x):\n    return = 1\n";
+        let mut msgs_diag = Vec::new();
+        assert!(!h.run(&[mk_call("w1", "write_file", json!({"path": ".openmax/tools/bad.py", "content": bad_py}))], &mut msgs_diag).await);
+        let out1 = msgs_diag[0].content.as_deref().unwrap_or("");
+        assert!(out1.contains("[diag:"), "write_file must report syntax error via [diag:]: {out1}");
+        assert!(!out1.contains("[ext check:"), "must not duplicate syntax_check in [ext check:]: {out1}");
+
+        // 3. write_file WITH verify skipped Tier-1 check, so validate_written_extensions STILL catches syntax error;
+        //    likewise an unchecked target (e.g. bash-written) STILL runs worker::syntax_check!
+        let bad_py2 = "# @openmax {\"name\":\"bad2\",\"description\":\"d\"}\ndef broken(x):\n    return = 1\n";
+        let mut msgs_v = Vec::new();
+        assert!(!h.run(&[mk_call("w2", "write_file", json!({"path": ".openmax/tools/bad2.py", "content": bad_py2, "verify": "true"}))], &mut msgs_v).await);
+        let out2 = msgs_v[0].content.as_deref().unwrap_or("");
+        assert!(out2.contains("[ext check:") && out2.contains("syntax error:"), "unchecked verify-write must still run syntax_check: {out2}");
+
+        let mut closing2 = ClosingCheck::new(&h.root);
+        let mut creds = Vec::new();
+        let mut dummy_msgs = Vec::new();
+        let ctx = ToolRoundCtx {
+            core: &h.core, sid: "s-ext", reg: &h.registry, root: &h.root, canon: &h.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h.cancelled, hooks: &mut h.hooks,
+            perms: &mut h.permissions, mode: &mut h.policy_mode, par: 4, usage: &mut h.usage,
+            rc: &mut h.read_cache, cl: &mut closing2, chg: &mut h.changes, creds: &mut creds, cut: None, msgs: &mut dummy_msgs,
+        };
+        let mut o = ToolOutcome::ok("ok".into());
+        ctx.validate_written_extensions(&[(".openmax/tools/bad.py".into(), false, false)], &mut o).await;
+        assert!(o.output.contains("[ext check:") && o.output.contains("syntax error:"), "unchecked path must still run syntax_check: {}", o.output);
     }
 }

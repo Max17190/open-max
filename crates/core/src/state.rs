@@ -99,6 +99,20 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     bytes.hash(&mut h);
     h.finish()
 }
+fn read_settings_file(path: &Path) -> Result<(Vec<u8>, u64), std::io::Error> {
+    let mut file = std::fs::File::open(path)?;
+    let pre = file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    let h = hash_bytes(&bytes);
+    let post = pre.filter(|s| file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
+    let mut g = lock(SETTINGS_FP_CACHE.get_or_init(Default::default));
+    if let Some(st) = post {
+        if g.len() >= 64 && !g.contains_key(path) { g.clear(); }
+        g.insert(path.to_path_buf(), (st, h));
+    } else { g.remove(path); }
+    Ok((bytes, h))
+}
 fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
     let path = crate::config::settings_path(data_dir);
     let meta = match std::fs::metadata(&path) {
@@ -107,32 +121,28 @@ fn settings_file_fingerprint(data_dir: &Path) -> SettingsFingerprint {
         Err(_) => return SettingsFingerprint::Unreadable,
     };
     if let Some(cur) = crate::tools::stat_stamp(&meta) {
-        let g = lock(SETTINGS_FP_CACHE.get_or_init(Default::default));
-        if let Some(&(_, h)) = g.get(&path).filter(|&&(st, _)| st == cur) {
+        if let Some(&(_, h)) = lock(SETTINGS_FP_CACHE.get_or_init(Default::default)).get(&path).filter(|&&(st, _)| st == cur) {
             return SettingsFingerprint::Bytes(h);
         }
     }
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsFingerprint::Missing,
-            _ => SettingsFingerprint::Unreadable,
-        };
+    match read_settings_file(&path) {
+        Ok((_, h)) => SettingsFingerprint::Bytes(h),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsFingerprint::Missing,
+        Err(_) => SettingsFingerprint::Unreadable,
+    }
+}
+fn load_settings_and_fp(data_dir: &Path) -> (Result<Settings, String>, SettingsFingerprint) {
+    let path = crate::config::settings_path(data_dir);
+    let (bytes, h) = match read_settings_file(&path) {
+        Ok(x) => x,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Ok(Settings::default()), SettingsFingerprint::Missing),
+        Err(e) => return (Err(format!("cannot read {}: {e}", path.display())), SettingsFingerprint::Unreadable),
     };
-    let pre = file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
-    let mut bytes = Vec::new();
-    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
-        return SettingsFingerprint::Unreadable;
-    }
-    let h = hash_bytes(&bytes);
-    let post = pre.filter(|s| file.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
-    let mut g = lock(SETTINGS_FP_CACHE.get_or_init(Default::default));
-    if let Some(st) = post {
-        if g.len() >= 64 && !g.contains_key(&path) { g.clear(); }
-        g.insert(path, (st, h));
-    } else {
-        g.remove(&path);
-    }
-    SettingsFingerprint::Bytes(h)
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+        .and_then(|t| serde_json::from_str::<Settings>(t).map_err(|e| format!("invalid settings file {}: {e}", path.display())));
+    if let Ok(settings) = &parsed { let _ = crate::providers::resolve(settings, data_dir); }
+    (parsed, SettingsFingerprint::Bytes(h))
 }
 pub fn canonical_root(project_root: &Path) -> PathBuf {
     std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
@@ -177,19 +187,21 @@ impl Core {
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEventEnvelope>), String> {
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = std::fs::create_dir_all(&data_dir);
-        let settings = crate::config::load(&data_dir)?;
+        let (settings, fp) = load_settings_and_fp(&data_dir);
+        let settings = settings?;
         let stamp = Some(crate::sessions::stamp(&crate::trust::trust_path(&data_dir)));
         let modes = crate::trust::approval_modes(&data_dir)?;
-        Ok((Self::with(data_dir, settings, ProjectModes { live: modes, stamp }, tx), rx))
+        Ok((Self::with(data_dir, settings, fp, ProjectModes { live: modes, stamp }, tx), rx))
     }
     fn with(
         data_dir: PathBuf,
         settings: Settings,
+        fp: SettingsFingerprint,
         modes: ProjectModes,
         events: mpsc::UnboundedSender<AgentEventEnvelope>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            settings_disk_fingerprint: Mutex::new(settings_file_fingerprint(&data_dir)),
+            settings_disk_fingerprint: Mutex::new(fp),
             data_dir,
             settings: Mutex::new(settings),
             project_approval_modes: Mutex::new(modes),
@@ -212,11 +224,12 @@ impl Core {
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<AgentEventEnvelope>, Option<String>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = std::fs::create_dir_all(&data_dir);
-        let (settings, unreadable) = match crate::config::load(&data_dir) {
+        let (res, fp) = load_settings_and_fp(&data_dir);
+        let (settings, unreadable) = match res {
             Ok(settings) => (settings, None),
             Err(reason) => (Settings::default(), Some(reason)),
         };
-        (Self::with(data_dir, settings, Default::default(), tx), rx, unreadable)
+        (Self::with(data_dir, settings, fp, Default::default(), tx), rx, unreadable)
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         self.save_selected_settings(settings, false).map(|_| ())

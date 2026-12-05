@@ -1046,7 +1046,8 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // `agent.rs` (merged with Apex v8), lowering the baseline to 2,042.
     // Wave-4 core runtime purge & simplification lowers the baseline to 1,590.
     // Apex v11 hoists approval/pre-gate/wave scheduler cleanly to batch.rs, lowering the baseline to 1,178.
-    const BASELINE: usize = 1_178;
+    // Apex v13 extracts cut classification and HTTP 400/413/422 recovery into notes.rs/compaction.rs, lowering the baseline to 1,097.
+    const BASELINE: usize = 1_097;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

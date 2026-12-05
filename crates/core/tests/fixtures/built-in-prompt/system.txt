@@ -1,2 +1,2 @@
 Open Max at {root}.
-Parallel read_file/grep/glob; edit_file/write_file; chain bash; without repeating file contents.
+Parallel read_file/grep/glob; edit_file/write_file; chain bash. Match exact spec; script over long CoT; concise without repeating file contents.

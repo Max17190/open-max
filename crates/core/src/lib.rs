@@ -35,5 +35,9 @@ pub(crate) mod worker;
 
 pub use compaction::{is_compaction_digest, is_obs_prune_stub, refused_for_length};
 
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod bug_properties_internal;

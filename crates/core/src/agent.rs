@@ -5,10 +5,10 @@ pub use crate::batch::APPROVAL_TIMEOUT_MESSAGE;
 use crate::batch::{ToolRoundCtx, USER_CANCELLED};
 use crate::client::{ChatClient, TRUNCATED};
 use crate::compaction::{
-    compact_messages, cut_target, drop_images, over_budget_error_context, refusal_ratio,
-    request_overhead, requested_keep, requested_trigger, route_ratio, schemas_exceed_budget,
-    schemas_outgrow_budget, to_estimate, to_real, token_factor, updated_prompt_ratio,
-    CompactionCtx, EpochController, RequestSpend, SizeSteps,
+    compact_messages, cut_target, recover_request_error, refusal_ratio, request_overhead,
+    requested_keep, requested_trigger, route_ratio, schemas_exceed_budget, schemas_outgrow_budget,
+    to_estimate, to_real, token_factor, updated_prompt_ratio, CompactionCtx, EpochController,
+    RequestSpend, RetryState,
 };
 use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult, TurnEndAttempt};
@@ -278,12 +278,10 @@ async fn run_loop(
     if let Some(b) = req_budget { insert_startup_note(core, sid, guard.messages(), notes::request_budget_start_note(b, 0, &mut budget_noted)); }
     let (mut closing, mut read_cache, mut text_calls) = (ClosingCheck::new(root), tools::ReadCache::with_caps(root, caps), 0);
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
-    let (mut at_reserve, mut reserve_only, mut reserve_refusal) = (false, false, None);
-    let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
+    let (mut room, mut spent, mut cut_gc_start, mut sent_len) = (None::<usize>, false, None::<usize>, 0usize);
     let mut epoch = EpochController::default();
     epoch.semantic_handoff = true;
-    let (mut image_refusal, mut accepted, mut cut_gc_start, mut sent_len) = (None::<String>, 0, None::<usize>, 0usize);
-    let mut size_steps = SizeSteps::default();
+    let mut rs = RetryState::default();
     'turns: for iter in 0..max_iterations {
         reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
         accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await;
@@ -300,14 +298,14 @@ async fn run_loop(
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
         epoch.spec_audited = closing.is_spec_audited();
-        let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
+        let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, rs.size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
         let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
         if dropped > 0 { cut_gc_start = None; }
         let used_real = to_real(used, factor);
         if !spend.admits(used_real) { stop_reason = "budget_exhausted".into(); break 'turns; }
         send(AgentEvent::Budget { used_tokens: used_real, context_tokens });
         let roomy = room.take();
-        let mut limit = if at_reserve || reserve_only {
+        let mut limit = if rs.at_reserve || rs.reserve_only {
             ep.reply_reserve
         } else {
             roomy.map_or(ep.raised_limit(used_real, cs.raise), |r| r.min(ep.reply_room(used_real)).max(ep.raised_limit(used_real, cs.raise)))
@@ -318,7 +316,7 @@ async fn run_loop(
         sent_len = msgs.len();
         let stream = |lim| {
             let b = batcher.clone();
-            client.stream_chat(msgs, lim, &schemas_wire, cancelled.clone(), move |d| b.lock().unwrap().push(d))
+            client.stream_chat(msgs, lim, &schemas_wire, cancelled.clone(), move |d| crate::lock(&b).push(d))
         };
         let flusher = spawn_stale_flusher(&batcher);
         let mut result = stream(limit).await;
@@ -326,7 +324,7 @@ async fn run_loop(
         let retry = result.as_ref().err().filter(|_| limit == ep.reply_reserve)
             .and_then(|m| crate::compaction::counted_reply_room(m, limit, ep.chatgpt.is_none()));
         let charge_resends = |sp: &mut RequestSpend| {
-            for u in std::mem::take(&mut batcher.lock().unwrap().resent) { sp.charge(core, sid, u); }
+            for u in std::mem::take(&mut crate::lock(&batcher).resent) { sp.charge(core, sid, u); }
         };
         charge_resends(&mut spend);
         let admitted = retry.is_none_or(|(input, _)| spend.admits(input));
@@ -336,7 +334,7 @@ async fn run_loop(
             charge_resends(&mut spend);
         }
         flusher.abort();
-        batcher.lock().unwrap().flush();
+        crate::lock(&batcher).flush();
         let counted = retry.and_then(|(i, _)| crate::compaction::counted_prompt_ratio(used, i, factor));
         let next_ratio = match &result {
             Ok(r) => updated_prompt_ratio(counted.or(prompt_ratio), r, used),
@@ -348,61 +346,14 @@ async fn run_loop(
         }
         if !admitted { stop_reason = "budget_exhausted".into(); break 'turns; }
         let result = match result {
-            Ok(r) => {
-                accepted = limit;
-                reserve_only |= limit == ep.reply_reserve && reserve_refusal.is_some();
-                (image_refusal, size_steps, at_reserve, reserve_refusal) = (None, SizeSteps::default(), false, None);
-                r
-            }
-            Err(mut message) => {
-                let m = guard.messages();
-                let status = message.strip_prefix("backend returned ").and_then(|s| s.get(..3)?.parse::<u16>().ok());
-                let length = crate::compaction::refused_for_length(&message);
-                let lone = !length && batcher.lock().unwrap().thought_refused && m.iter_mut()
-                    .filter(|x| crate::client::blank_on_wire(x, false) && x.reasoning_origin.as_deref() == Some(origin.as_str()))
-                    .filter_map(|x| x.reasoning_origin.take()).count() > 0;
-                let try_reserve = ep.chatgpt.is_none() && limit > ep.reply_reserve && iter + 1 < max_iterations;
-                let handle_413 = status == Some(413) && !(length && try_reserve);
-                if handle_413 { crate::compaction::learn_image_bytes(core, sid, m).await; }
-                let size = handle_413.then(|| size_steps.next(m, &message)).flatten();
-                let images = image_refusal.is_none() && !length && status != Some(413)
-                    && status.is_some_and(|c| (400..500).contains(&c) && !matches!(c, 401 | 403 | 408 | 429))
-                    && drop_images(m, &message, false);
-                if lone || images || size.is_some() {
-                    if images { (at_reserve, reserve_refusal, no_room) = (false, None, false); }
-                    if lone || images || size.as_ref().is_some_and(|(_, ch)| *ch) { save_messages(core, sid, m, true).await; }
-                    if images {
-                        send(AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
-                        image_refusal = Some(message.clone());
-                    }
-                    if let Some((retry_ev, _)) = size { send(retry_ev); }
-                    if iter + 1 < max_iterations { continue 'turns; }
+            Ok(r) => { rs.on_ok(limit, ep.reply_reserve); r }
+            Err(message) => {
+                let flags = (crate::lock(&batcher).thought_refused, iter + 1 < max_iterations, roomy.is_some());
+                let nums = [limit, used, used_real, to_real(st, factor), budget, window_budget];
+                match recover_request_error((core, sid, guard.messages(), &mut ep, &mut client, &mut cs, &mut rs), message, &origin, flags, nums).await {
+                    None => continue 'turns,
+                    Some(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; }
                 }
-                if try_reserve && (length || (image_refusal.is_none() && matches!(status, Some(400 | 422)))) {
-                    if !length && reserve_refusal.is_none() { reserve_refusal = Some(message); }
-                    if let Some(lower) = roomy.is_none().then(|| cs.step_down(&mut ep, used_real, limit, accepted)).flatten() {
-                        client.reply_bounds.0 = client.reply_bounds.0.min(lower);
-                        continue 'turns;
-                    }
-                    if ep.reports_cuts && cs.raise > 0 && (ep.max_tokens..limit).contains(&accepted) {
-                        (ep.reply_ceiling, client.reply_bounds.0, no_room, cs.base_raise) = (accepted, accepted, true, 0);
-                        continue 'turns;
-                    }
-                    let (usual, raised) = (ep.reply_limit(used_real), roomy.is_some() || cs.raise > 0);
-                    if !raised && accepted == 0 && (length || crate::providers::is_limit_400(reserve_refusal.as_deref().unwrap_or(""))) && ep.step_down_half(limit, &mut client.reply_bounds.0) { continue 'turns; }
-                    at_reserve = !(ep.reply_reserve < usual && usual < limit && raised);
-                    if accepted > 0 && raised { client.reply_bounds.0 = client.reply_bounds.0.min(accepted); }
-                    no_room = true;
-                    cs.on_refused();
-                    continue 'turns;
-                }
-                if matches!(status, Some(400 | 422)) && !length { message = reserve_refusal.or(image_refusal).unwrap_or(message); }
-                if used > budget {
-                    message = format!("{message}\n{}", over_budget_error_context(used_real, to_real(st, factor), window_budget, context_tokens));
-                }
-                send_err(message);
-                stop_reason = "error".into();
-                break 'turns;
             }
         };
         reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
@@ -411,21 +362,7 @@ async fn run_loop(
         let tool_calls = result.tool_calls.clone();
         if let Some(clean) = crate::client::strip_leading_think(&content) { content = clean; }
         send(AgentEvent::MessageDone { text: content.clone() });
-        let (silent, repeated) = (content.trim().is_empty() && tool_calls.is_empty(), result.repeats_a_stop(&mut stops, limit));
-        let hit = result.hit_output_cap(if ep.reports_cuts { usize::MAX } else { limit });
-        let near = !ep.reports_cuts && ep.chatgpt.is_none() && tool_calls.is_empty() && !hit && content.trim().len() < 256
-            && !(result.finish_reason == "stop" && !content.trim().is_empty() && (closing.st.executed_rounds > 0 || content.trim().len() >= 128))
-            && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED)
-            && result.usage.is_some_and(|u| {
-                u.reasoning_tokens
-                    .unwrap_or_else(|| u.completion_tokens.saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64))
-                    .saturating_mul(10) >= (limit.min(crate::providers::THOUGHT_MAX_ASK) as u64).saturating_mul(7)
-            });
-        let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
-        let kind = if near { CutKind::Thought } else { notes::cut_kind(limit, &result) };
-        let cut_thought = capped && (result.reasoning_content.is_some() || result.reasoning.is_some() || result.reasoning_details.is_some());
-        let thought_loop = cs.note_thought_cut((cut_thought || result.dropped_cut_thinking) && silent && kind == CutKind::Thought, limit, ep.reply_ceiling);
-        let kept = !thought_loop && (cut_thought || !content.trim().is_empty());
+        let (silent, capped, kind, cut_thought, thought_loop, kept) = notes::classify_cut(&ep, &result, &content, limit, closing.st.executed_rounds, &mut stops, &mut cs);
         let mut gc_rewrote = false;
         let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
         let m = guard.messages();
@@ -463,10 +400,10 @@ async fn run_loop(
             stop_reason = TRUNCATED.into();
             break 'turns;
         }
-        let had_grant = capped && roomy.is_none() && !no_room && !spent && iter + 1 < max_iterations
+        let had_grant = capped && roomy.is_none() && !rs.no_room && !spent && iter + 1 < max_iterations
             && ep.reply_room(used_real + limit) > limit;
         if !capped {
-            cs.on_uncut(no_room, ep.keeps_base_ask());
+            cs.on_uncut(rs.no_room, ep.keeps_base_ask());
             spent &= !ep.keeps_base_ask();
         } else {
             cs.on_cut();
@@ -477,8 +414,8 @@ async fn run_loop(
         if !tool_calls.is_empty() {
             let prev = cs.stalled;
             room = grant;
-            if capped && (roomy.is_some() || spent) && !no_room && iter + 1 < max_iterations {
-                call_room = cs.advance(&ep, used_real + limit, true, false, no_room, false).map(|r| ep.raised_limit(used_real + limit, r));
+            if capped && (roomy.is_some() || spent) && !rs.no_room && iter + 1 < max_iterations {
+                call_room = cs.advance(&ep, used_real + limit, true, false, rs.no_room, false).map(|r| ep.raised_limit(used_real + limit, r));
             }
             if capped && spent && call_room.is_none() { cs.raise = cs.base_raise; }
             cs.stalled = prev + usize::from(capped && spent && call_room.is_none() && !result.calls_complete);
@@ -495,7 +432,7 @@ async fn run_loop(
             if thought_loop && notes::drop_trailing_cut_thoughts(m) { save_messages(core, sid, m, true).await; }
             let next = to_real(st + m.iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
-            let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, no_room, cut_thought);
+            let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, rs.no_room, cut_thought);
             let th_soft = thought_loop && crate::providers::is_soft_effort(ep.reasoning_effort);
             if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
             if (capped && if th_soft { cs.thought_evictions < MAX_THOUGHT_LOOP_STALLS } else { cs.stalled < MAX_CUT_CONTINUATIONS } || silent && !capped && !asked) && iter + 1 < max_iterations {
