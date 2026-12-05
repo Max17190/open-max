@@ -18,6 +18,7 @@ use open_max_core::text::one_line;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 use super::approval_keys;
 use crate::theme;
@@ -133,32 +134,40 @@ fn is_change(key: &str, value: &Value) -> bool {
     }
 }
 
-/// What one edit, or one file's entry, takes out and puts in.
-fn change(rows: &mut Vec<Row>, unit: &Value) {
+/// What one edit, or one file's entry, takes out and puts in. A write of
+/// nothing says so: it empties the file.
+fn change(rows: &mut Vec<Row>, unit: &Value, write: bool) {
     let text = |keys: [&str; 2]| keys.iter().find_map(|key| unit[*key].as_str()).filter(|text| !text.is_empty());
     let every = &unit["replace_all"];
     if every.as_bool().unwrap_or_else(|| every.as_str().is_some_and(|text| text.trim().eq_ignore_ascii_case("true"))) {
         rows.push((Kind::File, "every occurrence of:".into()));
     }
-    if let Some(old) = text(["old_string", "old"]) {
+    let (old, new) = (text(["old_string", "old"]), text(["new_string", "new"]));
+    if let Some(old) = old {
         push(rows, Kind::Removed, "- ", "- ", old);
     }
-    if let Some(new) = text(["new_string", "new"]) {
+    if let Some(new) = new {
         push(rows, Kind::Added, "+ ", "+ ", new);
     }
-    if let Some(content) = unit["content"].as_str().filter(|content| !content.is_empty()) {
-        push(rows, Kind::Added, "+ ", "+ ", content);
+    match unit["content"].as_str() {
+        Some("") if write || (old.is_none() && new.is_none() && list(&unit["edits"]).is_none_or(|edits| edits.is_empty())) => {
+            rows.push((Kind::Runs, "(empty content: the file is left empty)".into()));
+        }
+        Some(content) if !content.is_empty() => push(rows, Kind::Added, "+ ", "+ ", content),
+        _ => {}
     }
 }
 
 /// An edit or a write: the files and what runs after first, then each
-/// file's changes.
-fn files(rows: &mut Vec<Row>, args: &Value) {
+/// file's changes. Changes given beside a list of files, with no file of
+/// their own, are shown too: they are applied to a file of the list.
+fn files(rows: &mut Vec<Row>, args: &Value, write: bool) {
     let listed = list(&args["files"]);
-    let top = (listed.is_none() || path_of(args).is_some()).then_some(args);
+    let top_is_file = listed.is_none() || path_of(args).is_some();
     let listed = listed.unwrap_or_default();
-    let units: Vec<&Value> = top.into_iter().chain(listed.iter()).collect();
-    for unit in &units {
+    let named = usize::from(top_is_file) + listed.len();
+    let units = || top_is_file.then_some(args).into_iter().chain(listed.iter());
+    for unit in units() {
         match unit.as_str() {
             Some(path) => push(rows, Kind::Runs, "", "", path),
             None => push(rows, Kind::Runs, "", "", path_of(unit).unwrap_or("?")),
@@ -167,40 +176,52 @@ fn files(rows: &mut Vec<Row>, args: &Value) {
     if let Some(verify) = args["verify"].as_str().filter(|verify| !verify.trim().is_empty()) {
         push(rows, Kind::Runs, "then runs: ", "  ", verify);
     }
-    for unit in &units {
+    for unit in std::iter::once(args).chain(listed.iter()) {
         fields(rows, unit, |key, value| unit.is_string() || is_change(key, value));
     }
-    for unit in &units {
-        if units.len() > 1 {
+    for (at, unit) in std::iter::once(args).chain(listed.iter()).enumerate() {
+        let mut changes = Vec::new();
+        change(&mut changes, unit, write);
+        for edit in list(&unit["edits"]).unwrap_or_default() {
+            change(&mut changes, &edit, false);
+            fields(&mut changes, &edit, is_change);
+        }
+        if at == 0 && !top_is_file {
+            if !changes.is_empty() {
+                rows.push((Kind::File, "for the files listed:".into()));
+            }
+        } else if named > 1 {
             rows.push((Kind::File, format!("{}:", drawn(path_of(unit).unwrap_or("?")))));
         }
-        change(rows, unit);
-        for edit in list(&unit["edits"]).unwrap_or_default() {
-            change(rows, &edit);
-            fields(rows, &edit, is_change);
-        }
+        rows.append(&mut changes);
     }
 }
 
 /// `row` over rows `width` cells wide with nothing of it dropped: its
 /// indentation and its runs of spaces stay, and a row ends after a space
-/// where one is in reach.
+/// where one follows a word. One pass over the row, however long it is.
 fn wrap(row: &str, width: usize) -> Vec<String> {
-    let (mut rows, mut rest) = (Vec::new(), row);
-    while cells(rest) > width {
-        let fits = rest
-            .char_indices()
-            .map(|(at, c)| at + c.len_utf8())
-            .take_while(|&end| cells(&rest[..end]) <= width)
-            .last()
-            .unwrap_or_else(|| rest.chars().next().map_or(rest.len(), char::len_utf8));
-        let indent = rest.len() - rest.trim_start().len();
-        let cut = rest[..fits].rfind(' ').map(|at| at + 1).filter(|&at| at > indent).unwrap_or(fits);
-        rows.push(rest[..cut].to_owned());
-        rest = &rest[cut..];
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    // Where the row being filled starts, its cells so far, the last place it may end with the cells up to there, and whether it holds a word yet.
+    let (mut start, mut used, mut space, mut inked) = (0, 0, None::<(usize, usize)>, false);
+    for (at, c) in row.char_indices() {
+        let wide = c.width().unwrap_or(0);
+        if used + wide > width && at > start {
+            let cut = space.take().map_or(at, |(cut, _)| cut);
+            used = cells(&row[cut..at]);
+            rows.push(row[start..cut].to_owned());
+            (start, inked) = (cut, cut < at);
+        }
+        used += wide;
+        if c != ' ' {
+            inked = true;
+        } else if inked {
+            space = Some((at + 1, used));
+        }
     }
-    if !rest.is_empty() || rows.is_empty() {
-        rows.push(rest.to_owned());
+    if start < row.len() || rows.is_empty() {
+        rows.push(row[start..].to_owned());
     }
     rows
 }
@@ -217,7 +238,7 @@ impl Call {
                 push(&mut rows, Kind::Runs, "", "", args["command"].as_str().unwrap_or_default());
                 fields(&mut rows, args, |key, _| key == "command");
             }
-            ("edit_file" | "write_file", Some(args)) if args.is_object() => files(&mut rows, args),
+            ("edit_file" | "write_file", Some(args)) if args.is_object() => files(&mut rows, args, name == "write_file"),
             (_, Some(args)) if args.is_object() => fields(&mut rows, args, |_, _| false),
             // Without the arguments, what the request says of the call.
             _ => {
@@ -345,6 +366,12 @@ mod tests {
         assert_eq!(rows("edit_file", &many), want);
         let as_text = json!({"files": many["files"].to_string(), "verify": "cargo check"});
         assert_eq!(rows("edit_file", &as_text), want);
+        // Changes given beside a list of files, with no file of their own, are shown: they are applied to the file listed.
+        let beside = json!({"old_string": "ALPHA", "new_string": "GAMMA", "files": [{"path": "s1.rs"}]});
+        assert_eq!(rows("edit_file", &beside), ["s1.rs", "for the files listed:", "- ALPHA", "+ GAMMA"]);
+        // A write of nothing says that it empties the file.
+        assert_eq!(rows("write_file", &json!({"path": "a.rs", "content": ""})), ["a.rs", "(empty content: the file is left empty)"]);
+        assert_eq!(rows("edit_file", &json!({"files": [{"path": "a.rs", "content": ""}, {"path": "b.rs", "old": "1", "new": "2", "content": ""}]})), ["a.rs", "b.rs", "a.rs:", "(empty content: the file is left empty)", "b.rs:", "- 1", "+ 2"]);
         // What is not a change is shown by its name, in a file's entry and in an edit's.
         let odd = json!({"path": "a.rs", "mode": "0755", "edits": [{"old_string": "1", "new_string": "2", "line": 7}, "raw"], "content": 3});
         assert_eq!(rows("edit_file", &odd), ["a.rs", "content: 3", "mode: 0755", "- 1", "+ 2", "line: 7", "\"raw\""]);
@@ -365,6 +392,12 @@ mod tests {
             assert!(wrapped.iter().all(|row| cells(row) <= width.max(1)), "{width}");
         }
         assert_eq!(wrap("宽宽宽", 1), ["宽", "宽", "宽"]);
+        assert_eq!(wrap("    indented words here", 13), ["    indented ", "words here"]);
+        // One line of a megabyte wraps in one pass.
+        let line = "{\"key\":1},".repeat(100_000);
+        let began = std::time::Instant::now();
+        assert_eq!(wrap(&line, 96).len(), line.len().div_ceil(96));
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
 
         // A long write is cut by the card and may be allowed; a long command may not until it has been shown.
         let body: String = (0..200).map(|n| format!("line {n}\n")).collect();

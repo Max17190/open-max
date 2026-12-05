@@ -291,7 +291,8 @@ enum Mode {
 struct ToolMeta {
     name: String,
     summary: String,
-    started: Instant,
+    /// When the call began to run: after its approval, if it waited for one. None for a call that was not allowed to run.
+    started: Option<Instant>,
 }
 
 // The live tail's rows are the thinking peek, the reply's rows where StreamingMarkdown holds them, then the status rows.
@@ -3161,7 +3162,7 @@ impl App {
                     ToolMeta {
                         name: name.clone(),
                         summary: summary.clone(),
-                        started: Instant::now(),
+                        started: Some(Instant::now()),
                     },
                 );
                 self.aux.last_started = Some((call_id, name.clone(), args));
@@ -3212,7 +3213,7 @@ impl App {
                     .unwrap_or_else(|| ToolMeta {
                         name: "tool".into(),
                         summary: String::new(),
-                        started: Instant::now(),
+                        started: None,
                     });
                 let diff = self.aux.pending_diffs.remove(&call_id);
                 let compact = tool_card::tool_block_timed(
@@ -3221,7 +3222,7 @@ impl App {
                     ok,
                     &output,
                     diff.as_ref(),
-                    Some(meta.started.elapsed()),
+                    meta.started.map(|at| at.elapsed()),
                 );
                 self.push_tool_result(compact, output, ok, diff, true);
                 (self.aux.running_tool, self.aux.tool_progress) = (None, None);
@@ -3258,6 +3259,11 @@ impl App {
                 {
                     self.pending_approval = None;
                     self.aux.approval_call = approval_call::Call::default();
+                    // The time a call took is the time it ran, not the time its card waited for an answer.
+                    let ran = (outcome == "approved").then(Instant::now);
+                    if let Some(meta) = self.aux.last_started.as_ref().and_then(|(call_id, ..)| self.aux.tool_meta.get_mut(call_id)) {
+                        meta.started = ran;
+                    }
                     self.set_presence(Presence::Working);
                     self.dirty.mark_chrome();
                     match outcome.as_str() {

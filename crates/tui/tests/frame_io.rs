@@ -1477,6 +1477,11 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     s.pump_ms(400);
     s.write(b"n");
 
+    // The call that was declined shows no time: it did not run.
+    let declined = s.see("✗ Shell");
+    let row = declined.lines().position(|row| row.contains("✗ Shell")).unwrap();
+    assert!(!declined.lines().skip(row).take(2).any(|row| row.trim_end().ends_with("ms") || row.trim_end().ends_with('s')), "{declined}");
+
     // A write shows the lines it adds. One longer than the card says how
     // many rows are left out, and is allowed as it is.
     let card = s.screen_when(10, |t| t.contains("Allow once") && t.contains("+ noted"));
