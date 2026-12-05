@@ -1,147 +1,367 @@
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
+use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use serde_json::Value;
-
-use crate::agent::{count_usage, end_call, refresh_approval_policy_canonical, TurnUsage, POLICY_CHANGED_DURING_HOOK};
+use tokio::sync::oneshot;
+use crate::agent::{count_usage, refresh_approval_policy_canonical, TurnUsage};
 use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
-use crate::notes::report_hook_failures;
-use crate::permissions::{PermissionDecision, TurnPermissions};
+use crate::notes::{self, narrate_permissions_reload, report_hook_failures, BashSnapshot, ChangeWatch, ClosingCheck};
+use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 use crate::registry::Registry;
 use crate::state::{CancelToken, Core};
-use crate::tools;
+use crate::tools::{self, ToolOutcome};
 use crate::types::{AgentEvent, ChatMessage, ToolCall};
-
-pub(crate) struct ToolCallSegment { pub(crate) start: usize, pub(crate) end: usize, pub(crate) concurrent: bool }
-
-pub(crate) fn partition_concurrent_runs<F: Fn(&ToolCall) -> bool>(calls: &[ToolCall], is_batchable: F) -> Vec<ToolCallSegment> {
-    let (mut segments, mut i) = (Vec::new(), 0);
-    while i < calls.len() {
-        let start = i;
-        if !is_batchable(&calls[i]) {
-            i += 1;
-            segments.push(ToolCallSegment { start, end: i, concurrent: false });
-            continue;
-        }
-        while i < calls.len() && is_batchable(&calls[i]) { i += 1; }
-        segments.push(ToolCallSegment { start, end: i, concurrent: i - start >= 2 });
-    }
-    segments
-}
-
-pub(crate) fn batchable_call(call: &ToolCall, registry: &Registry, permissions: &TurnPermissions) -> bool {
-    let name = call.function.name.as_str();
-    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return false };
-    !name.is_empty() && registry.get(name).is_some() && !registry.is_mutating(name)
-        && matches!(tools::evaluate_permissions(permissions, name, &args), PermissionDecision::Allow | PermissionDecision::Default)
-}
-
-pub(crate) struct ReadonlyBatchCtx<'a> {
-    pub(crate) core: &'a Arc<Core>,
-    pub(crate) session_id: &'a str,
-    pub(crate) registry: &'a Arc<Registry>,
-    pub(crate) project_root: &'a Path,
-    pub(crate) canonical_root: &'a Path,
-    pub(crate) caps: tools::OutputCaps,
-    pub(crate) cancelled: Arc<CancelToken>,
-    pub(crate) hooks: &'a mut Hooks,
-    pub(crate) permissions: &'a mut TurnPermissions,
-    pub(crate) policy_mode: &'a mut ApprovalMode,
-    pub(crate) parallelism: usize,
-    pub(crate) usage: &'a std::sync::Mutex<TurnUsage>,
-    pub(crate) executed: &'a mut bool,
-    pub(crate) failed: &'a mut bool,
-    pub(crate) read_cache: &'a mut tools::ReadCache,
-}
-
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
+pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no response. Stop and summarize what you were about to do.";
+pub(crate) const USER_CANCELLED: &str = "The user cancelled this turn.";
+const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to proceed instead of retrying.";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceKey { Free, ReadBash, ReadPaths(Vec<PathBuf>), WritePaths(Vec<PathBuf>), Barrier }
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize { configured.clamp(1, 32) }
-
 pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usize) -> Vec<F::Output> {
-    let mut done: Vec<_> = futures_util::stream::iter(
-        futures.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) }),
-    ).buffer_unordered(parallel_tool_limit(parallelism)).collect().await;
+    let it = futures.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) });
+    let mut done: Vec<_> = futures_util::stream::iter(it).buffer_unordered(parallel_tool_limit(parallelism)).collect().await;
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, o)| o).collect()
 }
-
-pub(crate) async fn execute_readonly_batch(ctx: &mut ReadonlyBatchCtx<'_>, calls: &[ToolCall], messages: &mut Vec<ChatMessage>) -> bool {
-    let (mut parsed, mut blocked) = (Vec::with_capacity(calls.len()), Vec::with_capacity(calls.len()));
-    for call in calls {
-        let name = call.function.name.as_str();
-        let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-        parsed.push(args.clone());
-        ctx.core.send_agent(ctx.session_id, AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: args.clone() });
-        let mode = *ctx.policy_mode;
-        let pre = tools::pre_tool_use_checked(ctx.hooks, ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
-        refresh_approval_policy_canonical(ctx.core, ctx.session_id, ctx.project_root, ctx.canonical_root, ctx.policy_mode, ctx.hooks, ctx.permissions, messages).await;
-        if mode != *ctx.policy_mode && !matches!(pre, PreToolResult::Cancelled) {
-            for (index, p) in calls.iter().enumerate() {
-                if index >= parsed.len() {
-                    ctx.core.send_agent(ctx.session_id, AgentEvent::ToolStart {
-                        call_id: p.id.clone(), name: p.function.name.clone(),
-                        args: serde_json::from_str(&p.function.arguments).unwrap_or(Value::Null),
-                    });
+pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
+    const RO: &str = "ls|stat|cat|head|wc|pwd|echo|printf|nl|file|which|type|dirname|basename|realpath|readlink|id|uname|printenv|true|false|test|[|[[|diff|cmp|comm|cut|tr|paste|grep|egrep|fgrep|du|df|md5sum|sha256sum|cksum|jq|od|strings|nm|objdump|readelf|ldd";
+    const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
+    const G_RO: &str = "status|diff|log|show|grep|rev-parse|describe|ls-files|ls-tree|blame|shortlog|cat-file|diff-tree|merge-base|name-rev|show-ref|for-each-ref";
+    const ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|PAGER|GIT_PAGER|TERM|COLUMNS";
+    const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv";
+    let t = cmd.trim();
+    if t.is_empty() || t.split("&&").any(|s| s.contains('&')) || ["$(", "`", "<<", ">", "<("].iter().any(|s| t.contains(s)) {
+        return false;
+    }
+    let has = |s: &str, l: &str| l.split('|').any(|x| x == s);
+    let opt = |w: &str, f: &str| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('='));
+    let ok = |seg: &str| {
+        let mut it = seg.split_whitespace().skip_while(|w| w.split_once('=').is_some_and(|(k, _)| has(k, ENV)));
+        let Some(p) = it.next().map(|x| x.rsplit('/').next().unwrap_or(x)) else { return false };
+        let r: Vec<_> = it.collect();
+        match p {
+            "git" => {
+                let (mut i, mut sub) = (0, None);
+                while let Some(&w) = r.get(i) {
+                    if w.starts_with("-c") || G_BAD.split('|').any(|f| opt(w, f)) { return false; }
+                    if sub.is_none() && !w.starts_with('-') { sub = Some(w); }
+                    i += 1 + usize::from(sub.is_none() && matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace"));
                 }
-                end_call(ctx.core, ctx.session_id, &p.id, &tools::ToolOutcome::err(POLICY_CHANGED_DURING_HOOK), messages);
+                sub.is_some_and(|s| has(s, G_RO))
             }
-            return false;
+            "find" => !r.iter().any(|w| has(w, F_WR)),
+            "rg" => !r.iter().any(|w| opt(w, "--pre")),
+            "sort" => !r.iter().any(|w| w.starts_with("-o") || opt(w, "--output")),
+            "tail" => !r.iter().any(|w| matches!(*w, "-f" | "-F") || opt(w, "--follow")),
+            "uniq" => r.iter().all(|w| w.starts_with('-')),
+            _ => has(p, RO),
         }
-        let block = match pre {
-            PreToolResult::Block { reason } => Some(tools::ToolOutcome::err(reason)),
-            PreToolResult::Cancelled => {
-                for prior in calls.iter().take(parsed.len()) {
-                    ctx.core.send_agent(ctx.session_id, AgentEvent::ToolEnd {
-                        call_id: prior.id.clone(), ok: false, output: "cancelled".into(), duration_ms: None,
-                    });
-                    messages.push(ChatMessage::tool(prior.id.clone(), "cancelled"));
-                }
-                return true;
+    };
+    let mut segs = t.split([';', '\n', '|', '&']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
+    segs.next().is_some_and(ok) && segs.all(ok)
+}
+pub(crate) fn keys_conflict(a: &ResourceKey, b: &ResourceKey) -> bool {
+    use ResourceKey::*;
+    match (a, b) {
+        (Barrier, _) | (_, Barrier) | (ReadBash, WritePaths(_)) | (WritePaths(_), ReadBash) => true,
+        (ReadPaths(x) | WritePaths(x), WritePaths(y)) | (WritePaths(x), ReadPaths(y)) => x.iter().any(|p| y.contains(p)),
+        _ => false,
+    }
+}
+pub(crate) fn schedule_waves(keys: &[ResourceKey], hoist: bool) -> Vec<Vec<usize>> {
+    let (mut w_of, mut max_w) = (vec![0usize; keys.len()], 0usize);
+    for i in 0..keys.len() {
+        let mut w = if !hoist && i > 0 { w_of[i - 1] } else { 0 };
+        for j in 0..i { if keys_conflict(&keys[j], &keys[i]) { w = w.max(w_of[j] + 1); } }
+        (w_of[i], max_w) = (w, max_w.max(w));
+    }
+    let mut waves = vec![Vec::new(); usize::from(!keys.is_empty()) * (max_w + 1)];
+    for (i, &w) in w_of.iter().enumerate() { waves[w].push(i); }
+    waves.into_iter().filter(|w| !w.is_empty()).collect()
+}
+fn clean_write_paths(name: &str, args: &Value, root: &Path, c_root: &Path, c_data: &Path) -> Option<Vec<PathBuf>> {
+    if !matches!(name, "write_file" | "edit_file") || tools::verify_command(args).is_some() { return None; }
+    let raw = tools::edit_target_paths(args);
+    let ps: Vec<_> = raw.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect::<Option<_>>()?;
+    let bad = |(r, c): (&String, &PathBuf)| {
+        #[cfg(unix)]
+        let lnk = std::fs::metadata(c).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+        #[cfg(not(unix))]
+        let lnk = false;
+        lnk || r.contains(".openmax") || c.starts_with(c_data) || c.strip_prefix(c_root).is_ok_and(|x| x.starts_with(".openmax"))
+    };
+    (!ps.is_empty() && !raw.iter().zip(&ps).any(bad)).then_some(ps)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_call(
+    call: &ToolCall, cut: bool, mode: ApprovalMode, reg: &Registry, perms: &TurnPermissions,
+    cl: &ClosingCheck<'_>, root: &Path, c_root: &Path, c_data: &Path,
+) -> ResourceKey {
+    let n = call.function.name.as_str();
+    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return ResourceKey::Barrier };
+    if cut || n.is_empty() || reg.get(n).is_none() { return ResourceKey::Barrier; }
+    let perm = tools::evaluate_permissions(perms, n, &args);
+    if matches!(perm, PermissionDecision::Deny { .. }) || (matches!(perm, PermissionDecision::Ask) && mode != ApprovalMode::Auto) {
+        return ResourceKey::Barrier;
+    }
+    let ok_m = mode == ApprovalMode::Auto || (mode != ApprovalMode::Readonly && matches!(perm, PermissionDecision::Allow));
+    match n {
+        "list_dir" | "glob" | "grep" => ResourceKey::Free,
+        "read_file" => {
+            let r = tools::read_target_paths(&args);
+            (!r.is_empty()).then(|| r.iter().map(|p| tools::resolve_read_path(root, p).ok()).collect()).flatten()
+                .map_or(ResourceKey::Free, ResourceKey::ReadPaths)
+        }
+        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, root, c_root, c_data).map_or(ResourceKey::Barrier, ResourceKey::WritePaths),
+        "bash" if ok_m && args["command"].as_str().is_some_and(is_safe_parallel_ro_bash) && cl.bash_loop_block(n, &args).is_none() => ResourceKey::ReadBash,
+        _ => ResourceKey::Barrier,
+    }
+}
+fn approval_detail(args: &Value) -> String {
+    if let Some(obj) = args.as_object() {
+        let ps: Vec<_> = tools::APPROVAL_DETAIL_KEYS.iter().filter_map(|&k| {
+            let v = obj.get(k)?;
+            let s = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let c: String = s.replace(['\n', '\r'], " ").chars().take(120).collect();
+            (!c.is_empty()).then(|| format!("{k}={c}"))
+        }).collect();
+        if !ps.is_empty() { return ps.join(" · "); }
+    }
+    let raw = args.to_string();
+    if matches!(raw.as_str(), "null" | "{}") { String::new() } else { raw.chars().take(160).collect() }
+}
+pub(crate) struct ToolRoundCtx<'a, 'b> {
+    pub(crate) core: &'a Arc<Core>,
+    pub(crate) sid: &'a str,
+    pub(crate) reg: &'a Arc<Registry>,
+    pub(crate) root: &'a Path,
+    pub(crate) canon: &'a Path,
+    pub(crate) caps: tools::OutputCaps,
+    pub(crate) cancel: &'a Arc<CancelToken>,
+    pub(crate) hooks: &'a mut Hooks,
+    pub(crate) perms: &'a mut TurnPermissions,
+    pub(crate) mode: &'a mut ApprovalMode,
+    pub(crate) par: usize,
+    pub(crate) usage: &'a mut TurnUsage,
+    pub(crate) rc: &'a mut tools::ReadCache,
+    pub(crate) cl: &'a mut ClosingCheck<'b>,
+    pub(crate) chg: &'a mut ChangeWatch,
+    pub(crate) creds: &'a [(String, String)],
+    pub(crate) cut: Option<(usize, Option<usize>)>,
+    pub(crate) msgs: &'a mut Vec<ChatMessage>,
+}
+type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
+#[derive(Default)]
+struct RoundState {
+    keys: Vec<ResourceKey>,
+    ready: Vec<Option<Ready>>,
+    c_data: PathBuf,
+    next: usize,
+    ef: bool,
+    reload: bool,
+    epoch: u32,
+    edited: bool,
+    ran: bool,
+    ext: bool,
+}
+impl ToolRoundCtx<'_, '_> {
+    fn send(&self, ev: AgentEvent) { self.core.send_agent(self.sid, ev); }
+    fn start(&self, c: &ToolCall, args: Value) {
+        self.send(AgentEvent::ToolStart { call_id: c.id.clone(), name: c.function.name.clone(), args });
+    }
+    fn end(&mut self, id: &str, o: &ToolOutcome) {
+        if let Some(d) = &o.diff {
+            let diff = crate::providers::redact(&d.diff, self.creds).into_owned();
+            self.send(AgentEvent::Diff { call_id: id.into(), path: d.path.clone(), diff, added: d.added, removed: d.removed });
+        }
+        let out = crate::providers::redact(&o.output, self.creds);
+        self.send(AgentEvent::ToolEnd { call_id: id.into(), ok: o.ok, output: out.to_string(), duration_ms: None });
+        let def = crate::prompt::defuse_note_header(&out);
+        let txt = if o.ok || matches!(out.as_ref(), APPROVAL_TIMEOUT_MESSAGE | USER_CANCELLED) { def.into_owned() } else { format!("Error: {def}") };
+        let mut m = ChatMessage::tool(id, txt);
+        m.images = (!o.images.is_empty()).then(|| o.images.clone());
+        self.msgs.push(m);
+    }
+    fn classify(&self, calls: &[ToolCall], i: usize, c_data: &Path) -> ResourceKey {
+        let cut = self.cut.is_some() && i + 1 == calls.len();
+        classify_call(&calls[i], cut, *self.mode, self.reg, self.perms, self.cl, self.root, self.canon, c_data)
+    }
+    async fn refresh(&mut self, st: &mut RoundState) {
+        let prev = *self.mode;
+        refresh_approval_policy_canonical(self.core, self.sid, self.root, self.canon, self.mode, self.hooks, self.perms, self.msgs).await;
+        st.epoch += u32::from(*self.mode != prev);
+    }
+    async fn reload_policy(&mut self, st: &mut RoundState) {
+        let cur = Permissions::discover_for_mode(self.root, &self.core.data_dir, self.core.approval_mode_canonical(self.canon));
+        let (inert, fc) = (cur.notices().to_vec(), cur.fail_closed_reason().map(str::to_string));
+        self.perms.reload(cur);
+        narrate_permissions_reload(self.core, self.sid, self.root, self.perms, fc, inert, self.msgs).await;
+        self.chg.after_mutation(self.core, self.sid, self.root, self.canon, self.msgs);
+        (st.reload, st.epoch) = (false, st.epoch + 1);
+    }
+    async fn pre_gate(&mut self, name: &str, args: &Value, st: &mut RoundState) -> (PreToolResult, bool) {
+        if self.hooks.is_empty() { return (PreToolResult::Allow, false); }
+        let prev = *self.mode;
+        let pre = tools::pre_tool_use_checked(self.hooks, self.sid, name, args, self.root, self.cancel).await;
+        self.refresh(st).await;
+        let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
+        (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
+    }
+    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran_info): Ready, st: &mut RoundState) {
+        let (n, is_mut) = (call.function.name.as_str(), self.reg.is_mutating(&call.function.name));
+        if ran_info.is_some() {
+            self.rc.observe(n, &args, &mut o, is_mut);
+            if !self.hooks.is_empty() {
+                let fs = tools::post_tool_use_checked(self.hooks, self.sid, n, &args, self.root, &o, self.cancel).await;
+                report_hook_failures(self.core, self.sid, fs);
             }
-            PreToolResult::Allow => match tools::evaluate_permissions(ctx.permissions, name, &args) {
-                PermissionDecision::Deny { reason } => Some(tools::ToolOutcome::err(reason)),
-                PermissionDecision::Ask if ctx.core.approval_mode_canonical(ctx.canonical_root) != ApprovalMode::Auto => {
-                    Some(tools::ToolOutcome::err("permission rule requires approval; re-run outside a concurrent batch"))
-                }
-                _ => None,
-            },
+        }
+        self.end(&call.id, &o);
+        st.ef |= matches!(n, "write_file" | "edit_file") && !o.ok;
+        let Some((pre, dt)) = ran_info else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
+        let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
+        if n == "bash" && !mutated { self.cl.observe_bash_time(dt, &o.output); }
+        count_usage(self.usage, self.reg, self.root, n, &args, o.ok);
+        st.ran |= st.edited && tools::ran_shell_command(n, &args);
+        st.edited |= mutated;
+        if is_mut && (!matches!(st.keys[idx], ResourceKey::ReadBash) || mutated) {
+            st.ext = true;
+            if clean_write_paths(n, &args, self.root, self.canon, &st.c_data).is_none() { self.reload_policy(st).await; }
+            else { st.reload = true; }
+        }
+    }
+    async fn drain(&mut self, calls: &[ToolCall], st: &mut RoundState, cancel: bool) {
+        let lim = if cancel {
+            let Some(o) = st.ready[st.next..].iter().rposition(Option::is_some) else { return };
+            st.next + o + 1
+        } else { calls.len() };
+        while st.next < lim {
+            match st.ready[st.next].take() {
+                Some(r) => self.commit(&calls[st.next], st.next, r, st).await,
+                None if cancel => self.end(&calls[st.next].id, &ToolOutcome::err(USER_CANCELLED)),
+                None => break,
+            }
+            st.next += 1;
+        }
+    }
+    async fn check_approval(&self, n: &str, args: &Value, perm: &PermissionDecision, batch: bool) -> Option<(&'static str, bool)> {
+        let (am, ask, is_mut) = (self.core.approval_mode_canonical(self.canon), matches!(perm, PermissionDecision::Ask), self.reg.is_mutating(n));
+        match (batch, am, perm, is_mut) {
+            (true, m, PermissionDecision::Ask, _) if m != ApprovalMode::Auto => return Some(("permission rule requires approval; re-run outside a concurrent batch", false)),
+            (true, ..) => return None,
+            (_, ApprovalMode::Readonly, _, true) => return Some(("This session is read-only; mutating tools are disabled. Explain what you would do instead.", false)),
+            (_, ApprovalMode::Readonly, PermissionDecision::Ask, false) => return Some(("This session is read-only; calls requiring approval are disabled.", false)),
+            (_, ApprovalMode::Ask, p, m) if !matches!(p, PermissionDecision::Allow) && (ask || m) => {}
+            _ => return None,
+        }
+        let env = match self.reg.get(n).map(|s| &s.kind) { Some(crate::registry::ToolKind::External(e)) => e.env.clone(), _ => Vec::new() };
+        let (id, (tx, rx)) = (uuid::Uuid::new_v4().to_string(), oneshot::channel::<bool>());
+        self.core.approvals.lock().unwrap().insert(id.clone(), tx);
+        self.send(AgentEvent::ApprovalRequest {
+            approval_id: id.clone(), name: n.into(), summary: crate::registry::summarize_call(n, args),
+            detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
+        });
+        let (lbl, out) = tokio::select! {
+            r = rx => if matches!(r, Ok(true)) { ("approved", None) } else { ("declined", Some((DECLINED_MESSAGE, false))) },
+            _ = self.cancel.cancelled() => ("cancelled", Some((USER_CANCELLED, true))),
+            _ = tokio::time::sleep(APPROVAL_TIMEOUT) => ("timed_out", Some((APPROVAL_TIMEOUT_MESSAGE, false))),
         };
-        blocked.push(block);
+        self.core.approvals.lock().unwrap().remove(&id);
+        self.send(AgentEvent::ApprovalSettled { approval_id: id, outcome: lbl.into() });
+        self.core.refresh_saved_approval_modes();
+        if out.is_none() && self.core.approval_mode_canonical(self.canon) == ApprovalMode::Readonly {
+            Some(("This session is now read-only; the pending action was not executed.", false))
+        } else { out }
     }
-
-    let data_dir = &ctx.core.data_dir;
-    let futures: Vec<_> = (0..calls.len()).map(|i| {
-        let (call, args) = (&calls[i], parsed[i].clone());
-        let hit = blocked[i].is_none().then(|| ctx.read_cache.lookup_stamped_all(&call.function.name, &args)).flatten();
-        let (name, root, cancel, registry, caps, blocked_outcome) = (
-            call.function.name.clone(), ctx.project_root.to_path_buf(), ctx.cancelled.clone(),
-            ctx.registry.clone(), ctx.caps, blocked[i].clone(),
-        );
-        async move {
-            if let Some(outcome) = blocked_outcome { return (outcome, false); }
-            if let Some((stamps, outcome)) = hit {
-                if stamps.iter().all(|(c, s)| tools::file_matches_stamp(c, *s)) { return (outcome, true); }
+    async fn run_group(&mut self, calls: &[ToolCall], group: &[usize], st: &mut RoundState) -> bool {
+        let (batch, mut parsed, mut blocked) = (group.len() >= 2, Vec::with_capacity(group.len()), Vec::with_capacity(group.len()));
+        for (pos, &idx) in group.iter().enumerate() {
+            let (call, n, raw) = (&calls[idx], calls[idx].function.name.as_str(), calls[idx].function.arguments.as_str());
+            let arg_res = if !batch && n.is_empty() {
+                Err("tool call has an empty function name; use a known tool name from the schema".into())
+            } else if let Some((l, r)) = self.cut.filter(|_| idx + 1 == calls.len()) {
+                Err(format!("{} Arguments sent: {}", notes::cut_off_call_error(l, r), notes::malformed_args_snippet(raw, None)))
+            } else {
+                serde_json::from_str::<Value>(raw).map_err(|e| format!("invalid JSON in tool arguments: {e}. The call did not run. Arguments sent: {}", notes::malformed_args_snippet(raw, Some(&e))))
+            };
+            let args = match arg_res {
+                Ok(v) => v,
+                Err(m) => { self.start(call, Value::Null); parsed.push(Value::Null); blocked.push(Some(ToolOutcome::err(m))); continue; }
+            };
+            self.start(call, args.clone());
+            parsed.push(args);
+            let ef = st.ef || (st.next..idx).any(|j| st.ready[j].as_ref().is_some_and(|r| !r.1.ok && matches!(calls[j].function.name.as_str(), "write_file" | "edit_file")));
+            if let Some(m) = (n == "bash" && ef).then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| self.cl.bash_loop_block(n, &parsed[pos])) {
+                blocked.push(Some(ToolOutcome::err(m)));
+                continue;
             }
-            (registry.execute(&name, &args, data_dir, &root, caps, cancel).await, true)
+            let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
+            if ch {
+                for &r in &group[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
+                for &w in group { st.ready[w] = Some((Value::Null, ToolOutcome::err(POLICY_CHANGED_DURING_HOOK), None)); }
+                self.drain(calls, st, false).await;
+                return false;
+            }
+            let blk = match pre {
+                PreToolResult::Block { reason } => Some(ToolOutcome::err(reason)),
+                PreToolResult::Cancelled => {
+                    for &p in &group[..=pos] { self.end(&calls[p].id, &ToolOutcome::err(USER_CANCELLED)); }
+                    self.drain(calls, st, true).await;
+                    return true;
+                }
+                PreToolResult::Allow => match tools::evaluate_permissions(self.perms, n, &parsed[pos]) {
+                    PermissionDecision::Deny { reason } => Some(ToolOutcome::err(reason)),
+                    p => match self.check_approval(n, &parsed[pos], &p, batch).await {
+                        Some((_, true)) => { self.end(&call.id, &ToolOutcome::err(USER_CANCELLED)); self.drain(calls, st, true).await; return true; }
+                        Some((m, false)) => Some(ToolOutcome::err(m)),
+                        None => None,
+                    },
+                },
+            };
+            blocked.push(blk);
         }
-    }).collect();
-    let outcomes = collect_bounded(futures, ctx.parallelism).await;
-
-    for (i, (call, (mut outcome, ran))) in calls.iter().zip(outcomes).enumerate() {
-        if ran {
-            let (name, args) = (call.function.name.as_str(), &parsed[i]);
-            ctx.read_cache.observe(name, args, &mut outcome, false);
-            *ctx.executed = true;
-            *ctx.failed |= !outcome.ok;
-            count_usage(ctx.usage, ctx.registry, ctx.project_root, name, args, outcome.ok);
-            let failures = ctx.hooks.post_tool_use(ctx.session_id, name, args, ctx.project_root, &outcome, &ctx.cancelled).await;
-            report_hook_failures(ctx.core, ctx.session_id, failures);
-        }
-        end_call(ctx.core, ctx.session_id, &call.id, &outcome, messages);
+        let me = &*self;
+        let futs: Vec<_> = group.iter().enumerate().map(|(pos, &idx)| {
+            let (n, args, blk) = (calls[idx].function.name.as_str(), &parsed[pos], blocked[pos].clone());
+            let pre = blk.is_none().then(|| me.cl.before_bash(n, args)).flatten();
+            async move {
+                if let Some(o) = blk { return (o, None); }
+                let t0 = Instant::now();
+                (me.rc.run(me.reg, n, args, me.core, me.caps, me.cancel).await, Some((pre, t0.elapsed())))
+            }
+        }).collect();
+        let outs = collect_bounded(futs, me.par).await;
+        for ((&idx, args), (o, ran)) in group.iter().zip(parsed).zip(outs) { st.ready[idx] = Some((args, o, ran)); }
+        self.drain(calls, st, false).await;
+        false
     }
-    false
+    pub(crate) async fn execute(mut self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
+        let mut st = RoundState {
+            ready: (0..calls.len()).map(|_| None).collect(),
+            c_data: crate::state::canonical_root(&self.core.data_dir),
+            edited, ran, ..Default::default()
+        };
+        self.refresh(&mut st).await;
+        if self.cancel.is_cancelled() { return None; }
+        let init = st.epoch;
+        st.keys = (0..calls.len()).map(|i| self.classify(calls, i, &st.c_data)).collect();
+        let mut first = true;
+        for wave in schedule_waves(&st.keys, self.hooks.is_empty()) {
+            let par = wave.len() >= 2 && (st.epoch == init || wave.iter().all(|&i| !matches!(self.classify(calls, i, &st.c_data), ResourceKey::Barrier)));
+            for g in wave.chunks(if par { wave.len() } else { 1 }) {
+                if !std::mem::take(&mut first) { self.refresh(&mut st).await; }
+                if self.cancel.is_cancelled() { self.drain(calls, &mut st, true).await; return None; }
+                if self.run_group(calls, g, &mut st).await { return None; }
+            }
+        }
+        if st.reload { self.reload_policy(&mut st).await; }
+        Some((st.edited, st.ran, st.ext))
+    }
 }
 
 #[cfg(test)]
@@ -151,67 +371,82 @@ mod tests {
     use crate::types::ToolCallFunction;
     use serde_json::json;
 
+    fn mk_call(id: &str, name: &str, args: Value) -> ToolCall {
+        ToolCall { id: id.into(), kind: "function".into(), function: ToolCallFunction { name: name.into(), arguments: args.to_string() }, extra_content: None }
+    }
+
+    struct RoundHarness {
+        dir: PathBuf,
+        root: PathBuf,
+        canon_root: PathBuf,
+        canon_data: PathBuf,
+        core: Arc<Core>,
+        registry: Arc<Registry>,
+        hooks: Hooks,
+        permissions: TurnPermissions,
+        policy_mode: ApprovalMode,
+        usage: TurnUsage,
+        read_cache: tools::ReadCache,
+        changes: ChangeWatch,
+        cancelled: Arc<CancelToken>,
+    }
+
+    impl RoundHarness {
+        fn new(tag: &str, mode: ApprovalMode) -> Self {
+            let dir = std::env::temp_dir().join(format!("omx-batch-{tag}-{}", uuid::Uuid::new_v4()));
+            let (data, root) = (dir.join("data"), dir.join("project"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let (core, _rx) = Core::new(data.clone()).unwrap();
+            crate::trust::grant_trust(&data, &root, mode).unwrap();
+            core.set_project_approval_mode(&root, mode).unwrap();
+            let canon_root = crate::state::canonical_root(&root);
+            let canon_data = crate::state::canonical_root(&data);
+            let hooks = Hooks::discover_for_mode(&root, &data, mode);
+            let permissions = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, mode));
+            let changes = ChangeWatch::new(&core, &root);
+            let read_cache = tools::ReadCache::new(&root);
+            Self {
+                dir, root, canon_root, canon_data, core, registry: Arc::new(Registry::builtin_only()),
+                hooks, permissions, policy_mode: mode, usage: TurnUsage::default(),
+                read_cache, changes, cancelled: Arc::new(CancelToken::default()),
+            }
+        }
+
+        async fn run(&mut self, calls: &[ToolCall], messages: &mut Vec<ChatMessage>) -> bool {
+            let mut closing = ClosingCheck::new(&self.root);
+            ToolRoundCtx {
+                core: &self.core, sid: "s-batch", reg: &self.registry, root: &self.root, canon: &self.canon_root,
+                caps: tools::OutputCaps::default(), cancel: &self.cancelled, hooks: &mut self.hooks,
+                perms: &mut self.permissions, mode: &mut self.policy_mode, par: 4, usage: &mut self.usage,
+                rc: &mut self.read_cache, cl: &mut closing, chg: &mut self.changes, creds: &[], cut: None, msgs: messages,
+            }.execute(calls, false, false).await.is_none()
+        }
+    }
+
+    impl Drop for RoundHarness {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
     #[tokio::test]
     async fn readonly_batch_hits_read_cache_for_multi_file_read_file_and_detects_disk_change() {
-        let dir = std::env::temp_dir().join(format!("omx-batch-cache-{}", uuid::Uuid::new_v4()));
-        let data = dir.join("data");
-        let root = dir.join("project");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/a.txt"), "alpha1\nalpha2\n").unwrap();
-        std::fs::write(root.join("src/b.txt"), "beta1\nbeta2\n").unwrap();
-        std::fs::write(root.join("src/c.txt"), "gamma1\ngamma2\n").unwrap();
+        let mut h = RoundHarness::new("cache", ApprovalMode::Auto);
+        std::fs::write(h.root.join("src/a.txt"), "alpha1\nalpha2\n").unwrap();
+        std::fs::write(h.root.join("src/b.txt"), "beta1\nbeta2\n").unwrap();
+        std::fs::write(h.root.join("src/c.txt"), "gamma1\ngamma2\n").unwrap();
 
-        let (core, _rx) = Core::new(data.clone()).unwrap();
-        let core = Arc::new(core);
-        crate::trust::grant_trust(&data, &root, ApprovalMode::Auto).unwrap();
-        core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
-        let canonical_root = crate::state::canonical_root(&root);
-        let registry = Arc::new(Registry::builtin_only());
-        let mut hooks = Hooks::discover_for_mode(&root, &data, ApprovalMode::Auto);
-        let mut permissions = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, ApprovalMode::Auto));
-        let mut policy_mode = ApprovalMode::Auto;
-        let usage = std::sync::Mutex::new(TurnUsage::default());
-        let mut executed = false;
-        let mut failed = false;
-        let mut read_cache = tools::ReadCache::new(&root);
-
-        let mk_call = |id: &str, args: Value| ToolCall {
-            id: id.into(),
-            kind: "function".into(),
-            function: ToolCallFunction { name: "read_file".into(), arguments: args.to_string() },
-            extra_content: None,
-        };
         let multi_args = json!({"files": [{"path": "src/a.txt"}, {"path": "src/b.txt"}]});
         let single_args = json!({"path": "src/c.txt"});
 
         let mut messages = Vec::new();
-        let calls1 = vec![mk_call("c1", multi_args.clone()), mk_call("c2", single_args.clone())];
-        let mut ctx = ReadonlyBatchCtx {
-            core: &core,
-            session_id: "s-batch",
-            registry: &registry,
-            project_root: &root,
-            canonical_root: &canonical_root,
-            caps: tools::OutputCaps::default(),
-            cancelled: Arc::new(CancelToken::default()),
-            hooks: &mut hooks,
-            permissions: &mut permissions,
-            policy_mode: &mut policy_mode,
-            parallelism: 4,
-            usage: &usage,
-            executed: &mut executed,
-            failed: &mut failed,
-            read_cache: &mut read_cache,
-        };
-        assert!(!execute_readonly_batch(&mut ctx, &calls1, &mut messages).await);
+        let calls1 = vec![mk_call("c1", "read_file", multi_args.clone()), mk_call("c2", "read_file", single_args.clone())];
+        assert!(!h.run(&calls1, &mut messages).await);
         let m1_0 = messages[0].content.as_deref().unwrap_or("");
         assert!(m1_0.contains("1 alpha1") && m1_0.contains("1 beta1"), "{m1_0}");
 
-        // Second concurrent batch with the same multi-file read_file hits ReadCache per entry!
         let mut messages2 = Vec::new();
-        let calls2 = vec![mk_call("c3", multi_args.clone()), mk_call("c4", single_args.clone())];
-        assert!(!execute_readonly_batch(&mut ctx, &calls2, &mut messages2).await);
+        let calls2 = vec![mk_call("c3", "read_file", multi_args.clone()), mk_call("c4", "read_file", single_args.clone())];
+        assert!(!h.run(&calls2, &mut messages2).await);
         let m2_0 = messages2[0].content.as_deref().unwrap_or("");
         let m2_1 = messages2[1].content.as_deref().unwrap_or("");
         assert!(
@@ -221,17 +456,131 @@ mod tests {
         );
         assert!(m2_1.starts_with(tools::UNCHANGED_READ_PREFIX), "{m2_1}");
 
-        // Mutate one file on disk: multi-file read_file in batch.rs detects stamp mismatch and re-reads fresh content!
-        std::fs::write(root.join("src/b.txt"), "beta_updated\n").unwrap();
+        std::fs::write(h.root.join("src/b.txt"), "beta_updated\n").unwrap();
         let mut messages3 = Vec::new();
-        let calls3 = vec![mk_call("c5", multi_args), mk_call("c6", single_args)];
-        assert!(!execute_readonly_batch(&mut ctx, &calls3, &mut messages3).await);
+        let calls3 = vec![mk_call("c5", "read_file", multi_args), mk_call("c6", "read_file", single_args)];
+        assert!(!h.run(&calls3, &mut messages3).await);
         let m3_0 = messages3[0].content.as_deref().unwrap_or("");
-        assert!(
-            m3_0.contains("1 beta_updated"),
-            "modified file in multi-file batch must re-read from disk: {m3_0}"
-        );
+        assert!(m3_0.contains("1 beta_updated"), "modified file in multi-file batch must re-read from disk: {m3_0}");
+    }
 
-        let _ = std::fs::remove_dir_all(dir);
+    #[tokio::test]
+    async fn per_resource_scheduler_disjoint_edits_same_file_order_ro_bash_and_fail_barrier() {
+        let mut h = RoundHarness::new("sched", ApprovalMode::Auto);
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(h.root.join(name), format!("old_{name}\n")).unwrap();
+        }
+        let classify = |calls: &[ToolCall], h: &RoundHarness| -> Vec<ResourceKey> {
+            let closing = ClosingCheck::new(&h.root);
+            calls.iter().map(|c| {
+                classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
+            }).collect()
+        };
+
+        let r_e_r = vec![
+            mk_call("r0", "read_file", json!({"path": "a.txt"})),
+            mk_call("r1", "edit_file", json!({"path": "b.txt", "old_string": "old_b.txt", "new_string": "old_b.txt"})),
+            mk_call("r2", "read_file", json!({"path": "c.txt"})),
+        ];
+        assert_eq!(schedule_waves(&classify(&r_e_r, &h), true), vec![vec![0, 1, 2]]);
+
+        let disjoint_edits = vec![
+            mk_call("e1", "edit_file", json!({"path": "a.txt", "old_string": "old_a.txt", "new_string": "new_a"})),
+            mk_call("e2", "edit_file", json!({"path": "b.txt", "old_string": "old_b.txt", "new_string": "new_b"})),
+            mk_call("e3", "edit_file", json!({"path": "c.txt", "old_string": "old_c.txt", "new_string": "new_c"})),
+            mk_call("e4", "edit_file", json!({"path": "d.txt", "old_string": "old_d.txt", "new_string": "new_d"})),
+        ];
+        assert_eq!(schedule_waves(&classify(&disjoint_edits, &h), true), vec![vec![0, 1, 2, 3]]);
+        let mut msgs = Vec::new();
+        assert!(!h.run(&disjoint_edits, &mut msgs).await);
+        assert_eq!(msgs.iter().map(|m| m.tool_call_id.as_deref().unwrap()).collect::<Vec<_>>(), ["e1", "e2", "e3", "e4"]);
+        for name in ["a", "b", "c", "d"] {
+            assert_eq!(std::fs::read_to_string(h.root.join(format!("{name}.txt"))).unwrap(), format!("new_{name}\n"));
+        }
+
+        let mixed = vec![
+            mk_call("m0", "write_file", json!({"path": "x.txt", "content": "v1\n"})),
+            mk_call("m1", "read_file", json!({"path": "x.txt"})),
+            mk_call("m2", "read_file", json!({"path": "b.txt"})),
+            mk_call("m3", "edit_file", json!({"path": "x.txt", "old_string": "v1", "new_string": "v2"})),
+            mk_call("m4", "read_file", json!({"path": "x.txt"})),
+        ];
+        assert_eq!(schedule_waves(&classify(&mixed, &h), true), vec![vec![0, 2], vec![1], vec![3], vec![4]]);
+        assert_eq!(schedule_waves(&classify(&mixed, &h), false), vec![vec![0], vec![1, 2], vec![3], vec![4]]);
+        let mut msgs2 = Vec::new();
+        assert!(!h.run(&mixed, &mut msgs2).await);
+        assert_eq!(msgs2.iter().map(|m| m.tool_call_id.as_deref().unwrap()).collect::<Vec<_>>(), ["m0", "m1", "m2", "m3", "m4"]);
+        assert!(msgs2[1].content.as_deref().unwrap().contains("v1") || msgs2[1].content.as_deref().unwrap().starts_with(tools::UNCHANGED_READ_PREFIX));
+        assert!(msgs2[2].content.as_deref().unwrap().contains("new_b"));
+        assert!(msgs2[4].content.as_deref().unwrap().contains("v2") || msgs2[4].content.as_deref().unwrap().starts_with(tools::UNCHANGED_READ_PREFIX));
+        assert_eq!(std::fs::read_to_string(h.root.join("x.txt")).unwrap(), "v2\n");
+
+        let ro_bash = vec![
+            mk_call("b1", "bash", json!({"command": "wc -l a.txt"})),
+            mk_call("b2", "bash", json!({"command": "cat b.txt | grep new_b"})),
+            mk_call("b3", "read_file", json!({"path": "c.txt"})),
+        ];
+        assert_eq!(schedule_waves(&classify(&ro_bash, &h), true), vec![vec![0, 1, 2]]);
+        let mut msgs3 = Vec::new();
+        assert!(!h.run(&ro_bash, &mut msgs3).await);
+        assert_eq!(msgs3.iter().map(|m| m.tool_call_id.as_deref().unwrap()).collect::<Vec<_>>(), ["b1", "b2", "b3"]);
+        assert!(msgs3[1].content.as_deref().unwrap().contains("new_b"));
+
+        let fail_then_bash = vec![
+            mk_call("f0", "write_file", json!({"path": "a.txt", "content": "ok_a\n"})),
+            mk_call("f1", "read_file", json!({"path": "a.txt"})),
+            mk_call("f2", "edit_file", json!({"path": "b.txt", "old_string": "NO_MATCH", "new_string": "z"})),
+            mk_call("f3", "bash", json!({"command": "echo should_be_skipped"})),
+            mk_call("f4", "bash", json!({"command": "touch never_created"})),
+        ];
+        let mut msgs4 = Vec::new();
+        assert!(!h.run(&fail_then_bash, &mut msgs4).await);
+        assert_eq!(msgs4.iter().map(|m| m.tool_call_id.as_deref().unwrap()).collect::<Vec<_>>(), ["f0", "f1", "f2", "f3", "f4"]);
+        assert!(msgs4[3].content.as_deref().unwrap().contains(notes::EDIT_FAIL_SKIP_BASH), "{:?}", msgs4[3].content);
+        assert!(msgs4[4].content.as_deref().unwrap().contains(notes::EDIT_FAIL_SKIP_BASH), "{:?}", msgs4[4].content);
+        assert!(!h.root.join("never_created").exists());
+
+        let barriers = vec![
+            mk_call("p1", "write_file", json!({"path": ".openmax/permissions.toml", "content": ""})),
+            mk_call("p2", "edit_file", json!({"path": "a.txt", "old_string": "ok_a", "new_string": "x", "verify": "true"})),
+        ];
+        assert_eq!(classify(&barriers, &h), vec![ResourceKey::Barrier, ResourceKey::Barrier]);
+    }
+
+    #[test]
+    fn safe_parallel_ro_bash_rejects_mutations_and_traps() {
+        for safe in [
+            "ls -la", "git status", "git log -n 5", "git diff --stat", "cat a.txt | grep foo | head -20",
+            "LC_ALL=C sort a.txt | uniq -c", "wc -l src/lib.rs && head -n 5 src/lib.rs", "find . -name '*.rs'",
+        ] {
+            assert!(is_safe_parallel_ro_bash(safe), "expected safe: {safe}");
+        }
+        for unsafe_cmd in [
+            "", "rm -rf tmp", "echo hi > a.txt", "echo $(rm a)", "echo `id`", "cat <(ls)", "echo a &",
+            "find . -delete", "find . -exec rm {} +", "git -c core.fsmonitor=evil status", "git diff --ext-diff",
+            "uniq a.txt b.txt", "sort -o out.txt a.txt", "rg --pre evil foo", "tail -f log.txt",
+            "env rm -rf /", "LD_PRELOAD=/tmp/x.so ls", "cargo test", "sed -i 's/a/b/' f", "python3 -c 'print(1)'",
+        ] {
+            assert!(!is_safe_parallel_ro_bash(unsafe_cmd), "expected unsafe: {unsafe_cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_hook_pre_tool_gate_skips_policy_refresh() {
+        let mut h = RoundHarness::new("zero-hook", ApprovalMode::Auto);
+        assert!(h.hooks.is_empty());
+        h.core.set_project_approval_mode(&h.root, ApprovalMode::Ask).unwrap();
+        let mut closing = ClosingCheck::new(&h.root);
+        let mut msgs = Vec::new();
+        let mut st = RoundState { ready: vec![None], c_data: h.canon_data.clone(), ..Default::default() };
+        let mut ctx = ToolRoundCtx {
+            core: &h.core, sid: "s-zh", reg: &h.registry, root: &h.root, canon: &h.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h.cancelled, hooks: &mut h.hooks,
+            perms: &mut h.permissions, mode: &mut h.policy_mode, par: 4, usage: &mut h.usage,
+            rc: &mut h.read_cache, cl: &mut closing, chg: &mut h.changes, creds: &[], cut: None, msgs: &mut msgs,
+        };
+        let (res, changed) = ctx.pre_gate("read_file", &json!({"path": "a.txt"}), &mut st).await;
+        assert!(matches!(res, PreToolResult::Allow) && !changed);
+        assert_eq!(*ctx.mode, ApprovalMode::Auto);
     }
 }

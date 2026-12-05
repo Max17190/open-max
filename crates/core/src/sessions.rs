@@ -3,18 +3,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::{Deserialize, Serialize};
-
 use crate::state::Core;
 use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
-
 pub const UNTITLED: &str = "New session";
 pub const PERSISTED_STALE: usize = usize::MAX;
 const EVENTS_BATCH: usize = 64 * 1024;
 const EVENTS_FORMAT: &str = "openmax-events/1";
 const EVENTS_HEADER: &str = "{\"format\":\"openmax-events/1\"}\n";
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -39,30 +35,29 @@ pub struct ForkedFrom {
 fn root_of(meta: &SessionMeta) -> &str {
     meta.forked_from.as_ref().map_or(meta.id.as_str(), |f| f.root_id.as_deref().unwrap_or(&f.parent_id))
 }
-
 pub(crate) struct SessionOwner { _file: FileLock, detach: bool }
 pub fn attach(core: &Core, id: &str) -> Result<(), String> { claim_session(core, id, true, true) }
 pub(crate) fn ensure_owned(core: &Core, id: &str) -> Result<(), String> { claim_session(core, id, true, false) }
 fn require_owned(core: &Core, id: &str) -> bool {
-    match ensure_owned(core, id) {
-        Ok(()) => true,
-        Err(message) => { core.send_agent(id, AgentEvent::Error { message }); false }
-    }
+    ensure_owned(core, id).map_err(|message| core.send_agent(id, AgentEvent::Error { message })).is_ok()
 }
 fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).write(true).truncate(false).open(path)
 }
-
+fn check_transcript(core: &Core, memo: &mut StoreMemo, id: &str, force: bool) -> Result<(), String> {
+    let seen = stamp(&session_file(core, id, "messages.json"));
+    if force || seen.is_none() || memo.transcripts.get(id).map(|t| &t.0) != seen.as_ref() {
+        let clean = load_messages_locked(core, id)?.is_some_and(|(_, c)| c);
+        remember_transcript(memo, id, seen.map(|s| (s, clean)));
+    }
+    Ok(())
+}
 fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Result<(), String> {
     let mut owners = core.session_owners.lock().unwrap();
     if let Some(owner) = owners.get_mut(id) {
         if reactivate {
             let (mut memo, _flock) = lock_store(core)?;
-            let seen = stamp(&session_file(core, id, "messages.json"));
-            if seen.is_none() || memo.transcripts.get(id) != seen.as_ref() {
-                load_messages_locked(core, id)?;
-                remember_transcript(&mut memo, id, seen);
-            }
+            check_transcript(core, &mut memo, id, false)?;
             owner.detach = false;
         }
         return Ok(());
@@ -74,11 +69,7 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         fs::TryLockError::WouldBlock => format!("session {id} is already open in another process; close it there or start a new session"),
         fs::TryLockError::Error(e) => format!("cannot lock session {id}: {e}"),
     })?;
-    if validate {
-        let seen = stamp(&session_file(core, id, "messages.json"));
-        load_messages_locked(core, id)?;
-        remember_transcript(&mut memo, id, seen);
-    }
+    if validate { check_transcript(core, &mut memo, id, true)?; }
     if let Ok(Some(metas)) = read_index(core) {
         if let Some(meta) = metas.iter().find(|m| m.id == id) {
             memo.listed.insert(id.into(), root_of(meta).into());
@@ -88,12 +79,10 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
     owners.insert(id.into(), SessionOwner { _file: file, detach: false });
     Ok(())
 }
-
 #[derive(Default)]
-pub(crate) struct StoreMemo { listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, Stamp> }
+pub(crate) struct StoreMemo { listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool)> }
 #[derive(Default)]
 pub(crate) struct EventLog { pending: HashMap<String, String> }
-
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
     let Some(lines) = log.pending.get_mut(&envelope.session_id) else { return };
     push_event(lines, envelope);
@@ -101,8 +90,7 @@ pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEven
 }
 pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) -> Vec<AgentEventEnvelope> {
     let receipts: Vec<_> = events.into_iter().map(|event| AgentEventEnvelope { session_id: id.into(), event }).collect();
-    let mut log = core.event_log.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(lines) = log.pending.get_mut(id) {
+    if let Some(lines) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
         receipts.iter().for_each(|r| push_event(lines, r));
         write_events(core, id, lines);
     }
@@ -113,38 +101,34 @@ fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
 }
 fn write_events(core: &Core, id: &str, lines: &mut String) {
     if !lines.is_empty() {
-        let _ = append_records(&session_file(core, id, "events.jsonl"), EVENTS_HEADER, std::mem::take(lines).as_bytes(), false);
+        let _ = append_records(&session_file(core, id, "events.jsonl"), EVENTS_HEADER, std::mem::take(lines).as_bytes(), false, false);
     }
 }
-
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
     let mut reader = io::BufReader::new(File::open(path).map_err(unreadable)?);
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line).map_err(unreadable)?;
-    let header = serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line)).ok();
-    match header.as_ref().and_then(|h| h.get("format")?.as_str()) {
+    let hdr = serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line)).ok();
+    match hdr.as_ref().and_then(|h| h.get("format")?.as_str()) {
         Some(EVENTS_FORMAT) => {}
-        Some(fmt) if fmt.starts_with("openmax-events/") => {
-            return Err(format!("{} is an event log in {fmt}; this build replays {EVENTS_FORMAT}", path.display()));
-        }
+        Some(fmt) if fmt.starts_with("openmax-events/") => return Err(format!("{} is an event log in {fmt}; this build replays {EVENTS_FORMAT}", path.display())),
         _ => return Err(format!("{} is not an openmax event log", path.display())),
     }
     for number in 2usize.. {
         line.clear();
         if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 { break; }
-        let record = line.strip_suffix(b"\n");
-        if record.is_none() && is_torn(&line) { break; }
-        let record = record.unwrap_or(&line);
-        let trimmed = record.trim_ascii_start();
+        let rec = line.strip_suffix(b"\n");
+        if rec.is_none() && is_torn(&line) { break; }
+        let rec = rec.unwrap_or(&line);
+        let trimmed = rec.trim_ascii_start();
         if trimmed.first() != Some(&b'{') || serde_json::from_slice::<serde::de::IgnoredAny>(trimmed).is_err() {
             return Err(format!("{} is damaged at line {number}", path.display()));
         }
-        out.write_all(record).and_then(|()| out.write_all(b"\n")).map_err(|e| format!("cannot write the replay: {e}"))?;
+        out.write_all(rec).and_then(|()| out.write_all(b"\n")).map_err(|e| format!("cannot write the replay: {e}"))?;
     }
     out.flush().map_err(|e| format!("cannot write the replay: {e}"))
 }
-
 pub(crate) type Stamp = (u64, SystemTime, (i64, i64));
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = fs::metadata(path).ok()?;
@@ -154,13 +138,9 @@ pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let changed = (0, 0);
     Some((meta.len(), meta.modified().ok()?, changed))
 }
-fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<Stamp>) {
-    match seen {
-        Some(seen) => { memo.transcripts.insert(id.into(), seen); }
-        None => { memo.transcripts.remove(id); }
-    }
+fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<(Stamp, bool)>) {
+    match seen { Some(s) => { memo.transcripts.insert(id.into(), s); } None => { memo.transcripts.remove(id); } }
 }
-
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
     let mut state = core.sessions.try_lock().map_err(|_| "session state is busy; try again")?;
     let running = core.running.lock().unwrap();
@@ -175,10 +155,7 @@ pub fn detach(core: &Core, id: &str) -> Result<(), String> {
 }
 pub(crate) fn finish_detach(core: &Core, id: &str, state: &mut HashMap<String, crate::state::SessionData>) {
     let mut owners = core.session_owners.lock().unwrap();
-    if owners.get(id).is_some_and(|o| o.detach) {
-        state.remove(id);
-        release(core, &mut owners, id);
-    }
+    if owners.get(id).is_some_and(|o| o.detach) { state.remove(id); release(core, &mut owners, id); }
 }
 fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     let mut memo = core.sessions_lock.lock().unwrap();
@@ -189,7 +166,6 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     drop((log, memo));
     owners.remove(id);
 }
-
 fn sessions_dir(core: &Core) -> PathBuf {
     let dir = core.data_dir.join("sessions");
     let _ = fs::create_dir_all(&dir);
@@ -200,7 +176,6 @@ pub fn archive_display(core: &Core, id: &str) -> String { session_file(core, id,
 pub fn messages_display(core: &Core, id: &str) -> String { session_file(core, id, "messages.json").display().to_string() }
 pub fn compaction_display(core: &Core, id: &str) -> String { session_file(core, id, "compaction.jsonl").display().to_string() }
 pub fn unix_now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub ts: u64,
@@ -224,14 +199,13 @@ pub struct TokenUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
 }
-
 pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     if !require_owned(core, id) { return; }
     let memo = core.sessions_lock.lock().unwrap();
     if !still_indexed_locked(&memo, core, id) { return; }
-    let Ok(line) = serde_json::to_string(record) else { return };
-    let _ = OpenOptions::new().create(true).append(true)
-        .open(session_file(core, id, "usage.jsonl")).and_then(|mut f| writeln!(f, "{line}"));
+    if let Ok(line) = serde_json::to_string(record) {
+        let _ = OpenOptions::new().create(true).append(true).open(session_file(core, id, "usage.jsonl")).and_then(|mut f| writeln!(f, "{line}"));
+    }
 }
 pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
     let Ok(text) = fs::read_to_string(session_file(core, id, "usage.jsonl")) else { return Vec::new() };
@@ -242,8 +216,7 @@ pub fn cache_hit_totals(records: &[TokenUsage]) -> Option<(u64, u64)> {
     for r in records {
         if let Some(c) = r.cached_tokens {
             reported = true;
-            cached = cached.saturating_add(c);
-            prompt = prompt.saturating_add(r.prompt_tokens);
+            (cached, prompt) = (cached.saturating_add(c), prompt.saturating_add(r.prompt_tokens));
         }
     }
     reported.then_some((cached, prompt))
@@ -255,8 +228,7 @@ pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
 pub fn save_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
     if !require_owned(core, id) { return; }
     let Ok(json) = serde_json::to_string_pretty(manifest) else { return };
-    let memo = core.sessions_lock.lock().unwrap();
-    if !still_indexed_locked(&memo, core, id) { return; }
+    if !still_indexed_locked(&core.sessions_lock.lock().unwrap(), core, id) { return; }
     if let Err(e) = write_atomic(&session_file(core, id, "manifest.json"), json) {
         core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist registry manifest: {e}") });
     }
@@ -266,7 +238,6 @@ pub fn load_manifest(core: &Core, id: &str) -> Option<crate::registry::RegistryM
         .and_then(|s| serde_json::from_str::<crate::registry::RegistryManifest>(&s).ok())
         .filter(|m| m.version == crate::registry::MANIFEST_VERSION)
 }
-
 pub fn index_diagnostic(core: &Core) -> Option<String> { load_index_checked(core).err() }
 pub fn refusal_with_repair(core: &Core, reason: String) -> String {
     match read_index(core) {
@@ -278,9 +249,7 @@ pub(crate) fn index_damage(data_dir: &Path) -> Option<(PathBuf, String)> {
     let path = data_dir.join("sessions").join("index.json");
     read_index_at(&path).err().map(|reason| (path, reason))
 }
-fn read_index(core: &Core) -> Result<Option<Vec<SessionMeta>>, String> {
-    read_index_at(&sessions_dir(core).join("index.json"))
-}
+fn read_index(core: &Core) -> Result<Option<Vec<SessionMeta>>, String> { read_index_at(&sessions_dir(core).join("index.json")) }
 fn read_index_at(path: &Path) -> Result<Option<Vec<SessionMeta>>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -300,20 +269,16 @@ fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, Strin
     if memo.listed.contains_key(id) { return Ok(true); }
     Ok(read_index(core)?.unwrap_or_default().iter().any(|m| m.id == id))
 }
-fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool {
-    matches!(indexed_locked(memo, core, id), Ok(true))
-}
+fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool { matches!(indexed_locked(memo, core, id), Ok(true)) }
 fn save_index(core: &Core, metas: &[SessionMeta]) -> Result<(), String> {
     write_atomic(&sessions_dir(core).join("index.json"), serde_json::to_string_pretty(metas).map_err(|e| e.to_string())?)
 }
-
 pub(crate) struct FileLock(File);
 impl FileLock {
     pub(crate) fn wait(file: File) -> io::Result<Self> { file.lock()?; Ok(Self(file)) }
     pub(crate) fn try_take(file: File) -> Result<Self, fs::TryLockError> { file.try_lock()?; Ok(Self(file)) }
 }
 impl Drop for FileLock { fn drop(&mut self) { let _ = self.0.unlock(); } }
-
 fn with_index<R>(core: &Core, f: impl FnOnce(&mut Vec<SessionMeta>) -> R) -> Result<R, String> {
     let _store = lock_store(core)?;
     let mut metas = read_index(core)?.unwrap_or_default();
@@ -328,36 +293,28 @@ fn lock_store(core: &Core) -> Result<(std::sync::MutexGuard<'_, StoreMemo>, File
     let flock = FileLock::wait(file).map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok((guard, flock))
 }
-
 pub(crate) fn shifted_resume_points(points: &[u64], before: usize, after: usize, head: usize) -> Vec<u64> {
-    let head = head as u64;
-    let mut shifted: Vec<u64> = points.iter().map(|&p| {
-        if p < head { p }
-        else if after <= before { p.saturating_sub((before - after) as u64).max(head + 1) }
-        else { p.saturating_add((after - before) as u64) }
+    let h = head as u64;
+    let mut out: Vec<u64> = points.iter().map(|&p| {
+        if p < h { p } else if after <= before { p.saturating_sub((before - after) as u64).max(h + 1) } else { p.saturating_add((after - before) as u64) }
     }).collect();
-    shifted.sort_unstable();
-    shifted.dedup();
-    shifted
+    out.sort_unstable();
+    out.dedup();
+    out
 }
-
 pub(crate) fn commit_compaction(
     core: &Core, id: &str, messages: &[ChatMessage], archive: &[ChatMessage],
     record: Option<&CompactionRecord>, before_len: usize, head: usize,
 ) -> Result<(), String> {
     ensure_owned(core, id)?;
     let (mut memo, _flock) = lock_store(core)?;
-    let mut metas = match read_index(core) {
-        Ok(Some(metas)) => metas,
-        _ => return Err("compaction requires a readable session index".into()),
-    };
+    let Ok(Some(mut metas)) = read_index(core) else { return Err("compaction requires a readable session index".into()); };
     let pos = metas.iter().position(|m| m.id == id).ok_or("compaction session was deleted")?;
     load_messages_locked(core, id)?;
-    if !archive.is_empty() { append_jsonl(&session_file(core, id, "archive.jsonl"), archive, true)?; }
+    if !archive.is_empty() { append_records(&session_file(core, id, "archive.jsonl"), "", &serialize_jsonl(archive)?, true, false)?; }
     if let Some(record) = record {
-        let mut line = serde_json::to_string(record).map_err(|e| e.to_string())?;
-        line.push('\n');
-        append_records(&session_file(core, id, "compaction.jsonl"), "", line.as_bytes(), true)?;
+        let line = serde_json::to_string(record).map_err(|e| e.to_string())? + "\n";
+        append_records(&session_file(core, id, "compaction.jsonl"), "", line.as_bytes(), true, false)?;
     }
     let before = (metas[pos].resume_points.clone(), metas[pos].turn_ends.clone());
     metas[pos].resume_points = shifted_resume_points(&before.0, before_len, messages.len(), head);
@@ -369,23 +326,20 @@ pub(crate) fn commit_compaction(
     #[cfg(test)]
     let written = if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) {
         Err("injected compaction transcript failure".into())
-    } else { write_jsonl(&msg_path, messages) };
+    } else { write_atomic(&msg_path, serialize_jsonl(messages)?) };
     #[cfg(not(test))]
-    let written = write_jsonl(&msg_path, messages);
+    let written = write_atomic(&msg_path, serialize_jsonl(messages)?);
     if let Err(error) = written {
         (metas[pos].resume_points, metas[pos].turn_ends) = before;
         return Err(match save_index(core, &metas) {
             Ok(()) => error,
-            Err(restore) => format!("{error}; the replay boundaries could not be restored either: {restore}"),
+            Err(r) => format!("{error}; the replay boundaries could not be restored either: {r}"),
         });
     }
-    remember_transcript(&mut memo, id, stamp(&msg_path));
+    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| (s, !messages.is_empty())));
     Ok(())
 }
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
+fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     replace_atomic(path, bytes.as_ref(), 0o666, |_| Ok(())).map_err(|e| e.to_string())?;
     let _ = sync_dir(parent_dir(path));
@@ -404,19 +358,17 @@ pub(crate) fn replace_atomic(
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = opts.open(&tmp)?;
-    let written = prepare(&file).and_then(|()| file.write_all(bytes)).and_then(|()| sync(&file, &tmp));
-    drop(file);
-    if let Err(e) = written { let _ = fs::remove_file(&tmp); return Err(e); }
-    if path.is_dir() {
-        let _ = fs::remove_file(&tmp);
-        return Err(io::Error::other(format!("{} is a directory", path.display())));
-    }
-    fs::rename(&tmp, path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+    let done = (|| {
+        prepare(&file)?;
+        file.write_all(bytes)?;
+        sync(&file, &tmp)?;
+        drop(file);
+        if path.is_dir() { return Err(io::Error::other(format!("{} is a directory", path.display()))); }
+        fs::rename(&tmp, path)
+    })();
+    done.inspect_err(|_| { let _ = fs::remove_file(&tmp); })
 }
-
-pub(crate) fn sync(file: &File, path: &Path) -> io::Result<()> {
-    sync_device(file, path).map_err(|e| cannot_sync(e, path))
-}
+pub(crate) fn sync(file: &File, path: &Path) -> io::Result<()> { sync_device(file, path).map_err(|e| cannot_sync(e, path)) }
 fn sync_device(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(test)]
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
@@ -427,20 +379,16 @@ fn sync_device(file: &File, path: &Path) -> io::Result<()> {
     {
         use std::os::fd::AsRawFd;
         let fd = file.as_raw_fd();
-        // SAFETY: `fd` stays open while `file` is borrowed.
         if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) != -1 || libc::fsync(fd) != -1 } { Ok(()) }
         else { Err(io::Error::last_os_error()) }
     }
     #[cfg(not(target_vendor = "apple"))]
     file.sync_all()
 }
-fn cannot_sync(e: io::Error, path: &Path) -> io::Error {
-    io::Error::new(e.kind(), format!("cannot sync {}: {e}", path.display()))
-}
+fn cannot_sync(e: io::Error, path: &Path) -> io::Error { io::Error::new(e.kind(), format!("cannot sync {}: {e}", path.display())) }
 fn sync_dir(dir: &Path) -> io::Result<()> {
     if !cfg!(unix) { return Ok(()); }
-    let file = File::open(dir).map_err(|e| cannot_sync(e, dir))?;
-    let synced = sync_device(&file, dir);
+    let synced = sync_device(&File::open(dir).map_err(|e| cannot_sync(e, dir))?, dir);
     #[cfg(test)]
     let synced = FAIL_DIR_SYNC.with(|f| f.get()).map_or(synced, |c| Err(io::Error::from_raw_os_error(c)));
     #[cfg(unix)]
@@ -452,7 +400,6 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         _ => Ok(()),
     }
 }
-
 fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(messages.len() * 256);
     for msg in messages {
@@ -461,29 +408,34 @@ fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
-fn write_jsonl(path: &Path, messages: &[ChatMessage]) -> Result<(), String> { write_atomic(path, serialize_jsonl(messages)?) }
-fn append_jsonl(path: &Path, messages: &[ChatMessage], ordered: bool) -> Result<(), String> {
-    append_records(path, "", &serialize_jsonl(messages)?, ordered)
-}
-
-fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool) -> Result<(), String> {
+fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(), String> {
     (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().create(true).append(true).read(true).open(path)?;
+        let mut file = OpenOptions::new().create(!clean).append(true).read(!clean).open(path)?;
         let len = file.metadata()?.len();
-        let start = final_line_start(&mut file, len)?;
         let (mut keep, mut need_nl) = (len, false);
-        if start < len {
-            let mut line = Vec::new();
-            file.seek(SeekFrom::Start(start))?;
-            file.read_to_end(&mut line)?;
-            if is_torn(&line) {
-                #[expect(clippy::disallowed_methods, reason = "cuts only a torn last line, which holds no record")]
-                file.set_len(start)?;
-                keep = start;
-            } else { need_nl = true; }
+        if !clean {
+            let (mut block, mut end, mut start) = ([0u8; 4096], len, 0u64);
+            while end > 0 {
+                let begin = end.saturating_sub(block.len() as u64);
+                let part = &mut block[..(end - begin) as usize];
+                file.seek(SeekFrom::Start(begin))?;
+                file.read_exact(part)?;
+                if let Some(i) = part.iter().rposition(|&b| b == b'\n') { start = begin + i as u64 + 1; break; }
+                end = begin;
+            }
+            if start < len {
+                let mut line = Vec::new();
+                file.seek(SeekFrom::Start(start))?;
+                file.read_to_end(&mut line)?;
+                if is_torn(&line) {
+                    #[expect(clippy::disallowed_methods, reason = "cuts only a torn last line, which holds no record")]
+                    file.set_len(start)?;
+                    keep = start;
+                } else { need_nl = true; }
+            }
         }
         let prefix = if keep == 0 { opening.as_bytes() } else { b"" };
-        let write_res = if !need_nl && prefix.is_empty() {
+        let res = if !need_nl && prefix.is_empty() {
             file.write_all(text)
         } else {
             let mut buf = Vec::with_capacity(usize::from(need_nl) + prefix.len() + text.len());
@@ -492,38 +444,19 @@ fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool) -> Res
             buf.extend_from_slice(text);
             file.write_all(&buf)
         };
-        if let Err(e) = write_res {
+        if let Err(e) = res {
             #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
             let _ = file.set_len(keep);
             return Err(e);
         }
-        file.flush()?;
         if ordered { sync(&file, path)?; sync_dir(parent_dir(path))?; }
         Ok(())
     })().map_err(|e| e.to_string())
-}
-
-fn final_line_start(file: &mut File, len: u64) -> io::Result<u64> {
-    let (mut block, mut end) = ([0u8; 4096], len);
-    while end > 0 {
-        let begin = end.saturating_sub(block.len() as u64);
-        let part = &mut block[..(end - begin) as usize];
-        file.seek(SeekFrom::Start(begin))?;
-        file.read_exact(part)?;
-        if let Some(i) = part.iter().rposition(|&b| b == b'\n') { return Ok(begin + i as u64 + 1); }
-        end = begin;
-    }
-    Ok(0)
 }
 fn is_torn(line: &[u8]) -> bool {
     let end = line.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     serde_json::from_slice::<serde::de::IgnoredAny>(&line[..end]).is_err_and(|e| e.is_eof())
 }
-fn records_end(bytes: &[u8]) -> usize {
-    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    if start < bytes.len() && is_torn(&bytes[start..]) { start } else { bytes.len() }
-}
-
 pub fn list(core: &Core, project: &str) -> Result<Vec<SessionMeta>, String> {
     let wanted = crate::state::canonical_root(Path::new(project));
     let mut metas: Vec<_> = load_index_checked(core)?.into_iter().enumerate()
@@ -531,9 +464,7 @@ pub fn list(core: &Core, project: &str) -> Result<Vec<SessionMeta>, String> {
     metas.sort_by_key(|(i, m)| std::cmp::Reverse((m.updated_at, *i)));
     Ok(metas.into_iter().map(|(_, m)| m).collect())
 }
-pub fn latest(core: &Core, project: &str) -> Result<Option<SessionMeta>, String> {
-    Ok(list(core, project)?.into_iter().next())
-}
+pub fn latest(core: &Core, project: &str) -> Result<Option<SessionMeta>, String> { Ok(list(core, project)?.into_iter().next()) }
 pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
     let now = unix_now();
     let meta = SessionMeta {
@@ -545,22 +476,20 @@ pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
     Ok(meta)
 }
 pub fn rewind_history(core: &Core, id: &str) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
-    let (_memo, _flock) = lock_store(core)?;
+    let _store = lock_store(core)?;
     let metas = read_index(core)?.unwrap_or_default();
     let parent = metas.iter().find(|m| m.id == id).ok_or_else(|| format!("no session {id} to rewind"))?;
     fork_history(core, parent)
 }
 fn fork_history(core: &Core, parent: &SessionMeta) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
-    let messages = load_messages_locked(core, &parent.id)?.unwrap_or_default();
+    let messages = load_messages_locked(core, &parent.id)?.map_or_else(Vec::new, |(m, _)| m);
     let ends = turn_ends(parent.turn_ends.as_deref(), &messages);
     Ok((messages, ends))
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkAt { End, Turn(usize) }
-
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
-    let (_memo, _flock) = lock_store(core)?;
+    let _store = lock_store(core)?;
     let mut metas = read_index(core)?.unwrap_or_default();
     let parent = metas.iter().find(|m| m.id == parent_id).ok_or_else(|| format!("no session {parent_id} to fork"))?;
     let (messages, ends) = fork_history(core, parent)?;
@@ -570,8 +499,15 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
             .ok_or_else(|| format!("no turn {n} to rewind to; the session has {}", ends.len()))?,
     };
     if cut == 0 { return Err(format!("nothing to fork: session {parent_id} has no message yet")); }
-    let manifest = read_if_present(&session_file(core, parent_id, "manifest.json"))?;
-    let compactions = read_if_present(&session_file(core, parent_id, "compaction.jsonl"))?;
+    let read = |ext| {
+        let p = session_file(core, parent_id, ext);
+        match fs::read(&p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{} is unreadable: {e}", p.display())),
+        }
+    };
+    let (manifest, compactions) = (read("manifest.json")?, read("compaction.jsonl")?);
     let (at, now) = (cut as u64, unix_now());
     let child = SessionMeta {
         id: uuid::Uuid::new_v4().to_string(), project: parent.project.clone(), title: parent.title.clone(),
@@ -580,21 +516,13 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
         forked_from: Some(ForkedFrom { parent_id: parent_id.into(), message_index: at, root_id: Some(root_of(parent).into()) }),
         turn_ends: Some(ends.into_iter().filter(|&e| e <= cut).map(|e| e as u64).collect()),
     };
-    write_jsonl(&session_file(core, &child.id, "messages.json"), &messages[..cut])?;
+    write_atomic(&session_file(core, &child.id, "messages.json"), serialize_jsonl(&messages[..cut])?)?;
     if let Some(b) = manifest { write_atomic(&session_file(core, &child.id, "manifest.json"), b)?; }
     if let Some(b) = compactions { write_atomic(&session_file(core, &child.id, "compaction.jsonl"), b)?; }
     metas.push(child.clone());
     save_index(core, &metas)?;
     Ok(child)
 }
-fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{} is unreadable: {e}", path.display())),
-    }
-}
-
 pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usize> {
     let len = messages.len();
     let Some(recorded) = recorded else {
@@ -604,34 +532,27 @@ pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usiz
     let mut ends: Vec<_> = recorded.iter().map(|&e| e as usize).filter(|&e| e > 0 && e <= len).collect();
     ends.sort_unstable();
     ends.dedup();
-    if messages[ends.last().copied().unwrap_or(0)..].iter().any(|m| m.role == "user" && !m.harness_note) {
-        ends.push(len);
-    }
+    if messages[ends.last().copied().unwrap_or(0)..].iter().any(|m| m.role == "user" && !m.harness_note) { ends.push(len); }
     ends
 }
-pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> {
-    load_index_checked(core).unwrap_or_default().into_iter().find(|m| m.id == id)
-}
+pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> { load_index_checked(core).unwrap_or_default().into_iter().find(|m| m.id == id) }
 pub(crate) fn conversation_root(core: &Core, id: &str) -> String {
     core.sessions_lock.lock().unwrap().listed.get(id).cloned().unwrap_or_else(|| id.into())
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeEdit { Insert(u64), Remove(u64) }
-
 pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result<(), String> {
     ensure_owned(core, id)?;
     with_index(core, |metas| {
-        if let Some(m) = metas.iter_mut().find(|m| m.id == id) {
-            for points in std::iter::once(&mut m.resume_points).chain(m.turn_ends.as_mut()) {
-                for &edit in edits {
-                    match edit {
-                        ResumeEdit::Insert(at) => for p in points.iter_mut() { if *p >= at { *p = p.saturating_add(1); } },
-                        ResumeEdit::Remove(at) => {
-                            for p in points.iter_mut() { if *p > at { *p -= 1; } }
-                            points.sort_unstable();
-                            points.dedup();
-                        }
+        let Some(m) = metas.iter_mut().find(|m| m.id == id) else { return };
+        for points in std::iter::once(&mut m.resume_points).chain(m.turn_ends.as_mut()) {
+            for &edit in edits {
+                match edit {
+                    ResumeEdit::Insert(at) => points.iter_mut().filter(|p| **p >= at).for_each(|p| *p = p.saturating_add(1)),
+                    ResumeEdit::Remove(at) => {
+                        points.iter_mut().filter(|p| **p > at).for_each(|p| *p -= 1);
+                        points.sort_unstable();
+                        points.dedup();
                     }
                 }
             }
@@ -641,8 +562,8 @@ pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result
 pub fn record_resume_point(core: &Core, id: &str, message_index: u64) {
     if !require_owned(core, id) || message_index == 0 { return; }
     let _ = with_index(core, |metas| {
-        if let Some(m) = metas.iter_mut().find(|m| m.id == id) {
-            if !m.resume_points.contains(&message_index) { m.resume_points.push(message_index); }
+        if let Some(m) = metas.iter_mut().find(|m| m.id == id && !m.resume_points.contains(&message_index)) {
+            m.resume_points.push(message_index);
         }
     });
 }
@@ -673,7 +594,6 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     let _ = detach(core, id);
     Ok(true)
 }
-
 fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
     if !require_owned(core, id) { return; }
     let _ = with_index(core, |metas| {
@@ -687,10 +607,7 @@ fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
 }
 pub fn set_title_if_new(core: &Core, id: &str, title: &str) {
     let title: String = title.trim().chars().take(48).collect();
-    if title.is_empty() {
-        let _ = require_owned(core, id);
-        return;
-    }
+    if title.is_empty() { let _ = require_owned(core, id); return; }
     touch_meta(core, id, |m| if m.title == UNTITLED { m.title = title; });
 }
 pub fn touch(core: &Core, id: &str) { touch_meta(core, id, |_| {}); }
@@ -701,77 +618,74 @@ pub fn end_turn(core: &Core, id: &str, messages: &[ChatMessage]) {
         if !ends.contains(&end) { ends.push(end); ends.sort_unstable(); }
     });
 }
-
 pub fn load_messages(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, String> {
     let _store = lock_store(core)?;
-    load_messages_locked(core, id)
+    Ok(load_messages_locked(core, id)?.map(|(m, _)| m))
 }
-fn load_messages_locked(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, String> {
+fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
     let path = session_file(core, id, "messages.json");
+    let p = path.display();
     let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("transcript {} is unreadable: {e}; original file preserved", path.display())),
+        Err(e) => return Err(format!("transcript {p} is unreadable: {e}; original file preserved")),
     };
     #[cfg(test)]
     TRANSCRIPT_READS.with(|r| r.set(r.get() + 1));
-    let text = std::str::from_utf8(&bytes[..records_end(&bytes)])
-        .map_err(|e| format!("transcript {} is unreadable: {e}; original file preserved", path.display()))?;
+    let tail = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let end = if tail < bytes.len() && is_torn(&bytes[tail..]) { tail } else { bytes.len() };
+    let text = std::str::from_utf8(&bytes[..end])
+        .map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
     let mut parsed = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() { continue; }
-        parsed.push(serde_json::from_str(line).map_err(|e| format!(
-            "transcript {} is damaged at line {}: {e}; original file preserved", path.display(), index + 1
-        ))?);
+        parsed.push(serde_json::from_str(line).map_err(|e| format!("transcript {p} is damaged at line {}: {e}; original file preserved", i + 1))?);
     }
-    if parsed.is_empty() {
-        return Err(format!("transcript {} holds no complete record; original file preserved", path.display()));
-    }
-    Ok(Some(parsed))
+    if parsed.is_empty() { return Err(format!("transcript {p} holds no complete record; original file preserved")); }
+    Ok(Some((parsed, bytes.ends_with(b"\n"))))
 }
-
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
-    let fail = |persisted: &mut usize, reason: String| {
-        if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
-        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
-        false
-    };
-    if let Err(m) = ensure_owned(core, id) { return fail(persisted, m); }
-    let path = session_file(core, id, "messages.json");
-    let (mut memo, _flock) = match lock_store(core) { Ok(s) => s, Err(r) => return fail(persisted, r) };
-    match indexed_locked(&memo, core, id) {
-        Ok(true) => {}
-        Ok(false) => return true,
-        Err(r) => return fail(persisted, r),
-    }
-    let needs_rewrite = rewrite || messages.len() < *persisted;
-    if needs_rewrite || *persisted == 0 {
-        if let Err(m) = load_messages_locked(core, id).and_then(|loaded| {
-            if loaded.is_some() && *persisted == 0 && !needs_rewrite {
-                Err("an existing transcript must be loaded before appending".into())
-            } else { Ok(()) }
-        }) { return fail(persisted, m); }
-    }
-    let whole = needs_rewrite || (*persisted == 0 && !messages.is_empty());
-    let wrote = whole || messages.len() > *persisted;
-    let known = whole || stamp(&path).is_some_and(|seen| memo.transcripts.get(id) == Some(&seen));
-    let result = if whole {
-        write_jsonl(&path, messages)
-    } else if messages.len() > *persisted {
-        append_jsonl(&path, &messages[*persisted..], false).or_else(|a| {
-            write_jsonl(&path, messages).map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
-        })
-    } else { Ok(()) };
-    match result {
-        Ok(()) => {
-            if wrote { remember_transcript(&mut memo, id, known.then(|| stamp(&path)).flatten()); }
-            *persisted = messages.len();
-            true
+    let mut run = || -> Result<(), String> {
+        ensure_owned(core, id)?;
+        let needs_rewrite = rewrite || messages.len() < *persisted;
+        if !needs_rewrite && *persisted > 0 && messages.len() == *persisted { return Ok(()); }
+        let whole = needs_rewrite || (*persisted == 0 && !messages.is_empty());
+        let slice = if whole { messages } else { &messages[*persisted..] };
+        let payload = (whole || !slice.is_empty()).then(|| serialize_jsonl(slice)).transpose()?;
+        let path = session_file(core, id, "messages.json");
+        let (mut memo, _flock) = lock_store(core)?;
+        if !indexed_locked(&memo, core, id)? { return Ok(()); }
+        let clean = stamp(&path).and_then(|s| memo.transcripts.get(id).filter(|t| t.0 == s).map(|t| t.1));
+        let need_check = if needs_rewrite { clean.is_none() } else { *persisted == 0 };
+        if need_check && load_messages_locked(core, id)?.is_some() && !needs_rewrite {
+            return Err("an existing transcript must be loaded before appending".into());
         }
-        Err(e) => { memo.transcripts.remove(id); fail(persisted, e) }
+        let (known, wrote) = (whole || clean.is_some(), payload.is_some());
+        let res = match payload {
+            Some(bytes) if whole => write_atomic(&path, bytes),
+            Some(bytes) => append_records(&path, "", &bytes, false, clean == Some(true)).or_else(|a| {
+                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b))
+                    .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
+            }),
+            None => Ok(()),
+        };
+        if let Err(e) = res { memo.transcripts.remove(id); return Err(e); }
+        if wrote {
+            let st = known.then(|| stamp(&path)).flatten();
+            remember_transcript(&mut memo, id, st.map(|s| (s, !messages.is_empty())));
+        }
+        *persisted = messages.len();
+        Ok(())
+    };
+    match run() {
+        Ok(()) => true,
+        Err(reason) => {
+            if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
+            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
+            false
+        }
     }
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageEntry { pub calls: u64, pub ok: u64, pub err: u64, pub last_used: u64 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -784,7 +698,6 @@ pub struct UsageFile {
 #[derive(Debug, Default)]
 pub struct UsageDelta { pub tools: Vec<(String, bool)>, pub skills: Vec<String> }
 impl UsageDelta { pub fn is_empty(&self) -> bool { self.tools.is_empty() && self.skills.is_empty() } }
-
 fn extension_usage_dir(data_dir: &Path, project_root: &Path) -> PathBuf {
     data_dir.join("ledger").join(crate::text::project_key(project_root))
 }
@@ -804,20 +717,17 @@ pub fn record_extension_usage(data_dir: &Path, project_root: &Path, delta: &Usag
     let lock = open_lock_file(&dir.join("ledger.lock")).map_err(|e| format!("cannot open usage lock: {e}"))?;
     let _lock = FileLock::wait(lock).map_err(|e| format!("cannot lock usage: {e}"))?;
     let mut file = load_extension_usage(data_dir, project_root).unwrap_or_default();
-    file.version = 1;
     let ts = unix_now();
+    file.version = 1;
     let mut bump = |map: &mut BTreeMap<String, UsageEntry>, name: &str, ok: bool| {
         let e = map.entry(name.into()).or_default();
-        e.calls += 1;
-        if ok { e.ok += 1; } else { e.err += 1; }
-        e.last_used = ts;
+        (e.calls, e.ok, e.err, e.last_used) = (e.calls + 1, e.ok + u64::from(ok), e.err + u64::from(!ok), ts);
         file.total_calls += 1;
     };
     for (name, ok) in &delta.tools { bump(&mut file.tools, name, *ok); }
     for name in &delta.skills { bump(&mut file.skills, name, true); }
     write_atomic(&dir.join("usage.json"), serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?)
 }
-
 #[cfg(test)]
 thread_local! {
     static FAIL_COMPACTION_INDEX_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -886,7 +796,7 @@ fn events_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "event
 fn archive_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "archive.jsonl") }
 #[cfg(test)]
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
-    append_records(path, "", text.as_bytes(), ordered)
+    append_records(path, "", text.as_bytes(), ordered, false)
 }
 
 #[cfg(test)]
