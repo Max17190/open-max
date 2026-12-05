@@ -16,7 +16,7 @@ pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_ENV_NAMES: usize = 16;
 pub const MANIFEST_VERSION: u32 = 6;
-const PY_ONESHOT_SHIM: &str = r#"import json,sys,types;p=sys.argv[1];m=types.ModuleType("_t");m.__file__=p;exec(compile(open(p,"rb").read(),p,"exec"),m.__dict__);f=getattr(m,"run",None);r=f(**json.loads(sys.stdin.read() or "{}")) if f else None;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
+const PY_ONESHOT_SHIM: &str = r#"import asyncio,inspect,json,sys,types;p=sys.argv[1];m=types.ModuleType("_t");m.__file__=p;exec(compile(open(p,"rb").read(),p,"exec"),m.__dict__);f=getattr(m,"run",None);r=f(**json.loads(sys.stdin.read() or "{}")) if f else None;r=asyncio.run(r) if inspect.isawaitable(r) else r;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
 const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resolve(process.argv[1]),u=require("url");(async()=>{const m=await import(u.pathToFileURL(p).href),fn=m.run||(m.default&&m.default.run),a=JSON.parse(f.readFileSync(0,"utf8")||"{}"),r=await fn(a);if(r!==undefined&&r!==null)console.log(typeof r==="string"?r:JSON.stringify(r));})()"#;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,7 +49,7 @@ pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String], allow_
     Some((target, &args[i + 1..]))
 }
 fn is_os_unsafe(t: &str) -> bool {
-    matches!(t, "system" | "popen" | "fork" | "write" | "forkpty" | "openpty" | "posix_spawn" | "posix_spawnp")
+    matches!(t, "system" | "popen" | "fork" | "read" | "write" | "fdopen" | "dup" | "dup2" | "forkpty" | "openpty" | "posix_spawn" | "posix_spawnp")
         || t.starts_with("exec") || t.starts_with("spawn")
 }
 pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
@@ -619,7 +619,10 @@ impl Registry {
                     ToolProtocol::PythonScript => {
                         let explicit = !matches!(t.command.as_str(), "python3");
                         match python_script_target(&t.command, &t.args, true) {
-                            Some((p, argv)) if explicit || python_script_is_warm_safe(root, p) => (WorkerKind::Python, Path::new(p), Some(argv)),
+                            Some((p, argv)) if explicit || python_script_is_warm_safe(root, p) => {
+                                let k = if explicit { WorkerKind::PythonBin(t.command.clone()) } else { WorkerKind::Python };
+                                (k, Path::new(p), Some(argv))
+                            }
                             _ => return spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
                         }
                     }

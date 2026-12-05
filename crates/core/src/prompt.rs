@@ -618,7 +618,7 @@ fn project_map_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String
     else if scan.is_some_and(|s| s.ok) { project_root.ancestors().skip(1).find(|a| a.join(".git").exists()) }
     else { project_root.ancestors().find(|a| a.join(".git").exists()) };
     let in_git = git_root.is_some();
-    let global = git_root.and_then(|gr| crate::tools::global_gitignore().map(|gi| (gr, gi)));
+    let global = git_root.zip(crate::tools::global_gitignore());
     let mut base_chain: Vec<Arc<ignore::gitignore::Gitignore>> = Vec::new();
     if let Some(gr) = git_root {
         let commondir = if gr == project_root && root_git_ft.flatten().is_some_and(|t| t.is_dir()) {
@@ -700,7 +700,7 @@ fn project_map_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String
             let (ni, res) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
             let (root_c, gr_opt, jc, nic, rc) = (project_root.to_path_buf(), git_root.map(Path::to_path_buf), jobs.clone(), ni.clone(), res.clone());
             crate::tools::par_pool_run(jobs.len(), Arc::new(move || {
-                let glob = gr_opt.as_deref().and_then(|gr| crate::tools::global_gitignore().map(|gi| (gr, gi)));
+                let glob = gr_opt.as_deref().zip(crate::tools::global_gitignore());
                 let mut loc = Vec::new();
                 loop {
                     let j = nic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

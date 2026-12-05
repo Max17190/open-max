@@ -543,7 +543,8 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
             if let Some((p, argv)) = registry::python_script_target(&hook.command, &hook.args, true) {
                 let explicit = hook.command != "python3";
                 if explicit || registry::python_script_is_warm_safe(cwd, p) {
-                    Some((WorkerKind::Python, Some(argv)))
+                    let k = if explicit { WorkerKind::PythonBin(hook.command.clone()) } else { WorkerKind::Python };
+                    Some((k, Some(argv)))
                 } else {
                     None
                 }
@@ -565,7 +566,7 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
         } else {
             interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command))
         };
-        if matches!(kind, WorkerKind::Python | WorkerKind::Node) && !cwd.join(target).exists() {
+        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && !cwd.join(target).exists() {
             return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display()));
         }
         return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv).await {

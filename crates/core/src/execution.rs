@@ -784,6 +784,7 @@ pub(crate) async fn run_process_watching(
     #[cfg(not(target_os = "linux"))]
     let detach_probe: Option<(&str, Option<u64>)> = None;
     let res = supervise_child_inner(&mut child, (pid, req.timeout, req.idle_watch, oom_before.clone()), forks_before, &cancel, wake_on_exit, (&ctx.output_bytes, &ctx.spam), detach_probe).await?;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork, scanned_detached) = res;
     group.settled();
     let elapsed_at_end = started.elapsed();

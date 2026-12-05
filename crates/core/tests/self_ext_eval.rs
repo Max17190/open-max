@@ -1631,3 +1631,71 @@ async fn warm_safe_lexical_scanner_and_stat_stamp_invalidation() {
     assert_ne!(epid1, epid2, "adding `import subprocess` must invalidate cache immediately and run cold");
     assert_ne!(epid1, wpid1, "cold run after edit must not reuse old warm PID");
 }
+
+#[tokio::test]
+async fn greptile_p1_async_py_fd0_read_custom_python_bin_and_grep_array_deny() {
+    let t = TempProj::new("greptile-p1");
+    // 1. async def run works in both warm and isolate=true single-file Python tools.
+    t.write(
+        ".openmax/tools/async_warm.py",
+        "# @openmax {\"description\": \"Async warm tool\"}\nasync def run(x: int) -> str:\n    return f'warm:{x * 2}'\n",
+    );
+    t.write(
+        ".openmax/tools/async_cold.py",
+        "# @openmax {\"description\": \"Async cold tool\", \"isolate\": true}\nasync def run(x: int) -> str:\n    return f'cold:{x * 3}'\n",
+    );
+    // 2. os.read(0, ...) stays cold and reads real fd 0 JSON arguments cleanly.
+    t.write(
+        "scripts/fd0_reader.py",
+        "import json, os\nraw = os.read(0, 65536).decode('utf-8')\ndata = json.loads(raw)\nprint(f\"{data['msg']}|{os.getpid()}\")\n",
+    );
+    t.write(
+        ".openmax/tools/fd0_tool.toml",
+        "name = \"fd0_tool\"\ndescription = \"Reads fd 0\"\ncommand = \"python3\"\nargs = [\"scripts/fd0_reader.py\"]\n",
+    );
+    let reg = t.registry();
+    let aw = reg.execute("async_warm", &json!({"x": 21}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(aw.ok && aw.output.trim() == "warm:42", "aw={}:{}", aw.ok, aw.output);
+    let ac = reg.execute("async_cold", &json!({"x": 14}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(ac.ok && ac.output.trim() == "cold:42", "ac={}:{}", ac.ok, ac.output);
+    let f1 = reg.execute("fd0_tool", &json!({"msg": "hi"}), &t.data, &t.root, caps(false), cancel()).await;
+    let f2 = reg.execute("fd0_tool", &json!({"msg": "yo"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(f1.ok && f1.output.starts_with("hi|") && f2.ok && f2.output.starts_with("yo|"), "f1={} f2={}", f1.output, f2.output);
+    assert_ne!(f1.output.trim().rsplit('|').next(), f2.output.trim().rsplit('|').next(), "os.read(0) must stay cold");
+
+    // 3. Explicit protocol="python_script" with a custom python executable runs that executable (not system python3).
+    #[cfg(unix)]
+    {
+        let py = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+        let py_exe = String::from_utf8(py.stdout).unwrap().trim().to_string();
+        let wrapper_dir = t.root.join("myvenv/bin");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("python3");
+        fs::write(&wrapper, format!("#!/bin/sh\nexport OMX_VENV_MARKER=custom_venv_ok\nexec '{py_exe}' \"$@\"\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        t.write("scripts/venv_check.py", "import os, sys\n_ = sys.stdin.read()\nprint(f\"{os.environ.get('OMX_VENV_MARKER','NONE')}|{os.getpid()}\")\n");
+        t.write(
+            ".openmax/tools/venv_tool.toml",
+            "name = \"venv_tool\"\ndescription = \"Custom venv python\"\ncommand = \"myvenv/bin/python3\"\nargs = [\"scripts/venv_check.py\"]\nprotocol = \"python_script\"\n",
+        );
+        let reg2 = t.registry();
+        let v1 = reg2.execute("venv_tool", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        let v2 = reg2.execute("venv_tool", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(v1.ok && v1.output.starts_with("custom_venv_ok|"), "v1={}:{}", v1.ok, v1.output);
+        assert_eq!(v1.output.trim(), v2.output.trim(), "custom python_script worker must reuse warm PID");
+    }
+
+    // 4. grep array path respects deny rules on any element.
+    t.write("ok.txt", "needle\n");
+    t.write("secret.txt", "needle\n");
+    t.write(".openmax/permissions.toml", "[[rules]]\neffect = \"deny\"\ntool = \"grep\"\narg_regex = \"^secret[.]txt$\"\n");
+    let perms = open_max_core::permissions::TurnPermissions::new(open_max_core::permissions::Permissions::discover(&t.root, &t.data));
+    assert!(matches!(perms.evaluate("grep", &json!({"pattern": "needle", "path": "secret.txt"})), open_max_core::permissions::PermissionDecision::Deny { .. }));
+    let mut reg_args = json!({"pattern": "needle", "path": ["ok.txt", "secret.txt"]});
+    let dec = open_max_core::tools::evaluate_permissions(&perms, "grep", &reg_args);
+    assert!(matches!(dec, open_max_core::permissions::PermissionDecision::Deny { .. }), "array grep path must be denied: {dec:?}");
+    reg_args = json!({"pattern": "needle", "path": ["ok.txt"]});
+    let dec_ok = open_max_core::tools::evaluate_permissions(&perms, "grep", &reg_args);
+    assert!(!matches!(dec_ok, open_max_core::permissions::PermissionDecision::Deny { .. }), "safe array grep path must not be denied: {dec_ok:?}");
+}

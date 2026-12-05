@@ -360,15 +360,25 @@ fn tool_check_targets<'a>(name: &'a str, args: &'a Value) -> (Vec<(&'a str, Valu
             primary.push(("write_file", with_canonical_path_key(args).into_owned(), false));
             verify = verify_command(args);
         }
+        "grep" => {
+            if let Some(arr) = args.get("path").and_then(Value::as_array) {
+                for p in arr {
+                    let mut obj = args.clone();
+                    if let Some(m) = obj.as_object_mut() { m.insert("path".into(), p.clone()); }
+                    primary.push(("grep", obj, false));
+                }
+            }
+            if primary.is_empty() { primary.push(("grep", args.clone(), false)); }
+        }
         _ => primary.push((name, args.clone(), false)),
     }
     (primary, verify)
 }
-pub(crate) fn evaluate_permissions(permissions: &TurnPermissions, name: &str, args: &Value) -> PermissionDecision {
+pub fn evaluate_permissions(permissions: &TurnPermissions, name: &str, args: &Value) -> PermissionDecision {
     let (primary, verify) = tool_check_targets(name, args);
     let mut dec: Option<PermissionDecision> = None;
     for (tool, val, secondary) in primary {
-        let d = if matches!(tool, "read_file" | "edit_file" | "write_file") {
+        let d = if matches!(tool, "read_file" | "edit_file" | "write_file" | "grep") {
             let norm = with_canonical_path_key(&val);
             let mut d = permissions.evaluate(tool, &norm);
             if let Some(rel) = file_path_arg(&norm) {
@@ -492,6 +502,8 @@ fn resolve_with_canon(root: &Path, root_canon: &Path, rel: &str) -> Result<PathB
     if !names_dir {
         if let Ok(canon) = joined.canonicalize() {
             if !canon.starts_with(root_canon) { return Err(format!("path escapes the project root: {rel}")); }
+            #[cfg(not(target_os = "linux"))]
+            check_not_dir(&joined, &canon, false, rel)?;
             return Ok(canon);
         }
     }

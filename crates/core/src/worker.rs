@@ -18,7 +18,7 @@ const MAX_RESP: usize = 16 * 1024 * 1024;
 const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
 const PY_RUNNER: &str = "\
-import contextlib,io,json,os,sys,traceback,types
+import contextlib,inspect,io,json,os,sys,traceback,types
 pfd=os.dup(1); os.set_inheritable(pfd,False)
 ifd=os.dup(0); os.set_inheritable(ifd,False)
 dn=os.open(os.devnull,os.O_RDONLY); os.dup2(dn,0); os.close(dn); os.dup2(2,1)
@@ -117,6 +117,8 @@ for raw in pin:
      fn=getattr(mod,'check' if ih else 'run',None)
      if fn is None: raise AttributeError(('check' if ih else 'run')+'() not defined in '+p)
      res=fn(req.get('event')) if ih else fn(**(req.get('args') or {}))
+     if inspect.isawaitable(res):
+      import asyncio; res=asyncio.run(res)
    except SystemExit as e:
     c=e.code
     if c is None: code=0
@@ -174,7 +176,7 @@ send({ok:code===0,exit_code:code,stdout:out,stderr:err,has_images:hi(img)});\
 }catch(e){send({ok:false,exit_code:1,stdout:out,stderr:err+(e&&e.stack?e.stack:String(e)),has_images:hi(img)});}}})();\
 ";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WorkerKind { Python, Node, Ndjson(String, Vec<String>), Mcp(String, Vec<String>) }
+pub(crate) enum WorkerKind { Python, PythonBin(String), Node, Ndjson(String, Vec<String>), Mcp(String, Vec<String>) }
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PoolKey(WorkerKind, PathBuf, Option<Vec<String>>, u64, tokio::runtime::Id);
 struct Worker { child: Child, pid: Option<u32>, stdin: ChildStdin, stdout: BufReader<ChildStdout>, next_id: u64, image_dir: Option<PathBuf> }
@@ -267,10 +269,21 @@ fn pool_key(kind: WorkerKind, cwd: &Path, allow: Option<Vec<String>>) -> PoolKey
     PoolKey(kind, cwd.to_path_buf(), allow, fp, tokio::runtime::Handle::current().id())
 }
 fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
-    let (prog, args): (&str, Vec<&str>) = match &k.0 {
-        WorkerKind::Python => ("python3", vec!["-B", "-u", "-c", PY_RUNNER]),
-        WorkerKind::Node => ("node", vec!["-e", NODE_RUNNER]),
-        WorkerKind::Ndjson(c, a) | WorkerKind::Mcp(c, a) => (c, a.iter().map(String::as_str).collect()),
+    let bin_buf: Option<PathBuf>;
+    let (prog, args): (&std::ffi::OsStr, Vec<&str>) = match &k.0 {
+        WorkerKind::Python => (std::ffi::OsStr::new("python3"), vec!["-B", "-u", "-c", PY_RUNNER]),
+        WorkerKind::PythonBin(b) => {
+            let p = Path::new(b);
+            let target = if !p.is_absolute() && p.components().count() > 1 {
+                bin_buf = Some(k.1.join(p));
+                bin_buf.as_deref().unwrap().as_os_str()
+            } else {
+                std::ffi::OsStr::new(b)
+            };
+            (target, vec!["-B", "-u", "-c", PY_RUNNER])
+        }
+        WorkerKind::Node => (std::ffi::OsStr::new("node"), vec!["-e", NODE_RUNNER]),
+        WorkerKind::Ndjson(c, a) | WorkerKind::Mcp(c, a) => (std::ffi::OsStr::new(c), a.iter().map(String::as_str).collect()),
     };
     let mut c = Command::new(prog);
     c.args(&args).current_dir(&k.1).kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -304,7 +317,7 @@ fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
             });
         }
     }
-    let mut child = c.spawn().map_err(|e| format!("failed to start worker '{prog}': {e}"))?;
+    let mut child = c.spawn().map_err(|e| format!("failed to start worker '{}': {e}", Path::new(prog).display()))?;
     let pid = child.id();
     if let Some(p) = pid { lk(&PGIDS).push(p); }
     Ok(Worker {
@@ -451,7 +464,7 @@ pub(crate) async fn call_tool(
     data: &Path, cwd: &Path, timeout_secs: u64, caps: OutputCaps, cancel: Arc<CancelToken>,
     script_argv: Option<&[String]>,
 ) -> ToolOutcome {
-    let managed = matches!(kind, WorkerKind::Python | WorkerKind::Node);
+    let managed = matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node);
     let want_img = (managed && caps.images).then_some(data);
     let ndjson_img = make_image_dir(data, matches!(kind, WorkerKind::Ndjson(..)) && caps.images);
     let op = match &kind {
@@ -467,7 +480,7 @@ pub(crate) async fn call_tool(
             };
             Op::Mcp(mcp_name.into(), mcp_args)
         }
-        WorkerKind::Python | WorkerKind::Node => match script_argv {
+        WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node => match script_argv {
             Some(argv) => Op::Ndjson(json!({
                 "mode": "script", "path": script.display().to_string(),
                 "sha": file_version(script, cwd, sha), "stdin": format!("{args}\n"),
@@ -520,7 +533,7 @@ pub(crate) async fn call_hook(
 ) -> Result<(i32, String, String), String> {
     let req = if let Some(argv) = script_argv {
         json!({"mode": "script", "path": path.display().to_string(), "sha": file_version(path, cwd, sha), "stdin": format!("{payload}\n"), "argv": argv})
-    } else if matches!(kind, WorkerKind::Python | WorkerKind::Node) {
+    } else if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) {
         json!({"kind": "hook", "path": path.display().to_string(), "sha": file_version(path, cwd, sha), "event": payload})
     } else {
         json!({"hook": true, "event": payload})
