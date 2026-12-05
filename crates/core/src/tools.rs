@@ -456,9 +456,9 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain dependent cmds; parallel independent; bg ends, setsid keeps";
+pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain/parallel; bg ends, setsid keeps";
 #[cfg(not(target_os = "linux"))]
-pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain dependent cmds; parallel independent; bg ends, tmux keeps";
+pub(crate) const BASH_DESCRIPTION: &str = "180..600s; chain/parallel; bg ends, tmux keeps";
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
 pub(crate) const READ_FILE_DESCRIPTION: &str = "1-based; files[]/ranges/last_lines";
 pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "1-based; files[]/ranges/last_lines; images";
@@ -486,8 +486,8 @@ pub fn tool_schemas() -> &'static Value {
         Value::Array(vec![
             t("list_dir", "", json!({"path": s(), "depth": i()}), &[]),
             t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "last_lines": i(), "ranges": arr(arr(i())), "files": arr(rf)}), &[]),
-            t("write_file", "prefer edit_file; verify=<cmd>", json!({"path": s(), "content": s(), "verify": s(), "timeout_secs": i()}), &["path", "content"]),
-            t("edit_file", "edits[]/files[]; verify=<cmd>; line", json!({
+            t("write_file", "prefer edit_file; verify", json!({"path": s(), "content": s(), "verify": s(), "timeout_secs": i()}), &["path", "content"]),
+            t("edit_file", "edits/files; verify; line", json!({
                 "path": s(), "old_string": s(), "new_string": s(), "replace_all": b(),
                 "edits": arr(ed), "files": arr(fl), "verify": s(), "timeout_secs": i(),
             }), &[]),

@@ -107,9 +107,8 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Batch parallel reads/searches/edits and chain shell steps—no 1-line turns. \
-        Build the simplest solution matching the spec; skip extra docs/helpers and stop once verified. \
-        Use scripts over long thinking for calculation/search. Be terse."
+        Parallel read_file/grep/glob; edit_file/write_file; chain bash. \
+        Simplest fix; stop when verified; script > CoT; terse without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
