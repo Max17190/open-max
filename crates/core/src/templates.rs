@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 pub const MAX_TEMPLATES: usize = 50;
 pub const MAX_TEMPLATE_DESC_CHARS: usize = 200;
@@ -11,8 +12,26 @@ pub struct TemplateSpec {
     pub path: PathBuf,
 }
 
+type TemplatesCacheMap = HashMap<(PathBuf, PathBuf), (crate::registry::WatchGuard, Vec<TemplateSpec>)>;
+static TEMPLATES_CACHE: LazyLock<Mutex<TemplatesCacheMap>> = LazyLock::new(Default::default);
+
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<TemplateSpec> {
-    discover_in(&template_dirs(data_dir, project_root))
+    let key = (project_root.to_path_buf(), data_dir.to_path_buf());
+    if let Ok(mut m) = TEMPLATES_CACHE.lock() {
+        if m.get(&key).is_some_and(|(g, _)| g.is_clean()) {
+            return m.get(&key).unwrap().1.clone();
+        }
+        m.remove(&key);
+    }
+    let mut guard = crate::registry::WatchGuard::new();
+    let templates = discover_in_watched(&template_dirs(data_dir, project_root), Some(&mut guard));
+    if guard.is_cacheable() {
+        if let Ok(mut m) = TEMPLATES_CACHE.lock() {
+            if m.len() >= 8 && !m.contains_key(&key) { m.clear(); }
+            m.insert(key, (guard, templates.clone()));
+        }
+    }
+    templates
 }
 
 pub(crate) fn template_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
@@ -22,17 +41,25 @@ pub(crate) fn template_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2
     ]
 }
 
-pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> {
+#[cfg(test)]
+fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> {
+    discover_in_watched(dirs, None)
+}
+
+fn discover_in_watched(dirs: &[PathBuf], mut guard: Option<&mut crate::registry::WatchGuard>) -> Vec<TemplateSpec> {
     let mut by_name = HashMap::new();
     for dir in dirs {
+        if let Some(g) = guard.as_deref_mut() { g.watch_dir(dir); }
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "md") && p.is_file())
+            .filter(|p| p.extension().is_some_and(|e| e == "md"))
             .collect();
         paths.sort();
         for path in paths {
+            if let Some(g) = guard.as_deref_mut() { g.watch_file(&path); }
+            if !path.is_file() { continue; }
             if let Ok(spec) = parse_template(&path) {
                 by_name.insert(spec.name.clone(), spec);
             }

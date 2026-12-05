@@ -1194,3 +1194,360 @@ fn project_map_ignores_dir_symlinks_and_honors_git_info_exclude() {
     assert!(!prompt.contains("loop/loop"), "symlink dir loop must not be traversed: {prompt}");
     assert!(!prompt.contains("up/data"), "symlink dir escape must not be traversed: {prompt}");
 }
+
+#[tokio::test]
+async fn legacy_toml_python_script_auto_warms_respects_env_exit_buffer_argv_and_hot_reloads() {
+    let t = TempProj::new("legacy-py-warm");
+    let keep_k = format!("OMX_LKEEP_{}", std::process::id());
+    let drop_k = format!("OMX_LDROP_{}", std::process::id());
+    std::env::set_var(&keep_k, "allowed_val");
+    std::env::set_var(&drop_k, "secret_val");
+    fs::create_dir_all(t.root.join("sub")).unwrap();
+
+    // Sibling helper imported via prepended script directory on sys.path.
+    t.write("scripts/sib_helper.py", "TAG = 'SIB_OK'\n");
+    t.write(
+        "scripts/legacy.py",
+        &format!(
+            concat!(
+                "import json, os, sys, sib_helper\n",
+                "assert __name__ == '__main__'\n",
+                "args = json.load(sys.stdin)\n",
+                "os.chdir('sub')\n",
+                "os.environ['POLLUTE'] = 'yes'\n",
+                "print(f\"v1|{{args['x']}}|{{sys.argv[1:]}}|{{sib_helper.TAG}}|{{os.environ.get('{keep_k}','NONE')}}|{{os.environ.get('{drop_k}','SCRUBBED')}}|{{os.getpid()}}\")\n",
+            ),
+            keep_k = keep_k,
+            drop_k = drop_k
+        ),
+    );
+    t.write(
+        "scripts/buf_exit.py",
+        concat!(
+            "import json, os, sys\n",
+            "raw = sys.stdin.buffer.read()\n",
+            "d = json.loads(raw.decode('utf-8'))\n",
+            "print('txt1')\n",
+            "sys.stdout.buffer.write(f\"bin:{d['k']}:{os.getpid()}\\n\".encode('utf-8'))\n",
+            "if d.get('fail'):\n",
+            "    sys.stderr.buffer.write(b'bad_buf_err\\n')\n",
+            "    sys.exit(2)\n",
+        ),
+    );
+    t.write(
+        "scripts/pid_only.py",
+        "import os, sys; _ = sys.stdin.read(); print(os.getpid())\n",
+    );
+    t.write(
+        "scripts/check_clean.py",
+        "import os, sys; _ = sys.stdin.read(); print(f\"{os.path.basename(os.getcwd())}:{os.environ.get('POLLUTE','clean')}\")\n",
+    );
+
+    t.write(
+        ".openmax/tools/legacy.toml",
+        &format!(
+            "name = \"legacy\"\ndescription = \"Legacy stdin script\"\ncommand = \"python3\"\nargs = [\"-u\", \"scripts/legacy.py\", \"--flag\", \"42\"]\nenv = [\"{keep_k}\"]\n",
+            keep_k = keep_k
+        ),
+    );
+    t.write(
+        ".openmax/tools/buf_exit.toml",
+        "name = \"buf_exit\"\ndescription = \"Buffer and exit\"\ncommand = \"python3\"\nargs = [\"scripts/buf_exit.py\"]\n",
+    );
+    t.write(
+        ".openmax/tools/clean.toml",
+        "name = \"clean\"\ndescription = \"Clean state\"\ncommand = \"python3\"\nargs = [\"scripts/check_clean.py\"]\n",
+    );
+    t.write(
+        ".openmax/tools/explicit_oneshot.toml",
+        "name = \"explicit_oneshot\"\ndescription = \"Explicit oneshot\"\ncommand = \"python3\"\nargs = [\"scripts/pid_only.py\"]\nprotocol = \"oneshot\"\n",
+    );
+    t.write(
+        ".openmax/tools/isolated.toml",
+        "name = \"isolated\"\ndescription = \"Isolated\"\ncommand = \"python3\"\nargs = [\"scripts/pid_only.py\"]\nisolate = true\n",
+    );
+    t.write(
+        ".openmax/tools/unsafe_flag.toml",
+        "name = \"unsafe_flag\"\ndescription = \"Unsafe -I flag stays cold\"\ncommand = \"python3\"\nargs = [\"-I\", \"scripts/pid_only.py\"]\n",
+    );
+
+    // Legacy TOML Python hook auto-warms too!
+    t.write(
+        "scripts/py_hook.py",
+        concat!(
+            "import json, os, sys\n",
+            "ev = json.load(sys.stdin)\n",
+            "cmd = ev['args'].get('command', '')\n",
+            "if 'block' in cmd:\n",
+            "    print(f'blocked:{os.getpid()}')\n",
+            "    sys.exit(1)\n",
+        ),
+    );
+    t.write(
+        ".openmax/hooks/py_legacy.toml",
+        "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"python3\"\nargs = [\"-O\", \"scripts/py_hook.py\"]\n",
+    );
+
+    let reg = t.registry();
+    let r1 = reg.execute("legacy", &json!({"x": 7}), &t.data, &t.root, caps(false), cancel()).await;
+    let r2 = reg.execute("legacy", &json!({"x": 8}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r1.ok && r2.ok, "r1={}:{} r2={}:{}", r1.ok, r1.output, r2.ok, r2.output);
+    assert!(r1.output.contains("v1|7|['--flag', '42']|SIB_OK|allowed_val|SCRUBBED|"), "r1={}", r1.output);
+    let pid1 = r1.output.trim().rsplit('|').next().unwrap().to_string();
+    let pid2 = r2.output.trim().rsplit('|').next().unwrap().to_string();
+    assert_eq!(pid1, pid2, "legacy TOML python script must run warm with same PID");
+
+    // Verify cwd/env restored cleanly on subsequent call.
+    let rc = reg.execute("clean", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(rc.ok && rc.output.trim() == "proj:clean", "rc={}:{}", rc.ok, rc.output);
+
+    // Verify same-ms hot-reload on editing scripts/legacy.py (same frozen Registry, same warm PID).
+    t.write(
+        "scripts/legacy.py",
+        &format!(
+            concat!(
+                "import json, os, sys, sib_helper\n",
+                "assert __name__ == '__main__'\n",
+                "args = json.load(sys.stdin)\n",
+                "os.chdir('sub')\n",
+                "os.environ['POLLUTE'] = 'yes'\n",
+                "print(f\"v2|{{args['x']}}|{{sys.argv[1:]}}|{{sib_helper.TAG}}|{{os.environ.get('{keep_k}','NONE')}}|{{os.environ.get('{drop_k}','SCRUBBED')}}|{{os.getpid()}}\")\n",
+            ),
+            keep_k = keep_k,
+            drop_k = drop_k
+        ),
+    );
+    let r3 = reg.execute("legacy", &json!({"x": 9}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r3.ok && r3.output.contains("v2|9|"), "hot-reload failed: {}:{}", r3.ok, r3.output);
+    assert_eq!(r3.output.trim().rsplit('|').next().unwrap(), pid1, "hot-reload must keep warm PID");
+
+    // Verify sys.stdin.buffer, sys.stdout.buffer + print() ordering, and sys.exit(2) + sys.stderr.buffer.
+    let b_ok = reg.execute("buf_exit", &json!({"k": "hello", "fail": false}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(b_ok.ok && b_ok.output.starts_with("txt1\nbin:hello:"), "b_ok={}:{}", b_ok.ok, b_ok.output);
+    let b_fail = reg.execute("buf_exit", &json!({"k": "boom", "fail": true}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(!b_fail.ok && b_fail.output.starts_with("exit code 2\n") && b_fail.output.contains("bad_buf_err"), "b_fail={}:{}", b_fail.ok, b_fail.output);
+
+    // Verify explicit protocol="oneshot", isolate=true, and unsafe flags (-I) STILL spawn fresh cold PIDs.
+    for cold_tool in ["explicit_oneshot", "isolated", "unsafe_flag"] {
+        let c1 = reg.execute(cold_tool, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        let c2 = reg.execute(cold_tool, &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(c1.ok && c2.ok, "{cold_tool}: c1={} c2={}", c1.output, c2.output);
+        assert_ne!(c1.output.trim(), c2.output.trim(), "{cold_tool} must spawn fresh cold PID");
+    }
+
+    // Verify legacy TOML Python hook runs warm with same PID across blocks and allows cleanly.
+    let hooks = t.hooks();
+    assert_eq!(hooks.pre_tool_use("s", "bash", &json!({"command": "echo ok"}), &t.root, &cancel()).await, PreToolResult::Allow);
+    let PreToolResult::Block { reason: b1 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block 1"}), &t.root, &cancel()).await else { panic!("expected Block") };
+    let PreToolResult::Block { reason: b2 } = hooks.pre_tool_use("s", "bash", &json!({"command": "block 2"}), &t.root, &cancel()).await else { panic!("expected Block") };
+    assert!(b1.starts_with("blocked:") && b1 == b2, "legacy Python hook should reuse warm PID: b1={b1} b2={b2}");
+
+    std::env::remove_var(&keep_k);
+    std::env::remove_var(&drop_k);
+}
+
+#[tokio::test]
+async fn bench_legacy_toml_python_script_warm_vs_isolate_speedup() {
+    let t = TempProj::new("bench-legacy-py");
+    t.write(
+        "scripts/add.py",
+        "import json, sys\nd = json.load(sys.stdin)\nprint(d['a'] + d['b'])\n",
+    );
+    t.write(
+        ".openmax/tools/legacy_warm.toml",
+        "name = \"legacy_warm\"\ndescription = \"Auto-warm legacy python\"\ncommand = \"python3\"\nargs = [\"scripts/add.py\"]\n",
+    );
+    t.write(
+        ".openmax/tools/legacy_cold.toml",
+        "name = \"legacy_cold\"\ndescription = \"Isolated legacy python\"\ncommand = \"python3\"\nargs = [\"scripts/add.py\"]\nisolate = true\n",
+    );
+    let reg = t.registry();
+    let c = cancel();
+    let cap = caps(false);
+
+    // Prime warm worker once.
+    let p = reg.execute("legacy_warm", &json!({"a": 1, "b": 2}), &t.data, &t.root, cap, c.clone()).await;
+    assert!(p.ok && p.output.trim() == "3", "prime={}:{}", p.ok, p.output);
+
+    const N: usize = 50;
+    let t_cold = Instant::now();
+    for i in 0..N {
+        let r = reg.execute("legacy_cold", &json!({"a": i, "b": 1}), &t.data, &t.root, cap, c.clone()).await;
+        assert!(r.ok && r.output.trim() == (i + 1).to_string());
+    }
+    let cold_us = t_cold.elapsed().as_secs_f64() * 1e6 / N as f64;
+
+    let t_warm = Instant::now();
+    for i in 0..N {
+        let r = reg.execute("legacy_warm", &json!({"a": i, "b": 1}), &t.data, &t.root, cap, c.clone()).await;
+        assert!(r.ok && r.output.trim() == (i + 1).to_string());
+    }
+    let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / N as f64;
+
+    let speedup = cold_us / warm_us;
+    eprintln!(
+        "[legacy_toml_py_script bench N={N}] cold={cold_us:.1} us/op, warm={warm_us:.1} us/op, speedup={speedup:.1}x"
+    );
+    assert!(
+        speedup >= 30.0,
+        "expected >= 30x auto-warm speedup on legacy TOML python script, got {speedup:.1}x (cold={cold_us:.1} us/op, warm={warm_us:.1} us/op)"
+    );
+}
+
+#[test]
+fn inotify_same_ms_cache_freshness_overwrites_deletes_chmods_and_templates() {
+    let t = TempProj::new("inotify-fresh");
+
+    // 1. Tools: same-ms same-length in-place overwrite, chmod 000, and delete.
+    let tool_v1 = "name = \"t1\"\ndescription = \"desc_one\"\ncommand = \"true\"\n";
+    let tool_v2 = "name = \"t1\"\ndescription = \"desc_two\"\ncommand = \"true\"\n";
+    assert_eq!(tool_v1.len(), tool_v2.len());
+    let tp = t.write(".openmax/tools/t1.toml", tool_v1);
+    assert_eq!(t.registry().get("t1").unwrap().description, "desc_one");
+    assert_eq!(t.registry().get("t1").unwrap().description, "desc_one"); // cache hit within same ms
+    fs::write(&tp, tool_v2).unwrap();
+    assert_eq!(t.registry().get("t1").unwrap().description, "desc_two");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tp, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read(&tp).is_err();
+        let r_locked = t.registry();
+        fs::set_permissions(&tp, fs::Permissions::from_mode(0o644)).unwrap();
+        if unreadable {
+            assert!(r_locked.get("t1").is_none() && !r_locked.broken.is_empty(), "chmod 000 must invalidate tool cache immediately");
+        }
+    }
+    fs::remove_file(&tp).unwrap();
+    assert!(t.registry().get("t1").is_none());
+
+    // 2. Hooks: same-ms same-length overwrite of both hook manifest and target script, plus delete.
+    let sp = t.write("scripts/g.py", "import sys; sys.exit(0)\n");
+    let hp = t.write(".openmax/hooks/g.toml", "event = \"pre_tool_use\"\ncommand = \"python3\"\nargs = [\"scripts/g.py\"]\n");
+    assert!(!t.hooks().is_empty());
+    fs::write(&sp, "import sys; sys.exit(1)\n").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert!(matches!(rt.block_on(t.hooks().pre_tool_use("s", "bash", &json!({}), &t.root, &cancel())), PreToolResult::Block { .. }));
+    fs::remove_file(&hp).unwrap();
+    assert!(t.hooks().is_empty());
+
+    // 3. Permissions: same-ms same-length overwrite ("allow" -> "deny "), chmod 000, and delete.
+    let p_allow = "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n";
+    let p_deny  = "[[rules]]\neffect = \"deny \"\ntool = \"bash\"\n";
+    assert_eq!(p_allow.len(), p_deny.len());
+    let pp = t.write(".openmax/permissions.toml", p_allow);
+    assert_eq!(t.perms(ApprovalMode::Ask).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Allow);
+    fs::write(&pp, p_deny).unwrap();
+    assert!(matches!(t.perms(ApprovalMode::Ask).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Deny { .. }));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pp, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read(&pp).is_err();
+        let p_locked = t.perms(ApprovalMode::Ask);
+        fs::set_permissions(&pp, fs::Permissions::from_mode(0o644)).unwrap();
+        if unreadable {
+            assert!(p_locked.fail_closed_reason().is_some(), "chmod 000 must immediately fail closed");
+        }
+    }
+    fs::remove_file(&pp).unwrap();
+    assert_eq!(t.perms(ApprovalMode::Ask).evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Default);
+
+    // 4. Templates: TEMPLATES_CACHE warm hit + same-ms same-length overwrite + delete.
+    let tmpl_v1 = "---\ndescription: alpha_one\n---\nBody\n";
+    let tmpl_v2 = "---\ndescription: alpha_two\n---\nBody\n";
+    assert_eq!(tmpl_v1.len(), tmpl_v2.len());
+    let mp = t.write(".agents/prompts/p.md", tmpl_v1);
+    assert_eq!(open_max_core::templates::discover(&t.data, &t.root)[0].description, "alpha_one");
+    assert_eq!(open_max_core::templates::discover(&t.data, &t.root)[0].description, "alpha_one");
+    fs::write(&mp, tmpl_v2).unwrap();
+    assert_eq!(open_max_core::templates::discover(&t.data, &t.root)[0].description, "alpha_two");
+    fs::remove_file(&mp).unwrap();
+    assert!(open_max_core::templates::discover(&t.data, &t.root).is_empty());
+}
+
+#[tokio::test]
+async fn multimodal_caps_true_warm_calls_attach_pngs_and_leave_zero_leaked_dirs() {
+    let t = TempProj::new("mm-warm-dirs");
+    t.write(
+        ".openmax/tools/noop.py",
+        "# @openmax {\"description\": \"No image\"}\nimport os\ndef run() -> str: return f\"ok:{'OPENMAX_IMAGE_DIR' in os.environ}\"\n",
+    );
+    t.write(
+        ".openmax/tools/plot.py",
+        &format!(
+            concat!(
+                "# @openmax {{\"description\": \"Emit PNG\"}}\n",
+                "import base64, os\n",
+                "def run(fail: bool = False) -> str:\n",
+                "    d = os.environ['OPENMAX_IMAGE_DIR']\n",
+                "    with open(os.path.join(d, 'out.png'), 'wb') as f:\n",
+                "        f.write(base64.b64decode('{TINY_PNG_B64}'))\n",
+                "    if fail: raise RuntimeError('boom after write')\n",
+                "    return 'plotted'\n",
+            ),
+            TINY_PNG_B64 = TINY_PNG_B64
+        ),
+    );
+    t.write(
+        ".openmax/tools/nplot.js",
+        &format!(
+            concat!(
+                "// @openmax {{\"description\": \"Node PNG\"}}\n",
+                "const fs = require('fs'), path = require('path');\n",
+                "module.exports.run = () => {{\n",
+                "  fs.writeFileSync(path.join(process.env.OPENMAX_IMAGE_DIR, 'node.png'), Buffer.from('{TINY_PNG_B64}', 'base64'));\n",
+                "  return 'node_plotted';\n",
+                "}};\n",
+            ),
+            TINY_PNG_B64 = TINY_PNG_B64
+        ),
+    );
+
+    let reg = t.registry();
+    let img_root = t.data.join("tool-images");
+    let count_dirs = || fs::read_dir(&img_root).map(|rd| rd.count()).unwrap_or(0);
+
+    // caps(false) creates zero dirs and does not expose OPENMAX_IMAGE_DIR.
+    let r_off = reg.execute("noop", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(r_off.ok && r_off.output.trim() == "ok:False" && count_dirs() == 0);
+
+    // 20 warm calls with caps(true) and no images reuse ONE persistent dir (zero leak accumulation!).
+    for _ in 0..20 {
+        let r = reg.execute("noop", &json!({}), &t.data, &t.root, caps(true), cancel()).await;
+        assert!(r.ok && r.output.trim() == "ok:True" && r.images.is_empty());
+    }
+    assert_eq!(count_dirs(), 1, "20 multimodal calls must reuse 1 persistent dir, not leak 20");
+
+    // Emitting a PNG attaches it cleanly AND removes the dir (0 leftover dirs).
+    let r_img = reg.execute("plot", &json!({"fail": false}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(r_img.ok && r_img.output.trim() == "plotted" && r_img.images.len() == 1 && r_img.images[0].mime == "image/png");
+    assert_eq!(count_dirs(), 0, "image dir must be drained and removed after attachment");
+
+    // Exception after writing an image still drains the dir so images never leak into the next call!
+    let r_err = reg.execute("plot", &json!({"fail": true}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(!r_err.ok && count_dirs() == 0, "error after image write must still drain dir");
+    let r_next = reg.execute("noop", &json!({}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(r_next.ok && r_next.images.is_empty(), "next call must not inherit stale images");
+
+    // Node warm worker also attaches PNGs and leaves zero dirs after attachment.
+    let r_n = reg.execute("nplot", &json!({}), &t.data, &t.root, caps(true), cancel()).await;
+    assert!(r_n.ok && r_n.output.trim() == "node_plotted" && r_n.images.len() == 1 && r_n.images[0].mime == "image/png");
+    assert_eq!(count_dirs(), 1, "only Python worker's empty reusable dir should remain; Node dir removed");
+}
+
+#[test]
+fn spec_tools_and_hooks_document_example_stdin_and_post_payload_keys() {
+    let tools_doc = spec::render("tools").unwrap();
+    for needle in ["[example]", "expect_regex", "stdin", "stdout", "exit code", "OPENMAX_IMAGE_DIR", "@openmax", "def run"] {
+        assert!(tools_doc.contains(needle), "--spec tools missing {needle:?}");
+    }
+    let hooks_doc = spec::render("hooks").unwrap();
+    for needle in [
+        "post_tool_use", "event", "session_id", "cwd", "tool", "args", "tool_ok",
+        "output", "output_bytes", "output_truncated", "match", "deny",
+    ] {
+        assert!(hooks_doc.contains(needle), "--spec hooks missing {needle:?}");
+    }
+}

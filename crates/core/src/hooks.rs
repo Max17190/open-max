@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use crate::config::ApprovalMode;
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
-use crate::registry::{self, ToolProtocol, WatchList};
+use crate::registry::{self, ToolProtocol, WatchGuard};
 use crate::state::CancelToken;
 use crate::worker::{self, WorkerKind};
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
@@ -80,25 +80,25 @@ pub struct Hooks {
     notices: Vec<HookFailure>,
     auto: bool,
 }
-type HooksCacheMap = HashMap<(PathBuf, PathBuf), (WatchList, Hooks, u64)>;
+type HooksCacheMap = HashMap<(PathBuf, PathBuf), (WatchGuard, Hooks, u64)>;
 static HOOKS_CACHE: LazyLock<Mutex<HooksCacheMap>> = LazyLock::new(Default::default);
 pub(crate) fn hook_ext_rank(p: &Path) -> u8 {
     match p.extension().and_then(|e| e.to_str()) { Some("toml") => 0, Some("json") => 1, _ => 2 }
 }
 #[cfg(test)]
 fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks { discover_and_fingerprint(dirs, None).0 }
-fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u64, WatchList, bool) {
+fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u64, WatchGuard) {
     use std::hash::{Hash, Hasher};
     let (mut by_stem, mut bad_stem) = (BTreeMap::new(), BTreeMap::new());
-    let (mut h, mut watched, mut ok) = (std::collections::hash_map::DefaultHasher::new(), Vec::new(), true);
+    let (mut h, mut guard) = (std::collections::hash_map::DefaultHasher::new(), WatchGuard::new());
     for dir in dirs {
         dir.hash(&mut h);
-        registry::watch_push(dir, true, &mut watched, &mut ok);
+        guard.watch_dir(dir);
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| registry::is_tool_candidate(p)).collect();
         files.sort_by(|a, b| hook_ext_rank(a).cmp(&hook_ext_rank(b)).then_with(|| a.cmp(b)));
         for path in files {
-            registry::watch_push(&path, false, &mut watched, &mut ok);
+            guard.watch_file(&path);
             let bytes = std::fs::read(&path);
             if registry::is_script_ext(&path) && bytes.as_deref().is_ok_and(registry::is_unmarked_script) { continue; }
             (&path, bytes.as_ref().ok()).hash(&mut h);
@@ -115,7 +115,7 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
                 if hk.command.contains('/') || Path::new(&hk.command).is_absolute() { add(&hk.command, true); }
                 for a in &hk.args { add(a, true); }
                 for t in tgts {
-                    registry::watch_push(&t, false, &mut watched, &mut ok);
+                    guard.watch_file(&t);
                     (&t, std::fs::read(&t).ok()).hash(&mut h);
                     #[cfg(unix)]
                     std::fs::metadata(&t).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).hash(&mut h);
@@ -138,18 +138,22 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
         }
     }
     hooks.apply_cap();
-    (hooks, h.finish(), watched, ok)
+    (hooks, h.finish(), guard)
 }
 fn cached_discover(project_root: &Path, data_dir: &Path) -> (Hooks, u64) {
     let key = (project_root.to_path_buf(), data_dir.to_path_buf());
-    if let Some(hit) = HOOKS_CACHE.lock().ok().and_then(|m| m.get(&key).filter(|(w, ..)| registry::watch_valid(w)).map(|(_, h, fp)| (h.clone(), *fp))) {
-        return hit;
+    if let Ok(mut m) = HOOKS_CACHE.lock() {
+        if m.get(&key).is_some_and(|(g, ..)| g.is_clean()) {
+            let (_, h, fp) = m.get(&key).unwrap();
+            return (h.clone(), *fp);
+        }
+        m.remove(&key);
     }
-    let (hooks, fp, watched, cacheable) = discover_and_fingerprint(&hook_dirs(data_dir, project_root), Some(project_root));
-    if cacheable {
+    let (hooks, fp, guard) = discover_and_fingerprint(&hook_dirs(data_dir, project_root), Some(project_root));
+    if guard.is_cacheable() {
         if let Ok(mut m) = HOOKS_CACHE.lock() {
-            if m.len() >= 32 && !m.contains_key(&key) { m.clear(); }
-            m.insert(key, (watched, hooks.clone(), fp));
+            if m.len() >= 8 && !m.contains_key(&key) { m.clear(); }
+            m.insert(key, (guard, hooks.clone(), fp));
         }
     }
     (hooks, fp)
@@ -491,14 +495,19 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         (Some(HookMatcher { field, regex, deny }), String::new(), Vec::new(), ToolProtocol::Oneshot)
     } else {
         if file.deny.is_some() { return Err("deny requires match".into()); }
-        let dp = match ext { "py" => ToolProtocol::Python, "js" | "mjs" => ToolProtocol::Node, _ => ToolProtocol::Oneshot };
-        let proto = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(dp) };
-        let (cmd, args) = match file.command {
+        let (cmd, args): (String, Vec<String>) = match file.command {
             Some(c) if !c.trim().is_empty() => (c.trim().into(), file.args),
             _ if script => (match ext { "py" => "python3", "js" | "mjs" => "node", "bash" => "/bin/bash", _ => "/bin/sh" }.into(), vec![path.display().to_string()]),
             Some(_) => return Err("command is empty".into()),
             None => return Err("missing required field 'command': required fields are event, command (openmax --spec hooks)".into()),
         };
+        let dp = match ext {
+            "py" => ToolProtocol::Python,
+            "js" | "mjs" => ToolProtocol::Node,
+            _ if !script && registry::python_script_target(&cmd, &args).is_some() => ToolProtocol::PythonScript,
+            _ => ToolProtocol::Oneshot,
+        };
+        let proto = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(dp) };
         (None, cmd, args, proto)
     };
     Ok(HookSpec {
@@ -521,21 +530,29 @@ fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
 async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
     if cancel.is_cancelled() { return HookRun::Cancelled; }
     let wkind = match hook.protocol {
-        ToolProtocol::Python => Some(WorkerKind::Python),
-        ToolProtocol::Node => Some(WorkerKind::Node),
-        ToolProtocol::Ndjson => Some(WorkerKind::Ndjson(hook.command.clone(), hook.args.clone())),
+        ToolProtocol::Python => Some((WorkerKind::Python, None)),
+        ToolProtocol::PythonScript => {
+            let argv = registry::python_script_target(&hook.command, &hook.args).map_or(&[][..], |(_, a)| a);
+            Some((WorkerKind::Python, Some(argv)))
+        }
+        ToolProtocol::Node => Some((WorkerKind::Node, None)),
+        ToolProtocol::Ndjson => Some((WorkerKind::Ndjson(hook.command.clone(), hook.args.clone()), None)),
         _ => None,
     };
-    if let Some(kind) = wkind {
+    if let Some((kind, script_argv)) = wkind {
         let target = if registry::is_script_ext(&hook.source_path) {
             &hook.source_path
+        } else if hook.protocol == ToolProtocol::PythonScript {
+            registry::python_script_target(&hook.command, &hook.args).map(|(p, _)| Path::new(p))
+                .or_else(|| interpreter_script(&hook.command, &hook.args).map(Path::new))
+                .unwrap_or_else(|| Path::new(&hook.command))
         } else {
             interpreter_script(&hook.command, &hook.args).map(Path::new).unwrap_or_else(|| Path::new(&hook.command))
         };
         if matches!(kind, WorkerKind::Python | WorkerKind::Node) && !cwd.join(target).exists() {
             return HookRun::Unstarted(format!("failed to start hook '{}' ({}): script '{}' does not exist", hook.command, hook.source_path.display(), target.display()));
         }
-        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel).await {
+        return match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, Duration::from_secs(hook.timeout_secs), cancel, script_argv).await {
             Ok((0, _, _)) => HookRun::Allow,
             Ok((c, so, se)) => block_reason(hook, c, &so, &se),
             Err(_) if cancel.is_cancelled() => HookRun::Cancelled,

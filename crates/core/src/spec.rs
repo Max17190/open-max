@@ -38,13 +38,18 @@ fn manifest_parse_error(msg: &str, fallback: &str, surface: &str) -> String {
 }
 const TOOLS: &str = r#"# External tools
 In bash bare `openmax` finds THIS binary; tools/hooks keep inherited PATH (`$OPENMAX_BIN`).
-Files in `.openmax/tools/` (project) or `~/.openmax/tools/` (global): `.toml`/`.json` manifests, or single-file `.py`/`.sh`/`.bash`/`.js`/`.mjs` with `# @openmax {...}` / `// @openmax {...}` JSON in first 32 lines (helpers without `@openmax` ignored). Precedence: project > global; `.toml` > `.json` > script; built-ins ignored; cap 64 sorted by name; unknown keys rejected with near-miss hints.
-Fields (single-file scripts default `name` to stem, `command` to interpreter):
+Files in `.openmax/tools/` (project) or `~/.openmax/tools/` (global): single-file warm `.py`/`.js`/`.mjs` (or `.sh`/`.bash`) with `# @openmax {...}` / `// @openmax {...}` JSON in first 32 lines (helpers without `@openmax` ignored), OR `.toml`/`.json` manifests. Precedence: project > global; `.toml` > `.json` > script; built-ins ignored; cap 64 sorted by name; unknown keys rejected with near-miss hints.
+Fields (single-file scripts default `name` to stem and `command` to interpreter):
 - `name` (required): 1-64 chars `[a-zA-Z0-9_-]`.
 - `description` (required): one line, capped at 200 chars in schema.
 - `command` (required): executable spawned in project root (`write_file` creates non-exec files, so use an interpreter or single-file script).
 - `params` (`"parameters"` alias in `.json`/`@openmax`): JSON Schema (`type = "object"`, <=4096B), shorthand `{"path":"string","limit?":"integer"}`, or auto-synthesized from `.py` `def run(...)` annotations/defaults.
-- `args`, `protocol` (`oneshot`|`python`|`node`|`ndjson`|`mcp`; `.py`->`python` `run(**args)`, `.js`/`.mjs`->`node` `run(args)`, `.sh`/`.bash`->`oneshot`), `isolate` (bool, one-shot), `timeout_secs` (1..300, default 60), `mutating` (bool), `env` (<=16 forwarded past PATH/HOME/LANG/TERM; rest scrubbed). Warm `python`/`node` hot-reload by SHA-256 and support `OPENMAX_IMAGE_DIR`; `ndjson` exchanges `{"tool","args"}`<->`{"ok","stdout","stderr","exit_code"}`; `mcp` holds a persistent JSON-RPC 2.0 session.
+- `args`, `protocol` (`oneshot`|`python`|`python_script`|`node`|`ndjson`|`mcp`; single-file `.py`->`python` `run(**args)`, `.js`/`.mjs`->`node` `run(args)`, `.sh`/`.bash`->`oneshot`), `isolate` (bool, force cold one-shot), `timeout_secs` (1..300, default 60), `mutating` (bool), `env` (<=16 forwarded past PATH/HOME/LANG/TERM; rest scrubbed).
+- `[example]`: optional smoke test with `args = { ... }` (default `{}`) and optional `expect_regex = "..."` — run via `openmax --check --run-examples`.
+Runtime contract:
+- `oneshot` (and legacy `.toml`/`.json` `python3`/`python` `.py` scripts, which auto-warm in-process unless `protocol = "oneshot"` or `isolate = true`): receives one JSON line of tool arguments on `stdin`, returns output on `stdout` (combined with `stderr`), and exits `0` on success (nonzero fails with `exit code N`); optional images written to `$OPENMAX_IMAGE_DIR` attach when `image_input` is enabled.
+- Warm `python`/`node` hot-reload on file edit and support `$OPENMAX_IMAGE_DIR`; `ndjson` exchanges `{"tool","args"}`<->`{"ok","stdout","stderr","exit_code"}`; `mcp` holds a persistent JSON-RPC 2.0 session.
+TOML manifest (`.openmax/tools/todo_scan.toml`):
 ```toml
 name = "todo_scan"
 description = "List TODO/FIXME comments with file and line"
@@ -58,9 +63,17 @@ required = ["path"]
 [params.properties.path]
 type = "string"
 description = "Directory to scan"
+[example]
+args = { path = "src" }
+expect_regex = "TODO|FIXME|^$"
 ```
-Single-file `.py`: `# @openmax {"description":"Add"}` + `def run(a: int, b: int = 1) -> str: return str(a + b)`.
-Auto-reloads on edit (`/reload` freezes); verify with `openmax --check` (`[example]` runs via `--run-examples`)."#;
+Single-file warm Python (`.openmax/tools/adder.py`, preferred — zero manifest, auto-synthesized schema):
+```python
+# @openmax {"description": "Add two integers"}
+def run(a: int, b: int = 1) -> str:
+    return str(a + b)
+```
+Auto-reloads on edit (`/reload` freezes); verify with `openmax --check` (`--run-examples`)."#;
 const SKILLS: &str = r#"# Skills
 `.agents/skills/<name>/SKILL.md` (project) or `~/.openmax/skills/<name>/SKILL.md` (global; project wins). Cap: 50 skills / 3000B index. Top-level `---` frontmatter: `name:` (required), `description:` (<=200 chars, carries "when"). Body loads on demand.
 ```markdown
@@ -84,8 +97,14 @@ const HOOKS: &str = r#"# Hooks
 `.openmax/hooks/<name>.{toml,json,py,sh,bash,js,mjs}` (project) or `~/.openmax/hooks/` (global). Scripts need `# @openmax {...}` / `// @openmax {...}` in first 32 lines (helpers ignored). Precedence: project > global; `.toml` > `.json` > script; cap 32/event; unknown keys rejected.
 - `event` (required): `pre_tool_use`, `post_tool_use`, `user_prompt_submit`, `session_start`, `compaction`, `turn_end`.
 - `command` (required): executable spawned in project root (omitted for declarative `match` or single-file scripts).
-- `args`, `tool` or `tools = [...]`, `match = { field?, regex }` + `deny` (zero-fork gate on `pre_tool_use`/`user_prompt_submit`), `protocol`/`isolate` (`.py`/`.js`/`.mjs` run `check(event)` in warm worker unless `isolate = true`), `timeout_secs` (1..60, default 10; up to 600 for blocking `turn_end`), `blocking` & `max_refusals` (1..8, `turn_end` only).
-Gates (`pre_tool_use`, `user_prompt_submit`, blocking `turn_end`) block on nonzero exit (reason capped at 500 chars keeping head + tail); malformed/over-cap gates fail closed (`write_file`/`edit_file` on offending file exempt). Stdin JSON: `event`,`session_id`,`cwd` + `tool`/`args`/`tool_ok` (post adds `output`/`output_bytes`/`output_truncated`/`process_bytes`/`process_truncated`), `text`, `record`, or `stop_reason`/`blockable`/`continuation`/`continuations_left`.
+- `args`, `tool` or `tools = [...]`, `match = { field?, regex }` + `deny` (zero-fork gate on `pre_tool_use`/`user_prompt_submit`), `protocol`/`isolate` (single-file `.py`/`.js`/`.mjs` run `check(event)` warm; legacy `.toml`/`.json` `python3`/`python` `.py` hooks auto-warm unless `protocol = "oneshot"` or `isolate = true`), `timeout_secs` (1..60, default 10; up to 600 for blocking `turn_end`), `blocking` & `max_refusals` (1..8, `turn_end` only).
+Gates (`pre_tool_use`, `user_prompt_submit`, blocking `turn_end`) block on nonzero exit (reason capped at 500 chars keeping head + tail); malformed/over-cap gates fail closed (`write_file`/`edit_file` on offending file exempt).
+Stdin JSON payload keys:
+- Common: `event`, `session_id`, `cwd`.
+- `pre_tool_use`: `event`, `session_id`, `cwd`, `tool`, `args`, `tool_ok` (`null`).
+- `post_tool_use`: `event`, `session_id`, `cwd`, `tool`, `args`, `tool_ok`, `output`, `output_bytes`, `output_truncated`, `process_bytes`, `process_truncated`.
+- `user_prompt_submit`: adds `text`; `compaction`: adds `record`; `turn_end`: adds `stop_reason`, `blockable`, `continuation`, `continuations_left`.
+TOML hook (`.openmax/hooks/deny-rm.toml`):
 ```toml
 event = "pre_tool_use"
 command = "sh"
@@ -93,7 +112,12 @@ args = ["./scripts/deny-rm.sh"]
 tool = "bash"
 timeout_secs = 5
 ```
-Declarative JSON: `{"event":"pre_tool_use","tools":["bash"],"match":{"field":"args.command","regex":"git push.*--force"},"deny":"force push blocked"}`. Verify with `openmax --check` (`--spec stdio`)."#;
+Declarative zero-fork JSON hook (`.openmax/hooks/no-force-push.json`, preferred for regex gates):
+```json
+{"event":"pre_tool_use","tools":["bash"],"match":{"field":"args.command","regex":"git push.*--force"},"deny":"force push blocked"}
+```
+Single-file warm Python hook (`.openmax/hooks/guard.py`): `# @openmax {"event":"pre_tool_use","tool":"bash"}` + `def check(event): return True`.
+Verify with `openmax --check` (`--spec stdio`)."#;
 const PERMISSIONS: &str = r#"# Permission rules
 `.openmax/permissions.{toml,json}` (project), then `~/.openmax/permissions.{toml,json}` (global; `.toml` > `.json` in same dir). First match wins (`hooks pre -> permissions -> approval_mode -> execute -> hooks post`).
 `[[rules]]` (TOML) or `{"rules":[...]}` (JSON); unknown keys rejected. Fields: `effect` (`allow`|`deny`|`ask`), `tool` or `tools` (`"*"` or list), optional `arg_regex` (text-based gate, not a sandbox). Global `allow` ignored outside `auto`; malformed/unreadable fails closed (project file stays repairable via `write_file`/`edit_file`); within a turn policy only narrows.
