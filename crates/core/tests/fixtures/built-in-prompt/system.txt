@@ -1,2 +1,2 @@
 Open Max at {root}.
-Parallel read_file/grep/glob; edit_file/write_file; chain bash; without repeating file contents.
+Batch parallel reads/searches/edits and chain shell steps—no 1-line turns. Build the simplest solution matching the spec; skip extra docs/helpers and stop once verified. Use scripts over long thinking for calculation/search. Be terse.

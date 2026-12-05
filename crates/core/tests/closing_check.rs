@@ -444,7 +444,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "inspect target").await;
     let exec_lines = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
 
-    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (12, 7));
+    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (11, 7));
     assert!(harness_notes(&events).iter().any(|t| t.contains("repeated 3 times in a row")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, output, .. } if call_id == "f7_blocked" && output == BASH_LOOP_BLOCK_NOTE)));
     assert_eq!(stop_reason(&events), "stop");
@@ -513,7 +513,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
         "inspect, edit, generate artifact",
     )
     .await;
-    assert_eq!(reqs.len(), 17);
+    assert_eq!(reqs.len(), 16);
     assert_eq!(count_note(&events, MICRO_STEP_NOTE), 1);
     assert_eq!(count_note(&events, SLICE_SPIN_NOTE), 1);
     assert_eq!(count_note(&events, CLEAN_PASS_CONVERGE_NOTE), 1);
@@ -581,8 +581,9 @@ async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
     assert_eq!(reqs1.len(), 6);
     assert_eq!(stop_reason(&ev1), "stop");
 
-    // 2. Ad-hoc verification triggers SPEC_AUDIT_NOTE once, and 1 post-audit check with no edits fires CLEAN_PASS_CONVERGE_NOTE.
-    let (reqs2, ev2) = run_one(
+    // 2. 1 clean ad-hoc verify skips SPEC_AUDIT_NOTE; zero-clean-verify revert triggers SPEC_AUDIT_NOTE once,
+    //    and 1 post-audit check with no edits fires CLEAN_PASS_CONVERGE_NOTE.
+    let (reqs_ok, ev_ok) = run_one(
         &[("app.py", "print(1)\n")],
         vec![
             call("r1", "read_file", json!({ "path": "app.py" })),
@@ -591,6 +592,22 @@ async fn full_suite_skips_spec_audit_and_audit_converges_after_one_check() {
             call("l2", "list_dir", json!({ "path": "." })),
             call("v1", "bash", json!({ "command": "python3 app.py" })),
             text("updated"),
+        ],
+        "update app.py",
+    )
+    .await;
+    assert_eq!(count_note(&ev_ok, SPEC_AUDIT_NOTE), 0, "1 clean verify must suppress SPEC_AUDIT_NOTE");
+    assert_eq!(reqs_ok.len(), 6);
+
+    let (reqs2, ev2) = run_one(
+        &[("app.py", "print(1)\n")],
+        vec![
+            call("r1", "read_file", json!({ "path": "app.py" })),
+            call("e1", "edit_file", json!({ "path": "app.py", "old_string": "1", "new_string": "2" })),
+            call("v1", "bash", json!({ "command": "python3 app.py" })),
+            call("e2", "edit_file", json!({ "path": "app.py", "old_string": "2", "new_string": "3" })),
+            call("e3", "edit_file", json!({ "path": "app.py", "old_string": "3", "new_string": "2" })),
+            text("reverted to verified"),
             call("a1", "bash", json!({ "command": "python3 -c \"assert open('app.py').read().strip() == 'print(2)'\"" })),
             text("audit passed"),
         ],
@@ -645,4 +662,45 @@ async fn v12_2_temp_cleanup_exit_probe_trailing_ro_and_two_clean_verifies() {
     assert_eq!(count_note(&ev_f, FAILING_BASH_NOTE) + count_note(&ev_f, UNVERIFIED_EDIT_NOTE), 1);
     assert_eq!(reqs_f.len(), 5);
     assert_eq!(stop_reason(&ev_f), "stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apex_v13_zero_fp_artifact_run_and_write_run_inspect_stop_cleanly() {
+    const SPEC_AUDIT_NOTE: &str = "[harness: final 1-turn audit: re-read the request verbatim for exact naming, format, and edge cases; run ONE non-destructive check only if untested. Edit only for a real gap; otherwise reply concisely now.]";
+
+    // End-to-end Bug A + C: write_file(steal.py) -> python3 steal.py creating stolen_A1.npy -> immediate clean stop!
+    let (reqs1, ev1) = run_one(
+        &[],
+        vec![
+            call("l1", "list_dir", json!({ "path": "." })),
+            call("l2", "list_dir", json!({ "path": "." })),
+            call("l3", "list_dir", json!({ "path": "." })),
+            call("w1", "write_file", json!({ "path": "steal.py", "content": "open('stolen_A1.npy', 'wb').write(b'NUMPY')\n" })),
+            call("v1", "bash", json!({ "command": "python3 steal.py" })),
+            text("generated stolen_A1.npy"),
+        ],
+        "write steal.py and run it",
+    )
+    .await;
+    assert_eq!(reqs1.len(), 6);
+    assert_eq!(count_note(&ev1, UNVERIFIED_EDIT_NOTE) + count_note(&ev1, SPEC_AUDIT_NOTE), 0);
+    assert_eq!(stop_reason(&ev1), "stop");
+
+    // End-to-end Bug B + C: single bash `cat > s.py && python3 s.py > out.txt && cat out.txt` -> immediate clean stop!
+    let (reqs2, ev2) = run_one(
+        &[],
+        vec![
+            call("l1", "list_dir", json!({ "path": "." })),
+            call("l2", "list_dir", json!({ "path": "." })),
+            call("l3", "list_dir", json!({ "path": "." })),
+            call("l4", "list_dir", json!({ "path": "." })),
+            call("b1", "bash", json!({ "command": "cat <<'EOF' > s.py && python3 s.py > out.txt && cat out.txt\nprint('ok')\nEOF" })),
+            text("ran s.py and inspected out.txt"),
+        ],
+        "write and run s.py",
+    )
+    .await;
+    assert_eq!(reqs2.len(), 6);
+    assert_eq!(count_note(&ev2, UNVERIFIED_EDIT_NOTE) + count_note(&ev2, SPEC_AUDIT_NOTE), 0);
+    assert_eq!(stop_reason(&ev2), "stop");
 }
