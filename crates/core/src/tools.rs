@@ -6111,7 +6111,7 @@ mod tests {
         assert!(promoted_read_args(&root, "sed -n '3p' short3.txt").is_some());
         assert_eq!(promoted_read_args(&root, "sed -n '10p' short3.txt"), None);
         let sed_oob = bash_tool(&data, &root, &json!({"command": "sed -n '10p' short3.txt"}), OutputCaps::default(), cancel.clone()).await;
-        assert!(sed_oob.ok && sed_oob.output.trim().is_empty(), "out-of-range sed must stay empty: {}", sed_oob.output);
+        assert!(sed_oob.ok && sed_oob.output.trim() == "(no output)", "out-of-range sed must stay empty: {}", sed_oob.output);
         // End-to-end promotion inside run_bash + ReadCache dedup + post-edit diff collapse!
         let big_body: String = (1..=220).map(|i| format!("line_{i:03} = value_{i:03} // padding text for 10kb file\n")).collect();
         assert!(big_body.len() > 10_000);

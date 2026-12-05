@@ -63,6 +63,8 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         return Ok(());
     }
     let (mut memo, _flock) = lock_store(core)?;
+    // A turn start that lost a race with the session's deletion must not bring its lock file back.
+    if reactivate && memo.removed.contains(id) { return Err(format!("session {id} was deleted")); }
     let path = session_file(core, id, "lock");
     let file = open_lock_file(&path).map_err(|e| format!("cannot open session lock {}: {e}", path.display()))?;
     let file = FileLock::try_take(file).map_err(|e| match e {
@@ -80,7 +82,9 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
     Ok(())
 }
 #[derive(Default)]
-pub(crate) struct StoreMemo { listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool)> }
+pub(crate) struct StoreMemo {
+    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, (Stamp, bool)>, manifests: HashMap<String, String>,
+}
 #[derive(Default)]
 pub(crate) struct EventLog { pending: HashMap<String, String> }
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
@@ -159,6 +163,7 @@ pub(crate) fn finish_detach(core: &Core, id: &str, state: &mut HashMap<String, c
 }
 fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     let mut memo = core.sessions_lock.lock().unwrap();
+    flush_manifest(&mut memo, core, id);
     memo.listed.remove(id);
     memo.transcripts.remove(id);
     let mut log = core.event_log.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,13 +231,30 @@ pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
     text.lines().rev().filter(|l| !l.trim().is_empty()).find_map(|l| serde_json::from_str(l).ok())
 }
 pub fn save_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
-    if !require_owned(core, id) { return; }
-    let Ok(json) = serde_json::to_string_pretty(manifest) else { return };
-    if !still_indexed_locked(&core.sessions_lock.lock().unwrap(), core, id) { return; }
+    let Some(json) = manifest_json(core, id, manifest) else { return };
+    let mut memo = core.sessions_lock.lock().unwrap();
+    memo.manifests.insert(id.into(), json);
+    flush_manifest(&mut memo, core, id);
+}
+/// Holds a new session's first manifest in the memo until `settle_manifest`
+/// writes it, or whatever takes the memo to write the session's transcript,
+/// fork it, release it or end its turn writes it first.
+pub(crate) fn defer_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
+    let Some(json) = manifest_json(core, id, manifest) else { return };
+    core.sessions_lock.lock().unwrap().manifests.insert(id.into(), json);
+}
+fn manifest_json(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) -> Option<String> {
+    if !require_owned(core, id) { return None; }
+    serde_json::to_string_pretty(manifest).ok()
+}
+fn flush_manifest(memo: &mut StoreMemo, core: &Core, id: &str) {
+    let Some(json) = memo.manifests.remove(id) else { return };
+    if !still_indexed_locked(memo, core, id) { return; }
     if let Err(e) = write_atomic(&session_file(core, id, "manifest.json"), json) {
         core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist registry manifest: {e}") });
     }
 }
+pub(crate) fn settle_manifest(core: &Core, id: &str) { flush_manifest(&mut core.sessions_lock.lock().unwrap(), core, id); }
 pub fn load_manifest(core: &Core, id: &str) -> Option<crate::registry::RegistryManifest> {
     fs::read_to_string(session_file(core, id, "manifest.json")).ok()
         .and_then(|s| serde_json::from_str::<crate::registry::RegistryManifest>(&s).ok())
@@ -256,7 +278,7 @@ fn read_index_at(path: &Path) -> Result<Option<Vec<SessionMeta>>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("session index {} is unreadable ({e})", path.display())),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     INDEX_BYTES_READ.with(|read| read.set(read.get() + text.len()));
     serde_json::from_str(&text).map(Some).map_err(|e| format!("session index {} does not parse ({e})", path.display()))
 }
@@ -287,6 +309,8 @@ fn with_index<R>(core: &Core, f: impl FnOnce(&mut Vec<SessionMeta>) -> R) -> Res
     Ok(result)
 }
 fn lock_store(core: &Core) -> Result<(std::sync::MutexGuard<'_, StoreMemo>, FileLock), String> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    STORE_LOCKS.with(|n| n.set(n.get() + 1));
     let guard = core.sessions_lock.lock().unwrap();
     let path = sessions_dir(core).join("index.lock");
     let file = open_lock_file(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -308,6 +332,7 @@ pub(crate) fn commit_compaction(
 ) -> Result<(), String> {
     ensure_owned(core, id)?;
     let (mut memo, _flock) = lock_store(core)?;
+    flush_manifest(&mut memo, core, id);
     let Ok(Some(mut metas)) = read_index(core) else { return Err("compaction requires a readable session index".into()); };
     let pos = metas.iter().position(|m| m.id == id).ok_or("compaction session was deleted")?;
     load_messages_locked(core, id)?;
@@ -370,9 +395,11 @@ pub(crate) fn replace_atomic(
 }
 pub(crate) fn sync(file: &File, path: &Path) -> io::Result<()> { sync_device(file, path).map_err(|e| cannot_sync(e, path)) }
 fn sync_device(file: &File, path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
-    #[cfg(not(test))]
+    #[cfg(test)]
+    SYNC_LOG.lock().unwrap().push(path.to_path_buf());
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = path;
     if cfg!(test) { return Ok(()); }
     #[cfg(target_vendor = "apple")]
@@ -489,7 +516,8 @@ fn fork_history(core: &Core, parent: &SessionMeta) -> Result<(Vec<ChatMessage>, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkAt { End, Turn(usize) }
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
-    let _store = lock_store(core)?;
+    let (mut memo, _flock) = lock_store(core)?;
+    flush_manifest(&mut memo, core, parent_id);
     let mut metas = read_index(core)?.unwrap_or_default();
     let parent = metas.iter().find(|m| m.id == parent_id).ok_or_else(|| format!("no session {parent_id} to fork"))?;
     let (messages, ends) = fork_history(core, parent)?;
@@ -582,6 +610,7 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     let mut metas = read_index(core)?.unwrap_or_default();
     metas.retain(|m| m.id != id);
     save_index(core, &metas)?;
+    memo.manifests.remove(id);
     memo.listed.remove(id);
     memo.transcripts.remove(id);
     memo.removed.insert(id.into());
@@ -605,10 +634,15 @@ fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
         }
     });
 }
-pub fn set_title_if_new(core: &Core, id: &str, title: &str) {
-    let title: String = title.trim().chars().take(48).collect();
+pub fn set_title_if_new(core: &Core, id: &str, title: &str) { set_turn_title(core, id, title_of(title)) }
+pub(crate) fn title_of(text: &str) -> String { text.trim().chars().take(48).collect() }
+pub(crate) fn set_turn_title(core: &Core, id: &str, title: String) {
     if title.is_empty() { let _ = require_owned(core, id); return; }
-    touch_meta(core, id, |m| if m.title == UNTITLED { m.title = title; });
+    touch_meta(core, id, |m| {
+        #[cfg(test)]
+        hold_touch(id);
+        if m.title == UNTITLED { m.title = title; }
+    });
 }
 pub fn touch(core: &Core, id: &str) { touch_meta(core, id, |_| {}); }
 pub fn end_turn(core: &Core, id: &str, messages: &[ChatMessage]) {
@@ -654,6 +688,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         let payload = (whole || !slice.is_empty()).then(|| serialize_jsonl(slice)).transpose()?;
         let path = session_file(core, id, "messages.json");
         let (mut memo, _flock) = lock_store(core)?;
+        flush_manifest(&mut memo, core, id);
         if !indexed_locked(&memo, core, id)? { return Ok(()); }
         let cur_st = stamp(&path);
         let not_racy = cur_st.is_some_and(|s| s.4.0 < (unix_now() as i64).saturating_sub(1));
@@ -730,14 +765,35 @@ pub fn record_extension_usage(data_dir: &Path, project_root: &Path, delta: &Usag
     for name in &delta.skills { bump(&mut file.skills, name, true); }
     write_atomic(&dir.join("usage.json"), serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?)
 }
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INDEX_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STORE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// The syncs, index bytes read and store locks taken on the calling thread so far.
+#[cfg(feature = "test-hooks")]
+pub fn thread_store_io() -> (usize, usize, usize) {
+    (SYNCED.with(|s| s.borrow().len()), INDEX_BYTES_READ.with(std::cell::Cell::get), STORE_LOCKS.with(std::cell::Cell::get))
+}
 #[cfg(test)]
 thread_local! {
     static FAIL_COMPACTION_INDEX_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_COMPACTION_TRANSCRIPT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     static FAIL_DIR_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-    static INDEX_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRANSCRIPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) static SYNC_LOG: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+type TouchGate = (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+/// Turn-start title touches to hold, by session: each signals its sender once it holds the store lock, then waits for its receiver.
+#[cfg(test)]
+pub(crate) static TOUCH_GATES: std::sync::Mutex<Vec<TouchGate>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn hold_touch(id: &str) {
+    let gate = { let mut gates = TOUCH_GATES.lock().unwrap(); gates.iter().position(|g| g.0 == id).map(|i| gates.remove(i)) };
+    if let Some((_, held, release)) = gate { let _ = held.send(()); let _ = release.recv(); }
 }
 #[cfg(all(test, unix))]
 pub(crate) fn raw_flock(path: &Path) -> Option<FileLock> {
@@ -993,6 +1049,7 @@ mod tests {
         env.core.cancel_flags.lock().unwrap().insert(id.clone(), cancel.clone());
         delete(&env.core, &id).unwrap();
         assert!(cancel.is_cancelled());
+        assert!(attach(&env.core, &id).is_err() && !session_file(&env.core, &id, "lock").exists());
         append_usage(&env.core, &id, &u(9, 1, Some(1)));
         append_compaction(&env.core, &id, &comp_rec(9, 1, "late"));
         append_archive(&env.core, &id, &[ChatMessage::user("late")]);

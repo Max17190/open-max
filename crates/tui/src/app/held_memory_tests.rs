@@ -73,3 +73,72 @@ fn a_long_reply_holds_at_most_390_bytes_a_line() {
     assert!(storm_peak <= STORM_BOUND, "storm {storm_peak} > {STORM_BOUND}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn stream_reply(reply: &str, chunk: usize) -> (super::App, std::path::PathBuf, Terminal<TestBackend>, f64, f64) {
+    use open_max_core::types::AgentEvent;
+    let (mut app, dir) = app_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    app.insert_user_block("find why settlement books a late retry twice, and fix it");
+    app.running = true;
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let (before, _) = crate::heap_bytes();
+    crate::reset_heap_peak();
+    let mut from = 0;
+    while from < reply.len() {
+        let mut to = (from + chunk).min(reply.len());
+        while !reply.is_char_boundary(to) {
+            to += 1;
+        }
+        app.on_agent_event(AgentEvent::Token { text: reply[from..to].to_string() });
+        terminal.draw(|f| app.draw(f)).unwrap();
+        from = to;
+    }
+    let (held, peak) = crate::heap_bytes();
+    (app, dir, terminal, (held - before) as f64, (peak - before) as f64)
+}
+
+// The reply's text, its rendered lines and their heights grow with it (4.7x); the rows held near its end, at most
+// 2 * KEEP_ROWS, are a fixed cost that dominates a short reply. The tail's two clones of every row held 13.7x at 20,000
+// lines and 14.2x at 5,000. Measured: 7.61 MB on 1.52 MB at 20,000 lines, 2.35 MB on 0.38 MB at 5,000.
+#[test]
+fn a_streaming_reply_peaks_under_five_times_its_text_plus_its_kept_rows() {
+    for lines in [1_000, 5_000, 20_000] {
+        streaming_reply_memory(lines);
+    }
+}
+
+fn streaming_reply_memory(lines: usize) {
+    use open_max_core::types::AgentEvent;
+    const BOUND: f64 = 5.0;
+    const BYTES_A_KEPT_ROW: f64 = 320.0;
+    let reply = long_reply(lines);
+    let text = reply.len() as f64;
+    let bound = BOUND * text + (2 * crate::ui::markdown::KEEP_ROWS) as f64 * BYTES_A_KEPT_ROW;
+    let (_, burst_dir, _, burst_held, burst_peak) = stream_reply(&reply, reply.len());
+    let _ = std::fs::remove_dir_all(burst_dir);
+    let (mut app, dir, mut terminal, streamed, peak) = stream_reply(&reply, 4_000);
+    let before = crate::heap_bytes().0 - streamed as isize;
+    let (mut most_allocations, mut most_held) = (0, 0);
+    for up in [10, 2_000, 60_000, 30, 100_000, 5] {
+        app.transcript.scroll_up(up);
+        let allocations = crate::allocations();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        most_allocations = most_allocations.max(crate::allocations() - allocations);
+        most_held = most_held.max(app.tail.stream_md.held_rows());
+    }
+    app.transcript.follow();
+    app.on_agent_event(AgentEvent::MessageDone { text: reply.clone() });
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let done = (crate::heap_bytes().0 - before) as f64;
+    println!(
+        "MEASURE a_streaming_reply_peaks_under_five_times_its_text_plus_its_kept_rows {lines} lines, {:.2} MB of text: peak while streaming {:.2} MB ({:.1}x the text), held at the stream's end {:.2} MB ({:.1}x), held once done {:.2} MB ({:.1}x); in one event peak {:.2} MB ({:.1}x) held {:.2} MB ({:.1}x); scrolled into the tail: most rows held {most_held}, most allocations a frame {most_allocations}",
+        text / 1e6, peak / 1e6, peak / text, streamed / 1e6, streamed / text, done / 1e6, done / text, burst_peak / 1e6, burst_peak / text, burst_held / 1e6, burst_held / text
+    );
+    for (what, bytes) in [("peaked", peak), ("held", streamed), ("peaked in one event", burst_peak), ("held from one event", burst_held)] {
+        assert!(bytes <= bound, "streaming {lines} lines {what} {:.2} MB ({:.1}x its text) > {:.2} MB", bytes / 1e6, bytes / text, bound / 1e6);
+    }
+    let keep = crate::ui::markdown::KEEP_ROWS;
+    assert!(most_held <= 2 * keep + 3 * 40, "a frame scrolled into the streaming reply held {most_held} of its rows");
+    assert!(most_allocations < 5_000, "a frame scrolled into the streaming reply allocated {most_allocations} times");
+    let _ = std::fs::remove_dir_all(dir);
+}

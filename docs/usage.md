@@ -94,7 +94,7 @@ Use `--help`/`--version` (not `help`/`version`), `--continue`/`--session` (not `
 
 - **Single-writer lock:** one process holds a writable session at a time (including idle); `/new`, switching, or exit releases it. Recall/history reads never block.
 - **Event log & replay:** `~/.openmax/sessions/<id>.events.jsonl` records every event except `tool_progress` (flushed on turn/compaction end, release, and every 64 KiB mid-turn). `openmax --replay <file> --json` replays it offline anywhere (exact `-p --json` output for completed turns; damaged lines exit 1).
-- **Crash & damage handling:** truncated final transcript records from a crash are ignored on resume. Damaged transcripts or `~/.openmax/sessions/index.json` fail closed with exact path and never overwrite silently (run `openmax --check` for index repair).
+- **Crash & damage handling:** truncated final transcript records from a crash are ignored on resume. Damaged transcripts or `~/.openmax/sessions/index.json` fail closed with exact path and never overwrite silently (run `openmax --check` for index repair). A prompt refused this way returns to the composer.
 
 ## Sub-agents
 

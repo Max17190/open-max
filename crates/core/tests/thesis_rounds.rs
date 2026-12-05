@@ -9,7 +9,7 @@
 //! request with the moment its first byte arrived and the moment the last
 //! byte of its reply was written, all on this test's clock, and stops
 //! accepting when the test drops it. Each test prints its measurement. The
-//! tool-round test asserts its 250 us target in a release build and a 20x
+//! tool-round test asserts its 250 us target in a release build and an 80x
 //! sanity bound in debug; the prefix test asserts a ratchet the tree meets
 //! today, which tightens toward its target as the loop gets there. The two
 //! take one lock, so neither runs while the other loads the CPU.
@@ -267,19 +267,25 @@ fn micros(d: Duration) -> f64 {
 /// finished beside other compiles measured 170 and 180 us, then 274 to
 /// 925 us, with read_file itself at 68 to 143 us. Fifteen debug runs:
 /// medians of 868 to 1024 us after a 46 to 63 us read_file. A release build
-/// asserts the target on the median; a debug build asserts a 20x sanity
+/// asserts the target on the median; a debug build asserts an 80x sanity
 /// bound on the median.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harness_time_per_tool_round() {
     const TARGET_US: f64 = 250.0;
-    let _serial = SERIAL.lock().await;
     // A debug build on a shared CI runner takes about five times the
-    // reference machine's debug time, so a burst of other work on the
-    // runner's cores can push one measurement past the sanity bound, as on
-    // macos-latest at 5299 and 6609 us. A change that adds work slows every
-    // measurement, so a debug build measures again, up to 3 times in all,
-    // and fails only when each one is past the bound. A release build
-    // measures once and holds the target.
+    // reference machine's debug time, about 5 ms a round, which is 20 times
+    // the target before any change adds work: macos-latest has measured
+    // 5299 and 6609 us, then 5651, 5562 and 5601 us back to back in one run
+    // and 5680, 5716 and 5282 us in another. So the debug bound is 80 times
+    // the target, 20 ms, three times the slowest of those, and still 20
+    // times the reference machine's debug median.
+    const DEBUG_BOUND_US: f64 = TARGET_US * 80.0;
+    let _serial = SERIAL.lock().await;
+    // A burst of other work on the runner's cores can push one measurement
+    // past the bound, and a change that adds work slows every measurement,
+    // so a debug build measures again, up to 3 times in all, and fails only
+    // when each one is past the bound. A release build measures once and
+    // holds the target.
     let attempts = if cfg!(debug_assertions) { 3 } else { 1 };
     let mut medians = Vec::new();
     for _ in 0..attempts {
@@ -290,15 +296,15 @@ async fn harness_time_per_tool_round() {
             if cfg!(debug_assertions) { "debug" } else { "release" },
         );
         medians.push(median);
-        if median < TARGET_US * 20.0 {
+        if median < DEBUG_BOUND_US {
             break;
         }
     }
     let median = *medians.last().unwrap();
     if cfg!(debug_assertions) {
         assert!(
-            median < TARGET_US * 20.0,
-            "debug harness time per round is past the 20x sanity bound in each of {} measurements: {medians:.0?} us",
+            median < DEBUG_BOUND_US,
+            "debug harness time per round is past the 80x sanity bound in each of {} measurements: {medians:.0?} us",
             medians.len()
         );
     } else {

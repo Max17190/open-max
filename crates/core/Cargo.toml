@@ -16,6 +16,10 @@ categories = ["command-line-utilities", "development-tools"]
 [lib]
 name = "open_max_core"
 
+[features]
+# Counts the session store's syncs, index reads and lock waits per thread, for the binary's tests.
+test-hooks = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

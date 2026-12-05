@@ -10,6 +10,12 @@ use crate::state::{Core, SessionData};
 use crate::types::ChatMessage;
 
 pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<SessionData, String> {
+    let built = build_unsettled(core, session_id, project_root);
+    sessions::settle_manifest(core, session_id);
+    built
+}
+/// Builds as `build_session_data` does, leaving a new session's first manifest for `settle_manifest`.
+fn build_unsettled(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<SessionData, String> {
     sessions::ensure_owned(core, session_id)?;
     let cap = || agents_md_cap(&core.settings.lock().unwrap(), &core.data_dir);
     let from_manifest = |m| {
@@ -63,7 +69,7 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
     } else {
         let mut r = sessions::load_manifest(core, session_id).map_or_else(|| Registry::build(&core.data_dir, project_root), from_manifest);
         let (prompt, note, bd) = session_context(project_root, &mut r, cap());
-        sessions::save_manifest(core, session_id, &r.to_manifest());
+        sessions::defer_manifest(core, session_id, &r.to_manifest());
         SessionData {
             messages: vec![ChatMessage::system(prompt)], registry: Arc::new(r),
             trailing_note: note.map(Arc::from), prompt_breakdown: Arc::new(bd), ..SessionData::default()
@@ -72,9 +78,18 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
 }
 
 pub(crate) async fn ensure_session_hydrated(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<(), String> {
+    hydrate(core, session_id, project_root, build_session_data).await
+}
+/// Hydrates as `ensure_session_hydrated` does, leaving a new session's first
+/// manifest for the turn's start to write after its index touch.
+pub(crate) async fn hydrate_for_turn(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<(), String> {
+    hydrate(core, session_id, project_root, build_unsettled).await
+}
+type Build = fn(&Arc<Core>, &str, &Path) -> Result<SessionData, String>;
+async fn hydrate(core: &Arc<Core>, session_id: &str, project_root: &Path, build: Build) -> Result<(), String> {
     if core.sessions.lock().await.contains_key(session_id) { return Ok(()); }
     let (c, sid, root) = (core.clone(), session_id.to_string(), project_root.to_path_buf());
-    let built = tokio::task::spawn_blocking(move || build_session_data(&c, &sid, &root))
+    let built = tokio::task::spawn_blocking(move || build(&c, &sid, &root))
         .await.map_err(|e| format!("session hydration failed: {e}"))??;
     core.sessions.lock().await.entry(session_id.into()).or_insert(built);
     Ok(())
@@ -176,13 +191,36 @@ impl Drop for MessageGuard {
             Ok(mut map) => restore_if_current(&mut map, &self.session_id, self.take_seq, messages),
             Err(_) => {
                 // Contended mid-unwind: hand off to runtime so entry isn't stuck empty.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let (core, sid, seq) = (self.core.clone(), self.session_id.clone(), self.take_seq);
-                    let task = handle.spawn(async move { restore_if_current(&mut *core.sessions.lock().await, &sid, seq, messages); });
-                    self.core.message_restorations.lock().unwrap().insert(self.session_id.clone(), task);
-                }
+                let (core, sid, seq) = (self.core.clone(), self.session_id.clone(), self.take_seq);
+                await_before_done(&self.core, &self.session_id, async move { restore_if_current(&mut *core.sessions.lock().await, &sid, seq, messages); });
             }
         }
+    }
+}
+
+/// Has finish_session_work wait for `work` (and any work handed off before it) before the session's Done.
+fn await_before_done(core: &Core, session_id: &str, work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let mut pending = core.message_restorations.lock().unwrap();
+    let before = pending.remove(session_id);
+    pending.insert(session_id.into(), handle.spawn(async move { work.await; if let Some(b) = before { let _ = b.await; } }));
+}
+
+/// A blocking store write that runs beside the turn; `join` before the turn's end, or dropping it hands it to finish_session_work.
+pub(crate) struct Deferred { core: Arc<Core>, session_id: String, task: Option<tokio::task::JoinHandle<()>> }
+impl Deferred {
+    pub(crate) fn spawn(core: &Arc<Core>, session_id: &str, work: impl FnOnce(&Core, &str) + Send + 'static) -> Self {
+        let (c, id) = (core.clone(), session_id.to_string());
+        let task = Some(tokio::task::spawn_blocking(move || work(&c, &id)));
+        Self { core: core.clone(), session_id: session_id.into(), task }
+    }
+    pub(crate) async fn join(&mut self) {
+        if let Some(task) = self.task.take() { let _ = task.await; }
+    }
+}
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() { await_before_done(&self.core, &self.session_id, async move { let _ = task.await; }); }
     }
 }
 

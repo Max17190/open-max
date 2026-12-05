@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -285,17 +286,32 @@ struct ToolMeta {
     started: Instant,
 }
 
+// The live tail's rows are the thinking peek, the reply's rows where StreamingMarkdown holds them, then the status rows.
 #[derive(Default)]
 struct TailState {
-    stream_wrapped: Vec<Line<'static>>,
-    stream_stable_len: usize,
     stream_md: markdown::StreamingMarkdown,
     thinking_wrapped: Vec<Line<'static>>,
     thinking_source: String,
     width: u16,
-    content_len: usize,
-    stable_len: usize,
-    buf: Vec<Line<'static>>,
+    status: Vec<Line<'static>>,
+}
+
+impl TailState {
+    fn len(&self) -> usize {
+        let (complete, partial) = self.stream_md.rows();
+        self.thinking_wrapped.len() + complete + partial.len() + self.status.len()
+    }
+
+    // Rows from..to; the reply's rows above those it keeps for its end are wrapped as they are read.
+    fn rows(&mut self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let (complete, partial) = self.stream_md.rows();
+        let (at, status_at) = (self.thinking_wrapped.len(), self.thinking_wrapped.len() + complete + partial.len());
+        let clip = |row: usize, at: usize, len: usize| row.saturating_sub(at).min(len);
+        let thinking = &self.thinking_wrapped[clip(from, 0, at)..clip(to, 0, at).max(clip(from, 0, at))];
+        let (lo, hi) = (clip(from, status_at, self.status.len()), clip(to, status_at, self.status.len()));
+        let reply = self.stream_md.rows_in(from.saturating_sub(at), to.saturating_sub(at));
+        thinking.iter().chain(reply).chain(&self.status[lo..hi.max(lo)])
+    }
 }
 
 #[derive(Default)]
@@ -317,6 +333,63 @@ struct TurnAux {
     last_tool_output: Option<String>,
     last_assistant_response: Option<String>,
     approval_hits: [Option<Rect>; 3],
+    starting: Option<Starting>,
+    early_events: Vec<AgentEventEnvelope>,
+}
+
+/// A turn start in flight off the UI thread: the session's create when it
+/// has none yet, then agent::start_turn. Until its result arrives the app
+/// runs as in a turn; a reset drops it, which abandons the start. `cancel`,
+/// set by Esc or the abandon, cancels the turn as soon as it has started.
+struct Starting {
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+    text: String,
+    from_queue: bool,
+    gate_verdict: Option<&'static str>,
+    presence: Presence,
+    /// Prompts entered since, which steer the turn once it has started.
+    steers: usize,
+}
+
+/// The result of a turn start: the session it ran in (None when its create
+/// failed), whether it created that session, and whether the turn started.
+struct Started {
+    seq: u64,
+    session: Option<String>,
+    created: bool,
+    started: Result<(), String>,
+}
+
+/// What the start channel carries: a start's result, or a session an
+/// abandoned start left to release, sent once the session map is free.
+enum StartReport {
+    Started(Started),
+    Release { id: String, discard: bool },
+}
+
+fn start_off_thread(
+    core: Arc<Core>,
+    (seq, cancel): (u64, Arc<AtomicBool>),
+    existing: Option<String>,
+    project: PathBuf,
+    text: String,
+) -> Started {
+    let (id, created) = match existing {
+        Some(id) => (id, false),
+        None => match sessions::create(&core, project.display().to_string()) {
+            Ok(meta) => (meta.id, true),
+            Err(e) => {
+                let started = Err(sessions::refusal_with_repair(&core, e));
+                return Started { seq, session: None, created: false, started };
+            }
+        },
+    };
+    let started = agent::start_turn(core.clone(), id.clone(), project, text);
+    if started.is_ok() && cancel.load(Ordering::SeqCst) {
+        core.cancel(&id);
+    }
+    Started { seq, session: Some(id), created, started }
 }
 
 #[derive(Default)]
@@ -377,6 +450,12 @@ pub struct App {
     files_tx: mpsc::UnboundedSender<Vec<String>>,
     listing_tx: mpsc::UnboundedSender<(u64, Vec<Line<'static>>, bool)>,
     listing_rx: Option<mpsc::UnboundedReceiver<(u64, Vec<Line<'static>>, bool)>>,
+    start_tx: mpsc::UnboundedSender<StartReport>,
+    start_rx: Option<mpsc::UnboundedReceiver<StartReport>>,
+    start_seq: u64,
+    starts_in_flight: usize,
+    deleted_while_starting: Vec<String>,
+    parked_releases: Vec<(String, bool)>,
     should_quit: bool,
     dirty: Dirty,
     tail: TailState,
@@ -410,16 +489,20 @@ pub async fn run(
         let text = templates::expand_user_input(&app.core.data_dir, &app.project, &prompt);
         app.submit_prompt(text);
     }
+    let mut start_rx = app.start_rx.take().expect("the app runs once");
     let result = event_loop(
         &mut terminal,
         &mut app,
         &mut core_rx,
         &mut files_rx,
+        &mut start_rx,
         &args.quit,
     )
     .await;
     // Drop quit's last strong handle before exit discard so a signal exits immediately.
     drop(args);
+    app.start_rx = Some(start_rx);
+    app.abandon_starts_on_exit().await;
     let warnings = app.discard_created_sessions_on_exit();
     let saved = app
         .session_id
@@ -492,6 +575,7 @@ async fn event_loop(
     app: &mut App,
     core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
+    start_rx: &mut mpsc::UnboundedReceiver<StartReport>,
     quit: &tokio::sync::Notify,
 ) -> std::io::Result<()> {
     let quit = quit.notified();
@@ -513,6 +597,10 @@ async fn event_loop(
             biased;
             _ = &mut quit => app.should_quit = true,
             _ = &mut input.ready, if probing => probing = false,
+            Some(report) = start_rx.recv() => {
+                app.on_start_report(report);
+                pacer.other();
+            }
             Some(ce) = core_rx.recv(), if input.events.is_empty() => {
                 app.on_core_event(ce).await;
                 for _ in 1..CORE_DRAIN_MAX {
@@ -657,6 +745,7 @@ impl App {
         files_tx: mpsc::UnboundedSender<Vec<String>>,
     ) -> Self {
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
+        let (start_tx, start_rx) = mpsc::unbounded_channel();
         Self {
             composer: Composer::new(&core.data_dir, &project),
             core,
@@ -692,6 +781,12 @@ impl App {
             files_tx,
             listing_tx,
             listing_rx: Some(listing_rx),
+            start_tx,
+            start_rx: Some(start_rx),
+            start_seq: 0,
+            starts_in_flight: 0,
+            deleted_while_starting: Vec::new(),
+            parked_releases: Vec::new(),
             should_quit: false,
             dirty: Dirty::all(),
             tail: TailState::default(),
@@ -894,12 +989,12 @@ impl App {
     }
 
     fn reset_for_new_session(&mut self) -> bool {
+        // A start in flight may hold the store's lock in attach; its report releases the session instead.
+        let starting = self.aux.starting.is_some();
         if self.running {
-            if let Some(id) = &self.session_id {
-                self.core.cancel(id);
-            }
+            self.cancel_turn();
         }
-        if let Some(id) = &self.session_id {
+        if let Some(id) = self.session_id.as_ref().filter(|_| !starting) {
             if let Err(e) = sessions::detach(&self.core, id) {
                 self.error(&e);
                 return false;
@@ -933,7 +1028,7 @@ impl App {
         self.transcript.follow();
         self.dirty.mark_chat();
         if let Some(id) = left {
-            if self.core.is_running(&id) {
+            if starting || self.core.is_running(&id) {
                 self.left_running.push(id);
             } else {
                 self.discard_if_empty(&id);
@@ -1127,9 +1222,7 @@ impl App {
                 self.chrome.quit_armed = false;
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
             } else if self.running {
-                if let Some(id) = &self.session_id {
-                    self.core.cancel(id);
-                }
+                self.cancel_turn();
                 self.chrome.quit_armed = false;
             } else if self.chrome.quit_armed {
                 self.should_quit = true;
@@ -1296,9 +1389,7 @@ impl App {
                 self.transcript.follow();
                 self.focus = Focus::Composer;
             } else if self.running {
-                if let Some(id) = &self.session_id {
-                    self.core.cancel(id);
-                }
+                self.cancel_turn();
             }
             return Ok(());
         }
@@ -1735,7 +1826,7 @@ impl App {
         };
         self.chrome.find_previews.clear();
         let kept = matches.get(*selected).copied().filter(|_| live);
-        *matches = self.transcript.filter_matches(query);
+        *matches = self.transcript.find_matches(query);
         *selected = kept
             .and_then(|block| matches.iter().position(|&m| m == block))
             .unwrap_or(matches.len().saturating_sub(1));
@@ -1768,7 +1859,7 @@ impl App {
         let Some(query) = self.scroll_search_last.as_deref().filter(|q| !q.is_empty()) else {
             return;
         };
-        let matches = self.transcript.filter_matches(query);
+        let matches = self.transcript.find_matches(query);
         if matches.is_empty() {
             return self.note("no matches");
         }
@@ -1885,16 +1976,26 @@ impl App {
                     match sessions::delete(&self.core, &id) {
                         Ok(()) => {
                             panel.remove(&id);
-                            if self.session_id.as_deref() == Some(id.as_str()) {
+                            let current = self.session_id.as_deref() == Some(id.as_str());
+                            if current {
                                 self.session_id = None;
                                 self.core.reset_session_effort();
                                 self.aux.created_session = false;
                                 self.aux.resumed_awaiting_hydration = false;
+                                if let Some(start) = self.aux.starting.take() {
+                                    start.cancel.store(true, Ordering::SeqCst);
+                                }
+                            } else if self.session_id.is_none() && self.aux.starting.is_some() {
+                                // It may be the session the start in flight just created.
+                                self.deleted_while_starting.push(id);
                             }
                             if panel.items.is_empty() {
                                 self.mode = Mode::Chat;
                                 self.sessions_panel = None;
                                 self.note("no sessions left in this project");
+                            }
+                            if current {
+                                self.end_deleted_turn();
                             }
                         }
                         Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
@@ -1951,12 +2052,12 @@ impl App {
     }
 
     fn fork_current(&mut self, turn: Option<&str>) {
-        let Some(parent) = self.session_id.clone() else {
-            return self.note("no session yet; nothing to fork");
-        };
         if self.running {
             return self.note("a turn is running; fork once it finishes or Esc cancels it");
         }
+        let Some(parent) = self.session_id.clone() else {
+            return self.note("no session yet; nothing to fork");
+        };
         let at = match turn.map(str::parse) {
             None => sessions::ForkAt::End,
             Some(Ok(n)) => sessions::ForkAt::Turn(n),
@@ -2016,17 +2117,23 @@ impl App {
             self.queued.push(text);
             return self.send_next_queued();
         }
-        self.submit_now(text);
+        self.submit_now(text, false);
     }
 
-    fn submit_now(&mut self, text: String) {
+    /// Paints the prompt and runs as in a turn at once; the session's create
+    /// and the turn's start, which take the session store's lock and sync
+    /// it, run off this thread and report to `on_started`.
+    fn submit_now(&mut self, text: String, from_queue: bool) {
         if self.running {
-            let steered = self.aux.steered == self.queued.len()
+            let steers = self.steers_next();
+            if let Some(start) = self.aux.starting.as_mut().filter(|_| steers) {
+                start.steers += 1;
+            } else if steers
                 && self
                     .session_id
                     .as_ref()
-                    .is_some_and(|id| self.core.steer(id, text.clone()).is_ok());
-            if steered {
+                    .is_some_and(|id| self.core.steer(id, text.clone()).is_ok())
+            {
                 self.aux.steered += 1;
             }
             self.queued.push(text);
@@ -2035,42 +2142,209 @@ impl App {
             return;
         }
         self.refresh_connection();
-        let session_id = match &self.session_id {
-            Some(id) => id.clone(),
-            None => match sessions::create(&self.core, self.project.display().to_string()) {
-                Ok(meta) => {
-                    self.session_id = Some(meta.id.clone());
-                    self.aux.created_session = true;
-                    self.aux.resumed_awaiting_hydration = false;
-                    meta.id
-                }
-                Err(e) => return self.error(&sessions::refusal_with_repair(&self.core, e)),
-            },
-        };
         self.insert_user_block(&text);
         self.transcript.follow();
-        match agent::start_turn(
-            self.core.clone(),
-            session_id,
-            self.project.clone(),
-            text.clone(),
-        ) {
+        self.start_seq += 1;
+        self.starts_in_flight += 1;
+        let (seq, tx, core) = (self.start_seq, self.start_tx.clone(), self.core.clone());
+        let (existing, project, prompt) = (self.session_id.clone(), self.project.clone(), text.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            let session = existing.clone();
+            let start = spawn_blocking(move || start_off_thread(core, (seq, flag), existing, project, prompt));
+            let done = start.await.unwrap_or_else(|e| {
+                let started = Err(format!("the turn did not start: {e}"));
+                Started { seq, session, created: false, started }
+            });
+            let _ = tx.send(StartReport::Started(done));
+        });
+        self.aux.starting = Some(Starting {
+            seq,
+            cancel,
+            text: text.clone(),
+            from_queue,
+            gate_verdict: self.aux.gate_verdict.take(),
+            presence: self.chrome.presence,
+            steers: 0,
+        });
+        self.running = true;
+        self.set_presence(Presence::Working);
+        self.aux.pending_submit = Some(text);
+        self.turn_started = Some(Instant::now());
+        self.first_token = None;
+        self.stream_chars = 0;
+        self.clear_live_tail();
+        self.dirty.mark_chat();
+    }
+
+    /// Whether the next prompt entered steers the turn: every prompt
+    /// waiting has, or will once the turn's start lands.
+    fn steers_next(&self) -> bool {
+        let landing = self.aux.starting.as_ref().map_or(0, |s| s.steers);
+        self.aux.steered + landing == self.queued.len()
+    }
+
+    fn on_start_report(&mut self, report: StartReport) {
+        match report {
+            StartReport::Started(done) => self.on_started(done),
+            StartReport::Release { id, discard } => {
+                self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+                self.release_abandoned(id, discard);
+            }
+        }
+        if self.aux.starting.is_none() {
+            for (id, discard) in std::mem::take(&mut self.parked_releases) {
+                self.release_abandoned(id, discard);
+            }
+        }
+    }
+
+    /// Lands a turn start. Events of its session wait in `early_events`
+    /// until it does, so a start's result is always seen before its turn's.
+    fn on_started(&mut self, done: Started) {
+        self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+        let deleted = done.created
+            && done.session.as_ref().is_some_and(|id| self.deleted_while_starting.contains(id));
+        if self.starts_in_flight == 0 {
+            self.deleted_while_starting.clear();
+        }
+        let start = match self.aux.starting.take_if(|s| s.seq == done.seq) {
+            Some(start) if !deleted => start,
+            current => {
+                if current.is_some() {
+                    self.end_deleted_turn();
+                }
+                return self.abandon_start(done, deleted);
+            }
+        };
+        let early = std::mem::take(&mut self.aux.early_events);
+        if let Some(id) = done.session.clone().filter(|_| done.created) {
+            self.session_id = Some(id);
+            self.aux.created_session = true;
+            self.aux.resumed_awaiting_hydration = false;
+        }
+        match done.started {
             Ok(()) => {
-                self.running = true;
-                self.aux.gate_verdict = None;
-                self.set_presence(Presence::Working);
-                self.aux.pending_submit = Some(text);
-                self.turn_started = Some(Instant::now());
-                self.first_token = None;
-                self.stream_chars = 0;
-                self.clear_live_tail();
-                self.dirty.mark_chat();
+                let cancelled = start.cancel.load(Ordering::SeqCst);
+                if let Some(id) = done.session.as_ref().filter(|_| cancelled) {
+                    self.core.cancel(id);
+                } else if let Some(id) = done.session.as_ref() {
+                    for _ in 0..start.steers {
+                        let waiting = self.queued.get(self.aux.steered);
+                        if !waiting.is_some_and(|text| self.core.steer(id, text.clone()).is_ok()) {
+                            break;
+                        }
+                        self.aux.steered += 1;
+                    }
+                }
             }
             Err(e) => {
+                (self.running, self.aux.pending_submit, self.turn_started) = (false, None, None);
+                self.aux.gate_verdict = start.gate_verdict;
+                self.chrome.presence = start.presence;
+                self.emit_presence_title();
                 let _ = self.transcript.pop_last_user();
                 self.refilter_scroll_search(true);
                 self.error(&e);
+                if start.from_queue {
+                    self.queued.insert(0, start.text);
+                    self.return_queue_to_composer();
+                } else {
+                    self.return_queue_to_composer();
+                    self.restore_to_composer(start.text);
+                }
             }
+        }
+        for env in early.into_iter().filter(|env| Some(&env.session_id) == done.session.as_ref()) {
+            self.on_agent_event(env.event);
+        }
+        self.flush_queue_if_due();
+    }
+
+    /// Ends on screen, as a cancelled turn ends, the turn of a session deleted
+    /// under it: the app has left that session, so its Done never arrives.
+    fn end_deleted_turn(&mut self) {
+        if self.running {
+            self.compacting = false;
+            self.on_agent_event(AgentEvent::Done { stop_reason: "cancelled".into() });
+        }
+    }
+
+    /// A start the app no longer waits for, after /new, /resume, a quit or a
+    /// deleted session: its turn is cancelled and its session released, and
+    /// a session it created is discarded when empty, once no turn runs in it.
+    fn abandon_start(&mut self, done: Started, deleted: bool) {
+        let Some(id) = done.session else {
+            return;
+        };
+        self.aux.early_events.retain(|env| env.session_id != id);
+        if done.started.is_ok() {
+            self.core.cancel(&id);
+        }
+        self.release_abandoned(id, done.created && !deleted);
+    }
+
+    fn release_abandoned(&mut self, id: String, discard: bool) {
+        if self.session_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if self.aux.starting.is_some() {
+            // That start may hold the session owners while it waits on the store's lock in attach.
+            return self.parked_releases.push((id, discard));
+        }
+        if sessions::detach(&self.core, &id).is_err() {
+            // The session map is busy: try again once it is free, not as a refusal the user would retry.
+            self.starts_in_flight += 1;
+            let (core, tx) = (self.core.clone(), self.start_tx.clone());
+            tokio::spawn(async move {
+                drop(core.sessions.lock().await);
+                let _ = tx.send(StartReport::Release { id, discard });
+            });
+            return;
+        }
+        if discard {
+            if self.core.is_running(&id) {
+                self.left_running.push(id);
+            } else {
+                self.discard_if_empty(&id);
+            }
+        }
+    }
+
+    /// On quit, a start still in flight lands as one the app no longer waits for.
+    async fn abandon_starts_on_exit(&mut self) {
+        self.drop_start();
+        self.settle_starts().await;
+    }
+
+    /// Waits for every turn start, and every release one left, still in flight and settles each.
+    async fn settle_starts(&mut self) {
+        let Some(mut rx) = self.start_rx.take() else {
+            return;
+        };
+        while self.starts_in_flight > 0 {
+            match rx.recv().await {
+                Some(report) => self.on_start_report(report),
+                None => break,
+            }
+        }
+        self.start_rx = Some(rx);
+    }
+
+    fn cancel_turn(&mut self) {
+        if let Some(id) = &self.session_id {
+            self.core.cancel(id);
+        }
+        if let Some(start) = &self.aux.starting {
+            start.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Abandons the start in flight, if any: it lands as one the app no longer waits for.
+    fn drop_start(&mut self) {
+        if let Some(start) = self.aux.starting.take() {
+            start.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2257,6 +2531,9 @@ impl App {
                 }
                 Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
             },
+            // A start in flight has not claimed its session yet: refuse as core would once it has.
+            "reload" if self.aux.starting.is_some() => self.error("a turn is in flight; run /reload after it finishes"),
+            "compact" if self.aux.starting.is_some() => self.error("the agent is already working in this session"),
             "reload" => match self.session_id.clone() {
                 None => self.note("no session yet; a new session always freezes the current config"),
                 Some(id) => match agent::reload_session(&self.core, &id, &self.project).await {
@@ -2512,7 +2789,11 @@ impl App {
     }
 
     async fn on_core_event(&mut self, env: AgentEventEnvelope) {
-        if self.session_id.as_deref() == Some(env.session_id.as_str()) {
+        let current = self.session_id.as_deref() == Some(env.session_id.as_str());
+        if current && self.aux.starting.is_some() {
+            // Held until the start lands: its turn's Done must not end the turn before the app knows it began.
+            self.aux.early_events.push(env);
+        } else if current {
             self.on_agent_event(env.event);
         } else if let Some(i) = self
             .left_running
@@ -2523,7 +2804,14 @@ impl App {
                 let id = self.left_running.swap_remove(i);
                 self.discard_if_empty(&id);
             }
+        } else if self.aux.starting.is_some() && self.session_id.is_none() {
+            // The session a start is creating may report before its start does.
+            self.aux.early_events.push(env);
         }
+        self.flush_queue_if_due();
+    }
+
+    fn flush_queue_if_due(&mut self) {
         if self.flush_queue {
             self.flush_queue = false;
             if !self.running && self.pending_approval.is_none() && !self.queued.is_empty() {
@@ -2538,7 +2826,7 @@ impl App {
         if !self.running && self.chrome.gate_change {
             return self.queued.insert(0, text);
         }
-        self.submit_now(text.clone());
+        self.submit_now(text.clone(), true);
         if !self.running {
             self.queued.insert(0, text);
             self.return_queue_to_composer();
@@ -3351,8 +3639,9 @@ impl App {
             .chat_line_map
             .resize(sticky_rows + history_rows + tail_rows, None);
         let tail_from = start.max(hist_len) - hist_len;
-        for (row, line) in self.tail.buf[tail_from..tail_from + tail_rows]
-            .iter()
+        for (row, line) in self
+            .tail
+            .rows(tail_from, tail_from + tail_rows)
             .enumerate()
         {
             paint_line(
@@ -3393,32 +3682,20 @@ impl App {
         let t = &mut self.tail;
         let width_changed = width != t.width;
         let prose_width = width.saturating_sub(2).max(8);
-        let prev_stream_stable = t.stream_stable_len;
-        let prev_thinking_len = t.thinking_wrapped.len();
         if width_changed {
             t.width = width;
             t.thinking_source.clear();
         }
-        let (mut stream_changed, mut stream_reset) = (false, false);
         if self.stream_text.is_empty() {
-            if t.stream_md.text_len() != 0 || !t.stream_wrapped.is_empty() {
+            if t.stream_md.text_len() != 0 {
                 t.stream_md.clear();
-                t.stream_wrapped.clear();
-                t.stream_stable_len = 0;
-                (stream_changed, stream_reset) = (true, true);
             }
         } else if width_changed || t.stream_md.text_len() != self.stream_text.len() {
-            stream_reset = width_changed || self.stream_text.len() < t.stream_md.text_len();
             t.stream_md.update(&self.stream_text, prose_width);
-            let stable = if stream_reset { 0 } else { t.stream_stable_len };
-            t.stream_stable_len = t.stream_md.sync_into(&mut t.stream_wrapped, stable);
-            stream_changed = true;
         }
 
-        let mut thinking_changed = false;
         if self.show_thinking && !self.thinking_tail.is_empty() {
             if self.thinking_tail != t.thinking_source {
-                thinking_changed = true;
                 t.thinking_source = self.thinking_tail.clone();
                 let raw: Vec<Line<'static>> = self
                     .thinking_tail
@@ -3426,42 +3703,20 @@ impl App {
                     .map(|l| Line::from(Span::styled(l.to_string(), theme::DIM_ITALIC)))
                     .collect();
                 t.thinking_wrapped = wrap_lines(&raw, prose_width);
+                for line in &mut t.thinking_wrapped {
+                    line.spans.insert(0, Span::styled("◌ ", DIM));
+                }
             }
         } else if !t.thinking_wrapped.is_empty() || !t.thinking_source.is_empty() {
-            thinking_changed = true;
             t.thinking_wrapped.clear();
             t.thinking_source.clear();
         }
 
-        if stream_changed || thinking_changed {
-            let can_sync_suffix = stream_changed
-                && !thinking_changed
-                && !stream_reset
-                && t.stable_len == prev_thinking_len + prev_stream_stable
-                && t.buf.len() >= t.stable_len;
-            if can_sync_suffix {
-                t.buf.truncate(t.stable_len);
-                t.buf
-                    .extend(t.stream_wrapped[prev_stream_stable..].iter().cloned());
-            } else {
-                t.buf.clear();
-                t.buf
-                    .extend(t.thinking_wrapped.iter().cloned().map(|mut line| {
-                        line.spans.insert(0, Span::styled("◌ ", DIM));
-                        line
-                    }));
-                t.buf.extend(t.stream_wrapped.iter().cloned());
-            }
-            t.stable_len = t.thinking_wrapped.len() + t.stream_stable_len;
-            t.content_len = t.buf.len();
-        } else {
-            t.buf.truncate(t.content_len);
-        }
-
+        t.status.clear();
         if let Some((name, summary)) = &self.aux.running_tool {
-            t.buf.push(tool_card::running_line(name, summary));
+            t.status.push(tool_card::running_line(name, summary));
             if let Some((_, line, lines)) = &self.aux.tool_progress {
-                t.buf
+                t.status
                     .push(tool_card::progress_line(line, *lines, width as usize));
             }
         }
@@ -3487,12 +3742,12 @@ impl App {
                 });
             }
             meta.push_str(" · esc to cancel");
-            self.tail.buf.push(Line::from(vec![
+            self.tail.status.push(Line::from(vec![
                 Span::styled(SPINNER[self.spinner_i].to_string(), ACCENT),
                 Span::styled(meta, DIM),
             ]));
         }
-        self.tail.buf.len()
+        self.tail.len()
     }
 
     fn tok_per_sec(&self) -> f64 {
@@ -3595,7 +3850,7 @@ impl App {
                 return format!("↓ {unread} new · esc follow · pgup/pgdn scroll").into();
             }
             "pgup/pgdn scroll · esc follow"
-        } else if self.running && !self.compacting && self.aux.steered == self.queued.len() {
+        } else if self.running && !self.compacting && self.steers_next() {
             "enter steer · esc cancel"
         } else if self.running {
             "enter queue · esc cancel"
@@ -4277,6 +4532,8 @@ mod interaction_tests;
 #[cfg(test)]
 mod screen_tests;
 #[cfg(test)]
+mod streaming_tail_tests;
+#[cfg(test)]
 mod thesis_frames;
 
 #[cfg(test)]
@@ -4354,7 +4611,11 @@ mod tests {
     fn mev(kind: MouseEventKind, column: u16, row: u16) -> TermEvent {
         TermEvent::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
     }
-    async fn sub(a: &mut App, s: &str) { a.handle_submit(s.into()).await.unwrap(); }
+    /// Submits as Enter does, then settles the turn start it set off, as the event loop would next.
+    async fn sub(a: &mut App, s: &str) {
+        a.handle_submit(s.into()).await.unwrap();
+        a.settle_starts().await;
+    }
     async fn press(a: &mut App, k: KeyEvent) { a.on_key(k).await.unwrap(); }
     async fn te(a: &mut App, e: TermEvent) { a.on_term_event(e).await.unwrap(); }
     async fn drag(a: &mut App, from: u16, to: u16, row: u16) {
@@ -4796,7 +5057,7 @@ mod tests {
             (app.stream_text, oracle.stream_text, oracle.tail.width) = (text.into(), text.into(), 0);
             app.rebuild_tail(w);
             oracle.rebuild_tail(w);
-            assert_eq!(app.tail.buf, oracle.tail.buf);
+            assert!(app.tail.rows(0, usize::MAX).eq(oracle.tail.rows(0, usize::MAX)));
         }
         let _ = fs::remove_dir_all(odir);
 

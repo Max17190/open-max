@@ -19,7 +19,11 @@ use super::{App, Dirty, Focus, Mode, TermEvent};
 fn key(c: KeyCode) -> KeyEvent { KeyEvent::new(c, KeyModifiers::NONE) }
 fn ctrl(c: char) -> KeyEvent { KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL) }
 async fn press(a: &mut App, k: KeyEvent) { a.on_key(k).await.unwrap(); }
-async fn sub(a: &mut App, s: &str) { a.handle_submit(s.into()).await.unwrap(); }
+/// Submits as Enter does, then settles the turn start it set off, as the event loop would next.
+async fn sub(a: &mut App, s: &str) {
+    a.handle_submit(s.into()).await.unwrap();
+    a.settle_starts().await;
+}
 async fn click(a: &mut App, column: u16, row: u16) {
     let kind = MouseEventKind::Down(MouseButton::Left);
     let ev = MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
@@ -233,6 +237,7 @@ async fn turn_events_live_tail_and_diff_precedence() {
     app.core.running.lock().unwrap().insert("busy".into());
     app.flush_queue = true;
     app.on_core_event(done_env()).await;
+    app.settle_starts().await;
     assert!(app.queued.is_empty() && app.composer.text() == "next");
 
     let w = Written::default();
@@ -418,5 +423,699 @@ async fn a_session_resumed_before_its_usage_event_arrives_counts_the_request_onc
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(addr);
     let _ = th.join();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn find_scans_only_surviving_matches_per_keystroke() {
+    use crate::ui::transcript::find_scans;
+    let (mut app, dir) = app_fixture();
+    let words = ["zeta omega", "ledger entry", "silver", "leak check", "ledges"];
+    for i in 0..3000 { app.transcript.push_assistant(vec![Line::from(format!("{} {i}", words[i % 5]))]); }
+    let n = app.transcript.block_count();
+    let at = find_scans();
+    assert_eq!(app.transcript.filter_matches("ledge").len(), 1200);
+    assert_eq!(find_scans() - at, n, "a plain full scan examines every block");
+    press(&mut app, ctrl('f')).await;
+    let mut per_key = Vec::new();
+    for c in "ledge".chars() {
+        let (at, prev) = (find_scans(), app.scroll_search.as_ref().unwrap().2.len());
+        press(&mut app, key(KeyCode::Char(c))).await;
+        per_key.push((find_scans() - at, prev));
+    }
+    let scanned: Vec<_> = per_key.iter().map(|k| k.0).collect();
+    eprintln!("MEASURE find_scans_only_surviving_matches_per_keystroke blocks scanned per key typing \"ledge\" over {n} blocks: before={:?} after={scanned:?}", [n; 5]);
+    assert_eq!(scanned, [n, 2400, 1800, 1200, 1200]);
+    assert!(per_key.iter().skip(1).all(|&(s, prev)| s == prev), "{per_key:?}");
+    let at = find_scans();
+    for _ in 0..4 { press(&mut app, key(KeyCode::Backspace)).await; }
+    assert_eq!((find_scans() - at, app.scroll_search.as_ref().unwrap().2.len()), (0, 2400));
+    for c in "edge".chars() { press(&mut app, key(KeyCode::Char(c))).await; }
+    let at = find_scans();
+    app.transcript.push_assistant(vec![Line::from("LEDGE new")]);
+    app.refilter_scroll_search(true);
+    assert_eq!((find_scans() - at, app.scroll_search.as_ref().unwrap().2.len()), (1, 1201));
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.focus = Focus::Scrollback;
+    let at = find_scans();
+    press(&mut app, key(KeyCode::Char('n'))).await;
+    assert_eq!(find_scans() - at, 0, "n reuses the closed find's set");
+
+    let mut t = crate::ui::transcript::Transcript::new();
+    for s in ["ας", "ασα", "aς", "x"] { t.push_assistant(vec![Line::from(s)]); }
+    assert_eq!((t.find_matches("ΑΣ"), t.find_matches("ΑΣΑ")), (vec![0], vec![1]), "final sigma lowers by context");
+    assert_eq!((t.find_matches("ΑΣ"), t.find_matches("Σ"), t.find_matches("ς")), (vec![0], vec![1], vec![0, 2]));
+    let long = "ab".repeat(20);
+    for i in 0..long.len() { t.push_assistant(vec![Line::from(long[..=i].to_string())]); }
+    for n in (1..=long.len()).chain((1..long.len()).rev()).chain(1..=long.len()) {
+        assert_eq!(t.find_matches(&long[..n]), t.filter_matches(&long[..n]), "deep stack at {n}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn text(&mut self, max: usize, breaks: bool) -> String {
+        const BITS: [&str; 24] = [
+            "a", "A", "b", "B", "k", "K", "i", "I", "\u{212A}", "\u{130}", "σ", "Σ", "ς", "ß", "ǅ", "é",
+            " ", "\t", "\x1b[31m", "\x1b[0m", "\x1b", "ab", "led", "\n",
+        ];
+        (0..self.below(max + 1)).map(|_| BITS[self.below(if breaks { 24 } else { 23 })]).collect()
+    }
+    fn line(&mut self, breaks: bool) -> Line<'static> {
+        Line::from((0..self.below(3)).map(|_| ratatui::text::Span::raw(self.text(5, breaks))).collect::<Vec<_>>())
+    }
+}
+
+// (user block, search text, unstripped text whose lines the previews show)
+type Rec = (bool, String, String);
+
+fn plain(lines: &[Line<'_>]) -> String {
+    lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+fn push_random(app: &mut App, rng: &mut Rng, recs: &mut Vec<Rec>) {
+    use crate::ui::text::strip_escapes;
+    if rng.below(3) == 0 {
+        let compact: Vec<Line<'static>> = (0..rng.below(3)).map(|_| rng.line(false)).collect();
+        let (out, head) = (rng.text(14, true), plain(&compact));
+        let join = |o: &str| if head.is_empty() { o.to_string() } else { format!("{head}\n{o}") };
+        recs.push((false, join(&strip_escapes(&out)), join(&out)));
+        app.transcript.push_tool(compact, out, rng.below(2) == 0);
+    } else {
+        let mut lines: Vec<Line<'static>> = (0..rng.below(3)).map(|_| { let breaks = rng.below(9) == 0; rng.line(breaks) }).collect();
+        lines.push(Line::from(format!("{}z", rng.text(4, false))));
+        let (user, text) = (rng.below(3) == 0, plain(&lines));
+        recs.push((user, text.clone(), text));
+        if user { app.transcript.push_user(lines) } else { app.transcript.push_assistant(lines) }
+    }
+}
+
+fn want_matches(recs: &[Rec], q: &str) -> Vec<usize> {
+    let q = q.to_lowercase();
+    (0..recs.len()).filter(|&i| recs[i].1.to_lowercase().contains(&q)).collect()
+}
+
+fn want_preview(r: &Rec, q: &str) -> String {
+    let (q, low) = (q.trim().to_lowercase(), r.1.to_lowercase());
+    let hit = low.find(&q).filter(|_| !q.is_empty()).map(|at| low[..at].matches('\n').count());
+    let k = hit.or_else(|| r.1.split('\n').position(|l| !l.trim().is_empty()));
+    let line = k.and_then(|k| r.2.split('\n').nth(k));
+    line.map(|l| crate::ui::text::strip_escapes(l).replace('\t', " ").trim().to_string()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn find_narrowing_matches_full_scan_under_random_edits() {
+    let queries = ["a", "k", "K", "\u{212A}", "i", "\u{130}", "i\u{307}", "σ", "Σ", "ς", "ß", "ǅ", "ǆ", "é", " ", "\t", "[", "led", "aΣ", "\n"];
+    let mut checked = (0, 0);
+    for seed in 1..=48u64 {
+        crate::ui::transcript::set_piece_bytes([Some(0), Some(1), Some(3), Some(8), Some(64), None][seed as usize % 6]);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (mut app, dir) = app_fixture();
+        let mut recs: Vec<Rec> = Vec::new();
+        for _ in 0..1 + rng.below(30) { push_random(&mut app, &mut rng, &mut recs); }
+        press(&mut app, ctrl('f')).await;
+        let (mut q, mut sel, mut hits) = (String::new(), recs.len() - 1, (0..recs.len()).collect::<Vec<_>>());
+        for step in 0..150 {
+            let live = match rng.below(15) {
+                0..=4 => {
+                    let c = queries[rng.below(queries.len() - 1)].chars().next().unwrap();
+                    q.push(c);
+                    press(&mut app, key(KeyCode::Char(c))).await;
+                    Some(false)
+                }
+                5..=6 => {
+                    q.pop();
+                    press(&mut app, key(KeyCode::Backspace)).await;
+                    Some(false)
+                }
+                7 => {
+                    let pick = queries[rng.below(queries.len())];
+                    q = match rng.below(3) { 0 => String::new(), 1 => format!("{q}{pick}"), _ => pick.repeat(1 + rng.below(2)) };
+                    app.scroll_search.as_mut().unwrap().0 = q.clone();
+                    app.refilter_scroll_search(false);
+                    Some(false)
+                }
+                8..=9 => {
+                    push_random(&mut app, &mut rng, &mut recs);
+                    app.refilter_scroll_search(true);
+                    Some(true)
+                }
+                10 if recs.len() > 1 => {
+                    if let Some(u) = recs.iter().rposition(|r| r.0) { recs.remove(u); }
+                    app.transcript.pop_last_user();
+                    app.refilter_scroll_search(true);
+                    Some(true)
+                }
+                11..=12 => {
+                    let up = rng.below(2) == 0;
+                    press(&mut app, key(if up { KeyCode::Up } else { KeyCode::Down })).await;
+                    if !hits.is_empty() { sel = (sel + if up { hits.len() - 1 } else { 1 }) % hits.len(); }
+                    None
+                }
+                _ => {
+                    press(&mut app, key(KeyCode::Esc)).await;
+                    app.focus = Focus::Scrollback;
+                    let (fwd, all, cur) = (rng.below(2) == 0, want_matches(&recs, &q), app.transcript.selected());
+                    press(&mut app, key(KeyCode::Char(if fwd { 'n' } else { 'N' }))).await;
+                    if app.transcript.block_count() > recs.len() {
+                        let note = plain(&super::note_lines(["no matches"]));
+                        recs.push((false, note.clone(), note));
+                    }
+                    if !q.is_empty() && !all.is_empty() {
+                        let next = match cur.and_then(|c| all.iter().position(|&b| b == c)) {
+                            Some(p) => (p + if fwd { 1 } else { all.len() - 1 }) % all.len(),
+                            None if fwd => all.iter().position(|&b| cur.is_none_or(|c| b >= c)).unwrap_or(0),
+                            None => all.iter().rposition(|&b| cur.is_none_or(|c| b <= c)).unwrap_or(all.len() - 1),
+                        };
+                        assert_eq!(app.transcript.selected(), Some(all[next]), "seed {seed} step {step} n/N {q:?}");
+                    }
+                    press(&mut app, ctrl('f')).await;
+                    for c in q.chars() { press(&mut app, key(KeyCode::Char(c))).await; }
+                    Some(false)
+                }
+            };
+            let ctx = format!("seed {seed} step {step} q {q:?}");
+            if let Some(live) = live {
+                let kept = hits.get(sel).copied().filter(|_| live);
+                hits = want_matches(&recs, &q);
+                sel = kept.and_then(|b| hits.iter().position(|&m| m == b)).unwrap_or(hits.len().saturating_sub(1));
+            }
+            let (got_q, got_sel, got) = app.scroll_search.clone().unwrap();
+            assert_eq!((got_q.as_str(), got_sel, &got), (q.as_str(), sel, &hits), "{ctx}");
+            assert_eq!(app.transcript.selected(), hits.get(sel).copied(), "{ctx}");
+            for (bi, rec) in recs.iter().enumerate() {
+                assert_eq!(app.transcript.block_preview(bi, &q).unwrap(), want_preview(rec, &q), "{ctx} block {bi}");
+            }
+            if step % 5 == 0 {
+                frame(&mut app, 60, 20);
+                for (bi, p) in &app.chrome.find_previews { assert_eq!(p, &want_preview(&recs[*bi], &q).replace('\n', " "), "{ctx}"); }
+            }
+            checked = (checked.0 + 1, checked.1 + hits.len());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    crate::ui::transcript::set_piece_bytes(None);
+    assert!(checked.1 > checked.0, "the random queries match something: {checked:?}");
+}
+
+fn live_app(tag: &str) -> (App, std::path::PathBuf, tokio::sync::mpsc::UnboundedReceiver<AgentEventEnvelope>) {
+    let dir = crate::test_temp_dir(tag);
+    let (core, rx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    open_max_core::trust::trust_project(&dir, &dir).unwrap();
+    (App::new(core, dir.clone(), tokio::sync::mpsc::unbounded_channel().0), dir, rx)
+}
+fn point_at(app: &App, addr: std::net::SocketAddr) {
+    let mut s = app.core.settings.lock().unwrap();
+    (s.base_url, s.model, s.context_tokens) = (format!("http://{addr}/v1"), "m".into(), Some(32_768));
+}
+/// Answers every request with a short reply and records each request's body.
+fn answering_endpoint(app: &App) -> Arc<Mutex<Vec<String>>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    point_at(app, ln.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in ln.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" { break; }
+                if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            log.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+            let b = r#"{"id":"r","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5}}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+        }
+    });
+    seen
+}
+/// Holds the session store's lock as another openmax process does while it writes the index.
+fn hold_store(dir: &std::path::Path) -> std::fs::File {
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("sessions/index.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+async fn until_done(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEventEnvelope>, id: &str) {
+    let wait = async {
+        while let Some(env) = rx.recv().await {
+            let done = env.session_id == id && matches!(env.event, AgentEvent::Done { .. });
+            app.on_core_event(env).await;
+            if done { return; }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.expect("the turn ends");
+}
+
+/// Enter paints the prompt, and the app runs as in a turn, before control
+/// returns to the event loop, with no sync, no read of the session index and
+/// no wait on the session store's lock on the thread that handles it: on a
+/// session's first turn, which creates the session, on a later turn, and for
+/// an Enter while that start is in flight, which steers the turn as soon as
+/// it has started, as an Enter during a turn does. The starts run off the
+/// thread and report back.
+#[tokio::test]
+async fn enter_syncs_reads_and_locks_nothing_on_the_ui_thread() {
+    let (mut app, dir, mut rx) = live_app("openmax-enter-io");
+    let bodies = answering_endpoint(&app);
+    let io = sessions::thread_store_io;
+    sessions::create(&app.core, "/elsewhere".into()).unwrap();
+    let before = io();
+    sessions::create(&app.core, "/elsewhere".into()).unwrap();
+    let probe = io();
+    assert!(probe.0 >= before.0 + 2 && probe.1 > before.1 && probe.2 > before.2, "the counters see this thread's store work");
+
+    for (n, prompt) in ["name this session", "and now the second"].into_iter().enumerate() {
+        let before = io();
+        app.handle_submit(prompt.into()).await.unwrap();
+        if n == 1 { app.handle_submit("queued while it starts".into()).await.unwrap(); }
+        assert_eq!(io(), before, "Enter synced, read the index or took the store's lock on the UI thread");
+        assert!(app.running && app.aux.starting.is_some() && app.transcript.export_text().ends_with(&format!("## user\n\n{prompt}\n")));
+        assert_eq!(app.session_id.is_some(), n == 1);
+        app.settle_starts().await;
+        if n == 1 { assert_eq!((app.queued.len(), app.aux.steered), (1, 1), "an Enter while a start is in flight steers the turn once it has started"); }
+        let id = app.session_id.clone().unwrap();
+        until_done(&mut app, &mut rx, &id).await;
+    }
+    assert!(!app.running && app.queued.is_empty(), "the steer joined the turn it was entered in");
+    let id = app.session_id.clone().unwrap();
+    let sent = bodies.lock().unwrap().clone();
+    assert!((2..=3).contains(&sent.len()) && sent.last().unwrap().contains("queued while it starts") && !sent[0].contains("queued while it starts"), "{sent:?}");
+    let meta = sessions::meta(&app.core, &id).unwrap();
+    assert_eq!((meta.title.as_str(), meta.turn_ends.unwrap().len()), ("name this session", 2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Esc while a first turn's start waits on the store's lock ends as a cancel
+/// right after the start does: the turn is cancelled, the transcript says so,
+/// and a prompt queued meanwhile returns to the composer.
+#[tokio::test]
+async fn esc_while_a_turn_starts_cancels_the_turn_it_starts() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-esc");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    point_at(&app, silent.local_addr().unwrap());
+    let store = hold_store(&dir);
+    app.handle_submit("look into the flaky test".into()).await.unwrap();
+    app.handle_submit("then fix it".into()).await.unwrap();
+    assert!(app.running && app.session_id.is_none() && app.queued == ["then fix it"]);
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(1), "the second prompt waits to steer the turn");
+    press(&mut app, key(KeyCode::Esc)).await;
+    drop(store);
+    app.settle_starts().await;
+    let id = app.session_id.clone().expect("the start created the session");
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nlook into the flaky test\n") && text.contains("cancelled"), "{text}");
+    assert!(app.queued.is_empty() && app.aux.steered == 0 && app.composer.text() == "then fix it");
+    drop(silent);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// /new or quit while a first turn's start waits on the store's lock leaves
+/// the start unattached when it lands: the session it created does not come
+/// back, its turn is cancelled, and, empty, it leaves the index.
+#[cfg(unix)]
+#[tokio::test]
+async fn new_or_quit_while_a_turn_starts_discards_the_session_it_creates() {
+    use std::os::unix::fs::PermissionsExt;
+    for quit in [false, true] {
+        let (mut app, dir, mut rx) = live_app("openmax-start-new");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        point_at(&app, silent.local_addr().unwrap());
+        let hooks = dir.join(".openmax/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let script = dir.join("refuse.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(hooks.join("refuse.toml"), format!("event = \"user_prompt_submit\"\ncommand = \"{}\"\n", script.display())).unwrap();
+
+        let store = hold_store(&dir);
+        app.handle_submit("abandoned prompt".into()).await.unwrap();
+        if quit {
+            drop(store);
+            app.abandon_starts_on_exit().await;
+        } else {
+            app.handle_submit("/new".into()).await.unwrap();
+            assert!(!app.running && app.session_id.is_none() && app.aux.starting.is_none());
+            drop(store);
+            app.settle_starts().await;
+            assert!(!app.running && !app.transcript.export_text().contains("abandoned prompt"));
+        }
+        assert!(app.session_id.is_none() && app.aux.early_events.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !app.left_running.is_empty() && !quit {
+            let env = tokio::time::timeout_at(deadline.into(), rx.recv()).await.unwrap().unwrap();
+            app.on_core_event(env).await;
+        }
+        while app.left_running.iter().any(|id| app.core.is_running(id)) {
+            assert!(Instant::now() < deadline, "the abandoned turn ends");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(app.discard_created_sessions_on_exit().is_empty());
+        assert!(sessions::list(&app.core, &dir.display().to_string()).unwrap().is_empty());
+        let left: Vec<_> = std::fs::read_dir(dir.join("sessions")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(left.iter().all(|f| f == "index.json" || f == "index.lock"), "{left:?}");
+        drop(silent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Events the turn sends before its start reports back wait for it: the
+/// started session's replay in order, and another session's are dropped as
+/// they would be with no start in flight.
+#[tokio::test]
+async fn events_before_a_turn_start_lands_replay_once_it_does() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-early");
+    answering_endpoint(&app);
+    app.handle_submit("say done".into()).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
+    let id = first.session_id.clone();
+    app.on_core_event(AgentEventEnvelope { session_id: "another".into(), event: AgentEvent::MessageDone { text: "stray".into() } }).await;
+    app.on_core_event(first).await;
+    assert!(app.session_id.is_none() && app.aux.early_events.len() == 2);
+    app.settle_starts().await;
+    assert_eq!((app.session_id.as_deref(), app.aux.early_events.len()), (Some(id.as_str()), 0));
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nsay done\n") && text.contains("## assistant\n\ndone") && !text.contains("stray"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A first turn whose session cannot be created, its index damaged, says why
+/// as before, takes back the prompt it painted, and returns it to the composer.
+#[tokio::test]
+async fn a_turn_start_that_cannot_create_its_session_returns_the_prompt() {
+    let (mut app, dir, _rx) = live_app("openmax-start-damaged");
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::write(dir.join("sessions/index.json"), "[{").unwrap();
+    app.handle_submit("keep this prompt".into()).await.unwrap();
+    assert!(app.running && app.transcript.export_text().contains("## user\n\nkeep this prompt\n"));
+    app.settle_starts().await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && app.session_id.is_none() && !text.contains("## user"), "{text}");
+    assert!(text.contains("does not parse") && text.contains("run openmax --check for the repair"), "{text}");
+    assert_eq!(app.composer.text(), "keep this prompt");
+    assert_eq!(std::fs::read_to_string(dir.join("sessions/index.json")).unwrap(), "[{");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn until_stopped(app: &App, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.core.is_running(id) {
+        assert!(Instant::now() < deadline, "the turn ends");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A later turn's start that waits in attach on the store's lock, held by
+/// another process, keeps neither the running list nor the session owners
+/// from the UI thread: the running list answers and /new returns while the
+/// lock is still held. Released, the abandoned start's turn is cancelled
+/// before its request and its session released, so another process opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_while_a_later_turn_start_waits_on_the_store_lock_returns_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut app, dir, mut rx) = live_app("openmax-start-new-later");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+
+    // Another process holds the lock; a watchdog lets go of it after 10 s, so a wait on it ends and is seen.
+    let (store, released) = (Arc::new(Mutex::new(Some(hold_store(&dir)))), Arc::new(AtomicBool::new(false)));
+    let (s, r) = (store.clone(), released.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        if s.lock().unwrap().take().is_some() { r.store(true, Ordering::SeqCst); }
+    });
+    app.handle_submit("second".into()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.core.is_running(&id) {
+        assert!(Instant::now() < deadline, "the start reserves its session");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(app.core.is_running(&id));
+    app.handle_submit("/new".into()).await.unwrap();
+    // The turn waits on the session map while its start lands, so the cancel is in before its request.
+    let core = app.core.clone();
+    let busy = core.sessions.lock().await;
+    let held = store.lock().unwrap().take().is_some();
+    assert!(held && !released.load(Ordering::SeqCst), "/new waited for the store's lock");
+    assert!(!app.running && app.session_id.is_none() && app.transcript.export_text().contains("new session"));
+    land_one(&mut app).await;
+    drop(busy);
+    app.settle_starts().await;
+    assert_eq!(stop_reason(&mut rx, &id).await, "cancelled");
+    until_stopped(&app, &id).await;
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &id).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Lands the next start report as the event loop would.
+async fn land_one(app: &mut App) {
+    let mut reports = app.start_rx.take().unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(30), reports.recv()).await.unwrap().unwrap();
+    app.on_start_report(report);
+    app.start_rx = Some(reports);
+}
+
+/// The stop reason of `id`'s next Done, read past the app.
+async fn stop_reason(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEventEnvelope>, id: &str) -> String {
+    let wait = async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            if let AgentEvent::Done { stop_reason } = env.event {
+                if env.session_id == id { return stop_reason; }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.expect("the turn ends")
+}
+
+/// /new with the session map busy, right after Enter in a session with a
+/// finished turn, still starts the new session, and the abandoned start,
+/// landing while the map stays busy, releases its session once it is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_start_landing_on_a_busy_map_releases_its_session_later() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-abandon-busy");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+
+    let core = app.core.clone();
+    let busy = core.sessions.lock().await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("/new".into()).await.unwrap();
+    assert!(app.session_id.is_none() && !app.running && app.aux.starting.is_none());
+    land_one(&mut app).await;
+    assert_eq!(app.starts_in_flight, 1, "the release waits for the map");
+    drop(busy);
+    app.settle_starts().await;
+    let text = app.transcript.export_text();
+    assert!(text.contains("new session") && !text.contains("busy"), "{text}");
+    assert_eq!(stop_reason(&mut rx, &id).await, "cancelled");
+    until_stopped(&app, &id).await;
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &id).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// /compact or /reload while a turn's start is in flight is refused as it is
+/// once the turn runs, on a first turn and on a later one, and the turn runs.
+#[tokio::test]
+async fn compact_or_reload_while_a_turn_starts_is_refused() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-compact");
+    let bodies = answering_endpoint(&app);
+    for (n, prompt) in ["first", "second"].into_iter().enumerate() {
+        app.handle_submit(prompt.into()).await.unwrap();
+        app.handle_submit("/compact".into()).await.unwrap();
+        app.handle_submit("/reload".into()).await.unwrap();
+        assert!(app.running && !app.compacting);
+        app.settle_starts().await;
+        let id = app.session_id.clone().unwrap();
+        until_done(&mut app, &mut rx, &id).await;
+        let text = app.transcript.export_text();
+        assert_eq!(text.matches("the agent is already working in this session").count(), n + 1, "{text}");
+        assert_eq!(text.matches("a turn is in flight; run /reload after it finishes").count(), n + 1, "{text}");
+        assert!(!text.contains("compacting") && text.contains(&format!("## user\n\n{prompt}\n")), "{text}");
+        assert!(app.composer.text().is_empty() && bodies.lock().unwrap().len() == n + 1);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A turn whose Done the event loop reads before its start's report does not
+/// end until that report lands: the prompt queued meanwhile is sent after it,
+/// as the next turn, and nothing cancels it.
+/// A prompt entered while a turn's start is in flight steers that turn only
+/// where an Enter during the turn would have. Behind a prompt still queued
+/// it is held after it, in order, and the turn started from the queue takes
+/// neither. When the start fails it returns to the composer after the
+/// start's own prompt, steering nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompt_entered_while_a_turn_starts_steers_only_as_one_entered_during_it_would() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-steer-queue");
+    let bodies = answering_endpoint(&app);
+    app.queued = vec!["from the queue".into(), "still queued".into()];
+    app.send_next_queued();
+    app.handle_submit("entered while it starts".into()).await.unwrap();
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(0));
+    app.settle_starts().await;
+    assert_eq!((app.queued.join("|").as_str(), app.aux.steered), ("still queued|entered while it starts", 0));
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    let first = bodies.lock().unwrap()[0].clone();
+    assert!(first.contains("from the queue") && !first.contains("still queued") && !first.contains("entered while it starts"), "{first}");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (mut app, dir, _rx) = live_app("openmax-start-steer-failed");
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::write(dir.join("sessions/index.json"), "[{").unwrap();
+    app.handle_submit("keep this prompt".into()).await.unwrap();
+    app.handle_submit("and this one".into()).await.unwrap();
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(1));
+    app.settle_starts().await;
+    assert!(!app.running && app.queued.is_empty() && app.aux.steered == 0);
+    assert_eq!(app.composer.text(), "keep this prompt\nand this one");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_ending_before_its_start_lands_flushes_the_queue_after_it() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-done-first");
+    let bodies = answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("third".into()).await.unwrap();
+    assert_eq!(app.queued, ["third"]);
+    until_done(&mut app, &mut rx, &id).await;
+    assert!(app.running && app.queued == ["third"] && !app.aux.early_events.is_empty(), "the turn ended before its start landed");
+    land_one(&mut app).await;
+    assert!(app.running && app.queued.is_empty() && app.aux.starting.is_some(), "the queued prompt starts after the turn");
+    app.settle_starts().await;
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && !text.contains("cancelled") && text.contains("## user\n\nthird\n\n## assistant\n\ndone"), "{text}");
+    assert_eq!(bodies.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Deleting, from /resume, the session a first turn's start just created,
+/// before the start lands, leaves the app out of that session, as deleting
+/// the current session does, and nothing writes it back. Either way the
+/// deleted session's turn ends on screen as cancelled, so the app is not left
+/// working on a turn whose end can no longer reach it, and the next prompt
+/// starts a session of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_session_a_start_created_keeps_the_app_out_of_it() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-delete");
+    let bodies = answering_endpoint(&app);
+    app.handle_submit("hello".into()).await.unwrap();
+    let project = dir.display().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while bodies.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the started turn sends its request");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let created = sessions::list(&app.core, &project).unwrap()[0].id.clone();
+    app.handle_submit("/resume".into()).await.unwrap();
+    press(&mut app, ctrl('d')).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
+    app.settle_starts().await;
+    assert!(app.session_id.is_none() && !app.aux.created_session && app.aux.starting.is_none());
+    until_stopped(&app, &created).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
+    let left: Vec<_> = std::fs::read_dir(dir.join("sessions")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(left.iter().all(|f| f == "index.json" || f == "index.lock"), "{left:?}");
+    let cancelled = |app: &App| app.transcript.export_text().matches("cancelled").count();
+    assert!(!app.running && app.aux.pending_submit.is_none() && cancelled(&app) == 1, "the deleted session's turn ended on screen");
+
+    // The next prompt runs in a session of its own.
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.handle_submit("again".into()).await.unwrap();
+    app.settle_starts().await;
+    let second = app.session_id.clone().expect("the next prompt starts a session");
+    assert!(second != created && app.running);
+    until_done(&mut app, &mut rx, &second).await;
+    assert!(!app.running && bodies.lock().unwrap().len() == 2);
+
+    // Deleting the current session while its turn runs ends that turn on screen too.
+    app.handle_submit("once more".into()).await.unwrap();
+    app.settle_starts().await;
+    assert!(app.running);
+    app.handle_submit("/resume".into()).await.unwrap();
+    press(&mut app, ctrl('d')).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(app.session_id.is_none() && !app.running && cancelled(&app) == 2);
+    until_stopped(&app, &second).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Esc while a later turn's start is in flight ends as a cancel right after
+/// the start: the turn is cancelled, the transcript says so, and the prompt
+/// queued meanwhile returns to the composer.
+#[tokio::test]
+async fn esc_while_a_later_turn_starts_cancels_it() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-esc-later");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("queued".into()).await.unwrap();
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.settle_starts().await;
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nsecond\n") && text.ends_with("> • cancelled\n\n> • queued input returned to the composer\n"), "{text}");
+    assert!(app.queued.is_empty() && app.composer.text() == "queued");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// /new and a first prompt in the new session while a later turn's start in
+/// the old one waits on the store's lock: both starts land, the new session's
+/// turn runs, and the old session's turn is cancelled and its session released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_abandoned_while_another_is_in_flight_releases_its_session() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-two");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let old = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &old).await;
+    let store = hold_store(&dir);
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("/new".into()).await.unwrap();
+    app.handle_submit("fresh".into()).await.unwrap();
+    assert!(app.running && app.session_id.is_none() && app.starts_in_flight == 2);
+    drop(store);
+    app.settle_starts().await;
+    let new = app.session_id.clone().expect("the new session's start lands");
+    assert_ne!(new, old);
+    until_done(&mut app, &mut rx, &new).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nfresh\n") && text.ends_with("## assistant\n\ndone\n"), "{text}");
+    until_stopped(&app, &old).await;
+    assert!(app.parked_releases.is_empty() && app.starts_in_flight == 0);
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &old).expect("the abandoned session is released");
     let _ = std::fs::remove_dir_all(dir);
 }
