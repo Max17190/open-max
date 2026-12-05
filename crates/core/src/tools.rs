@@ -2813,9 +2813,23 @@ fn hint_text(line: &str) -> &str {
 fn line_similarity(a: &str, b: &str) -> f64 {
     let (a, b) = (hint_text(a), hint_text(b));
     if a.is_empty() && b.is_empty() { return 1.0; }
-    let eq: usize = TextDiff::from_chars(a, b).iter_all_changes().filter(|c| c.tag() == ChangeTag::Equal).map(|c| c.value().chars().count()).sum();
-    let total = a.chars().count() + b.chars().count();
-    if total > 0 { 2.0 * eq as f64 / total as f64 } else { 0.0 }
+    let (ac, bc) = (char_len_fast(a), char_len_fast(b));
+    let total = ac + bc;
+    if total == 0 { return 0.0; }
+    if a == b { return 1.0; }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let pfx_b = ab.iter().zip(bb).take_while(|(x, y)| x == y).count();
+    let pfx = floor_char_boundary(a, pfx_b).min(floor_char_boundary(b, pfx_b));
+    let (ar, br) = (&a[pfx..], &b[pfx..]);
+    let sfx_b = ar.as_bytes().iter().rev().zip(br.as_bytes().iter().rev()).take_while(|(x, y)| x == y).count();
+    let a_end = ceil_char_boundary(ar, ar.len() - sfx_b);
+    let b_end = ceil_char_boundary(br, br.len() - sfx_b);
+    let (am, bm) = (&ar[..a_end], &br[..b_end]);
+    let outer_eq = char_len_fast(&a[..pfx]) + char_len_fast(&ar[a_end..]);
+    let mid_eq: usize = if am.is_empty() || bm.is_empty() { 0 } else {
+        TextDiff::from_chars(am, bm).iter_all_changes().filter(|c| c.tag() == ChangeTag::Equal).map(|c| char_len_fast(c.value())).sum()
+    };
+    2.0 * (outer_eq + mid_eq) as f64 / total as f64
 }
 fn byte_counts(text: &str) -> [u16; 256] {
     let mut c = [0u16; 256];
@@ -3933,7 +3947,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
                 buf.reserve(meta.len() as usize);
                 if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err() { c[4].fetch_add(1, Relaxed); return Continue; }
                 if buf.len() as u64 > MAX_FILE_BYTES { c[2].fetch_add(1, Relaxed); return Continue; }
-                if buf[..buf.len().min(8_192)].contains(&0) { c[3].fetch_add(1, Relaxed); return Continue; }
+                if buf.len() > 8_192 && buf[..8_192].contains(&0) { c[3].fetch_add(1, Relaxed); return Continue; }
                 let Ok(text) = std::str::from_utf8(&buf) else { c[3].fetch_add(1, Relaxed); return Continue; };
                 if pf.is_some_and(|r| !r.is_match(text)) { return Continue; }
                 let (ff, mut fh) = collect_file_hits(text, re, pf, context);

@@ -479,7 +479,17 @@ fn project_map(project_root: &Path) -> Option<String> {
             }
         }
     }
-    let flat = |p: &Path, sl: &str| crate::text::one_line(&format!("{}{sl}", p.display()));
+    let flat = |p: &Path, sl: &str| {
+        let s = p.to_string_lossy();
+        if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            let mut out = String::with_capacity(s.len() + sl.len());
+            out.push_str(&s);
+            out.push_str(sl);
+            out
+        } else {
+            crate::text::one_line(&format!("{s}{sl}"))
+        }
+    };
     let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0usize, 0usize, Vec::<String>::new(), BTreeMap::<String, Vec<String>>::new(), HashSet::<String>::new());
     type GiChain = Vec<Arc<ignore::gitignore::Gitignore>>;
     type MapNode = (PathBuf, usize, Option<String>, GiChain);
@@ -529,7 +539,19 @@ fn project_map(project_root: &Path) -> Option<String> {
             }
             match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(&name)), None => top.push(path) }
         }
-        if omitted > 0 && spent + 8 >= MAX_MAP_BYTES { break; }
+        let min_next_cost = next_frontier.iter().map(|(_, _, p, _)| p.as_deref().map_or(0, str::len) + 2).min().unwrap_or(usize::MAX);
+        if spent.saturating_add(min_next_cost) > MAX_MAP_BYTES {
+            if !next_frontier.is_empty() && omitted == 0 {
+                // Only peek if nothing was omitted yet, so empty deeper dirs never fabricate an omitted count.
+                let mut any_child = false;
+                for (dir_rel, _, _, chain) in &next_frontier {
+                    let (ch, _) = list_map_dir(&project_root.join(dir_rel), in_git, chain, global);
+                    if !ch.is_empty() { omitted += ch.len(); any_child = true; }
+                }
+                let _ = any_child;
+            }
+            break;
+        }
         frontier = next_frontier;
     }
     let mut lines = Vec::new();
