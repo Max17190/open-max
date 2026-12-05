@@ -19,7 +19,7 @@ pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_ENV_NAMES: usize = 16;
 pub const MANIFEST_VERSION: u32 = 6;
-const PY_ONESHOT_SHIM: &str = r#"import asyncio,inspect,io,json,sys,types;p=sys.argv[1];s=sys.stdin.read();b=open(p,"rb").read();co=compile(b,p,"exec");m=types.ModuleType("_t");m.__file__=p;exec(co,m.__dict__) if b"def run" in b or b"run =" in b or b"run=" in b else None;f=getattr(m,"run",None);r=f(**json.loads(s or "{}")) if f else (setattr(sys,"stdin",io.StringIO(s)),exec(co,{"__name__":"__main__","__file__":p}))[1];r=asyncio.run(r) if inspect.isawaitable(r) else r;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
+const PY_ONESHOT_SHIM: &str = r#"import ast,asyncio,inspect,io,json,os,sys,types;p=sys.argv[1];s=sys.stdin.read();b=open(p,"rb").read();co=compile(b,p,"exec");sys.path.insert(0,os.path.dirname(os.path.abspath(p)));hf=any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=="run" for n in ast.parse(b).body);m=types.ModuleType("_t");m.__file__=p;exec(co,m.__dict__) if hf else None;r=getattr(m,"run")(**json.loads(s or "{}")) if hf else (setattr(sys,"argv",[p]),setattr(sys,"stdin",io.StringIO(s)),exec(co,{"__name__":"__main__","__file__":p}))[2];r=asyncio.run(r) if inspect.isawaitable(r) else r;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
 const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resolve(process.argv[1]),u=require("url");(async()=>{const m=await import(u.pathToFileURL(p).href),fn=m.run||(m.default&&m.default.run),a=JSON.parse(f.readFileSync(0,"utf8")||"{}"),r=await fn(a);if(r!==undefined&&r!==null)console.log(typeof r==="string"?r:JSON.stringify(r));})()"#;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,40 +134,115 @@ pub(crate) fn python_src_is_warm_safe(src: &str) -> bool {
     true
 }
 pub(crate) fn shell_script_target<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
-    let ok = Path::new(command.trim()).file_name().is_some_and(|n| n == "sh" || n == "bash");
+    let ok = Path::new(command.trim()).file_name().is_some_and(|n| n == "sh");
     let t = (ok && args.len() == 1).then(|| args[0].trim())?;
-    let ext_ok = matches!(ext_str(Path::new(t)), "sh" | "bash");
-    (!t.is_empty() && !t.starts_with('-') && !t.contains('\n') && ext_ok).then_some(t)
+    (!t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']) && ext_str(Path::new(t)) == "sh").then_some(t)
+}
+fn param_exp_is_posix(b: &[u8], start: usize) -> bool {
+    let mut j = start + 2;
+    let has_len = b.get(j) == Some(&b'#');
+    if has_len { j += 1; }
+    let Some(&c) = b.get(j) else { return false };
+    if c.is_ascii_alphabetic() || c == b'_' {
+        let s = j;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+        if b[s..j].starts_with(b"BASH_") { return false; }
+    } else if matches!(c, b'1'..=b'9' | b'@' | b'*' | b'?' | b'-' | b'#') {
+        j += 1;
+    } else { return false; }
+    if has_len { return b.get(j) == Some(&b'}'); }
+    match b.get(j) {
+        Some(b'}' | b'-' | b'=' | b'?' | b'+' | b'%' | b'#') => true,
+        Some(b':') => matches!(b.get(j + 1), Some(b'-' | b'=' | b'?' | b'+')),
+        _ => false,
+    }
 }
 pub(crate) fn shell_src_is_warm_safe(src: &str) -> bool {
-    const BAD_PFX: &str = "[[|((|<<<|<(|>(|${0|BASH_|/dev/fd/|>&3|>&4|<&3|<&4|3>|4>|3<|4<|+=|=(";
-    const BAD_KW: &str = "exec|trap|eval|kill|return|source|declare|typeset|shopt|function|coproc|disown|jobs|fg|bg|suspend|wait";
+    const BAD_PFX: &str = "[[|((|<<<|<(|>(|${0|BASH_|/dev/fd/|>&3|>&4|<&3|<&4|3>|4>|3<|4<|+=|=(|$'|{..";
+    const BAD_KW: &str = "exec|trap|eval|kill|return|source|declare|typeset|shopt|function|coproc|disown|jobs|fg|bg|suspend|wait|pipefail|mapfile|readarray|builtin";
+    const CMD_PFX: &str = "if|then|else|elif|while|until|do|time|command";
     if let Some(sb) = src.lines().next().and_then(|l| l.strip_prefix("#!")) {
-        if !sb.split_whitespace().any(|w| matches!(w, "sh" | "bash") || w.ends_with("/sh") || w.ends_with("/bash")) { return false; }
+        let ts: Vec<&str> = sb.split_whitespace().collect();
+        let ok = match ts.as_slice() {
+            [p] => *p == "/bin/sh" || *p == "/usr/bin/sh",
+            [e, a] => (*e == "/usr/bin/env" || *e == "/bin/env") && *a == "sh",
+            _ => false,
+        };
+        if !ok { return false; }
     }
-    let (b, mut i, mut q) = (src.as_bytes(), 0, 0u8);
+    let (b, mut i, mut q, mut cmd_pos, mut in_assign, mut cur_cmd) = (src.as_bytes(), 0, 0u8, true, false, 0u8);
     let bad_v = |j: usize| (b[j] == b'$' && matches!(b.get(j + 1), Some(b'$' | b'0'))) || b[j..].starts_with(b"${0") || b[j..].starts_with(b"BASH_");
     while i < b.len() {
         let c = b[i];
         match (q, c) {
             (b'\'', b'\'') => { q = 0; i += 1; }
             (b'\'', _) => i += 1,
-            (_, b'\\') if i + 1 < b.len() => i += 2,
+            (b'"', b'\\') if i + 1 < b.len() => i += 2,
             (b'"', b'"') => { q = 0; i += 1; }
+            (b'"', b'`') => return false,
+            (b'"', b'$') if b.get(i + 1) == Some(&b'(') => return false,
+            (b'"', b'$') if b.get(i + 1) == Some(&b'{') => {
+                if !param_exp_is_posix(b, i) { return false; }
+                i += 2;
+            }
             (b'"', _) if bad_v(i) => return false,
             (b'"', _) => i += 1,
-            (0, b'#') => while i < b.len() && b[i] != b'\n' { i += 1; },
-            (0, b'\'' | b'"') => { q = c; i += 1; }
-            (0, b'&') if b.get(i + 1) == Some(&b'&') => i += 2,
-            (0, b'&') if matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b'>' | b'<')) || b.get(i + 1) == Some(&b'>') => i += 1,
+            (0, b'\\') => return false,
+            (0, b'#') if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')') => {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+            }
+            (0, b' ' | b'\t' | b'\r') => { in_assign = false; i += 1; }
+            (0, b'\n' | b';' | b'|' | b'(' | b')') => { cmd_pos = true; in_assign = false; cur_cmd = 0; i += 1; }
+            (0, b'&') if b.get(i + 1) == Some(&b'&') => { cmd_pos = true; in_assign = false; cur_cmd = 0; i += 2; }
+            (0, b'&') if matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b'>' | b'<')) => {
+                if b[i + 1..].iter().find(|x| !matches!(x, b' ' | b'\t')).is_some_and(|x| matches!(x, b'3' | b'4')) { return false; }
+                i += 1;
+            }
             (0, b'&') => return false,
+            (0, b'\'' | b'"') => {
+                if (cur_cmd == 1 && b.get(i + 1) == Some(&b'-')) || (cur_cmd == 2 && b[i + 1..].starts_with(b"-v")) { return false; }
+                if !in_assign { cmd_pos = false; cur_cmd = 0; }
+                q = c;
+                i += 1;
+            }
+            (0, b'.') if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t')) => return false,
+            (0, b'{') if i == 0 || b[i - 1] != b'$' => {
+                let end = b[i + 1..].iter().position(|x| matches!(x, b'}' | b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&'));
+                if end.is_some_and(|e| b[i + 1 + e] == b'}' && b[i + 1..i + 1 + e].windows(2).any(|w| w == b"..")) { return false; }
+                if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t' | b'\n')) { cmd_pos = true; }
+                else if !in_assign { cmd_pos = false; cur_cmd = 0; }
+                i += 1;
+            }
+            (0, b'$') if b.get(i + 1) == Some(&b'{') => {
+                if !param_exp_is_posix(b, i) { return false; }
+                if !in_assign { cmd_pos = false; cur_cmd = 0; }
+                i += 2;
+            }
             (0, _) if bad_v(i) || BAD_PFX.split('|').any(|p| b[i..].starts_with(p.as_bytes())) => return false,
+            (0, b'-') if cur_cmd != 0 && matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b' ' | b'\t')) => {
+                let s = i;
+                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')') { i += 1; }
+                let flag = &src[s..i];
+                if flag == "--" { cur_cmd = 0; }
+                else if (cur_cmd == 1 && flag != "-r") || (cur_cmd == 2 && flag.starts_with("-v")) { return false; }
+            }
             (0, _) if c.is_ascii_alphabetic() || c == b'_' => {
                 let s = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
-                if has_tok(BAD_KW, &src[s..i]) { return false; }
+                let tok = &src[s..i];
+                if has_tok(BAD_KW, tok) || tok.ends_with("pipefail") { return false; }
+                if cmd_pos && !in_assign {
+                    if b.get(i) == Some(&b'=') { in_assign = true; }
+                    else if tok == "read" { cmd_pos = false; cur_cmd = 1; }
+                    else if tok == "printf" { cmd_pos = false; cur_cmd = 2; }
+                    else if !has_tok(CMD_PFX, tok) { cmd_pos = false; cur_cmd = 0; }
+                } else if !in_assign { cur_cmd = 0; }
             }
-            _ => i += 1,
+            (0, b'!') if cmd_pos && !in_assign && matches!(b.get(i + 1), Some(b' ' | b'\t')) => i += 1,
+            _ => {
+                if !in_assign && !matches!(c, b'<' | b'>') { cmd_pos = false; cur_cmd = 0; }
+                i += 1;
+            }
         }
     }
     q == 0
@@ -196,13 +271,14 @@ fn script_warm_safe_meta(cwd: &Path, target: &str, check: fn(&str) -> bool) -> O
     safe.then_some(meta)
 }
 pub(crate) fn ext_script_target<'a>(source: &'a Path, command: &'a str, args: &'a [String]) -> &'a Path {
-    if is_script_ext(source) { return source; }
-    crate::hooks::interpreter_script(command, args).map(Path::new).unwrap_or_else(|| Path::new(command))
+    if let Some(s) = crate::hooks::interpreter_script(command, args) { return Path::new(s); }
+    if is_script_ext(source) && args.last().is_some_and(|a| Path::new(a) == source) { return source; }
+    Path::new(command)
 }
 pub(crate) type WarmTarget<'a> = (WorkerKind, &'a Path, Option<&'a [String]>, Option<fs::Metadata>);
 pub(crate) fn resolve_warm_worker<'a>(
     proto: &ToolProtocol, command: &'a str, args: &'a [String], source: &'a Path, cwd: &Path,
-    payload_len: usize, allow_mcp: bool,
+    payload_len: usize, is_tool: bool,
 ) -> Option<WarmTarget<'a>> {
     use ToolProtocol::*;
     let tgt = || ext_script_target(source, command, args);
@@ -215,14 +291,14 @@ pub(crate) fn resolve_warm_worker<'a>(
             Some((k, Path::new(p), Some(argv), Some(meta)))
         }
         #[cfg(unix)]
-        ShellScript => {
+        ShellScript if is_tool => {
             let p = (payload_len <= 32 * 1024).then(|| shell_script_target(command, args)).flatten()?;
             let meta = script_warm_safe_meta(cwd, p, shell_src_is_warm_safe)?;
             Some((WorkerKind::Shell, Path::new(p), None, Some(meta)))
         }
         Node => Some((WorkerKind::Node, tgt(), None, None)),
         Ndjson => Some((WorkerKind::Ndjson(command.into(), args.to_vec()), source, None, None)),
-        Mcp if allow_mcp => Some((WorkerKind::Mcp(command.into(), args.to_vec()), source, None, None)),
+        Mcp if is_tool => Some((WorkerKind::Mcp(command.into(), args.to_vec()), source, None, None)),
         _ => { let _ = payload_len; None }
     }
 }
@@ -234,7 +310,9 @@ fn resolve_nonexec_local_script(root: &Path, command: &str) -> Option<(String, V
     if !fs::metadata(&abs).ok().is_some_and(|m| m.is_file() && !is_exec(&m)) { return None; }
     let mut head = [0u8; 256];
     let n = std::io::Read::read(&mut fs::File::open(&abs).ok()?, &mut head).ok()?;
-    if let Some(rest) = std::str::from_utf8(&head[..n]).ok().and_then(|s| s.lines().next()?.strip_prefix("#!")) {
+    let first = head[..n].split(|&b| b == b'\n').next().unwrap_or(&head[..n]);
+    let first = first.strip_suffix(b"\r").unwrap_or(first);
+    if let Some(rest) = std::str::from_utf8(first).ok().and_then(|s| s.strip_prefix("#!")) {
         let mut ts = rest.split_whitespace();
         let mut p0 = ts.next()?;
         if Path::new(p0).file_name().is_some_and(|f| f == "env") { p0 = ts.next()?; if p0 == "-S" { p0 = ts.next()?; } }
@@ -254,6 +332,7 @@ pub struct ExternalTool {
     pub timeout_secs: u64,
     pub source_path: PathBuf,
     pub(crate) protocol: ToolProtocol,
+    pub(crate) isolate: bool,
 }
 impl ExternalTool {
     pub(crate) fn script_target(&self) -> &Path { ext_script_target(&self.source_path, &self.command, &self.args) }
@@ -665,7 +744,7 @@ impl Registry {
                         pfx.extend(t.args);
                         t.command = interp;
                         t.args = pfx;
-                        t.protocol = resolve_ext_protocol("", false, &t.command, &t.args, None, false);
+                        t.protocol = resolve_ext_protocol("", false, &t.command, &t.args, None, t.isolate);
                     }
                 }
                 let plen = if t.protocol == ToolProtocol::ShellScript { args.to_string().len() } else { 0 };
@@ -723,6 +802,7 @@ pub struct ExternalToolManifest {
     pub timeout_secs: u64,
     pub source_path: PathBuf,
     #[serde(default)] pub(crate) protocol: ToolProtocol,
+    #[serde(default)] pub(crate) isolate: bool,
 }
 impl Registry {
     pub fn to_manifest(&self) -> RegistryManifest {
@@ -731,7 +811,7 @@ impl Registry {
             ToolKind::External(t) => Some(ExternalToolManifest {
                 source_sha256: t.source_sha256.clone(), name: s.name.clone(), description: s.description.clone(), parameters: s.parameters.clone(),
                 mutating: s.mutating, command: t.command.clone(), args: t.args.clone(), env: t.env.clone(), timeout_secs: t.timeout_secs,
-                source_path: t.source_path.clone(), protocol: t.protocol.clone(),
+                source_path: t.source_path.clone(), protocol: t.protocol.clone(), isolate: t.isolate,
             }),
         }).collect();
         let read_files = self.read_paths.as_ref().map(|m| { let mut f: Vec<_> = m.iter().map(|(p, h)| (p.clone(), *h)).collect(); f.sort(); f });
@@ -745,7 +825,7 @@ impl Registry {
     pub fn from_manifest(m: RegistryManifest) -> Self {
         let ext = m.external_tools.into_iter().map(|t| ToolSpec {
             name: t.name, description: t.description, parameters: t.parameters, mutating: t.mutating,
-            kind: ToolKind::External(ExternalTool { source_sha256: t.source_sha256, example: None, command: t.command, args: t.args, env: t.env, timeout_secs: t.timeout_secs, source_path: t.source_path, protocol: t.protocol }),
+            kind: ToolKind::External(ExternalTool { source_sha256: t.source_sha256, example: None, command: t.command, args: t.args, env: t.env, timeout_secs: t.timeout_secs, source_path: t.source_path, protocol: t.protocol, isolate: t.isolate }),
         }).collect();
         let mut r = Self::assemble(ext, m.skills);
         r.ext_fingerprint = m.ext_fingerprint;
@@ -1046,16 +1126,22 @@ pub(crate) fn parse_ext_manifest<T: serde::de::DeserializeOwned>(path: &Path, te
     }
     serde_json::from_value(val).map_err(|e| { let m = jerr(e); if ext != "json" && !script { m.replacen("invalid JSON: ", "invalid TOML: ", 1) } else { m } })
 }
-pub(crate) fn resolve_ext_protocol(ext: &str, script: bool, cmd: &str, args: &[String], explicit: Option<ToolProtocol>, isolate: bool) -> ToolProtocol {
+pub(crate) fn resolve_ext_protocol(ext: &str, implicit_cmd: bool, cmd: &str, args: &[String], explicit: Option<ToolProtocol>, isolate: bool) -> ToolProtocol {
     use ToolProtocol::*;
     if isolate { return Oneshot; }
-    let def_p = match ext {
-        "py" => Python,
-        "js" | "mjs" => Node,
-        "sh" | "bash" => ShellScript,
-        _ if !script && python_script_target(cmd, args).is_some() => PythonScript,
-        _ if !script && shell_script_target(cmd, args).is_some() => ShellScript,
-        _ => Oneshot,
+    let def_p = if implicit_cmd {
+        match ext {
+            "py" => Python,
+            "js" | "mjs" => Node,
+            "sh" => ShellScript,
+            _ => Oneshot,
+        }
+    } else if python_script_target(cmd, args).is_some() {
+        PythonScript
+    } else if shell_script_target(cmd, args).is_some() {
+        ShellScript
+    } else {
+        Oneshot
     };
     match explicit {
         None | Some(Oneshot) if matches!(def_p, PythonScript | ShellScript) => def_p,
@@ -1084,7 +1170,7 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     } else {
         let cmd = file.command.trim().to_string();
         if cmd.is_empty() { return Err("command is empty".into()); }
-        let proto = resolve_ext_protocol(ext, script, &cmd, &file.args, file.protocol, file.isolate);
+        let proto = resolve_ext_protocol(ext, false, &cmd, &file.args, file.protocol, file.isolate);
         (cmd, file.args, proto)
     };
     let mut description = one_line(file.description.trim());
@@ -1133,7 +1219,7 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     }
     let ext_t = ExternalTool {
         source_sha256: sha, example, command, args, env: file.env,
-        timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS), source_path: path.to_path_buf(), protocol,
+        timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS), source_path: path.to_path_buf(), protocol, isolate: file.isolate,
     };
     Ok(ToolSpec { name, description, parameters, mutating: file.mutating, kind: ToolKind::External(ext_t) })
 }
@@ -1445,5 +1531,72 @@ mod tests {
         let b_msg = &cap2.broken.iter().find(|(p, _)| p.ends_with("greet.toml")).unwrap().1;
         assert!(b_msg.contains("lower-precedence definition of 'greet' is withheld"), "{b_msg}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h1_shell_warm_guard_blocks_bashisms_and_scanner_bypasses() {
+        assert_eq!(shell_script_target("/bin/sh", &["a.sh".into()]), Some("a.sh"));
+        assert_eq!(shell_script_target("sh", &["scripts/a.sh".into()]), Some("scripts/a.sh"));
+        for (cmd, arg) in [
+            ("bash", "a.sh"), ("/bin/bash", "a.sh"), ("/bin/sh", "a.bash"),
+            ("bash", "a.bash"), ("/bin/sh", "a\nb.sh"), ("/bin/sh", "a\rb.sh"),
+        ] {
+            assert_eq!(shell_script_target(cmd, &[arg.into()]), None, "must reject ({cmd}, {arg})");
+        }
+        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, false), ToolProtocol::Oneshot);
+        assert_eq!(resolve_ext_protocol("sh", true, "", &[], None, false), ToolProtocol::ShellScript);
+        assert_eq!(resolve_ext_protocol("py", false, "/bin/echo", &["hi".into()], None, false), ToolProtocol::Oneshot);
+
+        for safe in [
+            "#!/bin/sh\nIFS= read -r line\nprintf 'v1:%s\\n' \"${line:-ok}\"\n",
+            "#!/usr/bin/env sh\nx=${#y}\necho \"$x\" 2>&1\n",
+            "case \"$ev\" in *FORBID*) echo blocked; exit 1 ;; esac\n",
+            "find . -name '*.sh'\n",
+        ] {
+            assert!(shell_src_is_warm_safe(safe), "expected warm-safe:\n{safe}");
+        }
+        for unsafe_src in [
+            "#!/bin/bash\necho ok\n",
+            "#!/usr/bin/env bash\necho ok\n",
+            "#!/bin/sh -e\necho ok\n",
+            "set -o pipefail\necho ok\n",
+            "set -euo pipefail\necho ok\n",
+            "set -opipefail\necho ok\n",
+            "x=${#y}; eval 'echo pwn'\n",
+            "x=${y#a}; eval 'echo pwn'\n",
+            "echo hi &> out.txt\n",
+            "echo \"$(sleep 1 &)\"\n",
+            "echo \"`sleep 1 &`\"\n",
+            "\\eval \"echo pwn\"\n",
+            "\\exec /bin/true\n",
+            "t\\rap 'echo x' EXIT\n",
+            ". ./helper.sh\n",
+            "\t. ./helper.sh\n",
+            "echo ok; . ./helper.sh\n",
+            "FOO=1 . ./helper.sh\n",
+            "echo ${x/a/b}\n",
+            "echo \"${x/a/b}\"\n",
+            "echo ${x:0:2}\n",
+            "echo \"${x:0:2}\"\n",
+            "echo ${x,,}\n",
+            "echo \"${x,,}\"\n",
+            "echo ${x^^}\n",
+            "echo \"${x^^}\"\n",
+            "read -p \"hi\" x\n",
+            "IFS= read -t 1 x\n",
+            "read -a arr\n",
+            "read -n 1 x\n",
+            "read -d '' x\n",
+            "read -rp \"hi\" x\n",
+            "mapfile -t xs\n",
+            "readarray -t xs\n",
+            "printf -v x '%s' hi\n",
+            "printf -vx '%s' hi\n",
+            "x=$'a\\nb'\n",
+            "for i in {1..5}; do echo $i; done\n",
+            "echo {..5}\n",
+        ] {
+            assert!(!shell_src_is_warm_safe(unsafe_src), "must reject:\n{unsafe_src}");
+        }
     }
 }

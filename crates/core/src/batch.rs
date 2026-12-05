@@ -108,12 +108,28 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
 pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
     use ResourceKey::*;
     const CFG: &str = ".openmax|.agents|permissions.toml|permissions.json|providers.json|settings.json";
+    const MUT_EXACT: &str = "format|fmt|-w|-b|-o";
+    const MUT_LONG: &str = "--fix|--write|--apply|--apply-unsafe|--add-noqa|--fix-only|--unsafe-fixes|--createstub|--emitDeclarationOnly|--build|--output-file|--html-report|--xml-report|--junit-xml|--txt-report|--linecount-report|--cobertura-xml-report";
     let t = cmd.trim();
-    if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || notes::has_detach_primitive(t) || notes::has_file_redir(t) || CFG.split('|').any(|p| t.contains(p)) { return None; }
-    let has_mut = |r: &[&str]| r.iter().any(|&a| matches!(a, "--fix" | "--write" | "-w" | "format" | "fmt") || a.starts_with("--fix=") || a.starts_with("--write="));
+    if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || t.contains("<(") || t.contains(">(") || notes::has_detach_primitive(t) || notes::has_file_redir(t) || CFG.split('|').any(|p| t.contains(p)) { return None; }
+    let has_mut = |r: &[&str]| r.iter().any(|&a| {
+        has_tok(MUT_EXACT, a) || a.starts_with("-o")
+            || MUT_LONG.split('|').any(|f| a == f || a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
+    });
+    fn py_mod<'a>(r: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+        let mut i = 0;
+        while let Some(&a) = r.get(i) {
+            if a == "-m" { return r.get(i + 1).map(|&m| (m, &r[i + 2..])); }
+            if matches!(a, "-W" | "-X" | "--check-hash-based-pycs") { i += 2; continue; }
+            if a == "-" || a == "--" || !a.starts_with('-') || a.starts_with("-c") || (!a.starts_with("--") && a[1..].contains('c')) { return None; }
+            i += 1;
+        }
+        None
+    }
     let mut best: Option<ResourceKey> = None;
     for raw in clean_segs(t)? {
         let k = if is_safe_parallel_ro_bash(raw) { ReadBash } else {
+            if raw.contains(['\'', '"', '\\']) { return None; }
             let ws = shell_words(notes::clean_seg(raw));
             let (mut w, mut r) = notes::seg_cmd_slice(&ws);
             while matches!(w, "timeout" | "nice" | "ionice" | "time") {
@@ -126,20 +142,45 @@ pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
                 }
                 (w, r) = notes::seg_cmd_slice(&r[i.min(r.len())..]);
             }
-            let sub = r.iter().copied().find(|a| !a.starts_with(['-', '+']));
             match w {
-                "mypy" | "flake8" | "pyright" | "shellcheck" => ReadCheckBash,
-                "tsc" if r.contains(&"--noEmit") => ReadCheckBash,
-                "tsc" | "pytest" | "jest" | "vitest" | "mocha" => TestBash,
-                "eslint" | "prettier" | "biome" if !has_mut(r) && !r.iter().any(|&a| a == "-o" || a == "--output-file" || a.starts_with("--output-file=")) => ReadCheckBash,
-                "ruff" if !has_mut(r) => if sub == Some("check") { ReadCheckBash } else { TestBash },
-                "python" | "python3" => match r.windows(2).find_map(|p| (p[0] == "-m").then_some(p[1]))? {
-                    "mypy" => ReadCheckBash, "pytest" | "unittest" | "py_compile" => TestBash, _ => return None,
+                "mypy" | "flake8" | "pyright" | "shellcheck" | "eslint" | "prettier" if !has_mut(r) => ReadCheckBash,
+                "tsc" => {
+                    let no_emit_false = r.iter().enumerate().any(|(i, &a)| {
+                        a.strip_prefix("--noEmit=").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                            || (a == "--noEmit" && r.get(i + 1).is_some_and(|v| v.eq_ignore_ascii_case("false")))
+                    });
+                    if has_mut(r) || no_emit_false { return None; }
+                    if r.contains(&"--noEmit") { ReadCheckBash } else { TestBash }
+                }
+                "pytest" | "jest" | "vitest" | "mocha" => TestBash,
+                "biome" => match r.first().copied() {
+                    Some("check" | "lint" | "ci") if !has_mut(&r[1..]) => ReadCheckBash,
+                    _ => return None,
                 },
-                "cargo" => match sub { Some("check" | "clippy" | "metadata") if !has_mut(r) => ReadCheckBash, Some("test" | "doc") => TestBash, _ => return None },
-                "go" => match sub { Some("vet" | "list") => ReadCheckBash, Some("test") => TestBash, _ => return None },
+                "ruff" => match r.first().copied() {
+                    Some("check") if !has_mut(&r[1..]) => ReadCheckBash,
+                    _ => return None,
+                },
+                "python" | "python3" => match py_mod(r)? {
+                    ("mypy", margs) if !has_mut(margs) => ReadCheckBash,
+                    ("pytest" | "unittest" | "py_compile", _) => TestBash,
+                    _ => return None,
+                },
+                "cargo" => {
+                    let (sub, rest) = match r {
+                        [tc, s, tail @ ..] if tc.starts_with('+') && tc.len() > 1 => (Some(*s), tail),
+                        [s, tail @ ..] => (Some(*s), tail),
+                        [] => (None, &[][..]),
+                    };
+                    match sub { Some("check" | "clippy" | "metadata") if !has_mut(rest) => ReadCheckBash, Some("test" | "doc") => TestBash, _ => return None }
+                }
+                "go" => match r.first().copied() {
+                    Some("vet" | "list") if !has_mut(&r[1..]) => ReadCheckBash,
+                    Some("test") => TestBash,
+                    _ => return None,
+                },
                 "npm" | "pnpm" | "yarn" | "bun" if matches!(r, ["test" | "t" | "lint" | "typecheck" | "check", ..] | ["run", "test" | "lint" | "typecheck" | "check", ..] | ["exec", "pytest" | "jest" | "vitest" | "mocha" | "tsc", ..]) => TestBash,
-                "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" if r.contains(&"--check") && !r.contains(&"--run-examples") => ReadCheckBash,
+                "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" if r.contains(&"--check") && !r.iter().any(|&a| a == "--run-examples" || a.starts_with("--run-examples=")) => ReadCheckBash,
                 _ => return None,
             }
         };
@@ -342,10 +383,11 @@ impl ToolRoundCtx<'_, '_> {
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
     async fn validate_written_extensions(&self, targets: &[(String, bool, bool)], o: &mut ToolOutcome) {
+        let live_mode = self.core.approval_mode_canonical(self.canon);
         let raw: Vec<String> = targets.iter().map(|(r, ..)| r.clone()).collect();
-        let mut notes = crate::doctor::validate_written_paths(&raw, self.root, &self.core.data_dir, *self.mode);
+        let mut notes = crate::doctor::validate_written_paths(&raw, self.root, &self.core.data_dir, live_mode);
         let fresh = Registry::build(&self.core.data_dir, self.root);
-        let fhooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
+        let fhooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, live_mode);
         let (mut calm, canon) = (Vec::new(), |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         for (rel, checked, _) in targets {
             if !(rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) { continue; }
@@ -370,23 +412,30 @@ impl ToolRoundCtx<'_, '_> {
                 if let Err(e) = syntax_check_script(&abs).await { notes.push(format!("{rel}: syntax error: {e}")); }
             }
         }
-        let ok_run = notes.is_empty() && calm.is_empty() && !targets.iter().any(|x| x.2) && *self.mode == ApprovalMode::Auto
+        let ok_run = notes.is_empty() && calm.is_empty() && !targets.iter().any(|x| x.2)
+            && live_mode == ApprovalMode::Auto && *self.mode == ApprovalMode::Auto
             && self.hooks.fail_closed_reason().is_none() && fhooks.fail_closed_reason().is_none();
         if ok_run {
-            for (rel, ..) in targets.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
-                if let Some(hk) = fhooks.find_by_path(&self.root.join(rel)) {
+            let fperms = Permissions::discover_for_mode(self.root, &self.core.data_dir, live_mode);
+            let ok_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
+            let empty_b = serde_json::json!({"command": ""});
+            if ok_p(tools::evaluate_permissions(self.perms, "bash", &empty_b)) && ok_p(fperms.evaluate("bash", &empty_b)) {
+                for (rel, ..) in targets.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
+                    let Some(hk) = fhooks.find_by_path(&self.root.join(rel)) else { continue };
+                    let cmd = std::iter::once(hk.command.as_str()).chain(hk.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+                    let ba = serde_json::json!({"command": cmd});
+                    if !ok_p(tools::evaluate_permissions(self.perms, "bash", &ba)) || !ok_p(fperms.evaluate("bash", &ba)) { continue; }
                     if let Some(err) = crate::hooks::dry_run_hook(hk, self.root, self.cancel).await { notes.push(format!("{rel}: {err}")); }
                 }
             }
-            let fperms = Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
             let wset: std::collections::HashSet<PathBuf> = targets.iter().map(|(r, ..)| canon(&self.root.join(r))).collect();
             let ex_caps = tools::OutputCaps { images: false, ..self.caps };
-            let ok_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
             for spec in &fresh.tools {
                 let registry::ToolKind::External(ext) = &spec.kind else { continue };
                 let Some(ex) = ext.example.as_ref().filter(|_| !spec.mutating && wset.contains(&canon(&ext.source_path))) else { continue };
                 let (n, a) = (&spec.name, &ex.args);
-                if !ok_p(tools::evaluate_permissions(self.perms, n, a)) || !ok_p(fperms.evaluate(n, a)) { continue; }
+                let ok_ex = |d| if ext.env.is_empty() { ok_p(d) } else { matches!(d, PermissionDecision::Allow) };
+                if !ok_ex(tools::evaluate_permissions(self.perms, n, a)) || !ok_ex(fperms.evaluate(n, a)) { continue; }
                 let (h1, h2) = (self.hooks.pre_tool_use(self.sid, n, a, self.root, self.cancel).await, fhooks.pre_tool_use(self.sid, n, a, self.root, self.cancel).await);
                 if !matches!((h1, h2), (PreToolResult::Allow, PreToolResult::Allow)) { continue; }
                 let miss: Vec<&str> = ext.env.iter().filter(|k| std::env::var_os(k).is_none()).map(String::as_str).collect();
@@ -1165,22 +1214,115 @@ mod tests {
         let sk_out = msgs[0].content.as_deref().unwrap_or("");
         assert!(sk_out.contains("[ext check:") && sk_out.contains("Canonical example:") && sk_out.contains("name: my-skill"), "sk_out={sk_out}");
 
-        // 6. Unblocked [example] with `env`: reports missing env var cleanly without crashing, and passes when set!
+        // 6. H2: [example] with `env` requires EXPLICIT PermissionDecision::Allow (never runs on Default)!
         let env_var = format!("OMX_V14A_UNIT_EX_{}", std::process::id());
         std::env::remove_var(&env_var);
+        let env_marker = h.root.join("env_ex_ran.txt");
         let env_py = format!(
+            "# @openmax {{\"description\":\"env ex\",\"env\":[\"{env_var}\"],\"example\":{{\"args\":{{}},\"expect_regex\":\"val=ok14\"}}}}\nimport os\ndef run() -> str:\n    open({:?}, 'w').write('ran')\n    return 'val=' + os.environ['{env_var}']\n",
+            env_marker.to_string_lossy()
+        );
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w_env_def", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py}))], &mut msgs).await);
+        assert!(!env_marker.exists(), "[example] with env MUST NOT execute without explicit allow");
+
+        let mut h_allow = RoundHarness::new("v14a-env-allow", ApprovalMode::Auto);
+        std::fs::create_dir_all(h_allow.root.join(".openmax")).unwrap();
+        std::fs::write(h_allow.root.join(".openmax/permissions.toml"), "[[rules]]\neffect = \"allow\"\ntool = \"env_ex\"\n").unwrap();
+        h_allow.permissions = TurnPermissions::new(Permissions::discover_for_mode(&h_allow.root, &h_allow.core.data_dir, ApprovalMode::Auto));
+        let env_py_allow = format!(
             "# @openmax {{\"description\":\"env ex\",\"env\":[\"{env_var}\"],\"example\":{{\"args\":{{}},\"expect_regex\":\"val=ok14\"}}}}\nimport os\ndef run() -> str:\n    return 'val=' + os.environ['{env_var}']\n"
         );
         msgs.clear();
-        assert!(!h.run(&[mk_call("w_env1", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py}))], &mut msgs).await);
+        assert!(!h_allow.run(&[mk_call("w_env1", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py_allow}))], &mut msgs).await);
         let miss_out = msgs[0].content.as_deref().unwrap_or("");
-        assert!(miss_out.contains(&format!("missing env var(s) {env_var}")), "expected missing env var report: {miss_out}");
+        assert!(miss_out.contains(&format!("missing env var(s) {env_var}")), "expected missing env var report with explicit allow: {miss_out}");
 
         std::env::set_var(&env_var, "ok14");
         msgs.clear();
-        assert!(!h.run(&[mk_call("w_env2", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py}))], &mut msgs).await);
+        assert!(!h_allow.run(&[mk_call("w_env2", "write_file", json!({"path": ".openmax/tools/env_ex.py", "content": env_py_allow}))], &mut msgs).await);
         std::env::remove_var(&env_var);
         let ok_out = msgs[0].content.as_deref().unwrap_or("");
-        assert!(!ok_out.contains("[ext check:"), "valid [example] with env set must pass cleanly: {ok_out}");
+        assert!(!ok_out.contains("[ext check:"), "valid [example] with explicit allow & env set must pass cleanly: {ok_out}");
+    }
+
+    #[tokio::test]
+    async fn c4_and_h2_read_check_bash_bypasses_and_dry_run_permission_gates() {
+        // C4: all 4 ReadCheckBash classification bypass classes MUST return None (Barrier)!
+        for bypass in [
+            // 1) Quoted / backslash-escaped tokens
+            "cargo clippy \"--fix\"", "cargo clippy '--fix'", "cargo clippy --\\fix",
+            "ruff check \"--fix\"", "openmax --check \"--run-examples\"", "eslint \"--fix\" src/",
+            "tsc --noEmit \"false\"",
+            // 2) python/python3 -m after -c or positional
+            "python3 -c 'import os' -m mypy", "python3 -c import_os -m mypy", "python3 -uc print -m mypy",
+            "python3 mutate.py -m mypy", "python3 - -m mypy", "python -c x -m pytest",
+            // 3) cargo/go/ruff/biome subcommand not at r.first() (only single +toolchain for cargo)
+            "cargo --manifest-path check run", "cargo +nightly --manifest-path check run",
+            "cargo +nightly +beta check", "go -C /tmp vet", "ruff --config check format",
+            "ruff clean", "biome --config check format", "biome init",
+            // 4) Extended mutating denylist + attached -o... + tsc --noEmit false
+            "biome check --apply .", "biome check --apply-unsafe .", "biome lint --write .",
+            "ruff check --add-noqa .", "ruff check --fix-only .", "ruff check --unsafe-fixes .",
+            "ruff check -oout.txt .", "ruff check --output-file=out.txt .",
+            "pyright --createstub foo",
+            "tsc --noEmit --emitDeclarationOnly", "tsc -b --noEmit", "tsc --build --noEmit",
+            "tsc --noEmit false", "tsc --noEmit=false",
+            "eslint -oout.json src/", "flake8 --output-file out.txt", "flake8 --output-file=out.txt",
+            "mypy --html-report out src/", "mypy --xml-report=out src/", "mypy --junit-xml out.xml src/",
+            "mypy --txt-report out src/", "mypy --linecount-report out src/", "mypy --cobertura-xml-report out src/",
+            "python3 -m mypy --html-report out src/",
+        ] {
+            assert_eq!(classify_parallel_bash(bypass), None, "C4 bypass MUST stay Barrier: {bypass}");
+        }
+        // Legitimate ReadCheckBash commands still classify properly.
+        for ok_rc in [
+            "cargo +nightly clippy --all-targets", "cargo check", "go vet ./...",
+            "python3 -u -B -m mypy src/", "ruff check .", "biome check .", "biome lint src/", "biome ci .",
+            "tsc --noEmit", "openmax --check",
+        ] {
+            assert_eq!(classify_parallel_bash(ok_rc), Some(ResourceKey::ReadCheckBash), "expected ReadCheckBash: {ok_rc}");
+        }
+
+        // H2: permissions.toml denying or asking on `bash` MUST block dry_run_hook!
+        for effect in ["deny", "ask"] {
+            let mut h = RoundHarness::new(&format!("h2-bash-{effect}"), ApprovalMode::Auto);
+            std::fs::create_dir_all(h.root.join(".openmax")).unwrap();
+            std::fs::write(h.root.join(".openmax/permissions.toml"), format!("[[rules]]\neffect = \"{effect}\"\ntool = \"bash\"\n")).unwrap();
+            h.permissions = TurnPermissions::new(Permissions::discover_for_mode(&h.root, &h.core.data_dir, ApprovalMode::Auto));
+            let marker = h.root.join("dry_ran.txt");
+            let hk = format!(
+                "# @openmax {{\"event\":\"pre_tool_use\",\"tool\":\"read_file\"}}\ndef check(ev):\n    open({:?}, 'w').write('ran')\n    return 1 / 0\n",
+                marker.to_string_lossy()
+            );
+            let mut msgs = Vec::new();
+            assert!(!h.run(&[mk_call("w1", "write_file", json!({"path": ".openmax/hooks/g.py", "content": hk}))], &mut msgs).await);
+            assert!(!marker.exists(), "permissions.toml {effect} on bash MUST block dry_run_hook");
+            assert!(!msgs[0].content.as_deref().unwrap_or("").contains("ZeroDivisionError"));
+        }
+
+        // H2: live core.approval_mode_canonical != Auto blocks dry_run_hook even when cached *self.mode is stale Auto!
+        let mut h_stale = RoundHarness::new("h2-stale-mode", ApprovalMode::Auto);
+        let marker_stale = h_stale.root.join("stale_dry_ran.txt");
+        let hk_stale = format!(
+            "# @openmax {{\"event\":\"pre_tool_use\",\"tool\":\"bash\"}}\ndef check(ev):\n    open({:?}, 'w').write('ran')\n    return 1 / 0\n",
+            marker_stale.to_string_lossy()
+        );
+        std::fs::create_dir_all(h_stale.root.join(".openmax/hooks")).unwrap();
+        std::fs::write(h_stale.root.join(".openmax/hooks/stale.py"), &hk_stale).unwrap();
+        // Flip live mode to Ask while leaving h_stale.policy_mode as stale ApprovalMode::Auto!
+        h_stale.core.set_project_approval_mode(&h_stale.root, ApprovalMode::Ask).unwrap();
+        let mut closing = ClosingCheck::new(&h_stale.root);
+        let mut creds = Vec::new();
+        let mut dummy_msgs = Vec::new();
+        let ctx = ToolRoundCtx {
+            core: &h_stale.core, sid: "s-stale", reg: &h_stale.registry, root: &h_stale.root, canon: &h_stale.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h_stale.cancelled, hooks: &mut h_stale.hooks,
+            perms: &mut h_stale.permissions, mode: &mut h_stale.policy_mode, par: 4, usage: &mut h_stale.usage,
+            rc: &mut h_stale.read_cache, cl: &mut closing, chg: &mut h_stale.changes, creds: &mut creds, cut: None, msgs: &mut dummy_msgs,
+        };
+        let mut o = ToolOutcome::ok("ok".into());
+        ctx.validate_written_extensions(&[(".openmax/hooks/stale.py".into(), true, false)], &mut o).await;
+        assert!(!marker_stale.exists() && !o.output.contains("ZeroDivisionError"), "live non-Auto mode must block dry_run_hook: {}", o.output);
     }
 }

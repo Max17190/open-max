@@ -2138,3 +2138,181 @@ async fn apex_v14a_forgiving_manifest_matrix_and_nonexec_autodispatch() {
         assert!(matches!(blk, PreToolResult::Block { ref reason } if reason.contains("command = \"sh\"")), "external non-exec hook must preserve POSIX +x contract: {blk:?}");
     }
 }
+
+#[tokio::test]
+async fn apex_v14a_h3_hardening_h1_h5_l4_regressions() {
+    let _env_guard = ENV_TEST_LOCK.read().await;
+    let t = TempProj::new("v14a-h3-hardening");
+
+    // 1. H1: .bash single-file tool uses real /bin/bash (never dash!) & .sh hook keeps stdout-over-stderr priority!
+    #[cfg(unix)]
+    {
+        t.write(
+            ".openmax/tools/bash_only.bash",
+            concat!(
+                "# @openmax {\"description\":\"real bash features\"}\n",
+                "set -o pipefail\n",
+                "arr=(zero bash_ok)\n",
+                "x=hello\n",
+                "printf '%s:%s\\n' \"${arr[1]}\" \"${x^^}\"\n",
+            ),
+        );
+        t.write(
+            ".openmax/hooks/sh_prio.sh",
+            concat!(
+                "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"bash\"}\n",
+                "echo 'stderr_noise' >&2\n",
+                "echo 'stdout_wins'\n",
+                "exit 1\n",
+            ),
+        );
+        let reg = t.registry();
+        let b_out = reg.execute("bash_only", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(b_out.ok && b_out.output.trim() == "bash_ok:HELLO", "bash tool failed: ok={} out={:?}", b_out.ok, b_out.output);
+
+        let hooks = t.hooks();
+        let h_res = hooks.pre_tool_use("s", "bash", &json!({"command": "echo hi"}), &t.root, &cancel()).await;
+        assert_eq!(h_res, PreToolResult::Block { reason: "stdout_wins".into() }, ".sh hook must preserve stdout-over-stderr priority");
+    }
+
+    // 2. H5: top-level side effect + `# def run` comment (isolate=true) & nested `if __name__ == '__main__': def run()` (warm) execute strictly ONCE!
+    let warm_log = t.root.join("h5_warm.log");
+    let iso_log = t.root.join("h5_iso.log");
+    t.write(
+        ".openmax/tools/once_warm.py",
+        concat!(
+            "# @openmax {\"description\":\"no double exec warm\"}\n",
+            "import json, sys\n",
+            "open('h5_warm.log', 'a').write('tick\\n')\n",
+            "if __name__ == '__main__':\n",
+            "    def run():\n",
+            "        return 'nested'\n",
+            "    _ = sys.stdin.read()\n",
+            "    print('warm_once_ok')\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/once_iso.py",
+        concat!(
+            "# @openmax {\"description\":\"no double exec isolate\",\"isolate\":true}\n",
+            "# def run(): this comment must NEVER trigger double execution!\n",
+            "import sys\n",
+            "open('h5_iso.log', 'a').write('tick\\n')\n",
+            "_ = sys.stdin.read()\n",
+            "print('iso_once_ok')\n",
+        ),
+    );
+    // H5: explicit command/args in `.py` @openmax header is NOT overridden by `.py` extension!
+    t.write(
+        ".openmax/tools/explicit_cmd.py",
+        concat!(
+            "# @openmax {\"description\":\"explicit cmd\",\"command\":\"/bin/echo\",\"args\":[\"explicit_ok\"]}\n",
+            "raise RuntimeError('must not execute .py body when command is explicit')\n",
+        ),
+    );
+
+    // H5: isolate=true preserved on non-exec (0644) local script & multi-byte UTF-8 at byte 256 after #!/usr/bin/env bash shebang!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let nx_iso = t.write(
+            "scripts/nx_iso.py",
+            "#!/usr/bin/env python3\nimport os, sys\n_ = sys.stdin.read()\nprint(os.getpid())\n",
+        );
+        fs::set_permissions(&nx_iso, fs::Permissions::from_mode(0o644)).unwrap();
+        t.write(
+            ".openmax/tools/nx_iso.toml",
+            "description = \"non-exec isolated\"\ncommand = \"./scripts/nx_iso.py\"\nisolate = true\n",
+        );
+
+        let pad = "é".repeat(120); // 240 UTF-8 bytes after 20-byte shebang -> splits multi-byte char across byte 256!
+        let nx_utf8 = t.write(
+            "scripts/nx_utf8_bash.sh",
+            &format!("#!/usr/bin/env bash\n# {pad}\narr=(a utf8_bash_ok)\necho \"${{arr[1]}}\"\n"),
+        );
+        fs::set_permissions(&nx_utf8, fs::Permissions::from_mode(0o644)).unwrap();
+        t.write(
+            ".openmax/tools/nx_utf8_bash.toml",
+            "description = \"non-exec utf8 bash\"\ncommand = \"./scripts/nx_utf8_bash.sh\"\n",
+        );
+    }
+
+    // 3. L4: module-mode sibling import + sys.path restore + logging.disable(CRITICAL) cleanup!
+    t.write(".openmax/tools/sib_helper.py", "def tag(v):\n    return f'sib:{v}'\n");
+    t.write(
+        ".openmax/tools/uses_sib.py",
+        concat!(
+            "# @openmax {\"description\":\"imports sibling\"}\n",
+            "import os, sys\n",
+            "import sib_helper\n",
+            "def run(v: str) -> str:\n",
+            "    return f'{sib_helper.tag(v)}|{len(sys.path)}|{os.getpid()}'\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/log_mute.py",
+        concat!(
+            "# @openmax {\"description\":\"disables logging\"}\n",
+            "import logging, os\n",
+            "def run() -> str:\n",
+            "    logging.disable(logging.CRITICAL)\n",
+            "    return f'muted|{os.getpid()}'\n",
+        ),
+    );
+    t.write(
+        ".openmax/tools/log_check.py",
+        concat!(
+            "# @openmax {\"description\":\"emits info log\"}\n",
+            "import logging, os\n",
+            "def run() -> str:\n",
+            "    logging.basicConfig(level=logging.INFO, format='ALIVE:%(message)s')\n",
+            "    logging.info('yes')\n",
+            "    return f'ok|{os.getpid()}'\n",
+        ),
+    );
+
+    let reg = t.registry();
+    let ow = reg.execute("once_warm", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(ow.ok && ow.output.trim() == "warm_once_ok", "ow={}:{}", ow.ok, ow.output);
+    assert_eq!(fs::read_to_string(&warm_log).unwrap().lines().count(), 1, "warm script must execute strictly ONCE");
+
+    let oi = reg.execute("once_iso", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(oi.ok && oi.output.trim() == "iso_once_ok", "oi={}:{}", oi.ok, oi.output);
+    assert_eq!(fs::read_to_string(&iso_log).unwrap().lines().count(), 1, "isolate=true script with `# def run` comment must execute strictly ONCE");
+
+    let ec = reg.execute("explicit_cmd", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(ec.ok && ec.output.trim() == "explicit_ok", "explicit command in .py @openmax must not be overridden: ok={} out={:?}", ec.ok, ec.output);
+
+    #[cfg(unix)]
+    {
+        let i1 = reg.execute("nx_iso", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        let i2 = reg.execute("nx_iso", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(i1.ok && i2.ok && i1.output.trim() != i2.output.trim(), "non-exec isolate=true must spawn fresh PIDs: i1={} i2={}", i1.output, i2.output);
+        // Manifest round-trip preserves isolate=true!
+        let restored = open_max_core::registry::Registry::from_manifest(reg.to_manifest());
+        let i3 = restored.execute("nx_iso", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        let i4 = restored.execute("nx_iso", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(i3.ok && i4.ok && i3.output.trim() != i4.output.trim(), "manifest round-trip must preserve isolate=true: i3={} i4={}", i3.output, i4.output);
+
+        let ub = reg.execute("nx_utf8_bash", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+        assert!(ub.ok && ub.output.trim() == "utf8_bash_ok", "multi-byte UTF-8 at byte 256 must not suppress #!/usr/bin/env bash shebang: ok={} out={:?}", ub.ok, ub.output);
+    }
+
+    // L4 checks: sibling import + sys.path constant length + logging.disable cleanup on same warm worker PID!
+    let s1 = reg.execute("uses_sib", &json!({"v": "one"}), &t.data, &t.root, caps(false), cancel()).await;
+    let s2 = reg.execute("uses_sib", &json!({"v": "two"}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(s1.ok && s1.output.starts_with("sib:one|"), "s1={}:{}", s1.ok, s1.output);
+    assert!(s2.ok && s2.output.starts_with("sib:two|"), "s2={}:{}", s2.ok, s2.output);
+    let p1: Vec<&str> = s1.output.trim().split('|').collect();
+    let p2: Vec<&str> = s2.output.trim().split('|').collect();
+    assert_eq!(p1[1], p2[1], "sys.path length must not grow across calls: s1={} s2={}", s1.output, s2.output);
+    assert_eq!(p1[2], p2[2], "uses_sib must stay warm on same PID");
+
+    let lm = reg.execute("log_mute", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    let lc = reg.execute("log_check", &json!({}), &t.data, &t.root, caps(false), cancel()).await;
+    assert!(lm.ok && lm.output.starts_with("muted|"), "lm={}:{}", lm.ok, lm.output);
+    assert!(lc.ok && lc.output.contains("ALIVE:yes"), "logging.disable(CRITICAL) must be reset in _restore: lc={}:{}", lc.ok, lc.output);
+    let mute_pid = lm.output.trim().rsplit('|').next().unwrap();
+    let check_pid = lc.output.lines().next().unwrap().rsplit('|').next().unwrap();
+    assert_eq!(mute_pid, check_pid, "log_mute and log_check must share same warm worker PID");
+}

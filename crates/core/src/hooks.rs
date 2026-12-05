@@ -437,13 +437,13 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         (Some(HookMatcher { field, regex, deny }), String::new(), Vec::new(), ToolProtocol::Oneshot)
     } else {
         if file.deny.is_some() { return Err("deny requires match".into()); }
-        let (cmd, args) = match file.command {
-            Some(c) if !c.trim().is_empty() => (c.trim().into(), file.args),
-            _ if script => (registry::script_interp_cmd(ext).unwrap_or_else(|| "/bin/sh".into()), vec![path.display().to_string()]),
+        let (cmd, args, implicit_cmd) = match file.command {
+            Some(c) if !c.trim().is_empty() => (c.trim().into(), file.args, false),
+            _ if script => (registry::script_interp_cmd(ext).unwrap_or_else(|| "/bin/sh".into()), vec![path.display().to_string()], true),
             Some(_) => return Err("command is empty".into()),
             None => return Err("missing required field 'command': required fields are event, command (openmax --spec hooks)".into()),
         };
-        let proto = registry::resolve_ext_protocol(ext, script, &cmd, &args, file.protocol, file.isolate);
+        let proto = registry::resolve_ext_protocol(ext, implicit_cmd, &cmd, &args, file.protocol, file.isolate);
         (None, cmd, args, proto)
     };
     Ok(HookSpec {
@@ -467,28 +467,31 @@ fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
     HookRun::Block(format!("{head}\n...\n{tail}"))
 }
 async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
+    run_hook_inner(hook, payload, cwd, cancel, None).await
+}
+async fn run_hook_inner(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>, env_allowlist: Option<Vec<String>>) -> HookRun {
     if cancel.is_cancelled() { return HookRun::Cancelled; }
     let sp = hook.source_path.display();
     let to = Duration::from_secs(hook.timeout_secs);
-    let plen = if hook.protocol == ToolProtocol::ShellScript { payload.to_string().len() } else { 0 };
-    if let Some((kind, target, argv, mut meta)) = registry::resolve_warm_worker(&hook.protocol, &hook.command, &hook.args, &hook.source_path, cwd, plen, false) {
-        if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && meta.is_none() {
-            match fs::metadata(cwd.join(target)) {
-                Ok(m) => meta = Some(m),
-                Err(_) => {
-                    let (c, t) = (&hook.command, target.display());
-                    return HookRun::Unstarted(format!("failed to start hook '{c}' ({sp}): script '{t}' does not exist"));
+    if env_allowlist.is_none() {
+        if let Some((kind, target, argv, mut meta)) = registry::resolve_warm_worker(&hook.protocol, &hook.command, &hook.args, &hook.source_path, cwd, 0, false) {
+            if matches!(kind, WorkerKind::Python | WorkerKind::PythonBin(_) | WorkerKind::Node) && meta.is_none() {
+                match fs::metadata(cwd.join(target)) {
+                    Ok(m) => meta = Some(m),
+                    Err(_) => {
+                        let (c, t) = (&hook.command, target.display());
+                        return HookRun::Unstarted(format!("failed to start hook '{c}' ({sp}): script '{t}' does not exist"));
+                    }
                 }
             }
-        }
-        match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, to, cancel, argv, meta.as_ref()).await {
-            Ok((0, _, _)) => return HookRun::Allow,
-            Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
-            Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
-            Err(e) if (hook.protocol == ToolProtocol::PythonScript && e == worker::PY_HANDSHAKE_ERR)
-                || (hook.protocol == ToolProtocol::ShellScript && (e == worker::SH_HANDSHAKE_ERR || e.starts_with("failed to start worker "))) => {}
-            Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
-            Err(e) => return HookRun::Block(format!("hook '{sp}' {e}")),
+            match worker::call_hook(kind, target, &hook.source_sha256, &payload, cwd, to, cancel, argv, meta.as_ref()).await {
+                Ok((0, _, _)) => return HookRun::Allow,
+                Ok((c, so, se)) => return block_reason(hook, c, &so, &se),
+                Err(_) if cancel.is_cancelled() => return HookRun::Cancelled,
+                Err(e) if hook.protocol == ToolProtocol::PythonScript && e == worker::PY_HANDSHAKE_ERR => {}
+                Err(e) if e.starts_with("failed to start ") => return HookRun::Unstarted(e),
+                Err(e) => return HookRun::Block(format!("hook '{sp}' {e}")),
+            }
         }
     }
     if let Some(s) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
@@ -499,7 +502,7 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
     let req = ProcessRequest {
         program: hook.command.clone().into(), args: hook.args.iter().cloned().map(Into::into).collect(),
         cwd: cwd.to_path_buf(), stdin: StdinMode::json_line(&payload), timeout: to,
-        idle_watch: IdleWatch::Off, capture, env_allowlist: None, self_link: false, env: Vec::new(),
+        idle_watch: IdleWatch::Off, capture, env_allowlist, self_link: false, env: Vec::new(),
     };
     match execution::run_process(req, cancel.clone()).await {
         Err(ProcessError::Spawn(e)) => {
@@ -523,14 +526,42 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
         },
     }
 }
+const PY_HOOK_ONESHOT_SHIM: &str = "\
+import ast,asyncio,inspect,io,json,os,sys,types\np=sys.argv[1];s=sys.stdin.read();b=open(p,'rb').read();co=compile(b,p,'exec')\nsys.path.insert(0,os.path.dirname(os.path.abspath(p)))\nif any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=='check' for n in ast.parse(b).body):\n m=types.ModuleType('_h');m.__file__=p;exec(co,m.__dict__);r=m.check(json.loads(s or '{}'))\n r=asyncio.run(r) if inspect.isawaitable(r) else r\n if isinstance(r,bool): sys.exit(0 if r else 1)\n elif isinstance(r,int): sys.exit(r)\n elif isinstance(r,str) and r: print(r);sys.exit(1)\nelse:\n sys.argv=[p];sys.stdin=io.StringIO(s);exec(co,{'__name__':'__main__','__file__':p})\n";
+const NODE_HOOK_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resolve(process.argv[1]),u=require("url");(async()=>{const m=await import(u.pathToFileURL(p).href),fn=m.check||(m.default&&m.default.check);if(typeof fn!=="function")throw new Error("check() not defined in "+p);const r=await fn(JSON.parse(f.readFileSync(0,"utf8")||"{}"));if(r===false)process.exit(1);if(typeof r==="number")process.exit(r);if(typeof r==="string"&&r){console.log(r);process.exit(1);}})()"#;
 pub(crate) async fn dry_run_hook(hook: &HookSpec, root: &Path, cancel: &Arc<CancelToken>) -> Option<String> {
     use HookEvent::*;
     const CRASH: &str = "Traceback|Error:|Exception:|syntax error|command not found|not defined|timed out|No such file|Permission denied|(exit 2)|(exit 126)|(exit 127)|unterminated|Unexpected token";
     if hook.is_declarative() || hook.cannot_start_reason(root).is_some() { return None; }
-    let mut dh = HookSpec { timeout_secs: 1, ..hook.clone() };
-    if dh.command.contains('/') { dh.command = root.join(&dh.command).display().to_string(); }
-    if let Some(s) = interpreter_script(&dh.command, &dh.args).map(str::to_string) {
-        if let Some(a) = dh.args.iter_mut().find(|a| a.trim() == s) { *a = root.join(&s).display().to_string(); }
+    struct DryDir(PathBuf);
+    impl Drop for DryDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let dry_path = std::env::temp_dir().join(format!("omx-hook-dry-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if fs::DirBuilder::new().mode(0o700).create(&dry_path).is_err() { return None; }
+    }
+    #[cfg(not(unix))]
+    if fs::create_dir(&dry_path).is_err() { return None; }
+    let dry_dir = DryDir(dry_path);
+    let mut dh = HookSpec { timeout_secs: 1, protocol: ToolProtocol::Oneshot, ..hook.clone() };
+    match hook.protocol {
+        ToolProtocol::Python => {
+            let tgt = root.join(registry::ext_script_target(&hook.source_path, &hook.command, &hook.args)).display().to_string();
+            dh.command = "python3".into();
+            dh.args = vec!["-B".into(), "-u".into(), "-c".into(), PY_HOOK_ONESHOT_SHIM.into(), tgt];
+        }
+        ToolProtocol::Node => {
+            let tgt = root.join(registry::ext_script_target(&hook.source_path, &hook.command, &hook.args)).display().to_string();
+            dh.command = "node".into();
+            dh.args = vec!["-e".into(), NODE_HOOK_ONESHOT_SHIM.into(), tgt];
+        }
+        _ => {
+            if dh.command.contains('/') { dh.command = root.join(&dh.command).display().to_string(); }
+            if let Some(s) = interpreter_script(&dh.command, &dh.args).map(str::to_string) {
+                if let Some(a) = dh.args.iter_mut().find(|a| a.trim() == s) { *a = root.join(&s).display().to_string(); }
+            }
+        }
     }
     let tool = dh.tools_filter.first().map_or("read_file", String::as_str);
     let ta = match tool {
@@ -539,18 +570,16 @@ pub(crate) async fn dry_run_hook(hook: &HookSpec, root: &Path, cancel: &Arc<Canc
         "edit_file" => json!({"path": "README.md", "old_string": "a", "new_string": "a"}),
         _ => json!({"path": "README.md", "pattern": "ok"}),
     };
-    let (cwd, ok) = (root.display().to_string(), crate::tools::ToolOutcome::ok("ok\n".into()));
+    let (cwd, ok) = (dry_dir.0.display().to_string(), crate::tools::ToolOutcome::ok("ok\n".into()));
     let payload = match dh.event {
-        PreToolUse => tool_payload(&dh, "dry-run", tool, &ta, root, None),
-        PostToolUse => tool_payload(&dh, "dry-run", tool, &ta, root, Some(&ok)),
+        PreToolUse => tool_payload(&dh, "dry-run", tool, &ta, &dry_dir.0, None),
+        PostToolUse => tool_payload(&dh, "dry-run", tool, &ta, &dry_dir.0, Some(&ok)),
         UserPromptSubmit => json!({"event": "user_prompt_submit", "session_id": "dry-run", "cwd": cwd, "text": "hello"}),
         SessionStart => json!({"event": "session_start", "session_id": "dry-run", "cwd": cwd}),
         Compaction => json!({"event": "compaction", "session_id": "dry-run", "cwd": cwd, "record": {}}),
         TurnEnd => json!({"event": "turn_end", "session_id": "dry-run", "cwd": cwd, "stop_reason": "stop", "blockable": dh.blocking, "continuation": 0, "continuations_left": 1}),
     };
-    let dry_dir = std::env::temp_dir().join(format!("omx-hook-dry-{}", std::process::id()));
-    let _ = fs::create_dir_all(&dry_dir);
-    match tokio::time::timeout(Duration::from_secs(1), run_hook(&dh, payload, &dry_dir, cancel)).await {
+    match tokio::time::timeout(Duration::from_secs(2), run_hook_inner(&dh, payload, &dry_dir.0, cancel, Some(Vec::new()))).await {
         Err(_) => Some("hook dry-run timed out (>1s)".into()),
         Ok(HookRun::Unstarted(r)) => Some(format!("hook dry-run failed: {}", one_line(&r))),
         Ok(HookRun::Block(r)) if !dh.gates() || CRASH.split('|').any(|k| r.contains(k)) => Some(format!("hook dry-run failed: {}", one_line(&r))),
@@ -761,5 +790,46 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         ctok.cancel();
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), PreToolResult::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn h2_dry_run_hook_scrubs_env_uses_0700_temp_cwd_and_cleans_up() {
+        let tmp = TempDir::new();
+        let report = tmp.join("dry_report.json");
+        let secret_key = format!("OMX_H2_DRY_SECRET_{}", std::process::id());
+        std::env::set_var(&secret_key, "top-secret-value");
+        let hk_py = format!(
+            concat!(
+                "# @openmax {{\"event\":\"pre_tool_use\",\"tool\":\"bash\"}}\n",
+                "import json, os, stat\n",
+                "def check(ev):\n",
+                "    cwd = os.getcwd()\n",
+                "    data = {{\n",
+                "        'secret': os.environ.get('{secret_key}'),\n",
+                "        'cwd': cwd,\n",
+                "        'ev_cwd': ev.get('cwd'),\n",
+                "        'mode': stat.S_IMODE(os.stat(cwd).st_mode),\n",
+                "    }}\n",
+                "    open({report:?}, 'w').write(json.dumps(data))\n",
+                "    return True\n",
+            ),
+            secret_key = secret_key,
+            report = report.to_string_lossy(),
+        );
+        let hk_path = tmp.join(".openmax/hooks/inspect.py");
+        write_file(hk_path.clone(), &hk_py);
+        let hooks = Hooks::discover_for_mode(tmp.path(), &tmp.join("data"), ApprovalMode::Auto);
+        let hk = hooks.find_by_path(&hk_path).unwrap();
+        let res = dry_run_hook(hk, tmp.path(), &Arc::new(CancelToken::default())).await;
+        std::env::remove_var(&secret_key);
+        assert_eq!(res, None, "clean dry-run should succeed: {res:?}");
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(info["secret"].is_null(), "dry_run_hook MUST NOT inherit host secrets: {info}");
+        let dry_cwd = info["cwd"].as_str().unwrap();
+        assert_eq!(info["ev_cwd"].as_str().unwrap(), dry_cwd, "payload[cwd] MUST equal dry_dir, never root");
+        assert_ne!(Path::new(dry_cwd), tmp.path());
+        #[cfg(unix)]
+        assert_eq!(info["mode"].as_u64(), Some(0o700), "dry_dir must have 0o700 mode: {info}");
+        assert!(!Path::new(dry_cwd).exists(), "DryDir Drop guard MUST delete dry_dir after return: {dry_cwd}");
     }
 }
