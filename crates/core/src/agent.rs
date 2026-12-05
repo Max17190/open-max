@@ -297,7 +297,6 @@ async fn run_loop(
         if schemas_outgrow_budget(budget, st) { report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await; }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
-        epoch.spec_audited = closing.st.falsifier_ran;
         let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, rs.size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
         let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
         if dropped > 0 { cut_gc_start = None; }
@@ -447,11 +446,7 @@ async fn run_loop(
             if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, m).await { continue 'turns; }
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             if !capped && !silent && spend.admits_output() && written_call.is_none() {
-                let creds = crate::providers::credentials(crate::lock(&core.settings).api_key.as_deref(), &core.data_dir);
-                let fc = (core, sid, root, &ep, &client, &perms, &hooks, creds.as_slice(), mode, caps, &cancelled, factor, &estimate as &(dyn Fn(&ChatMessage) -> usize + Sync));
-                if maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
-                    || (iter + 1 < max_iterations && crate::falsifier::maybe_falsify(fc, &mut closing, &mut spend, m).await)
-                {
+                if maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await {
                     continue 'turns;
                 }
                 if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
@@ -1476,7 +1471,7 @@ mod tests {
         let check = raw_calls_sse(&[("c1", "bash", r#"{"command":"test -f a.txt"}"#)], "tool_calls", None);
         let mut streams: Vec<String> = vec![TOOL_SSE.into(), POLL_SSE.into(), write_b];
         streams.extend(std::iter::repeat_n(check, 5));
-        streams.extend([STOP_SSE.into(), STOP_SSE.into()]);
+        streams.push(STOP_SSE.into());
         let refs: Vec<&str> = streams.iter().map(String::as_str).collect();
         let root = tmp_dir("paced");
         let run_paced = |cycles: Option<f64>| {
@@ -1504,14 +1499,13 @@ mod tests {
         let off = run_paced(None).await;
         let on = run_paced(Some(2.0)).await;
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!((off.len(), on.len()), (10, 10));
+        assert_eq!((off.len(), on.len()), (9, 9));
         assert_eq!(off[..4], on[..4]);
         let notes = |b: &Value| {
             b["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
                 .matches(crate::notes::BUDGET_NOTE_MARK).count()
         };
-        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3, 0]);
-        assert_eq!(on[9]["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(on.iter().map(notes).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2, 3]);
     }
 
     #[tokio::test]

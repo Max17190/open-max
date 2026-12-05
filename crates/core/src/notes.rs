@@ -621,36 +621,6 @@ impl Drop for TempIdx {
 }
 #[cfg(test)]
 fn with_temp_idx<T>(f: impl FnOnce(&Path) -> T) -> Opt<T> { Some(f(&TempIdx::new()?.1)) }
-pub(crate) fn remove_path_and_empty_parents(root: &Path, full: &Path, is_dir: bool) {
-    let _ = if is_dir { fs::remove_dir_all(full) } else { fs::remove_file(full) };
-    let mut cur = full.parent();
-    while let Some(d) = cur.filter(|d| *d != root && fs::remove_dir(d).is_ok()) { cur = d.parent(); }
-}
-pub(crate) fn remove_file_and_empty_parents(root: &Path, full: &Path) {
-    remove_path_and_empty_parents(root, full, false);
-}
-pub(crate) async fn revert_git_tree_async(top: &Path, pre: &str, post: Opt<&str>) -> bool {
-    let mut rest = Vec::new();
-    if let Some(po) = post {
-        let false = po == pre else { return true };
-        let mut dt: Vec<_> = "diff-tree -r --no-renames --name-status -z".split(' ').collect();
-        dt.extend([pre, po]);
-        let raw = git_out_async(top, &dt).await;
-        let mut it = raw.split('\0');
-        while let (Some(st), Some(p)) = (it.next(), it.next()) {
-            let false = p.is_empty() else { continue };
-            if st == "A" { remove_file_and_empty_parents(top, &top.join(p)); }
-            else { rest.push(p.to_owned()); }
-        }
-    }
-    let Some(idx) = TempIdx::new() else { return false };
-    let fl = if rest.is_empty() { "-a" } else { "--" };
-    let mut a = vec!["checkout-index", "-f", fl];
-    a.extend(rest.iter().map(String::as_str));
-    let ip = Some(idx.1.as_path());
-    let ok = git_idx_async(top, &["read-tree", pre], ip).await.is_some();
-    ok && ((rest.is_empty() && post.is_some()) || git_idx_async(top, &a, ip).await.is_some())
-}
 #[cfg(unix)]
 fn file_mode(m: &fs::Metadata) -> Opt<u32> {
     Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777)
@@ -678,38 +648,6 @@ pub(crate) fn capture_mem_files(ps: impl IntoIterator<Item = PathBuf>, cap: usiz
         }
     }
     (map, seen, omitted)
-}
-pub(crate) fn restore_mem_files(files: &MemFiles) -> Result<usize, String> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    let mut n = 0;
-    for (p, data) in files {
-        let Some((b, mode)) = data else {
-            if p.exists() { let _ = fs::remove_file(p); n += 1; }
-            continue;
-        };
-        let reg = fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
-        if !reg || fs::read(p).ok().as_deref() != Some(b.as_slice()) {
-            if let Some(d) = p.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-            #[cfg(unix)]
-            crate::sessions::replace_atomic(p, b, mode.unwrap_or(0o666), |f| {
-                mode.map_or(Ok(()), |w| f.set_permissions(fs::Permissions::from_mode(w)))
-            })
-            .map_err(|e| e.to_string())?;
-            #[cfg(not(unix))]
-            crate::sessions::write_atomic(p, b)?;
-            n += 1;
-        } else if let Some(w) = *mode {
-            #[cfg(unix)]
-            if fs::metadata(p).ok().and_then(|m| file_mode(&m)) != Some(w) {
-                fs::set_permissions(p, fs::Permissions::from_mode(w)).map_err(|e| e.to_string())?;
-                n += 1;
-            }
-            #[cfg(not(unix))]
-            let _ = w;
-        }
-    }
-    Ok(n)
 }
 fn format_diff_stat(raw: &str) -> String {
     let mut ls = Vec::new();
@@ -1566,8 +1504,6 @@ pub(crate) struct ClosingState {
     pub(crate) last_green: Opt<GreenCheckpoint>,
     cp_seq: CpTrack,
     cp_hint: Os,
-    pub(crate) narrow_only: bool,
-    pub(crate) falsifier_ran: bool,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -1639,8 +1575,8 @@ impl<'a> ClosingCheck<'a> {
     fn rel_path(&self, raw: &str) -> Os {
         normalize_rel(self.project_root, raw).or_else(|| normalize_rel(&self.root_canon, raw))
     }
+    #[cfg(test)]
     pub(crate) fn has_ws_edit(&self) -> bool { self.st.mutated.keys().any(|p| !is_scr(p)) }
-    pub(crate) fn git_top_path(&self) -> Opt<&Path> { self.git_top.as_deref() }
     pub(crate) fn is_check_env(e: Opt<&str>) -> bool {
         e.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"))
     }
@@ -1648,24 +1584,6 @@ impl<'a> ClosingCheck<'a> {
         p.strip_prefix(&self.root_canon).or_else(|_| p.strip_prefix(self.project_root)).unwrap_or(p)
     }
     fn in_git(&self) -> bool { self.is_git || self.root_canon.join(".git").exists() }
-    pub(crate) fn is_monorepo_workspace(&self) -> bool {
-        let chk = |b: &Path| {
-            let ws = |l: &str| l == "[workspace]" || l.starts_with("[workspace.");
-            let ct = fs::read_to_string(b.join("Cargo.toml")).is_ok_and(|s| s.lines().map(str::trim).any(ws));
-            let pj = fs::read_to_string(b.join("package.json")).is_ok_and(|s| s.contains("\"workspaces\""));
-            let pkgs = || {
-                let rd = fs::read_dir(b.join("packages")).into_iter().flatten();
-                let is_d = |e: &fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
-                let ds: Vec<_> = rd.flatten().filter(is_d).collect();
-                let mf = |e: &fs::DirEntry| {
-                    ["package.json", "Cargo.toml", "pyproject.toml"].iter().any(|f| e.path().join(f).is_file())
-                };
-                ds.len() >= 2 || ds.iter().any(mf)
-            };
-            ct || pj || b.join("pnpm-workspace.yaml").is_file() || pkgs()
-        };
-        chk(&self.root_canon) || self.git_top.as_deref().is_some_and(chk)
-    }
     fn snap(&self) -> Stamps {
         let lg = self.root_canon.join(".git").exists();
         let top = if lg { Some(self.root_canon.clone()) } else { self.git_top.clone() };
@@ -1752,7 +1670,7 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         let (ms, to, cyc) = s.bash_pace;
-        let pace = !s.falsifier_ran && (ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000));
+        let pace = ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000);
         (pace && cyc != Some(s.edit_cycle)).then(|| { s.bash_pace.2 = Some(s.edit_cycle); LONG_BASH_PACE_NOTE.into() })
     }
     pub(crate) fn before_bash(&self, name: &str, args: &Val) -> Snap {
@@ -1811,10 +1729,9 @@ impl<'a> ClosingCheck<'a> {
                     self.st.asked[3] &= self.st.failed_test_cmds.len() == n;
                     full |= !nr && ver_ok && nm;
                 }
-                let p2p = !self.st.had_full_suite_pass && runs.iter().any(|r| r.1) && self.has_ws_edit();
                 if full && self.st.failed_test_cmds.is_empty() {
-                    (self.st.had_full_suite_pass, self.st.narrow_only) = (true, false);
-                } else if p2p && self.is_monorepo_workspace() { self.st.narrow_only = true; }
+                    self.st.had_full_suite_pass = true;
+                }
             }
         }
         let is_nr = runs.last().is_some_and(|r| r.1);
@@ -1865,7 +1782,7 @@ impl<'a> ClosingCheck<'a> {
     fn advance_edit_cycle(&mut self) {
         let s = &mut self.st;
         (s.edit_cycle, s.ed_after, s.had_full_suite_pass) = (s.edit_cycle.saturating_add(1), true, false);
-        (s.narrow_only, s.bash_pace.0, s.bash_pace.1) = (false, 0, 0);
+        (s.bash_pace.0, s.bash_pace.1) = (0, 0);
         s.th_cuts.clear();
     }
     fn bump_edit(&mut self, p: PathBuf, st: Stamp) {
@@ -3196,14 +3113,7 @@ mod tests {
             assert!(!scc.st.had_full_suite_pass, "must NOT set had_full_suite_pass for `{narrow_cmd}`");
         }
 
-        // 4. LONG_BASH_PACE_NOTE is suppressed once s.falsifier_ran is true.
-        let mut lcc = ClosingCheck::new(&dir);
-        lcc.st.falsifier_ran = true;
-        lcc.observe_bash_time(std::time::Duration::from_secs(300), "timed out after 300s");
-        lcc.observe_bash_time(std::time::Duration::from_secs(300), "timed out after 300s");
-        assert_eq!(lcc.take_loop_hint(), None, "LONG_BASH_PACE_NOTE must be suppressed after falsifier_ran");
-
-        // 5. Pure-Rust .git/index v2/v3 fast-path parity & fallback tests.
+        // 4. Pure-Rust .git/index v2/v3 fast-path parity & fallback tests.
         #[cfg(unix)]
         {
             let repo = temp_ws("v12-gitfast");
@@ -3556,22 +3466,15 @@ mod tests {
         let cp = cc.st.last_green.clone().expect("non-git green#1 checkpoint");
         assert!(cp.oid.is_none());
         assert_eq!(cp.mem_files.len(), 1);
+        assert_eq!(cp.mem_files.get(&dir.join("app.py")).and_then(|e| e.as_ref()).map(|(b, _)| b.as_slice()), Some(b"v2_green\n".as_slice()));
 
-        // Mutate + restore exact green contents.
-        fs::write(dir.join("app.py"), "broken\n").unwrap();
-        assert_eq!(restore_mem_files(&cp.mem_files).unwrap(), 1);
-        assert_eq!(fs::read_to_string(dir.join("app.py")).unwrap(), "v2_green\n");
-
-        // Verify 512 KiB cap skips oversized files cleanly and None entries delete stray files.
+        // Verify 512 KiB cap skips oversized files cleanly and missing files record None.
         let huge = dir.join("huge.bin");
         fs::write(&huge, vec![b'x'; NON_GIT_SNAP_CAP + 1024]).unwrap();
         let ghost = dir.join("ghost.txt");
         let (map, _, omitted) = capture_mem_files([dir.join("app.py"), huge.clone(), ghost.clone()], NON_GIT_SNAP_CAP);
         assert!(omitted && map.contains_key(&dir.join("app.py")) && !map.contains_key(&huge));
         assert_eq!(map.get(&ghost), Some(&None));
-        fs::write(&ghost, "stray\n").unwrap();
-        assert_eq!(restore_mem_files(&map).unwrap(), 1);
-        assert!(!ghost.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3654,48 +3557,12 @@ mod tests {
     }
 
     #[test]
-    fn apex_v14a_p2p_sibling_detector_and_ro_checker_before_bash_skip() {
-        // 1. Multi-crate Cargo workspace sets narrow_only on narrow pass and clears on full pass.
-        let ws = temp_ws("v14a-p2p-cargo");
-        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\", \"b\"]\n").unwrap();
-        fs::create_dir_all(ws.join("a/src")).unwrap();
-        fs::write(ws.join("a/src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let mut cc = ClosingCheck::new(&ws);
-        assert!(cc.is_monorepo_workspace());
-        fs::write(ws.join("a/src/lib.rs"), "pub fn x() -> u8 { 1 }\n").unwrap();
-        rec_edit(&mut cc, "write_file", "a/src/lib.rs", None, "ok");
-        rec_bash(&mut cc, "cargo test -p a", true, "test result: ok. 2 passed; 0 failed", || {});
-        assert!(cc.st.narrow_only, "narrow cargo test in workspace must set narrow_only");
-        rec_bash(&mut cc, "cargo test", true, "test result: ok. 5 passed; 0 failed", || {});
-        assert!(!cc.st.narrow_only, "full cargo test must clear narrow_only");
-        let _ = fs::remove_dir_all(&ws);
-
-        // 2. packages/* monorepo also detected; single-crate repo stays false.
-        let mono = temp_ws("v14a-p2p-pkgs");
-        fs::create_dir_all(mono.join("packages/a")).unwrap();
-        fs::create_dir_all(mono.join("packages/b")).unwrap();
-        fs::write(mono.join("packages/a/package.json"), "{}\n").unwrap();
-        fs::write(mono.join("packages/b/package.json"), "{}\n").unwrap();
-        fs::write(mono.join("packages/a/index.ts"), "export const x = 1;\n").unwrap();
-        let mut mcc = ClosingCheck::new(&mono);
-        assert!(mcc.is_monorepo_workspace());
-        fs::write(mono.join("packages/a/index.ts"), "export const x = 2;\n").unwrap();
-        rec_edit(&mut mcc, "write_file", "packages/a/index.ts", None, "ok");
-        rec_bash(&mut mcc, "jest packages/a/index.test.ts", true, "Tests: 1 passed, 1 total", || {});
-        assert!(mcc.st.narrow_only);
-        let _ = fs::remove_dir_all(&mono);
-
+    fn apex_v14a_ro_checker_before_bash_skip() {
         let single = temp_ws("v14a-single");
         fs::write(single.join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
         fs::write(single.join("lib.rs"), "pub fn a() {}\n").unwrap();
-        let mut scc = ClosingCheck::new(&single);
-        assert!(!scc.is_monorepo_workspace());
-        fs::write(single.join("lib.rs"), "pub fn a() -> u8 { 1 }\n").unwrap();
-        rec_edit(&mut scc, "write_file", "lib.rs", None, "ok");
-        rec_bash(&mut scc, "cargo test --lib", true, "test result: ok. 1 passed; 0 failed", || {});
-        assert!(!scc.st.narrow_only);
-
-        // 3. before_bash skips snapshot on provably source-read-only checkers, never on mutating variants.
+        let scc = ClosingCheck::new(&single);
+        // before_bash skips snapshot on provably source-read-only checkers, never on mutating variants.
         for ro in ["cargo check", "tsc --noEmit", "mypy src/", "ruff check .", "pyright", "go vet ./...", "eslint src/"] {
             assert!(is_source_ro_checker(ro), "expected source-ro checker: {ro}");
             assert!(scc.before_bash("bash", &serde_json::json!({"command": ro})).is_none(), "before_bash must skip `{ro}`");
@@ -3708,8 +3575,8 @@ mod tests {
     }
 
     #[test]
-    fn h2_c3_temp_idx_permissions_drop_and_restore_mem_unix_mode() {
-        // 1. with_temp_idx creates a 0o700 random UUID subdir and cleans up on both normal return and panic.
+    fn h2_c3_temp_idx_permissions_and_drop() {
+        // with_temp_idx creates a 0o700 random UUID subdir and cleans up on both normal return and panic.
         let mut seen_paths = Vec::new();
         for _ in 0..2 {
             let captured = with_temp_idx(|idx| {
@@ -3747,32 +3614,6 @@ mod tests {
         assert!(res.is_err());
         let leaked = panic_dir.lock().unwrap().clone().unwrap();
         assert!(!leaked.exists(), "Drop guard must clean temp index dir on panic unwind");
-
-        // 2. restore_mem_files preserves Unix mode 0o755 on both content+mode rewrite and chmod-only change.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = temp_ws("h2-mem-mode");
-            let script = dir.join("run.sh");
-            fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            let (map, _, omitted) = capture_mem_files([script.clone()], NON_GIT_SNAP_CAP);
-            assert!(!omitted);
-
-            // Rewrite with different bytes and downgrade mode to 0o644 -> restore brings back bytes AND 0o755.
-            fs::write(&script, "#!/bin/sh\necho corrupted\n").unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(restore_mem_files(&map).unwrap(), 1);
-            assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho ok\n");
-            assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
-
-            // Mode-only mutation (chmod 0o644 without byte change) -> restore still detects and restores 0o755.
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(restore_mem_files(&map).unwrap(), 1);
-            assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
-            assert_eq!(restore_mem_files(&map).unwrap(), 0, "clean file must report 0 restores");
-            let _ = fs::remove_dir_all(&dir);
-        }
     }
 
     #[test]

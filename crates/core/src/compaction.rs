@@ -30,7 +30,7 @@ pub(crate) const OBS_PRUNE_CLIFF_COOLDOWN_TURNS: u32 = 10;
 pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 14;
 pub(crate) const OBS_PRUNE_KEEP_MIN_TOKENS: usize = 28_000;
 const OBS_PRUNE_ACT_LOW_RATIO: usize = 110_000;
-const OBS_PRUNE_ACT_HIGH_RATIO: usize = 135_000;
+const OBS_PRUNE_ACT_HIGH_RATIO: usize = 120_000;
 const OBS_PRUNE_ANTI_ROT_ACT: usize = 175_000;
 const OBS_PRUNE_ANTI_ROT_MIN_SAVED: usize = 35_000;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 8;
@@ -2732,7 +2732,7 @@ pub(crate) mod tests {
             Some(crate::providers::Prices { input: 1.0, cached_input: 0.2, output: 3.0, cache_write: None, long_above: None, long_multiplier: None }),
         );
         run_marathon(&glm_256k, 240_000, 110_000, 6, 2, "GLM-5:1-256k");
-        run_marathon(&ds_1m, 900_000, 135_000, 6, 1, "DeepSeek-33:1-1M");
+        run_marathon(&ds_1m, 900_000, 120_000, 6, 1, "DeepSeek-33:1-1M");
 
         let _ = std::fs::remove_dir_all(&base);
     }

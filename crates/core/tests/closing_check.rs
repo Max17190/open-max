@@ -13,14 +13,11 @@ const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last c
 const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
 const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 
-static FALSIFIER_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
-
 async fn run_turns(
     files: &[(&str, &str)],
     replies: Vec<Value>,
     prompts: &[&str],
 ) -> (Vec<Value>, Vec<Vec<AgentEvent>>) {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
     let ws = TempWorkspace::new("closing");
     for (rel, body) in files {
         ws.write_project(rel, body);
@@ -425,7 +422,6 @@ async fn zero_edit_premature_stop_strictly_intercepts_unclosed_fence_or_empty_wi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change() {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
     let ws = TempWorkspace::new("cc-bash-loop");
     ws.write_project("note.txt", "v1\n");
     let counter = ws.root.join("exec_count.txt");
@@ -443,7 +439,6 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
         call("f8_unblocked", "bash", json!({ "command": failing_cmd })),
         call("ok", "bash", json!({ "command": "test -s note.txt" })),
         text("recovered cleanly"),
-        text("PASS"),
     ])
     .await;
     ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
@@ -451,7 +446,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "inspect target").await;
     let exec_lines = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
 
-    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (12, 7));
+    assert_eq!((bodies.lock().unwrap().len(), exec_lines), (11, 7));
     assert!(harness_notes(&events).iter().any(|t| t.contains("repeated 3 times in a row")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, output, .. } if call_id == "f7_blocked" && output == BASH_LOOP_BLOCK_NOTE)));
     assert_eq!(stop_reason(&events), "stop");
@@ -671,136 +666,9 @@ async fn apex_v13_zero_fp_artifact_run_and_write_run_inspect_stop_cleanly() {
     assert_eq!(stop_reason(&ev2), "stop");
 }
 
-fn eight_round_edit_verify_prefix() -> Vec<Value> {
-    vec![
-        call("r1", "read_file", json!({ "path": "app.py" })),
-        call("l1", "list_dir", json!({ "path": "." })),
-        call("l2", "list_dir", json!({ "path": "." })),
-        call("l3", "list_dir", json!({ "path": "." })),
-        call("l4", "list_dir", json!({ "path": "." })),
-        call("l5", "list_dir", json!({ "path": "." })),
-        call("e1", "edit_file", json!({ "path": "app.py", "old_string": "return 1", "new_string": "return 41" })),
-        call("v1", "bash", json!({ "command": "python3 app.py" })),
-        text("updated app.py and verified"),
-    ]
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apex_v14a_falsifier_pass_and_prose_only_accept_in_zero_revision_turns() {
-    // 1. Falsifier replies PASS -> 0 main-agent revision turns, fresh 2-msg context, read-only tools, same model & max_tokens.
-    let mut r_pass = eight_round_edit_verify_prefix();
-    r_pass.push(text("PASS"));
-    let (reqs, ev) = run_one(&[("app.py", "def f(): return 1\nprint(f())\n")], r_pass, "Return 42 from f()").await;
-    assert_eq!(reqs.len(), 10, "9 main requests + 1 falsifier request, 0 revision turns");
-    let main_req = &reqs[8];
-    let fals_req = &reqs[9];
-    assert_eq!(fals_req["model"], main_req["model"], "falsifier must use identical model");
-    assert_eq!(fals_req["max_tokens"], main_req["max_tokens"], "falsifier must NOT lower max_tokens");
-    let fmsgs = fals_req["messages"].as_array().unwrap();
-    assert_eq!(fmsgs.len(), 2, "falsifier starts with fresh 2-message context");
-    assert_eq!(fmsgs[0]["role"].as_str(), Some("system"));
-    let user_ctx = fmsgs[1]["content"].as_str().unwrap();
-    assert!(user_ctx.contains("Return 42 from f()") && user_ctx.contains("app.py"));
-    let ftools: Vec<&str> = fals_req["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
-    assert!(ftools.contains(&"read_file") && ftools.contains(&"bash"));
-    assert!(!ftools.contains(&"write_file") && !ftools.contains(&"edit_file"));
-    assert!(harness_notes(&ev).iter().any(|n| n.contains("[falsifier: verdict=pass ")));
-    assert!(!harness_notes(&ev).iter().any(|n| n.starts_with("[verifier counterexample:")));
-    assert_eq!(stop_reason(&ev), "stop");
-
-    // 2. Falsifier returns prose-only criticism with 0 tool calls -> ignored, 0 revision turns!
-    let mut r_prose = eight_round_edit_verify_prefix();
-    r_prose.push(text("I suspect f() might return 41 instead of 42 on some input, please double-check."));
-    let (reqs2, ev2) = run_one(&[("app.py", "def f(): return 1\nprint(f())\n")], r_prose, "Return 42 from f()").await;
-    assert_eq!(reqs2.len(), 10, "prose-only falsifier must NOT trigger a main-agent revision turn");
-    assert!(harness_notes(&ev2).iter().any(|n| n.contains("[falsifier: verdict=prose_ignored ")));
-    assert!(!harness_notes(&ev2).iter().any(|n| n.starts_with("[verifier counterexample:")));
-    assert_eq!(stop_reason(&ev2), "stop");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apex_v14a_falsifier_counterexample_auto_reverts_mutations_and_runs_at_most_once() {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
-    let ws = TempWorkspace::new("v14a-fals-git");
-    ws.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    ws.init_git();
-    let idx_before = std::fs::read(ws.project.join(".git/index")).unwrap();
-
-    let mut replies = eight_round_edit_verify_prefix();
-    // Falsifier round 1: runs bash that BOTH mutates app.py + creates stray file AND fails with AssertionError!
-    replies.push(call(
-        "f_chk",
-        "bash",
-        json!({ "command": "echo CORRUPT > app.py && echo JUNK > stray_falsifier.txt && python3 -c \"assert 41 == 42, 'expected 42 got 41'\"" }),
-    ));
-    // Falsifier round 2: returns concise verified counterexample.
-    replies.push(text("Spec: Return 42 from f(). Command: python3 -c ... Observed: AssertionError expected 42 got 41"));
-    // Main agent targeted revision cycle (1 edit + 1 verify + stop) -> falsifier must NOT fire a second time!
-    replies.push(call("fix1", "edit_file", json!({ "path": "app.py", "old_string": "return 41", "new_string": "return 42" })));
-    replies.push(call("fix_v", "bash", json!({ "command": "python3 app.py" })));
-    replies.push(text("Fixed f() to return 42 and re-verified."));
-
-    let (url, bodies) = recording_endpoint(replies).await;
-    ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
-    let (core, mut rx, id) = ws.core_session();
-    let events = drive_turn(&core, &mut rx, &id, &ws.project, "Return 42 from f()").await;
-    let reqs = parse_bodies(&bodies);
-
-    // 9 initial main + 2 falsifier + 3 revision main = 14 requests total (no 2nd falsifier run!).
-    assert_eq!(reqs.len(), 14, "falsifier must run at most once per trial");
-    // Falsifier round 2 saw auto-revert warning in tool output!
-    let f2_msgs = reqs[10]["messages"].as_array().unwrap();
-    let f_tool_out = f2_msgs.iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap();
-    assert!(f_tool_out.contains("[falsifier: workspace mutation detected and reverted; keep checks read-only]"), "got: {f_tool_out}");
-    // Main agent received `[verifier counterexample: ...]`.
-    let notes = harness_notes(&events);
-    assert_eq!(notes.iter().filter(|n| n.starts_with("[falsifier: ")).count(), 1);
-    assert!(notes.iter().any(|n| n.contains("[falsifier: verdict=counterexample ")));
-    assert!(notes.iter().any(|n| n.starts_with("[verifier counterexample: Spec: Return 42")));
-    // Final workspace has the clean revised fix, no stray falsifier file, and untouched .git/index!
-    assert_eq!(std::fs::read_to_string(ws.project.join("app.py")).unwrap(), "def f(): return 42\nprint(f())\n");
-    assert!(!ws.project.join("stray_falsifier.txt").exists(), "falsifier stray file must have been reverted");
-    assert_eq!(std::fs::read(ws.project.join(".git/index")).unwrap(), idx_before, ".git/index must remain 100% untouched");
-    assert_eq!(stop_reason(&events), "stop");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apex_v14a_disable_env_bypasses_falsifier_cleanly() {
-    struct EnvReset(Option<std::ffi::OsString>);
-    impl Drop for EnvReset {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(v) => std::env::set_var("OPENMAX_DISABLE_FALSIFIER", v),
-                None => std::env::remove_var("OPENMAX_DISABLE_FALSIFIER"),
-            }
-        }
-    }
-    let _write_guard = FALSIFIER_ENV_LOCK.write().await;
-    let _reset = EnvReset(std::env::var_os("OPENMAX_DISABLE_FALSIFIER"));
-    std::env::set_var("OPENMAX_DISABLE_FALSIFIER", "1");
-
-    let ws = TempWorkspace::new("v14a-fals-disable");
-    ws.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    let (url, bodies) = recording_endpoint(eight_round_edit_verify_prefix()).await;
-    ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
-    let (core, mut rx, id) = ws.core_session();
-    let events = drive_turn(&core, &mut rx, &id, &ws.project, "Return 42 from f()").await;
-    let reqs = parse_bodies(&bodies);
-
-    assert_eq!(reqs.len(), 9, "OPENMAX_DISABLE_FALSIFIER=1 must skip falsifier completely");
-    assert!(!harness_notes(&events).iter().any(|n| n.starts_with("[falsifier: ")));
-    assert_eq!(stop_reason(&events), "stop");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apex_v14a_checkpoint_regression_handle_and_p2p_warning_end_to_end() {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
-    let ws = TempWorkspace::new("v14a-cp-p2p");
+async fn apex_v14a_checkpoint_regression_handle_end_to_end() {
+    let ws = TempWorkspace::new("v14a-cp");
     ws.write_project("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
     ws.write_project("a/src/lib.rs", "pub fn f() -> u8 { 1 }\n");
     ws.write_project("b/src/lib.rs", "pub fn g() -> u8 { 2 }\n");
@@ -821,7 +689,7 @@ async fn apex_v14a_checkpoint_regression_handle_and_p2p_warning_end_to_end() {
     }
 
     let narrow_cmd = format!("PATH=\"{}:$PATH\" cargo test -p a", bin_dir.display());
-    let (url, bodies) = recording_endpoint(vec![
+    let (url, _bodies) = recording_endpoint(vec![
         call("r1", "read_file", json!({ "path": "a/src/lib.rs" })),
         call("l1", "list_dir", json!({ "path": "." })),
         call("l2", "list_dir", json!({ "path": "." })),
@@ -833,184 +701,16 @@ async fn apex_v14a_checkpoint_regression_handle_and_p2p_warning_end_to_end() {
         call("e3", "edit_file", json!({ "path": "a/src/lib.rs", "old_string": "3", "new_string": "4" })),
         call("v3", "bash", json!({ "command": narrow_cmd })),
         text("done"),
-        text("PASS"),
     ])
     .await;
     ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
     let (core, mut rx, id) = ws.core_session();
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "update crate a").await;
-    let reqs = parse_bodies(&bodies);
 
     let notes = harness_notes(&events);
-    let fals_user = reqs.last().unwrap()["messages"][1]["content"].as_str().unwrap();
     assert!(
         notes.iter().any(|n| n.contains("[checkpoint: regression vs green#1 (42->39 passed, 3 failed); delta:") && n.contains("git checkout ") && n.contains(" -- <path>")),
         "expected regression rollback handle in harness notes: {notes:?}"
     );
-    // Falsifier request must carry the P2P warning because only narrow `cargo test -p a` ran in a Cargo workspace!
-    assert!(fals_user.contains("[P2P warning:"), "expected P2P warning in falsifier prompt: {fals_user}");
     assert_eq!(stop_reason(&events), "stop");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_c2_falsifier_hooks_fail_closed_and_credential_redaction() {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
-
-    // 1. Active pre_tool_use hook blocks falsifier bash call, post_tool_use fires on allowed read_file,
-    //    and secrets in tool output + counterexample are redacted!
-    let ws = TempWorkspace::new("h2-c2-hooks");
-    ws.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    let secret = "sk-openmax-super-secret-value-9876543210";
-    ws.write_project("leak.txt", format!("token={secret}\n"));
-    let post_log = ws.root.join("post_hook.log");
-    let bash_marker = ws.root.join("bash_ran.marker");
-    ws.write_project(
-        ".openmax/hooks/block_fals_bash.toml",
-        "event = \"pre_tool_use\"\ntool = \"bash\"\ndeny = \"blocked by pre_tool_use hook\"\n[match]\nfield = \"command\"\nregex = \"FORBIDDEN_FALS_CMD\"\n",
-    );
-    ws.write_project(
-        ".openmax/hooks/post_read.toml",
-        format!(
-            "event = \"post_tool_use\"\ntool = \"read_file\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo ran >> {}\"]\n",
-            post_log.display()
-        ),
-    );
-
-    let mut replies = eight_round_edit_verify_prefix();
-    // Falsifier round 1: calls blocked bash AND allowed read_file on leak.txt!
-    replies.push(batch_calls(&[
-        ("fb1", "bash", json!({ "command": format!("echo FORBIDDEN_FALS_CMD > {}", bash_marker.display()) })),
-        ("fr1", "read_file", json!({ "path": "leak.txt" })),
-    ]));
-    // Falsifier round 2: attempts to echo the secret inside the counterexample!
-    replies.push(text(&format!(
-        "Spec: Return 42 from f(). Observed: `app.py` returns 41 vs expected 42 (leaked {secret})"
-    )));
-    // Main agent revision finishes cleanly.
-    replies.push(text("Acknowledged and fixed."));
-
-    let (url, bodies) = recording_endpoint(replies).await;
-    ws.write_settings(json!({
-        "base_url": url,
-        "model": "scripted",
-        "api_key": secret,
-        "approval_mode": "auto",
-        "context_tokens": 32_768,
-    }));
-    ws.trust(ApprovalMode::Auto);
-    let (core, mut rx, id) = ws.core_session();
-    let events = drive_turn(&core, &mut rx, &id, &ws.project, "Return 42 from f()").await;
-    let reqs = parse_bodies(&bodies);
-
-    assert!(!bash_marker.exists(), "pre_tool_use hook must block falsifier bash execution");
-    let post_count = std::fs::read_to_string(&post_log).unwrap_or_default().lines().count();
-    assert!(post_count >= 2, "post_tool_use hook must fire on both main read_file and falsifier read_file, got {post_count}");
-
-    // Falsifier round 2 must see the pre_tool_use block error AND redacted read_file output (no raw secret!).
-    let f2_msgs = reqs[10]["messages"].as_array().unwrap();
-    let fb1_out = f2_msgs.iter().find(|m| m["tool_call_id"] == "fb1").unwrap()["content"].as_str().unwrap();
-    let fr1_out = f2_msgs.iter().find(|m| m["tool_call_id"] == "fr1").unwrap()["content"].as_str().unwrap();
-    assert!(fb1_out.contains("blocked by pre_tool_use hook"), "expected hook block error, got: {fb1_out}");
-    assert!(!fr1_out.contains(secret) && fr1_out.contains("[redacted "), "falsifier tool output must be redacted: {fr1_out}");
-
-    // Injected counterexample note AND subsequent main-agent request must NOT contain raw secret!
-    let notes = harness_notes(&events);
-    let ce_note = notes.iter().find(|n| n.starts_with("[verifier counterexample:")).expect("counterexample note");
-    assert!(!ce_note.contains(secret) && ce_note.contains("[redacted "), "counterexample note must be redacted: {ce_note}");
-    assert!(notes.iter().any(|n| n.contains("[falsifier: verdict=counterexample ") && n.contains("tools=1]")), "only allowed read_file counts as executed tool: {notes:?}");
-    let last_req_str = reqs.last().unwrap().to_string();
-    assert!(!last_req_str.contains(secret), "raw secret must never leak into main request");
-
-    // 2. Fail-closed invalid hook aborts falsifier cleanly (0 falsifier LLM requests).
-    let ws_fc = TempWorkspace::new("h2-c2-failclosed");
-    ws_fc.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    ws_fc.write_project(".openmax/hooks/broken.toml", "this is not valid toml = = =\n");
-    // Only give 9 main replies (no falsifier reply); falsifier must abort before making any LLM request.
-    let (url_fc, bodies_fc) = recording_endpoint(vec![
-        call("r1", "read_file", json!({ "path": "app.py" })),
-        call("l1", "list_dir", json!({ "path": "." })),
-        call("l2", "list_dir", json!({ "path": "." })),
-        call("l3", "list_dir", json!({ "path": "." })),
-        call("l4", "list_dir", json!({ "path": "." })),
-        call("l5", "list_dir", json!({ "path": "." })),
-        call("e1", "edit_file", json!({ "path": "app.py", "old_string": "return 1", "new_string": "return 41" })),
-        call("v1", "bash", json!({ "command": "python3 app.py" })),
-        text("done"),
-    ])
-    .await;
-    ws_fc.configure_chat(&url_fc, ApprovalMode::Auto, 32_768);
-    let (core_fc, mut rx_fc, id_fc) = ws_fc.core_session();
-    let ev_fc = drive_turn(&core_fc, &mut rx_fc, &id_fc, &ws_fc.project, "Return 42 from f()").await;
-    assert_eq!(parse_bodies(&bodies_fc).len(), 9, "fail-closed hooks must abort falsifier with 0 requests");
-    assert!(!harness_notes(&ev_fc).iter().any(|n| n.starts_with("[falsifier:")), "fail-closed hooks must skip falsifier");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_c3_and_l3_truncated_nongit_and_ask_mode_disable_bash_without_deleting_files() {
-    let _env_guard = FALSIFIER_ENV_LOCK.read().await;
-
-    // 1. C3: Non-git workspace with >128 files omits `bash` from falsifier schema, rejects hallucinated bash,
-    //    and deletes ZERO pre-existing files.
-    let ws = TempWorkspace::new("h2-c3-trunc");
-    ws.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    for i in 0..135 {
-        ws.write_project(&format!("f_{i:03}.txt"), format!("preexisting-{i}\n"));
-    }
-    let mut replies = eight_round_edit_verify_prefix();
-    // Falsifier attempts a hallucinated bash call even though bash is omitted, then replies PASS.
-    replies.push(call("fb_hallucinated", "bash", json!({ "command": "rm f_000.txt" })));
-    replies.push(text("PASS"));
-    let (url, bodies) = recording_endpoint(replies).await;
-    ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
-    let (core, mut rx, id) = ws.core_session();
-    let events = drive_turn(&core, &mut rx, &id, &ws.project, "Return 42 from f()").await;
-    let reqs = parse_bodies(&bodies);
-
-    let fals_req = &reqs[9];
-    let ftools: Vec<&str> = fals_req["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
-    assert!(ftools.contains(&"read_file") && ftools.contains(&"grep") && ftools.contains(&"glob"));
-    assert!(!ftools.contains(&"bash"), "truncated non-git workspace must NOT advertise bash: {ftools:?}");
-    let f2_tool = reqs[10]["messages"].as_array().unwrap().iter().find(|m| m["tool_call_id"] == "fb_hallucinated").unwrap()["content"].as_str().unwrap();
-    assert!(f2_tool.contains("tool not allowed"), "hallucinated bash must be denied: {f2_tool}");
-    for i in 0..135 {
-        assert!(ws.project.join(format!("f_{i:03}.txt")).exists(), "pre-existing file f_{i:03}.txt must survive");
-    }
-    assert_eq!(stop_reason(&events), "stop");
-
-    // 2. L3: Ask mode (without explicit allow rule for bash) omits `bash` from falsifier schema.
-    let ws_ask = TempWorkspace::new("h2-l3-ask");
-    ws_ask.write_project("app.py", "def f(): return 1\nprint(f())\n");
-    let mut ask_replies = eight_round_edit_verify_prefix();
-    ask_replies.push(text("PASS"));
-    let (url_ask, bodies_ask) = recording_endpoint(ask_replies).await;
-    ws_ask.configure_chat(&url_ask, ApprovalMode::Ask, 32_768);
-    let (core_ask, mut rx_ask, id_ask) = ws_ask.core_session();
-    open_max_core::agent::start_turn(core_ask.clone(), id_ask.clone(), ws_ask.project.clone(), "Return 42 from f()".into()).unwrap();
-    let mut ask_events = Vec::new();
-    while let Ok(Some(env)) = tokio::time::timeout(std::time::Duration::from_secs(15), rx_ask.recv()).await {
-        if let AgentEvent::ApprovalRequest { approval_id, .. } = &env.event {
-            if let Some(tx) = core_ask.approvals.lock().unwrap().remove(approval_id) {
-                let _ = tx.send(true);
-            }
-        }
-        let done = matches!(env.event, AgentEvent::Done { .. });
-        ask_events.push(env.event);
-        if done { break; }
-    }
-    let ask_reqs = parse_bodies(&bodies_ask);
-    assert_eq!(ask_reqs.len(), 10);
-    let ask_ftools: Vec<&str> = ask_reqs[9]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
-    assert!(!ask_ftools.contains(&"bash"), "Ask mode must omit bash from falsifier schema: {ask_ftools:?}");
-    assert!(ask_ftools.contains(&"read_file"));
-    assert_eq!(stop_reason(&ask_events), "stop");
 }
