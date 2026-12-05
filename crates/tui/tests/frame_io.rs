@@ -1279,6 +1279,17 @@ fn permissions_and_effort_pickers_keep_project_and_run_scopes_separate() {
         ]);
     });
     s.boot();
+    // The effort key answers in the status line and writes nothing into
+    // the conversation; the next key brings the usual hint back.
+    s.write(b"\x1b[Z");
+    let stepped = s.see("effort high for this session");
+    assert!(stepped.contains("transient · high") && !stepped.contains("reasoning effort"), "{stepped}");
+    s.write(b"\x1b[Z");
+    s.see("effort xhigh for this session");
+    s.write(b"x");
+    let typed = s.see("/help keys and commands");
+    assert!(typed.contains("transient · xhigh") && !typed.contains("for this session"), "{typed}");
+    s.write(b"\x7f");
     s.write(b"/effort default\r");
     s.see("requested: default");
     let cfg = s.ws.json_data("settings.json");
