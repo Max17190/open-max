@@ -27,35 +27,49 @@ const ANSWERS: [(char, &str, &str, Option<ApprovalMode>); 4] = [
     ('n', "No", "leave the project untrusted and quit", None),
 ];
 const NO: usize = ANSWERS.len() - 1;
+/// How long the card waits for a key before that key counts as typed alone.
+const ALONE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Asks until an answer is confirmed, and gives the mode it grants: none for
 /// a refusal. The selection starts on "No" and only Enter confirms. An
 /// arrow moves the selection, and so does an answer's letter typed by
-/// itself; anything typed around a letter moves it back to "No", so stray
-/// input grants nothing. Backspace starts over.
+/// itself; anything typed in a run with a letter moves it back to "No", so
+/// stray input grants nothing. A key after a pause starts over, as
+/// Backspace does: a second thought is typed alone too.
 pub fn ask<W: Write>(
     terminal: &mut Terminal<ShadowBackend<crate::FrameWriter<W>>>,
     project: &Path,
     mut next: impl FnMut() -> std::io::Result<Event>,
 ) -> std::io::Result<Option<ApprovalMode>> {
     let mut selected = NO;
-    // What was typed since the selection last moved another way.
+    // What was typed in a run since the selection last moved another way.
     let mut typed = 0usize;
+    // Since when the card has waited for a key with the frame after the last one drawn.
+    let mut waiting = None::<std::time::Instant>;
     loop {
         crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate)?;
         terminal.draw(|frame| render(frame, project, selected))?;
         crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate)?;
         terminal.backend_mut().flush()?;
+        // The pause before a key is the time spent waiting for it here, so
+        // a slow frame between two keys of a run is not a pause.
+        let since = *waiting.get_or_insert_with(std::time::Instant::now);
         let key = match next()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             // Pasted text answers nothing, whatever it holds.
+            // Nor does the wait for it count as a pause before a key that comes with it.
             Event::Paste(_) => {
-                (selected, typed) = (NO, 2);
+                (selected, typed, waiting) = (NO, 2, None);
                 continue;
             }
             _ => continue,
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // A line typed ahead, or pasted, arrives in a run. A person choosing again pauses first.
+        if since.elapsed() >= ALONE && matches!(key.code, KeyCode::Char(_)) {
+            typed = 0;
+        }
+        waiting = None;
         match key.code {
             KeyCode::Enter => return Ok(ANSWERS[selected].3),
             // An Enter typed before the terminal left line mode arrives as a line feed.

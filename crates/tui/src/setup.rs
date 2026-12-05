@@ -460,6 +460,16 @@ async fn flow(
         .as_array_mut()
         .ok_or("provider models must be an array")?;
     record_model(catalog, &model, window, metadata, inherited);
+    // The other models the server lists with a context window are kept too,
+    // so /model can switch to one without another /login. One already in
+    // the catalog stays as it is written.
+    for other in &models {
+        if let (Some(id), Some(window)) = (other["id"].as_str(), reported_window(other)) {
+            if !catalog.iter().any(|kept| kept["id"] == id) {
+                record_model(catalog, id, window, other, inherited);
+            }
+        }
+    }
     obj.insert("base_url".into(), json!(base));
     let keyless = key.is_empty();
     if saved.as_deref() == Some(key.as_str()) {
