@@ -1120,7 +1120,7 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
 /// one before it failed, as does each test target after one that failed.
 /// Nothing in the job skips a step (no `if:` but `if: ${{ !cancelled() }}`,
 /// which runs a step after a failed one too), and nothing turns on debug
-/// assertions for its builds, which would hold each timing test to its 20x
+/// assertions for its builds, which would hold each timing test to its
 /// debug bound: not the release profile in Cargo.toml, nor the workflow's
 /// or the job's environment.
 #[test]
