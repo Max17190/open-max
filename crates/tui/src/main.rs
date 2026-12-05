@@ -874,7 +874,7 @@ async fn setup_on_shell(
 async fn authenticate<F: std::future::Future<Output = Result<(), String>>>(
     run: impl FnOnce(PathBuf) -> F,
 ) -> ExitCode {
-    let quit = watch_quit_signals_on_runtime(false);
+    let quit = watch_quit_signals(false);
     let result = tokio::select! {
         result = run(data_dir()) => Some(result),
         _ = quit.notified() => None,
@@ -1062,7 +1062,7 @@ async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
     if cli.print {
         prepare_print_prompts(&mut cli.prompts);
     }
-    let quit = watch_quit_signals_on_runtime(!unattended);
+    let quit = if unattended { watch_quit_signals_on_runtime(false) } else { watch_quit_signals(true) };
 
     if unattended {
         let code = if let Some(task) = cli.subagent {

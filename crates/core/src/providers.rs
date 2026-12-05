@@ -1,6 +1,6 @@
 use crate::config::Settings;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
@@ -171,9 +171,31 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     } else {
         reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let ask = if !pinned && soft { ceiling } else { base_ask };
+    let ask = if !pinned && soft {
+        if entry.is_some() { ceiling } else { ceiling.min(65_536) }
+    } else {
+        base_ask
+    };
     let mult = if !pinned && soft { 2 } else { 4 };
     (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
+}
+pub(crate) fn is_limit_400(err: &str) -> bool {
+    let lo = err.to_ascii_lowercase();
+    ["max_tokens", "max_completion_tokens", "max_output_tokens", "output token", "token limit", "maximum", "too large", "exceed", "at most", "range", "context", "length"]
+        .iter()
+        .any(|k| lo.contains(k))
+}
+static STEPPED_DOWN_CEILINGS: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
+pub(crate) fn remembered_ceiling(base_url: &str, model: &str) -> Option<usize> {
+    STEPPED_DOWN_CEILINGS.get()?.lock().ok()?.get(&(base_url.to_string(), model.to_string())).copied()
+}
+fn remember_ceiling(base_url: &str, model: &str, cap: usize) {
+    let m = STEPPED_DOWN_CEILINGS.get_or_init(Default::default);
+    if let Ok(mut g) = m.lock() {
+        if g.len() >= 128 { g.clear(); }
+        let e = g.entry((base_url.to_string(), model.to_string())).or_insert(cap);
+        *e = (*e).min(cap);
+    }
 }
 impl ActiveEndpoint {
     fn headroom(&self) -> usize { (self.context_tokens / 32).clamp(1024, 8192) }
@@ -193,6 +215,7 @@ impl ActiveEndpoint {
         if limit < 16_384 || limit <= self.reply_reserve { return false; }
         let half = (limit / 2).max(self.reply_reserve);
         (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
+        remember_ceiling(&self.base_url, &self.model, half);
         true
     }
 }
@@ -520,7 +543,11 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
     let me = me.as_ref();
     let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
     let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
-    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    let (mut max_tokens, reply_reserve, mut reply_room, mut reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    if let Some(cap) = remembered_ceiling(&base_url, model) {
+        let cap = cap.max(reply_reserve);
+        (max_tokens, reply_room, reply_ceiling) = (max_tokens.min(cap), reply_room.min(cap), reply_ceiling.min(cap));
+    }
     Ok(ActiveEndpoint {
         wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
         context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
@@ -805,13 +832,21 @@ mod tests {
             let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, dir.path()).unwrap();
             assert_eq!((ep.max_tokens, ep.reply_ceiling, ep.keeps_base_ask()), (393_216, 393_216, false));
         }
-        // L0.1: undeclared soft-effort endpoints start at full ceiling (131_072 / validated context/4) instead of 16_384.
+        // L0.1 + H5: undeclared soft-effort endpoints start at 65_536 (safe under 64K-output servers)
+        // with full ceiling (131_072 / validated context/4) available on cut step-up; declared entries start at ceiling.
         let undecl = resolve(&Settings { base_url: "http://t/v1".into(), model: "unknown".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
-        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (131_072, 4096, 131_072, false));
+        assert_eq!((undecl.max_tokens, undecl.reply_reserve, undecl.reply_ceiling, undecl.keeps_base_ask()), (65_536, 4096, 131_072, true));
         dir.write_providers(r#"{"providers":{"ant":{"base_url":"https://api.anthropic.com/v1","wire_api":"anthropic"}}}"#);
         let ant_u = resolve(&Settings { provider: Some("ant".into()), model: "claude-x".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
-        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (262_144, 262_144, false));
+        assert_eq!((ant_u.max_tokens, ant_u.reply_ceiling, ant_u.keeps_base_ask()), (65_536, 262_144, true));
         assert_eq!((tiny.headroom(), ant_u.headroom()), (1024, 8192));
+        // step_down_half remembers lowered ceiling across subsequent resolve() calls for the same (base_url, model).
+        let mut stepped = resolve(&Settings { base_url: "http://step-test.invalid/v1".into(), model: "cap32k".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        let mut bnd = stepped.reply_ceiling;
+        assert!(stepped.step_down_half(65_536, &mut bnd));
+        assert_eq!((stepped.max_tokens, stepped.reply_ceiling, bnd), (32_768, 32_768, 32_768));
+        let re_resolved = resolve(&Settings { base_url: "http://step-test.invalid/v1".into(), model: "cap32k".into(), context_tokens: Some(1_048_576), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, &dir.path().join("none")).unwrap();
+        assert_eq!((re_resolved.max_tokens, re_resolved.reply_ceiling), (32_768, 32_768));
         dir.write_providers(r#"{"providers":{"p":{"base_url":"http://t/v1","models":[{"id":"m","context_tokens":1048576,"max_tokens":393216},{"id":"tiny","context_tokens":4096,"max_tokens":100000}]}}}"#);
         // Synthetic keeps_base_ask endpoint still exercises CutState step-up up to THOUGHT_MAX_ASK (131_072) and sticky base_raise latch.
         let mut ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();

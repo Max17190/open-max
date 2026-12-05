@@ -504,7 +504,7 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         let dp = match ext {
             "py" => ToolProtocol::Python,
             "js" | "mjs" => ToolProtocol::Node,
-            _ if !script && registry::python_script_target(&cmd, &args).is_some() => ToolProtocol::PythonScript,
+            _ if !script && registry::python_script_target(&cmd, &args, false).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
         let proto = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(dp) };
@@ -532,8 +532,16 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
     let wkind = match hook.protocol {
         ToolProtocol::Python => Some((WorkerKind::Python, None)),
         ToolProtocol::PythonScript => {
-            let argv = registry::python_script_target(&hook.command, &hook.args).map_or(&[][..], |(_, a)| a);
-            Some((WorkerKind::Python, Some(argv)))
+            if let Some((p, argv)) = registry::python_script_target(&hook.command, &hook.args, true) {
+                let explicit = hook.command != "python3";
+                if explicit || registry::python_script_is_warm_safe(cwd, p) {
+                    Some((WorkerKind::Python, Some(argv)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
         ToolProtocol::Node => Some((WorkerKind::Node, None)),
         ToolProtocol::Ndjson => Some((WorkerKind::Ndjson(hook.command.clone(), hook.args.clone()), None)),
@@ -543,7 +551,7 @@ async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<Canc
         let target = if registry::is_script_ext(&hook.source_path) {
             &hook.source_path
         } else if hook.protocol == ToolProtocol::PythonScript {
-            registry::python_script_target(&hook.command, &hook.args).map(|(p, _)| Path::new(p))
+            registry::python_script_target(&hook.command, &hook.args, true).map(|(p, _)| Path::new(p))
                 .or_else(|| interpreter_script(&hook.command, &hook.args).map(Path::new))
                 .unwrap_or_else(|| Path::new(&hook.command))
         } else {

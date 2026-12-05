@@ -33,10 +33,17 @@ def _hi(d):
  try: return bool(os.listdir(d))
  except OSError: return True
 def _get(s,b):
- if b is None: return s.getvalue()
+ if b is None:
+  try: return s.getvalue()
+  except ValueError: return ''
  try: s.flush()
  except Exception: pass
- return b.getvalue().decode('utf-8','replace')
+ try: return b.getvalue().decode('utf-8','replace')
+ except ValueError: return ''
+class _NoClose(io.TextIOWrapper):
+ def close(self):
+  try: self.flush()
+  except Exception: pass
 def _restore(img):
  if img: os.environ.pop('OPENMAX_IMAGE_DIR',None)
  try:
@@ -48,9 +55,9 @@ def _restore(img):
 for raw in pin:
  raw=raw.strip()
  if not raw: continue
- ob=eb=None; out,err=io.StringIO(),io.StringIO(); code=0; img=None
+ ob=eb=None; out,err=io.StringIO(),io.StringIO(); code=0; img=None; ih=False
  try:
-  req=json.loads(raw); p=req['path']; sha=req.get('sha','')
+  req=json.loads(raw); p=req['path']; sha=req.get('sha',''); ih=req.get('kind')=='hook'
   if req.get('syntax_only'):
    try:
     with open(p,'rb') as f: compile(f.read(),p,'exec')
@@ -66,21 +73,21 @@ for raw in pin:
   k=(p,sha)
   if req.get('mode')=='script':
    ob,eb=io.BytesIO(),io.BytesIO()
-   out=io.TextIOWrapper(ob,encoding='utf-8',write_through=True)
-   err=io.TextIOWrapper(eb,encoding='utf-8',write_through=True)
+   out=_NoClose(ob,encoding='utf-8',write_through=True)
+   err=_NoClose(eb,encoding='utf-8',write_through=True)
    oi,oa,op,om=sys.stdin,sys.argv,sys.path[:],sys.modules.get('__main__')
+   ap=os.path.abspath(p); sdir=os.path.dirname(ap); pre_m=set(sys.modules)
    try:
     co=codes.get(k)
     if co is None:
      if len(codes)>=128: codes.clear()
      with open(p,'rb') as f: co=compile(f.read(),p,'exec')
      codes[k]=co
-    ap=os.path.abspath(p)
     sm=types.ModuleType('__main__'); sm.__file__=ap
     sys.modules['__main__']=sm
     sys.stdin=_Stdin(req.get('stdin',''))
     sys.argv=[p]+(req.get('argv') or [])
-    sys.path.insert(0,os.path.dirname(ap))
+    sys.path.insert(0,sdir)
     with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
      exec(co,sm.__dict__)
    except SystemExit as e:
@@ -92,6 +99,10 @@ for raw in pin:
     sys.stdin,sys.argv,sys.path[:]=oi,oa,op
     if om is None: sys.modules.pop('__main__',None)
     else: sys.modules['__main__']=om
+    for mn in list(sys.modules):
+     if mn not in pre_m:
+      mf=getattr(sys.modules.get(mn),'__file__',None) or ''
+      if mf and (mf.startswith(sdir) or mf.startswith(bc)): sys.modules.pop(mn,None)
     _restore(img)
    so,se=_get(out,ob),_get(err,eb)
    proto.write(json.dumps({'ok':code==0,'exit_code':code,'stdout':so,'stderr':se,'has_images':_hi(img)})+'\\n')
@@ -103,7 +114,7 @@ for raw in pin:
       if len(mods)>=128: mods.clear()
       with open(p,'rb') as f: code_obj=compile(f.read(),p,'exec')
       mod=types.ModuleType('_omx_'+sha[:16]); mod.__file__=p; exec(code_obj,mod.__dict__); mods[k]=mod
-     ih=req.get('kind')=='hook'; fn=getattr(mod,'check' if ih else 'run',None)
+     fn=getattr(mod,'check' if ih else 'run',None)
      if fn is None: raise AttributeError(('check' if ih else 'run')+'() not defined in '+p)
      res=fn(req.get('event')) if ih else fn(**(req.get('args') or {}))
    except SystemExit as e:
@@ -139,7 +150,7 @@ class Ex extends Error{constructor(c){super();this.c=c===undefined?0:Number(c)||
 const inp=ifd?fs.createReadStream(null,{fd:ifd,encoding:'utf8'}):process.stdin;\
 (async()=>{for await(const raw of rl.createInterface({input:inp,crlfDelay:Infinity})){const l=raw.trim();if(!l)continue;let out='',err='',img=null;try{\
 const req=JSON.parse(l),ap=path.resolve(req.path),sha=req.sha||'';\
-if(req.syntax_only){const s=fs.readFileSync(ap,'utf8');try{new vm.Script(s,{filename:ap});}catch(e){const m=String(e&&e.message||e);if(ap.endsWith('.mjs')||m.includes('import')||m.includes('export')){const r=cp.spawnSync(process.execPath,['--check',ap],{encoding:'utf8'});if(r.status!==0){send({ok:false,exit_code:1,stdout:'',stderr:(r.stderr||m).trim(),has_images:false});continue;}}else{send({ok:false,exit_code:1,stdout:'',stderr:`${e&&e.name?e.name:'SyntaxError'}: ${m}`,has_images:false});continue;}}send({ok:true,exit_code:0,stdout:'',stderr:'',has_images:false});continue;}\
+if(req.syntax_only){const s=fs.readFileSync(ap,'utf8');try{new vm.Script(s,{filename:ap});}catch(e){const m=String(e&&e.message||e),def=`${e&&e.name?e.name:'SyntaxError'}: ${m}`;const r=cp.spawnSync(process.execPath,['--check',ap],{encoding:'utf8'});if(r.status!==0){const sl=(r.stderr||'').split('\\n').map(x=>x.trim()).find(x=>/^(SyntaxError|Error):/.test(x));send({ok:false,exit_code:1,stdout:'',stderr:sl||def,has_images:false});continue;}}send({ok:true,exit_code:0,stdout:'',stderr:'',has_images:false});continue;}\
 const k=ap+'\\0'+sha;let mod=mods.get(k);if(!mod){if(mods.size>=128)mods.clear();try{delete require.cache[require.resolve(ap)];}catch{}mod=await import(url.pathToFileURL(ap).href+'?v='+sha);mods.set(k,mod);}\
 const ih=req.kind==='hook',fn=mod[ih?'check':'run']||(mod.default&&mod.default[ih?'check':'run']);if(typeof fn!=='function')throw new Error((ih?'check':'run')+'() not defined in '+ap);\
 img=req.image_dir||null;\
@@ -165,7 +176,7 @@ send({ok:code===0,exit_code:code,stdout:out,stderr:err,has_images:hi(img)});\
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WorkerKind { Python, Node, Ndjson(String, Vec<String>), Mcp(String, Vec<String>) }
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct PoolKey(WorkerKind, PathBuf, Option<Vec<String>>, u64);
+struct PoolKey(WorkerKind, PathBuf, Option<Vec<String>>, u64, tokio::runtime::Id);
 struct Worker { child: Child, pid: Option<u32>, stdin: ChildStdin, stdout: BufReader<ChildStdout>, next_id: u64, image_dir: Option<PathBuf> }
 static PGIDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default);
 static POOL: LazyLock<Mutex<HashMap<PoolKey, Vec<Worker>>>> = LazyLock::new(Default::default);
@@ -253,7 +264,7 @@ fn hash_env(allow: Option<&[String]>) -> u64 {
 }
 fn pool_key(kind: WorkerKind, cwd: &Path, allow: Option<Vec<String>>) -> PoolKey {
     let fp = hash_env(allow.as_deref());
-    PoolKey(kind, cwd.to_path_buf(), allow, fp)
+    PoolKey(kind, cwd.to_path_buf(), allow, fp, tokio::runtime::Handle::current().id())
 }
 fn spawn_worker(k: &PoolKey) -> Result<Worker, String> {
     let (prog, args): (&str, Vec<&str>) = match &k.0 {
@@ -354,7 +365,8 @@ async fn run_guarded(
     let fm = pooled.is_none() && matches!(key.0, WorkerKind::Mcp(..));
     let mut w = match pooled { Some(w) => w, None => spawn_worker(&key).map_err(|e| (false, e))? };
     if let Some(data) = want_img_data {
-        if w.image_dir.as_ref().is_none_or(|d| !d.starts_with(data)) {
+        let img_root = data.join("tool-images");
+        if w.image_dir.as_ref().is_none_or(|d| !d.starts_with(&img_root)) {
             if let Some(old) = w.image_dir.take() { let _ = fs::remove_dir_all(&old); }
             w.image_dir = create_image_dir(data);
         }
@@ -395,8 +407,11 @@ async fn run_guarded(
     };
     let Ok(v) = res else { w.kill_now(); return res; };
     let mut pool = lk(&POOL);
-    if pool.values().map(Vec::len).sum::<usize>() >= 16 {
-        if let Some(xs) = pool.values_mut().find(|xs| !xs.is_empty()) { xs.remove(0); }
+    let rt = key.4;
+    if pool.iter().filter(|(k, _)| k.4 == rt).map(|(_, v)| v.len()).sum::<usize>() >= 16 {
+        if let Some((_, xs)) = pool.iter_mut().find(|(k, xs)| k.4 == rt && !xs.is_empty()) { xs.remove(0); }
+    } else if pool.values().map(Vec::len).sum::<usize>() >= 64 {
+        if let Some((_, xs)) = pool.iter_mut().find(|(k, xs)| k.4 != rt && !xs.is_empty()) { xs.remove(0); }
     }
     let list = pool.entry(key).or_default();
     if list.len() < 4 { list.push(w); }
@@ -524,7 +539,7 @@ pub(crate) async fn syntax_check(kind: WorkerKind, path: &Path, sha: &str) -> Re
     #[cfg(not(unix))]
     let dir = abs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let req = json!({"path": abs.display().to_string(), "sha": sha, "syntax_only": true});
-    match run_guarded(pool_key(kind, dir, Some(Vec::new())), Duration::from_secs(5), &CancelToken::default(), Op::Ndjson(req), None).await {
+    match run_guarded(pool_key(kind, dir, Some(Vec::new())), Duration::from_secs(2), &CancelToken::default(), Op::Ndjson(req), None).await {
         Ok(Resp::Ndjson(0, _, _, _)) => Ok(()),
         Ok(Resp::Ndjson(_, _, se, _)) => Err(one_line(se.trim())),
         Ok(_) => unreachable!(),
@@ -536,29 +551,43 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn syntax_check_and_shutdown_pool() {
+        const CHILD: &str = "OPENMAX_TEST_WORKER_SHUTDOWN";
         let dir = std::env::temp_dir().join(format!("omx-worker-ut-{}", uuid::Uuid::new_v4()));
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
-        let (good_py, bad_py, good_js, bad_js) = (dir.join("ok.py"), sub.join("bad.py"), dir.join("ok.js"), sub.join("bad.js"));
+        let (good_py, bad_py, good_js, good_esm, bad_js) = (dir.join("ok.py"), sub.join("bad.py"), dir.join("ok.js"), sub.join("ok.mjs"), sub.join("bad.js"));
         std::fs::write(&good_py, "def run(x: int) -> int:\n    return x + 1\n").unwrap();
         std::fs::write(&bad_py, "def run(:\n    pass\n").unwrap();
         std::fs::write(&good_js, "module.exports = { run: (a) => a.x };\n").unwrap();
+        std::fs::write(&good_esm, "export const run = (a) => a.x;\n").unwrap();
         std::fs::write(&bad_js, "function ( {\n").unwrap();
         assert!(syntax_check(WorkerKind::Python, &good_py, "s1").await.is_ok());
         let py_err = syntax_check(WorkerKind::Python, &bad_py, "s2").await.unwrap_err();
         assert!(py_err.starts_with("SyntaxError:") && !py_err.contains("Traceback"), "py_err={py_err}");
         assert!(syntax_check(WorkerKind::Node, &good_js, "s3").await.is_ok());
+        assert!(syntax_check(WorkerKind::Node, &good_esm, "s3e").await.is_ok());
         let js_err = syntax_check(WorkerKind::Node, &bad_js, "s4").await.unwrap_err();
         assert!(js_err.starts_with("SyntaxError:") && !js_err.contains("at "), "js_err={js_err}");
-        // Cross-subdir syntax_check shares ONE Python and ONE Node worker keyed on "/".
+        // Cross-subdir syntax_check shares ONE Python and ONE Node worker keyed on "/" for this runtime.
+        let rt = tokio::runtime::Handle::current().id();
         #[cfg(unix)]
         {
             let pool = POOL.lock().unwrap();
-            assert_eq!(pool.keys().filter(|k| matches!(k.0, WorkerKind::Python) && k.1 == Path::new("/")).count(), 1);
-            assert_eq!(pool.keys().filter(|k| matches!(k.0, WorkerKind::Node) && k.1 == Path::new("/")).count(), 1);
+            assert_eq!(pool.keys().filter(|k| k.4 == rt && matches!(k.0, WorkerKind::Python) && k.1 == Path::new("/")).count(), 1);
+            assert_eq!(pool.keys().filter(|k| k.4 == rt && matches!(k.0, WorkerKind::Node) && k.1 == Path::new("/")).count(), 1);
         }
-        shutdown_pool();
-        assert!(POOL.lock().unwrap().is_empty() && PGIDS.lock().unwrap().is_empty());
+        if std::env::var_os(CHILD).is_some() {
+            shutdown_pool();
+            assert!(POOL.lock().unwrap().is_empty() && PGIDS.lock().unwrap().is_empty());
+        } else {
+            let mut pool = lk(&POOL);
+            pool.retain(|k, _| k.4 != rt);
+            drop(pool);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "worker::tests::syntax_check_and_shutdown_pool"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success(), "child shutdown test failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

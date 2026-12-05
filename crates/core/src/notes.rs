@@ -477,15 +477,50 @@ fn fast_git_snap(root: &Path, tracked: &Stamps, snap: &mut Stamps) -> bool {
 }
 #[cfg(not(unix))]
 fn fast_git_snap(_: &Path, _: &Stamps, _: &mut Stamps) -> bool { false }
-fn snapshot_ws(root: &Path, is_git: bool, top: Opt<&Path>, tracked: &Stamps) -> Stamps {
+#[cfg(unix)]
+type GitIdxMeta = (u64, u64, u64, (i64, u32), (i64, u32));
+#[cfg(not(unix))]
+type GitIdxMeta = (u64,);
+type GitIdxSig = (GitIdxMeta, Opt<String>, bool);
+fn read_git_idx_sig(root: &Path) -> Opt<(GitIdxMeta, Opt<String>)> {
+    let (_, gitdir, _) = resolve_git_dirs(root)?;
+    let m = fs::metadata(gitdir.join("index")).ok()?;
+    #[cfg(unix)]
+    let im = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino(), m.len(), (m.mtime(), m.mtime_nsec() as u32), (m.ctime(), m.ctime_nsec() as u32))
+    };
+    #[cfg(not(unix))]
+    let im = (m.len(),);
+    Some((im, git_head(root)))
+}
+fn snapshot_ws(root: &Path, is_git: bool, top: Opt<&Path>, tracked: &Stamps, idx_sig: &std::sync::Mutex<Opt<GitIdxSig>>) -> Stamps {
     let mut snap: Stamps = tracked.keys().map(|p| (p.clone(), snap_stamp(p))).collect();
     if !is_git {
         for (p, st) in walk_nongit(root).0 { snap.entry(p).or_insert(st); }
         return snap;
     }
-    if fast_git_snap(root, tracked, &mut snap) { return snap; }
+    let cur_sig = read_git_idx_sig(root);
+    let can_fast = cur_sig.as_ref().is_some_and(|(im, hd)| {
+        idx_sig.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(pm, phd, clean_idx)| *clean_idx && pm == im && phd == hd)
+    });
+    if can_fast && fast_git_snap(root, tracked, &mut snap) { return snap; }
     let top = top.unwrap_or(root);
     let raw = git_out(root, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-unormal", "--", "."]);
+    let mut has_staged = false;
+    {
+        let mut it = raw.split('\0');
+        while let Some(e) = it.next() {
+            let b = e.as_bytes();
+            if b.len() >= 4 && b[2] == b' ' {
+                if b[0] != b' ' && b[0] != b'?' { has_staged = true; }
+                if matches!(b[0], b'R' | b'C') || matches!(b[1], b'R' | b'C') { let _ = it.next(); }
+            }
+        }
+    }
+    if let Some((im, hd)) = cur_sig {
+        *idx_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some((im, hd, !has_staged));
+    }
     for (_, p) in parse_porcelain_z(&raw, top) {
         if !is_meta(&p.strip_prefix(root).unwrap_or(&p).to_string_lossy()) {
             snap.entry(p.clone()).or_insert_with(|| snap_stamp(&p));
@@ -978,7 +1013,7 @@ fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
         if let Some(p) = m { (w, r) = (r[p + 1], &r[p + 2..]); }
     }
     match w {
-        "pytest" if !flag(r, "--collect-only|--co") => Some(("pytest", flag(r, "-k|-m|--filter") || pos_v(r, PVAL, py_p))),
+        "pytest" if !flag(r, "--collect-only|--co") => Some(("pytest", flag(r, "-k|-m|--filter|--lf|--last-failed") || pos_v(r, PVAL, py_p))),
         "unittest" => Some(("unittest", flag(r, "-k") || pos_v(r, UVAL, |x| x != "discover"))),
         "cargo" => {
             let p = r.iter().position(|a| !a.starts_with(['-', '+']))?;
@@ -994,8 +1029,11 @@ fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
         }
         "npm" | "pnpm" | "yarn" | "bun" => match r {
             ["test" | "t", a @ ..] | ["run", "test", a @ ..] if !flag(a, "--listTests") => {
-                let tail = a.split(|&x| x == "--").nth(1).unwrap_or(&[]);
-                Some(("npm test", js_f(a) || pos_v(tail, JSVAL, |_| true)))
+                let mut sp = a.split(|&x| x == "--");
+                let head = sp.next().unwrap_or(&[]);
+                let tail = sp.next().unwrap_or(&[]);
+                let head_narrow = w != "npm" && pos_v(head, JSVAL, |_| true);
+                Some(("npm test", js_f(a) || head_narrow || pos_v(tail, JSVAL, |_| true)))
             }
             _ => None,
         },
@@ -1021,12 +1059,14 @@ fn is_nonmut_tail_check(c: &str) -> bool {
     if has_file_redir(c) || c.contains("<<") || is_bash_file_edit(c) { return false; }
     let ws = shell_words(c);
     let (w, r) = seg_cmd_slice(&ws);
+    let has_mut_flag = |args: &[&str]| args.iter().any(|&a| matches!(a, "--fix" | "--write" | "-w" | "format" | "fmt") || a.starts_with("--fix=") || a.starts_with("--write="));
     match w {
-        "true" | ":" | "ruff" | "mypy" | "flake8" | "eslint" | "tsc" | "pyright" | "shellcheck" | "hadolint" => true,
+        "true" | ":" | "mypy" | "flake8" | "tsc" | "pyright" | "shellcheck" | "hadolint" => true,
+        "ruff" | "eslint" | "prettier" | "biome" => !has_mut_flag(r),
         "cargo" => r.iter().find(|a| !a.starts_with(['-', '+'])).is_some_and(|&s| matches!(s, "check" | "clippy" | "doc")),
         "go" => matches!(r.first().copied(), Some("vet" | "build")),
         "npm" | "pnpm" | "yarn" | "bun" => matches!(r, ["run", "lint" | "typecheck" | "check" | "build", ..] | ["lint" | "typecheck" | "check", ..]),
-        "npx" | "pnpx" | "bunx" => r.first().is_some_and(|&a| matches!(a, "tsc" | "eslint" | "prettier" | "biome")),
+        "npx" | "pnpx" | "bunx" => r.first().is_some_and(|&a| matches!(a, "tsc" | "eslint" | "prettier" | "biome")) && !has_mut_flag(&r[1..]),
         _ => false,
     }
 }
@@ -1035,6 +1075,7 @@ fn test_runner_segments(cmd: &str) -> Vec<(&'static str, bool, bool)> {
     let cleaned: Vec<&str> = segs.iter().map(|(raw, _)| clean_seg(raw)).collect();
     let last_mut = cleaned.iter().enumerate().rev().find_map(|(i, c)| (!is_nonmut_tail_check(c)).then_some(i));
     cleaned.iter().enumerate().filter_map(|(idx, c)| {
+        if idx > 0 && segs[idx - 1].1 == ShellOp::Or { return None; }
         let (rn, nr) = parse_test_runner_seg(c)?;
         Some((rn, nr, last_mut.is_none_or(|m| idx >= m)))
     }).collect()
@@ -1109,6 +1150,7 @@ pub(crate) struct ClosingState {
     pub(crate) failed_test_cmds: Vec<(&'static str, bool, String)>,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     last_ws: Opt<Stamps>,
+    git_idx_sig: std::sync::Mutex<Opt<GitIdxSig>>,
     dirty_cache: std::sync::atomic::AtomicU8,
     single_ro: (u8, usize),
     slice: (Opt<(String, u8)>, usize),
@@ -1205,7 +1247,12 @@ impl<'a> ClosingCheck<'a> {
     fn snap(&self) -> Stamps {
         let local_git = self.root_canon.join(".git").exists();
         let top = if local_git { Some(self.root_canon.as_path()) } else { self.git_top.as_deref() };
-        snapshot_ws(&self.root_canon, self.is_git || local_git, top, &self.st.mutated)
+        snapshot_ws(&self.root_canon, self.is_git || local_git, top, &self.st.mutated, &self.st.git_idx_sig)
+    }
+    pub(crate) fn mark_par_wave_dirty(&mut self) {
+        self.st.verified.clear();
+        self.st.had_full_suite_pass = false;
+        self.st.dirty_cache.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &Val) -> Opt<&'static str> {
         let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;

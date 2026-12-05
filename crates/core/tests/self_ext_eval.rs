@@ -1285,7 +1285,7 @@ async fn legacy_toml_python_script_auto_warms_respects_env_exit_buffer_argv_and_
     );
     t.write(
         ".openmax/hooks/py_legacy.toml",
-        "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"python3\"\nargs = [\"-O\", \"scripts/py_hook.py\"]\n",
+        "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"python3\"\nargs = [\"-u\", \"scripts/py_hook.py\"]\n",
     );
 
     let reg = t.registry();

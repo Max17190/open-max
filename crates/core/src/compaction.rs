@@ -627,7 +627,9 @@ impl EpochController {
         // L0.3: Deterministic zero-LLM-call Rent-or-Buy observation pruner on >=400k windows.
         // Runs before a full-epoch fold (avoiding it whenever pruning drops `act` below `c`)
         // or proactively when `act >= 85%` of `cap` with `D >= 40k` and `S > 0`.
-        if !is_f && ep.context_tokens >= 400_000 && s.compaction_tokens.is_none() && self.turns_since_fold > 0 && !self.spec_audited {
+        let is_cut = |c: &str| c.starts_with("[reply cut:") || c.starts_with("[empty reply:");
+        let cut = ms.last().is_some_and(|m| m.harness_note && m.content.as_deref().is_some_and(is_cut));
+        if !is_f && !cut && ep.context_tokens >= 400_000 && s.compaction_tokens.is_none() && self.turns_since_fold > 0 && !self.spec_audited {
             let win = to_real(b, ctx.factor);
             let t1 = t1_end(ms);
             let rd = self.tier2_read_cached(ms, t1, ctx.factor, ctx.estimate);
@@ -777,42 +779,47 @@ fn plan_stale_observations(
         let Some(id) = m.tool_call_id.as_deref() else { continue };
         let content = m.content.as_deref().unwrap_or("");
         let is_err = content.starts_with("Error: ");
-        let is_real_read = !is_err
+        let is_full_read = !is_err
             && !is_obs_prune_stub(m)
             && content != ARCHIVED_READ_STUB
-            && !content.contains(crate::tools::UNCHANGED_READ_PREFIX);
-        tool_state.insert(id, (is_err, is_real_read));
+            && !content.contains(crate::tools::UNCHANGED_READ_PREFIX)
+            && !content.contains("\n[outline:")
+            && matches!(crate::tools::parse_read_span(content), Some((1, _, true, false)));
+        tool_state.insert(id, (is_err, is_full_read));
     }
 
     let mut last_touch: HashMap<PathBuf, usize> = HashMap::new();
-    let mut call_meta: HashMap<&str, (usize, &str, Vec<PathBuf>)> = HashMap::new();
+    let mut call_meta: HashMap<&str, (usize, &str, Vec<PathBuf>, bool)> = HashMap::new();
     for (idx, m) in ms.iter().enumerate().skip(t1) {
         if m.role != "assistant" { continue; }
         for c in m.tool_calls.iter().flatten() {
             let name = c.function.name.as_str();
-            let (is_err, is_real_read) = tool_state.get(c.id.as_str()).copied().unwrap_or((false, false));
+            let (is_err, is_full_read) = tool_state.get(c.id.as_str()).copied().unwrap_or((false, false));
             let parsed = serde_json::from_str::<Value>(&c.function.arguments).ok();
+            let promoted_read = (name == "bash")
+                .then(|| parsed.as_ref().and_then(|v| v["command"].as_str()).and_then(crate::tools::try_promote_pure_read_bash))
+                .flatten();
             if matches!(name, "edit_file" | "write_file") && !is_err {
                 if let Some(v) = parsed.as_ref() {
                     for p in crate::tools::edit_target_paths(v) {
                         last_touch.insert(norm_tool_path(root, &p), idx);
                     }
                 }
-            } else if name == "read_file" {
-                let paths: Vec<PathBuf> = parsed
-                    .as_ref()
+            } else if name == "read_file" || promoted_read.is_some() {
+                let rv = promoted_read.as_ref().or(parsed.as_ref());
+                let paths: Vec<PathBuf> = rv
                     .map(|v| crate::tools::read_target_paths(v).into_iter().map(|p| norm_tool_path(root, &p)).collect())
                     .unwrap_or_default();
-                if is_real_read {
+                if is_full_read {
                     for p in &paths {
                         last_touch.insert(p.clone(), idx);
                     }
                 }
                 if idx < tail {
-                    call_meta.insert(c.id.as_str(), (idx, name, paths));
+                    call_meta.insert(c.id.as_str(), (idx, name, paths, true));
                 }
             } else if idx < tail && matches!(name, "bash" | "grep") {
-                call_meta.insert(c.id.as_str(), (idx, name, Vec::new()));
+                call_meta.insert(c.id.as_str(), (idx, name, Vec::new(), false));
             }
         }
     }
@@ -830,19 +837,19 @@ fn plan_stale_observations(
         let msg_tok = to_real(est(m), f);
         if msg_tok <= OBS_PRUNE_MIN_MSG_TOKENS { continue; }
         let Some(id) = m.tool_call_id.as_deref() else { continue };
-        let Some(&(call_idx, tool_name, ref read_paths)) = call_meta.get(id) else { continue };
-        let stale = match tool_name {
-            "read_file" => !read_paths.is_empty()
-                && read_paths.iter().all(|p| last_touch.get(p).is_some_and(|&later| later > call_idx)),
-            "bash" | "grep" => true,
-            _ => false,
+        let Some(&(call_idx, tool_name, ref read_paths, is_read)) = call_meta.get(id) else { continue };
+        let stale = if is_read {
+            !read_paths.is_empty()
+                && read_paths.iter().all(|p| last_touch.get(p).is_some_and(|&later| later > call_idx))
+        } else {
+            matches!(tool_name, "bash" | "grep")
         };
         if !stale { continue; }
         let stub = format!("[pruned: {tool_name} ({}B)]", content.len());
         let stub_tok = to_real(estimate_tokens(stub.len()) + 8, f);
         let saved_tok = msg_tok.saturating_sub(stub_tok);
         if saved_tok == 0 { continue; }
-        cands.push(PrunePick { idx: i, saved_tok, stub, is_read: tool_name == "read_file" });
+        cands.push(PrunePick { idx: i, saved_tok, stub, is_read });
     }
     if cands.is_empty() { return None; }
 
@@ -1404,6 +1411,11 @@ fn scrub_and_collect_tail_paths(root: &Path, tail: &mut [Msg]) -> Paths {
                     let rd = n == "read_file";
                     let ps = if rd { crate::tools::read_target_paths(&v) } else { crate::tools::edit_target_paths(&v) };
                     pend.insert(c.id.clone(), (rd, ps.iter().filter_map(|p| canon(p)).collect::<Vec<_>>()));
+                } else if n == "bash" {
+                    if let Some(ra) = v["command"].as_str().and_then(crate::tools::try_promote_pure_read_bash) {
+                        let ps = crate::tools::read_target_paths(&ra);
+                        pend.insert(c.id.clone(), (true, ps.iter().filter_map(|p| canon(p)).collect::<Vec<_>>()));
+                    }
                 }
             }
         } else if m.role == "tool" {

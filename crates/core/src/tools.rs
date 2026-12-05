@@ -2477,15 +2477,14 @@ impl NotRegular {
     }
 }
 pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotRegular> {
+    if let Some(bad) = fs::metadata(path).ok().as_ref().and_then(not_regular) {
+        return Err(bad);
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(NotRegular::Io(e)),
-        Err(e) => return Err(fs::metadata(path).ok().as_ref().and_then(not_regular).unwrap_or(NotRegular::Io(e))),
-    };
+    let file = opts.open(path).map_err(NotRegular::Io)?;
     let meta = file.metadata().map_err(NotRegular::Io)?;
     not_regular(&meta).map_or(Ok((file, meta)), Err)
 }
@@ -3280,19 +3279,38 @@ fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     while b != 0 { let r = a % b; a = b; b = r; }
     a
 }
-fn detect_indent_unit<'a>(lines: impl Iterator<Item = &'a str>, base: &str) -> String {
-    let (mut has_tab, mut space_gcd) = (false, 0usize);
-    for l in lines.filter(|l| !l.trim().is_empty()) {
-        let rel = l.strip_prefix(base).unwrap_or(l);
-        let ind = leading_indent(rel);
+fn exact_indent_levels<'a>(lines: impl Iterator<Item = &'a str>, base: &str) -> Option<(String, Vec<Option<usize>>)> {
+    let collected: Vec<&str> = lines.collect();
+    let (mut has_tab, mut has_space, mut unit_len) = (false, false, 0usize);
+    for &l in &collected {
+        if l.trim().is_empty() { continue; }
+        let ind = leading_indent(l.strip_prefix(base).unwrap_or(l));
         if ind.is_empty() { continue; }
-        if ind.contains('\t') { has_tab = true; }
-        else { space_gcd = if space_gcd == 0 { ind.len() } else { gcd_usize(space_gcd, ind.len()) }; }
+        let (t, sp) = (ind.contains('\t'), ind.contains(' '));
+        if t && sp { return None; }
+        if t { has_tab = true; } else { has_space = true; unit_len = if unit_len == 0 { ind.len() } else { gcd_usize(unit_len, ind.len()) }; }
     }
-    if has_tab { "\t".into() }
-    else if space_gcd > 0 { " ".repeat(space_gcd.clamp(1, 8)) }
-    else if base.contains('\t') { "\t".into() }
-    else { "    ".into() }
+    if has_tab && has_space { return None; }
+    let unit: String = if has_tab { "\t".into() }
+    else if unit_len > 0 {
+        if !(2..=8).contains(&unit_len) { return None; }
+        " ".repeat(unit_len)
+    } else if base.contains('\t') { "\t".into() }
+    else { "    ".into() };
+    let mut levels = Vec::with_capacity(collected.len());
+    for &l in &collected {
+        if l.trim().is_empty() { levels.push(None); continue; }
+        let ind = leading_indent(l.strip_prefix(base).unwrap_or(l));
+        if ind.is_empty() { levels.push(Some(0)); continue; }
+        if unit == "\t" {
+            if !ind.bytes().all(|b| b == b'\t') { return None; }
+            levels.push(Some(ind.len()));
+        } else {
+            if !ind.bytes().all(|b| b == b' ') || !ind.len().is_multiple_of(unit.len()) { return None; }
+            levels.push(Some(ind.len() / unit.len()));
+        }
+    }
+    Some((unit, levels))
 }
 enum IndentMatch {
     None,
@@ -3336,9 +3354,11 @@ fn find_unique_rel_span_in(hay: &[NormLine<'_>], needle: &str, hint_line: Option
         };
     }
     // Fallback for nested tabs-vs-spaces or different indent width when common-base indent fails.
+    // Strictly requires exact per-line nesting-level parity and distinct indent units so control flow is never corrupted.
     let non_empty = want.iter().filter(|l| !l.0.trim().is_empty()).count();
     let trimmed_chars: usize = want.iter().map(|l| l.0.trim_start_matches([' ', '\t']).len()).sum();
     if non_empty < 2 && trimmed_chars < 16 { return IndentMatch::None; }
+    let Some((want_unit, want_levels)) = exact_indent_levels(want.iter().map(|l| l.0), want_base) else { return IndentMatch::None };
     let stripped_want: Vec<&str> = want.iter().map(|l| l.0.trim_start_matches([' ', '\t'])).collect();
     let mut strip_matches = Vec::new();
     for s in 0..=(hay.len() - m) {
@@ -3346,26 +3366,26 @@ fn find_unique_rel_span_in(hay: &[NormLine<'_>], needle: &str, hint_line: Option
         if (0..m).all(|k| hay[s + k].0.trim_start_matches([' ', '\t']) == stripped_want[k] && (!want[k].4 || hay[s + k].4))
             && (0..m).any(|k| hay[s + k].0 != want[k].0)
         {
+            let hay_base = common_indent(hay[s..s + m].iter().map(|l| l.0));
+            let Some((hay_unit, hay_levels)) = exact_indent_levels(hay[s..s + m].iter().map(|l| l.0), hay_base) else { continue };
+            if hay_unit == want_unit || hay_levels != want_levels { continue; }
             let end = if last_nl { hay[s + m - 1].3 } else { hay[s + m - 1].2 };
-            strip_matches.push((s + 1, hay[s].1, end, s));
+            strip_matches.push((s + 1, hay[s].1, end, hay_base, hay_unit));
         }
     }
     if strip_matches.len() > 1 {
         if let Some(hl) = hint_line {
-            let near: Vec<_> = strip_matches.iter().copied().filter(|&(ln, _, _, _)| ln.abs_diff(hl) <= 15).collect();
+            let near: Vec<_> = strip_matches.iter().filter(|&&(ln, _, _, _, _)| ln.abs_diff(hl) <= 15).cloned().collect();
             if near.len() == 1 { strip_matches = near; }
         }
     }
     match strip_matches.len() {
         0 => IndentMatch::None,
         1 => {
-            let (_, start, end, s) = strip_matches.pop().unwrap();
-            let hay_base = common_indent(hay[s..s + m].iter().map(|l| l.0));
-            let hay_unit = detect_indent_unit(hay[s..s + m].iter().map(|l| l.0), hay_base);
-            let want_unit = detect_indent_unit(want.iter().map(|l| l.0), want_base);
+            let (_, start, end, hay_base, hay_unit) = strip_matches.pop().unwrap();
             IndentMatch::Unique { start, end, hay_base: hay_base.into(), want_base: want_base.into(), units: Some((want_unit, hay_unit)) }
         }
-        _ => IndentMatch::Ambiguous(strip_matches.into_iter().map(|(ln, _, _, _)| ln).collect()),
+        _ => IndentMatch::Ambiguous(strip_matches.into_iter().map(|(ln, _, _, _, _)| ln).collect()),
     }
 }
 fn convert_rel_indent(rel_ind: &str, want_unit: &str, hay_unit: &str, out: &mut String) {
@@ -3890,7 +3910,6 @@ fn edit_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool, ca
             HashSet::<PathBuf>::new(),
             Vec::<(usize, String, String)>::new(),
         );
-        let (mut failed_unresolved, mut has_escape) = (0usize, false);
         for (idx, entry) in entries.iter().enumerate() {
             let resolved = file_path_arg(entry).and_then(|r| resolve_write_path(root, r, false, allow_outside_root).ok());
             if resolved.as_ref().is_some_and(|p| failed_paths.contains(p)) { continue; }
@@ -3907,8 +3926,7 @@ fn edit_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool, ca
                 Ok(None) => {}
                 Err(e) => {
                     if cancel.is_cancelled() { return Err(e); }
-                    if e.contains("path escapes the project root") { has_escape = true; }
-                    if let Some(p) = resolved { failed_paths.insert(p); } else { failed_unresolved += 1; }
+                    if let Some(p) = resolved { failed_paths.insert(p); }
                     if errors.len() < 4 {
                         let rel = file_path_arg(entry).unwrap_or("?").to_string();
                         errors.push((idx, rel, e));
@@ -3917,21 +3935,6 @@ fn edit_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool, ca
             }
         }
         if !errors.is_empty() {
-            prepared.retain(|e| !failed_paths.contains(&e.path));
-            let failed_files = failed_paths.len() + failed_unresolved;
-            if !prepared.is_empty() && !has_escape && prepared.len() + failed_files >= 2 {
-                let applied_paths: Vec<String> = prepared.iter().map(|e| e.rel.clone()).collect();
-                let (n, m) = (prepared.len(), prepared.len() + failed_files);
-                let committed = commit_prepared_edits(root, prepared, allow_outside_root, skip)?;
-                let fail_summary: Vec<String> = errors.into_iter().map(|(idx, rel, e)| format!("files[{idx}] ({rel}): {e}")).collect();
-                let output = format!(
-                    "applied {n}/{m} files: {}; failed: {}\n{}",
-                    applied_paths.join(", "),
-                    fail_summary.join("\n---\n"),
-                    committed.output,
-                );
-                return Ok(ToolOutcome { ok: false, output, diff: committed.diff, read_snapshots: committed.read_snapshots, ..Default::default() });
-            }
             let formatted: Vec<String> = errors.into_iter().map(|(idx, rel, e)| {
                 let suf = if e.to_ascii_lowercase().contains("nothing was written") { "" } else { " Nothing was written." };
                 format!("files[{idx}] ({rel}): {e}{suf}")
@@ -7479,17 +7482,22 @@ mod tests {
             {"path": "p_bad.rs", "old_string": "const C: i32 = 999;", "new_string": "const C: i32 = 33;"},
             {"path": "p_ok2.rs", "old_string": "const B: i32 = 2;", "new_string": "const B: i32 = 22;"},
         ]});
-        let mut partial = edit_file(&root, &batch_args);
-        assert!(!partial.ok, "partial batch must report ok=false");
-        assert!(partial.output.contains("applied 2/3 files: p_ok1.rs, p_ok2.rs; failed:"), "{}", partial.output);
-        assert!(partial.output.contains("p_bad.rs") && partial.output.contains("Closest match"), "{}", partial.output);
-        assert_eq!(std::fs::read_to_string(root.join("p_ok1.rs")).unwrap(), "const A: i32 = 11;\n");
-        assert_eq!(std::fs::read_to_string(root.join("p_ok2.rs")).unwrap(), "const B: i32 = 22;\n");
+        let atomic_multi = edit_file(&root, &batch_args);
+        assert!(!atomic_multi.ok, "multi-file batch with error must report ok=false");
+        assert!(atomic_multi.output.contains("p_bad.rs") && atomic_multi.output.contains("Closest match"), "{}", atomic_multi.output);
+        assert_eq!(std::fs::read_to_string(root.join("p_ok1.rs")).unwrap(), "const A: i32 = 1;\n", "atomic rollback preserves p_ok1.rs");
+        assert_eq!(std::fs::read_to_string(root.join("p_ok2.rs")).unwrap(), "const B: i32 = 2;\n", "atomic rollback preserves p_ok2.rs");
         assert_eq!(std::fs::read_to_string(root.join("p_bad.rs")).unwrap(), "const C: i32 = 3;\nconst D: i32 = 4;\n");
-        assert_eq!(partial.read_snapshots.len(), 2, "read_snapshots only for written files");
-        let snap_names: Vec<_> = partial.read_snapshots.iter().filter_map(|s| s.path.file_name().and_then(|n| n.to_str())).collect();
-        assert!(snap_names.contains(&"p_ok1.rs") && snap_names.contains(&"p_ok2.rs") && !snap_names.contains(&"p_bad.rs"));
-        rcache.observe("edit_file", &batch_args, &mut partial, false);
+        assert!(atomic_multi.read_snapshots.is_empty());
+        // H4: mismatched control-flow indentation MUST NOT match silently!
+        std::fs::write(root.join("ctrl.py"), "def process(items):\n    for x in items:\n        if x > 0:\n            total += x\n        return total\n").unwrap();
+        let bad_indent = edit_file(&root, &json!({
+            "path": "ctrl.py",
+            "old_string": "if x > 0:\n    total += x\n    return total",
+            "new_string": "if x > 0:\n    total += x * 2\n    return total"
+        }));
+        assert!(!bad_indent.ok, "must refuse control-flow-corrupting indent mismatch: {}", bad_indent.output);
+        let _ = rcache;
         // Single-file duplicate-path batch remains strictly atomic!
         std::fs::write(root.join("atomic_one.rs"), "let x = 1;\nlet y = 2;\n").unwrap();
         let atomic_fail = edit_file(&root, &json!({"files": [

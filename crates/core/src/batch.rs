@@ -128,9 +128,6 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     it.next().is_some_and(ok) && it.all(ok)
 }
 pub(crate) fn is_safe_parallel_bash(cmd: &str) -> bool {
-    const G_RO: &str = "diff|log|show|grep|rev-parse|describe|ls-files|ls-tree|blame|shortlog|cat-file|diff-tree|merge-base|name-rev|show-ref|for-each-ref";
-    const BARRIER_BINS: &str = "cd|pushd|popd|install|apt|apt-get|dpkg|yum|dnf|pacman|brew|apk|zypper|pip|pip3|pipx|conda|mamba|rustup|composer|gem|opam|rm|rmdir|mv|cp|ln|mkdir|touch|chmod|chown|chgrp|patch|dd|truncate|tee|tar|unzip|zip|gzip|gunzip|bzip2|xz|kill|pkill|killall|setsid|nohup|disown|screen|tmux|systemctl|service";
-    const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     let t = cmd.trim();
     if t.is_empty()
         || t.contains("$(")
@@ -144,12 +141,14 @@ pub(crate) fn is_safe_parallel_bash(cmd: &str) -> bool {
     {
         return false;
     }
+    if is_safe_parallel_ro_bash(t) { return true; }
     let segs = crate::notes::split_shell_segments(t);
     if segs.is_empty() || segs.iter().any(|(_, op)| *op == crate::notes::ShellOp::Bg) { return false; }
+    let has_mut_flag = |args: &[&str]| args.iter().any(|&a| matches!(a, "--fix" | "--write" | "-w" | "format" | "fmt") || a.starts_with("--fix=") || a.starts_with("--write="));
     let ok = |raw: &str| {
+        if is_safe_parallel_ro_bash(raw) { return true; }
         let c = crate::notes::clean_seg(raw);
         let ws = crate::notes::shell_words(c);
-        let no_opt_env = ws.iter().take_while(|w| w.contains('=')).any(|w| *w == "GIT_OPTIONAL_LOCKS=0");
         let (mut w, mut r) = crate::notes::seg_cmd_slice(&ws);
         while matches!(w, "timeout" | "nice" | "ionice" | "time") {
             let next = if w == "timeout" {
@@ -166,35 +165,16 @@ pub(crate) fn is_safe_parallel_bash(cmd: &str) -> bool {
             };
             (w, r) = crate::notes::seg_cmd_slice(next);
         }
-        if w.is_empty() || crate::notes::has_tok(BARRIER_BINS, w) { return false; }
         let sub = r.iter().copied().find(|a| !a.starts_with(['-', '+']));
         match w {
-            "git" => {
-                let mut no_locks = no_opt_env;
-                let (mut i, mut gsub) = (0, None);
-                while let Some(&a) = r.get(i) {
-                    if a == "--no-optional-locks" && gsub.is_none() { no_locks = true; }
-                    if gsub.is_none() && (a.starts_with("-c") || a.starts_with("--config-env")) { return false; }
-                    if a == "-o" || a.starts_with("--output") || a == "--ext-diff" { return false; }
-                    if gsub.is_none() && !a.starts_with('-') { gsub = Some(a); }
-                    i += 1 + usize::from(gsub.is_none() && matches!(a, "-C" | "--git-dir" | "--work-tree" | "--namespace"));
-                }
-                match gsub {
-                    Some("status") => no_locks,
-                    Some("branch") => r.contains(&"--list"),
-                    Some(s) => crate::notes::has_tok(G_RO, s),
-                    None => false,
-                }
-            }
-            "npm" | "pnpm" | "yarn" | "bun" => !sub.is_some_and(|s| crate::notes::has_tok("install|i|ci|add|remove|rm|uninstall|update|upgrade|link|unlink|init|create", s)),
-            "uv" => !sub.is_some_and(|s| crate::notes::has_tok("pip|sync|add|remove|venv|tool|init|lock", s)),
-            "poetry" | "bundle" => !sub.is_some_and(|s| crate::notes::has_tok("install|add|remove|update|lock", s)),
-            "cargo" => !sub.is_some_and(|s| crate::notes::has_tok("install|uninstall|add|remove|update|clean|init|new|publish", s)),
-            "go" => !sub.is_some_and(|s| crate::notes::has_tok("get|install|mod", s)),
-            "sed" | "perl" | "awk" => !r.iter().take_while(|&&a| a != "--").any(|a| crate::notes::is_inplace_flag(a)),
-            "find" => !r.iter().any(|a| crate::notes::has_tok(F_WR, a.trim_matches(['\'', '"']))),
-            "sort" | "tree" => !r.iter().any(|a| *a == "-o" || a.starts_with("--output") || (a.len() > 1 && a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))),
-            _ => true,
+            "pytest" | "mypy" | "flake8" | "tsc" | "pyright" | "shellcheck" | "jest" | "vitest" | "mocha" => true,
+            "ruff" | "eslint" | "prettier" | "biome" => !has_mut_flag(r),
+            "python" | "python3" => r.windows(2).any(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest" | "mypy" | "py_compile")),
+            "cargo" => sub.is_some_and(|s| matches!(s, "test" | "check" | "clippy" | "doc" | "metadata")),
+            "go" => sub.is_some_and(|s| matches!(s, "test" | "vet" | "list")),
+            "npm" | "pnpm" | "yarn" | "bun" => matches!(r, ["test" | "t" | "lint" | "typecheck" | "check", ..] | ["run", "test" | "lint" | "typecheck" | "check", ..] | ["exec", "pytest" | "jest" | "vitest" | "mocha" | "tsc", ..]),
+            "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}" => r.contains(&"--check") && !r.contains(&"--run-examples"),
+            _ => false,
         }
     };
     let mut it = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('#'));
@@ -390,29 +370,34 @@ impl ToolRoundCtx<'_, '_> {
         if notes.is_empty() && *self.mode == ApprovalMode::Auto && self.hooks.fail_closed_reason().is_none() {
             let fresh = Registry::build(&self.core.data_dir, self.root);
             let fresh_perms = crate::permissions::Permissions::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
-            let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
-            let mut ex_caps = self.caps;
-            ex_caps.images = false;
-            for spec in &fresh.tools {
-                let crate::registry::ToolKind::External(ext) = &spec.kind else { continue };
-                let Some(ex) = &ext.example else { continue };
-                if spec.mutating || !ext.env.is_empty() { continue; }
-                let src = ext.source_path.canonicalize().unwrap_or_else(|_| ext.source_path.clone());
-                if !written_set.contains(&src) { continue; }
-                let allow_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
-                if !allow_p(tools::evaluate_permissions(self.perms, &spec.name, &ex.args)) || !allow_p(fresh_perms.evaluate(&spec.name, &ex.args)) {
-                    continue;
-                }
-                if !matches!(self.hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow) {
-                    continue;
-                }
-                match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, ex_caps, self.cancel.clone())).await {
-                    Err(_) => notes.push(format!("{}: [example] check timed out (>2s)", spec.name)),
-                    Ok(res) if !res.ok => notes.push(format!("{}: [example] check failed: {}", spec.name, crate::text::one_line(&res.output))),
-                    Ok(res) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&res.output))) => {
-                        notes.push(format!("{}: [example] output did not match expect_regex", spec.name));
+            let fresh_hooks = Hooks::discover_for_mode(self.root, &self.core.data_dir, *self.mode);
+            if fresh_hooks.fail_closed_reason().is_none() {
+                let written_set: std::collections::HashSet<PathBuf> = ext_targets.iter().map(|(_, a)| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+                let mut ex_caps = self.caps;
+                ex_caps.images = false;
+                for spec in &fresh.tools {
+                    let crate::registry::ToolKind::External(ext) = &spec.kind else { continue };
+                    let Some(ex) = &ext.example else { continue };
+                    if spec.mutating || !ext.env.is_empty() { continue; }
+                    let src = ext.source_path.canonicalize().unwrap_or_else(|_| ext.source_path.clone());
+                    if !written_set.contains(&src) { continue; }
+                    let allow_p = |d| matches!(d, PermissionDecision::Allow | PermissionDecision::Default);
+                    if !allow_p(tools::evaluate_permissions(self.perms, &spec.name, &ex.args)) || !allow_p(fresh_perms.evaluate(&spec.name, &ex.args)) {
+                        continue;
                     }
-                    Ok(_) => {}
+                    if !matches!(self.hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow)
+                        || !matches!(fresh_hooks.pre_tool_use(self.sid, &spec.name, &ex.args, self.root, self.cancel).await, PreToolResult::Allow)
+                    {
+                        continue;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(2), fresh.execute(&spec.name, &ex.args, &self.core.data_dir, self.root, ex_caps, self.cancel.clone())).await {
+                        Err(_) => notes.push(format!("{}: [example] check timed out (>2s)", spec.name)),
+                        Ok(res) if !res.ok => notes.push(format!("{}: [example] check failed: {}", spec.name, crate::text::one_line(&res.output))),
+                        Ok(res) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&res.output))) => {
+                            notes.push(format!("{}: [example] output did not match expect_regex", spec.name));
+                        }
+                        Ok(_) => {}
+                    }
                 }
             }
         }
@@ -449,6 +434,7 @@ impl ToolRoundCtx<'_, '_> {
         st.ef |= matches!(n, "write_file" | "edit_file") && !o.ok;
         let Some((pre, dt)) = ran_info else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
         let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
+        if mutated && st.wave_last_ran == Some(idx) { self.cl.mark_par_wave_dirty(); }
         if n == "bash" && !mutated { self.cl.observe_bash_time(dt, if o.ok { "" } else { &o.output }); }
         count_usage(self.usage, self.reg, self.root, n, &args, o.ok);
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
@@ -599,7 +585,7 @@ impl ToolRoundCtx<'_, '_> {
             if ran.is_some() {
                 let n = calls[idx].function.name.as_str();
                 self.rc.observe(n, &args, &mut o, self.reg.is_mutating(n));
-                needs_creds |= !matches!(n, "read_file" | "grep" | "glob" | "list_dir" | "edit_file" | "write_file");
+                needs_creds |= !matches!(n, "read_file" | "grep" | "glob" | "list_dir");
             }
             st.ready[idx] = Some((args, o, ran));
         }
@@ -941,18 +927,18 @@ mod tests {
         assert!(!is_safe_parallel_ro_bash("git status"));
         assert!(!is_safe_parallel_bash("git status"));
 
-        // 2. ParallelBash classification & exclusions.
+        // 2. ParallelBash strict allowlist (read/test/lint runners only; arbitrary scripts stay Barrier).
         for ok_par in [
-            "python3 check1.py", "pytest tests/a.py", "cargo test -p core", "npm test",
-            "ruff check .", "python3 -c 'print(1)'", "git --no-optional-locks status",
+            "pytest tests/a.py", "python3 -m pytest tests/a.py", "cd sub && pytest", "cargo test -p core", "npm test",
+            "ruff check .", "git --no-optional-locks status",
         ] {
             assert!(is_safe_parallel_bash(ok_par), "expected ParallelBash: {ok_par}");
         }
         for barrier in [
-            "cd sub && pytest", "git commit -m hi", "git add .", "pip install requests",
+            "cd sub && python3 mutate.py", "git commit -m hi", "git add .", "pip install requests",
             "npm install lodash", "apt-get install -y jq", "setsid sleep 1 &", "nohup cmd &",
             "echo x > out.txt", "rm -f tmp.txt", "mkdir -p out", "echo x > .openmax/permissions.toml",
-            "echo $(rm -rf tmp)", "sed -i 's/a/b/' f.txt",
+            "echo $(rm -rf tmp)", "sed -i 's/a/b/' f.txt", "python3 mutate.py", "ruff check --fix .",
         ] {
             assert!(!is_safe_parallel_bash(barrier), "expected Barrier: {barrier}");
         }
@@ -968,10 +954,12 @@ mod tests {
         // Two ParallelBash calls schedule in ONE wave, separated from WritePaths.
         let mut h = RoundHarness::new("par-bash", ApprovalMode::Auto);
         std::fs::write(h.root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(h.root.join("test_p1.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_1(self): print('111')\n").unwrap();
+        std::fs::write(h.root.join("test_p2.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_2(self): print('222')\n").unwrap();
         let closing = ClosingCheck::new(&h.root);
         let calls = vec![
-            mk_call("p1", "bash", json!({"command": "python3 -c 'print(111)'"})),
-            mk_call("p2", "bash", json!({"command": "python3 -c 'print(222)'"})),
+            mk_call("p1", "bash", json!({"command": "python3 -m unittest test_p1.py"})),
+            mk_call("p2", "bash", json!({"command": "python3 -m unittest test_p2.py"})),
             mk_call("e1", "edit_file", json!({"path": "a.txt", "old_string": "one", "new_string": "two"})),
         ];
         let keys: Vec<_> = calls.iter().map(|c| {

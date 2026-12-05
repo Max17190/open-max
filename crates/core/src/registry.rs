@@ -21,14 +21,20 @@ const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resol
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolProtocol { #[default] Oneshot, Python, PythonScript, Node, Ndjson, Mcp }
-pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String]) -> Option<(&'a str, &'a [String])> {
-    if !matches!(command.trim(), "python3" | "python") { return None; }
+pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String], allow_path: bool) -> Option<(&'a str, &'a [String])> {
+    let cmd = command.trim();
+    let ok_cmd = if allow_path {
+        Path::new(cmd).file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "python3" | "python"))
+    } else {
+        cmd == "python3"
+    };
+    if !ok_cmd { return None; }
     let mut i = 0;
     while i < args.len() {
         let a = args[i].trim();
         if a.is_empty() { return None; }
         if a.starts_with('-') {
-            if a.len() >= 2 && a.as_bytes()[1..].iter().all(|b| matches!(b, b'u' | b'B' | b'O')) {
+            if a.len() >= 2 && a.as_bytes()[1..].iter().all(|b| matches!(b, b'u' | b'B')) {
                 i += 1;
                 continue;
             }
@@ -41,6 +47,13 @@ pub(crate) fn python_script_target<'a>(command: &str, args: &'a [String]) -> Opt
         return None;
     }
     Some((target, &args[i + 1..]))
+}
+pub(crate) fn python_script_is_warm_safe(cwd: &Path, target: &str) -> bool {
+    let Ok(bytes) = std::fs::read(cwd.join(target)) else { return false };
+    let Ok(src) = std::str::from_utf8(&bytes) else { return false };
+    !["subprocess", "os.system", "os.popen", "os.exec", "os.spawn", "os.fork", "os.write(", "multiprocessing", "ctypes", "logging", "pty"]
+        .iter()
+        .any(|k| src.contains(k))
 }
 #[derive(Clone, Debug)]
 pub enum ToolKind { Builtin, External(ExternalTool) }
@@ -203,34 +216,41 @@ impl WatchGuard {
     pub(crate) fn watch_dir(&mut self, dir: &Path) {
         #[cfg(target_os = "linux")]
         if let Some(ino) = &mut self.inotify {
-            match std::fs::symlink_metadata(dir) {
-                Ok(sm) if sm.is_dir() => {
-                    if Self::add_inotify_dir(ino, dir) {
-                        if let Some(p) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                            match std::fs::symlink_metadata(p) {
-                                Ok(pm) if pm.is_dir() => { let _ = Self::add_inotify_dir(ino, p); }
-                                Ok(pm) if pm.file_type().is_symlink() => watch_push(dir, true, &mut self.fallback, &mut self.ok),
-                                _ => {}
+            let any_anc_symlink = dir.ancestors().skip(1).take(16).any(|a| {
+                !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if !any_anc_symlink {
+                match std::fs::symlink_metadata(dir) {
+                    Ok(sm) if sm.is_dir() => {
+                        if Self::add_inotify_dir(ino, dir) {
+                            if let Some(p) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                                if std::fs::symlink_metadata(p).is_ok_and(|pm| pm.is_dir()) { let _ = Self::add_inotify_dir(ino, p); }
                             }
-                        }
-                        return;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let mut cur = dir.parent();
-                    for _ in 0..4 {
-                        let Some(anc) = cur.filter(|p| !p.as_os_str().is_empty()) else { break };
-                        match std::fs::symlink_metadata(anc) {
-                            Ok(sm) if sm.is_dir() => {
-                                if Self::add_inotify_dir(ino, anc) { return; }
-                                break;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = anc.parent(),
-                            _ => break,
+                            return;
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let mut cur = dir.parent();
+                        for _ in 0..4 {
+                            let Some(anc) = cur.filter(|p| !p.as_os_str().is_empty()) else { break };
+                            match std::fs::symlink_metadata(anc) {
+                                Ok(sm) if sm.is_dir() => {
+                                    if Self::add_inotify_dir(ino, anc) {
+                                        // H3 TOCTOU guard: if dir appeared before add_inotify_dir finished, don't cache stale empty.
+                                        if !matches!(std::fs::symlink_metadata(dir), Err(e2) if e2.kind() == std::io::ErrorKind::NotFound) {
+                                            self.ok = false;
+                                        }
+                                        return;
+                                    }
+                                    break;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = anc.parent(),
+                                _ => break,
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         watch_push(dir, true, &mut self.fallback, &mut self.ok);
@@ -496,10 +516,13 @@ impl Registry {
             Some(ToolKind::External(t)) => {
                 let (kind, target, script_argv) = match t.protocol {
                     ToolProtocol::Python => (WorkerKind::Python, t.script_target(), None),
-                    ToolProtocol::PythonScript => match python_script_target(&t.command, &t.args) {
-                        Some((p, argv)) => (WorkerKind::Python, Path::new(p), Some(argv)),
-                        None => (WorkerKind::Python, t.script_target(), Some(&[][..])),
-                    },
+                    ToolProtocol::PythonScript => {
+                        let explicit = !matches!(t.command.as_str(), "python3");
+                        match python_script_target(&t.command, &t.args, true) {
+                            Some((p, argv)) if explicit || python_script_is_warm_safe(root, p) => (WorkerKind::Python, Path::new(p), Some(argv)),
+                            _ => return spawn_external(name, &t, args, data_dir, root, caps, cancel, &self.background.noted).await,
+                        }
+                    }
                     ToolProtocol::Node => (WorkerKind::Node, t.script_target(), None),
                     ToolProtocol::Ndjson => (WorkerKind::Ndjson(t.command.clone(), t.args.clone()), t.source_path.as_path(), None),
                     ToolProtocol::Mcp => (WorkerKind::Mcp(t.command.clone(), t.args.clone()), t.source_path.as_path(), None),
@@ -845,7 +868,7 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
         let def_p = match ext {
             "py" => ToolProtocol::Python,
             "js" | "mjs" => ToolProtocol::Node,
-            _ if !script && python_script_target(&cmd, &file.args).is_some() => ToolProtocol::PythonScript,
+            _ if !script && python_script_target(&cmd, &file.args, false).is_some() => ToolProtocol::PythonScript,
             _ => ToolProtocol::Oneshot,
         };
         let protocol = if file.isolate { ToolProtocol::Oneshot } else { file.protocol.unwrap_or(def_p) };

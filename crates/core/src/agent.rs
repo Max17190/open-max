@@ -389,7 +389,7 @@ async fn run_loop(
                         continue 'turns;
                     }
                     let (usual, raised) = (ep.reply_limit(used_real), roomy.is_some() || cs.raise > 0);
-                    if !length && !raised && accepted == 0 && ep.step_down_half(limit, &mut client.reply_bounds.0) { continue 'turns; }
+                    if !raised && accepted == 0 && (length || crate::providers::is_limit_400(reserve_refusal.as_deref().unwrap_or(""))) && ep.step_down_half(limit, &mut client.reply_bounds.0) { continue 'turns; }
                     at_reserve = !(ep.reply_reserve < usual && usual < limit && raised);
                     if accepted > 0 && raised { client.reply_bounds.0 = client.reply_bounds.0.min(accepted); }
                     no_room = true;
