@@ -147,7 +147,8 @@ impl Grow {
         let settled = if fence {
             t.bytes().take(3).any(|b| b != b'`')
         } else {
-            !partial.contains(MARKS)
+            !partial.contains(['`', '*'])
+                && !link_pending(partial.as_bytes())
                 && !t.bytes().all(|b| b == b'#')
                 && !matches!(t, "-" | "--" | "---" | ">")
         };
@@ -376,18 +377,65 @@ impl StreamingMarkdown {
     }
 }
 
-/// The characters that can start a mark inside a line: code, emphasis, and a link.
-const MARKS: [char; 3] = ['`', '*', '['];
+/// The most bytes a link runs from its `[` to its `)`. A bracket further back than this from the
+/// end of a line that is still arriving can no longer start a link.
+const MAX_LINK: usize = 2_048;
 
-/// A link written `[label](target)` starting at `at`: its label, its target, and where it ends.
-/// The target is one unbroken word; anything else is left as it is written.
-fn link_at(text: &str, at: usize) -> Option<(&str, &str, usize)> {
-    let rest = &text[at + 1..];
-    let close = rest.find(['[', ']']).filter(|&c| rest.as_bytes()[c] == b']')?;
-    let after = rest[close + 1..].strip_prefix('(')?;
-    let target = &after[..after.find(')')?];
-    let whole = !target.is_empty() && !target.contains(char::is_whitespace);
-    whole.then(|| (&rest[..close], target, at + close + target.len() + 4))
+/// The links written `[label](target)` in `text`: where the `[`, the `]` and the `)` of each
+/// are, in the order they start. Brackets pair as they nest, and so do the parentheses of a
+/// target, so a label and an address can each hold a pair of their own. A code span is not
+/// looked into, and a target is one unbroken word. One pass, whatever the text holds.
+fn links(text: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let (mut open, mut parens, mut found) = (Vec::new(), Vec::new(), Vec::new());
+    // Each label's `]` and `[`, in the order the `]` are met.
+    let mut labels = Vec::<(usize, usize)>::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                if let Some(end) = memchr::memchr(b'`', &bytes[i + 1..]) {
+                    i += end + 1;
+                    parens.clear();
+                }
+            }
+            b'[' => open.push(i),
+            b']' => labels.extend(open.pop().map(|start| (i, start))),
+            b'(' => parens.push(i),
+            b')' => {
+                let label = parens.pop().filter(|&p| p > 0 && i > p + 1).and_then(|p| {
+                    let k = labels.binary_search_by_key(&(p - 1), |l| l.0).ok()?;
+                    Some((labels[k].1, p - 1))
+                });
+                if let Some((start, close)) = label {
+                    let whole = !text[close + 2..i].contains(char::is_whitespace);
+                    if i - start <= MAX_LINK && whole {
+                        found.push((start, close, i));
+                    }
+                }
+            }
+            b if b.is_ascii_whitespace() => parens.clear(),
+            _ => {}
+        }
+        i += 1;
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Whether text still to come on the end of a line could turn what it already holds into a
+/// link: a `[` near its end that nothing has closed, a `]` that a `(` could follow, or an
+/// address that has not ended.
+fn link_pending(line: &[u8]) -> bool {
+    let tail = &line[line.len().saturating_sub(MAX_LINK)..];
+    let unclosed = tail.iter().fold(0usize, |depth, &b| match b {
+        b'[' => depth + 1,
+        b']' => depth.saturating_sub(1),
+        _ => depth,
+    });
+    let address = memchr::memmem::rfind(tail, b"](")
+        .is_some_and(|at| !tail[at + 2..].iter().any(u8::is_ascii_whitespace));
+    unclosed > 0 || tail.last() == Some(&b']') || address
 }
 
 /// A link as it is read: its label underlined, then where it leads, in full, so that what is
@@ -404,20 +452,28 @@ fn push_link(spans: &mut Vec<Span<'static>>, label: &str, target: &str, base: St
 
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let bytes = text.as_bytes();
-    let Some(mut i) = text.find(MARKS) else {
+    // A line with no `](` in it holds no link, and its brackets are text like any other.
+    let found = if text.contains("](") { links(text) } else { Vec::new() };
+    let mark = |from: usize| {
+        let rest = &text[from..];
+        let at = if found.is_empty() { rest.find(['`', '*']) } else { rest.find(['`', '*', '[']) };
+        at.map(|at| from + at)
+    };
+    let Some(mut i) = mark(0) else {
         return vec![Span::styled(text.to_owned(), base)];
     };
     let (mut spans, mut plain_start) = (Vec::new(), 0);
     loop {
         if bytes[i] == b'[' {
-            if let Some((label, target, next)) = link_at(text, i) {
+            if let Ok(k) = found.binary_search_by_key(&i, |link| link.0) {
+                let (_, close, end) = found[k];
                 // An image is a link with a `!` before it.
                 let lead = i - usize::from(i > plain_start && bytes[i - 1] == b'!');
                 if plain_start < lead {
                     spans.push(Span::styled(text[plain_start..lead].to_owned(), base));
                 }
-                push_link(&mut spans, label, target, base);
-                (i, plain_start) = (next, next);
+                push_link(&mut spans, &text[i + 1..close], &text[close + 2..end], base);
+                (i, plain_start) = (end + 1, end + 1);
             } else {
                 i += 1;
             }
@@ -450,10 +506,10 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 i += 1;
             }
         }
-        let Some(rel) = text[i..].find(MARKS) else {
+        let Some(next) = mark(i) else {
             break;
         };
-        i += rel;
+        i = next;
     }
     if plain_start < text.len() {
         spans.push(Span::styled(text[plain_start..].to_owned(), base));
@@ -542,11 +598,51 @@ mod tests {
         assert!(under(&bold[0]) && bold[0].style.add_modifier.contains(Modifier::BOLD));
         // What is not a link is left as written: no address, an address with a space in it, text
         // in brackets, a link inside code, and one that has not finished arriving.
-        for text in ["[a]()", "[a](b c)", "[a] (b)", "a[0](x", "[a](b", "[[a]", "]( )"] {
+        for text in ["[a]()", "[a](b c)", "[a] (b)", "a[0](x", "[a](b", "[[a]", "]( )", "](a)", "[a](b\u{a0}c)"] {
             assert_eq!(shown(text), [text]);
         }
         assert_eq!(shown("`[a](b)`"), ["`[a](b)`"]);
+        assert_eq!(shown("[a `b](c)` d"), ["[a ", "`b](c)`", " d"]);
         assert_eq!(shown("[a [b](c)"), ["[a ", "b", " (c)"]);
+        // Brackets and parentheses pair as they nest: an address can hold a pair of its own, and
+        // so can a label, in code or out of it.
+        assert_eq!(shown("[src/foo(bar).rs](src/foo(bar).rs)"), ["src/foo(bar).rs"]);
+        assert_eq!(shown("see [the page](https://example.com/a_(b)) (and more)"), ["see ", "the page", " (https://example.com/a_(b))", " (and more)"]);
+        assert_eq!(shown("[read `a[0]`](guide.md)"), ["read ", "`a[0]`", " (guide.md)"]);
+        assert_eq!(shown("[see [1]](notes.md)"), ["see [1]", " (notes.md)"]);
+        // A link runs at most so far: past it, the text is left as written, and a line of very
+        // many brackets costs one pass.
+        let long = |n: usize| format!("[{}](u)", "x".repeat(n));
+        assert_eq!(shown(&long(MAX_LINK - 4)).len(), 2);
+        assert_eq!(shown(&long(MAX_LINK - 3)), [long(MAX_LINK - 3)]);
+        let many = "[(".repeat(200_000) + "](u";
+        let started = std::time::Instant::now();
+        assert_eq!(shown(&many).concat().len(), many.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        // What could still become a link holds a growing line back; what no longer can does not.
+        for (line, pending) in [("a [b", true), ("a [b]", true), ("a [b](c", true), ("a [b](c) d", false), ("a [b] c", false), ("a ] b (c", false), ("plain", false)] {
+            assert_eq!(link_pending(line.as_bytes()), pending, "{line}");
+        }
+        assert!(!link_pending(format!("[{}", "x".repeat(MAX_LINK)).as_bytes()));
+        // Fed in pieces, a line with brackets in it is drawn at every step as it is when whole:
+        // a label too long to be one, a long line of arrays, and links that do and do not end.
+        let cited = format!("[{}](u) tail words here", "x y ".repeat(600));
+        let arrays: String = (0..150).map(|i| format!("{{\"id\":{i},\"tags\":[\"QUJD\",\"RUZH\"]}},")).collect();
+        let mixed = "start [a](b) then [c] (d) and [e](f)g h [i](https://example.com/a_(b)) j [k";
+        for (text, pieces) in [(cited.as_str(), [1usize, 12, 97]), (arrays.as_str(), [5, 12, 97]), (mixed, [1, 2, 7])] {
+            for ch in pieces {
+                let (mut sm, mut old, mut end) = (StreamingMarkdown::default(), stream_reference::OldStreamingMarkdown::default(), 0);
+                while end < text.len() {
+                    end = (end + ch).min(text.len());
+                    sm.update(&text[..end], 40);
+                    old.update(&text[..end], 40);
+                    let (mut got, mut want) = (Vec::new(), Vec::new());
+                    sm.copy_into(&mut got);
+                    old.sync_into(&mut want, 0);
+                    assert_eq!(sig(&got), sig(&want), "{ch} at {end}");
+                }
+            }
+        }
         // A quote's bar is on every row its line wraps onto, and the text lines up under itself.
         let rows = wrap_lines(&render("> one two three four five six seven eight nine ten\nplain text that also wraps onto another row here"), 20);
         let text = plain(&rows);
@@ -571,7 +667,7 @@ mod tests {
             "", "", "- ", "  - ", "* ", "1. ", "123) ", "12", "> ", "# ", "### ", "####### ", "#", "-", "--", "---", ">", "    ", "\t",
             "\t- ", "        ", "│ ", "• ", "  12. ", " ", "``", "`", "x",
         ];
-        const BODY: &[&str] = &["ab", "cdefgh", " ", "  ", "{\"k\":1,", "QUJD", "9", ".", ")", "|", "x y", "-", "#"];
+        const BODY: &[&str] = &["ab", "cdefgh", " ", "  ", "{\"k\":1,", "QUJD", "9", ".", ")", "|", "x y", "-", "#", "[1]", "]", "("];
         const RARE: &[&str] = &["`", "*", "**", "[", "](u)", "[a](b)", "漢字", "e\u{301}", "\u{301}", "🦀", "\u{200d}💻", "\r", "é", "\u{fe0f}", "\x0c", "\t"];
         let (mut steps, grown_before) = (0, GROWN.with(|n| n.get()));
         let mut fallbacks = 0;
