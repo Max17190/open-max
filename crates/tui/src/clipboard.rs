@@ -1,22 +1,15 @@
-//! Terminal clipboard via OSC 52. Works over SSH when the outer terminal
-//! allows it; fails silently with a false return so the caller can note.
-
+//! Terminal clipboard via OSC 52.
+use base64::Engine;
 use std::io::Write;
 
-use base64::Engine;
-
-// Cap OSC 52 payload at 100_000 base64 bytes (75_000 raw bytes): many terminals drop huge sequences.
 const MAX_OSC52_B64_BYTES: usize = 100_000;
 const MAX_OSC52_RAW_BYTES: usize = (MAX_OSC52_B64_BYTES / 4) * 3;
 
-/// Best-effort copy using OSC 52, written to `out` (the terminal's stdout in
-/// the TUI). Returns true if the sequence was written.
 pub fn copy_text(out: &mut impl Write, text: &str) -> bool {
     if text.len() > MAX_OSC52_RAW_BYTES {
         return false;
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    debug_assert!(b64.len() <= MAX_OSC52_B64_BYTES);
     write!(out, "\x1b]52;c;{b64}\x07").is_ok() && out.flush().is_ok()
 }
 

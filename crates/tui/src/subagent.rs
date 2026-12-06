@@ -5,10 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use open_max_core::config::ApprovalMode;
-use open_max_core::state::Core;
-use open_max_core::text::one_line;
-use open_max_core::types::AgentEventEnvelope;
+use open_max_core::{config::ApprovalMode, state::Core, text::one_line, types::AgentEventEnvelope};
 use tokio::sync::{mpsc, Notify};
 
 const DIR: &str = ".worktrees";
@@ -17,25 +14,19 @@ const SETTLE_CHECK: Duration = Duration::from_millis(500);
 const STOP_CHECK: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_millis(250);
 const STOPPED: &str = "a signal stopped it";
-
-const REPOSITORY_VARIABLES: &str = "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG \
-    GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE \
-    GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS \
-    GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE GIT_COMMON_DIR";
+const REPOSITORY_VARIABLES: &str = "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE GIT_COMMON_DIR";
 
 pub fn clear_repository_variables() {
-    for name in REPOSITORY_VARIABLES.split_whitespace() {
+    for name in REPOSITORY_VARIABLES.split(' ') {
         std::env::remove_var(name);
     }
 }
-
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub worktree: bool,
     pub readonly: bool,
     pub json: bool,
 }
-
 pub async fn run(
     core: Arc<Core>,
     core_rx: mpsc::UnboundedReceiver<AgentEventEnvelope>,
@@ -44,12 +35,15 @@ pub async fn run(
     opts: Options,
     quit: Arc<Notify>,
 ) -> i32 {
-    let worktree = if opts.worktree {
+    let wt = if opts.worktree {
         match Worktree::create(project, &task) {
-            Ok(wt) => {
-                let (r, b) = (wt.root.display(), &wt.branch);
-                eprintln!("openmax: sub-agent working in {r} on branch {b}");
-                Some(wt)
+            Ok(w) => {
+                eprintln!(
+                    "openmax: sub-agent working in {} on branch {}",
+                    w.root.display(),
+                    w.branch
+                );
+                Some(w)
             }
             Err((code, reason)) => {
                 eprintln!("openmax: {}", one_line(&reason));
@@ -63,37 +57,37 @@ pub async fn run(
         );
         None
     };
-    let run_dir = worktree.as_ref().map_or(project, |w| &w.project);
+    let dir = wt.as_ref().map_or(project, |w| &w.project);
     let mode = if opts.worktree && !opts.readonly {
         core.approval_mode(project)
     } else {
         ApprovalMode::Readonly
     };
-    core.hold_approval_mode(run_dir, mode);
+    core.hold_approval_mode(dir, mode);
     let code = if crate::signalled() {
         crate::quit_status()
     } else {
         let args = crate::headless::HeadlessArgs {
             prompts: vec![task.clone()],
-            project: run_dir.to_path_buf(),
+            project: dir.to_path_buf(),
             continue_session: false,
             session: None,
             json: opts.json,
             second_look: false,
-            check_options: crate::check::CheckOptions::default(),
+            check_options: Default::default(),
             internal_checker: false,
             quit: quit.clone(),
         };
         crate::headless::run(core.clone(), core_rx, args).await
     };
     open_max_core::execution::kill_process_groups();
-    let kept = match worktree {
-        Some(wt) => {
+    let kept = match wt {
+        Some(w) => {
             let (kept, line) = if settled(&core) {
-                wt.finish(&task)
+                w.finish(&task)
             } else {
-                let (r, b) = (wt.root.display(), &wt.branch);
-                (false, format!("the sub-agent's turn did not stop in time, so its work stays as it is in {r} on branch {b}"))
+                let m = format!("the sub-agent's turn did not stop in time, so its work stays as it is in {} on branch {}", w.root.display(), w.branch);
+                (false, m)
             };
             eprintln!("openmax: {}", one_line(&line));
             kept
@@ -109,22 +103,20 @@ pub async fn run(
         code
     }
 }
-
 fn settled(core: &Core) -> bool {
     use std::sync::TryLockError;
-    let deadline = Instant::now() + SETTLE_CHECK;
+    let dl = Instant::now() + SETTLE_CHECK;
     loop {
         match core.running.try_lock() {
             Ok(r) => return r.is_empty(),
             Err(TryLockError::Poisoned(r)) => return r.into_inner().is_empty(),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+            Err(TryLockError::WouldBlock) if Instant::now() < dl => {
+                std::thread::sleep(Duration::from_millis(5))
             }
             Err(TryLockError::WouldBlock) => return false,
         }
     }
 }
-
 struct Worktree {
     parent: PathBuf,
     root: PathBuf,
@@ -132,18 +124,15 @@ struct Worktree {
     branch: String,
     base: String,
 }
-
 impl Worktree {
     fn create(project: &Path, task: &str) -> Result<Self, (i32, String)> {
         let parent = std::fs::canonicalize(project)
             .map_err(|e| (1, format!("cannot resolve {}: {e}", project.display())))?;
-        let raw_prefix = run_git(&parent, &["rev-parse", "--show-prefix"], Step::Settled)
-            .map_err(|e| {
-                let d = parent.display();
-                (2, format!("--subagent --worktree runs its child in a git worktree, and {d} is not in a git repository: {e}"))
-            })?;
-        let prefix = raw_prefix.strip_suffix(b"\n").unwrap_or(&raw_prefix);
-        let prefix = path_from_bytes(prefix.strip_suffix(b"/").unwrap_or(prefix));
+        let raw = run_git(&parent, &["rev-parse", "--show-prefix"], Step::Settled).map_err(|e| {
+            (2, format!("--subagent --worktree runs its child in a git worktree, and {} is not in a git repository: {e}", parent.display()))
+        })?;
+        let p = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let prefix = path_from_bytes(p.strip_suffix(b"/").unwrap_or(p));
         let base = git(&parent, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
             .map_err(|_| (2, "--subagent --worktree starts its child from HEAD, and this repository has no commit yet".into()))?;
         if run_git(&parent, &["status", "--porcelain"], Step::Launch).is_ok_and(|s| !s.is_empty()) {
@@ -152,7 +141,7 @@ impl Worktree {
         }
         let slug = name(task);
         let root = parent.join(DIR).join(&slug);
-        let wt_project = if prefix.as_os_str().is_empty() {
+        let project = if prefix.as_os_str().is_empty() {
             root.clone()
         } else {
             root.join(&prefix)
@@ -160,7 +149,7 @@ impl Worktree {
         let wt = Self {
             parent,
             root,
-            project: wt_project,
+            project,
             branch: format!("subagent/{slug}"),
             base,
         };
@@ -191,10 +180,7 @@ impl Worktree {
             ));
         }
         let reason = match (std::fs::canonicalize(&wt.root), std::fs::canonicalize(&wt.project)) {
-            (Ok(r), Ok(p)) if r.starts_with(&wt.parent) && p.starts_with(&r) => {
-                exclude(&wt.parent);
-                return Ok(wt);
-            }
+            (Ok(r), Ok(p)) if r.starts_with(&wt.parent) && p.starts_with(&r) => { exclude(&wt.parent); return Ok(wt); }
             (_, Ok(p)) => format!("the sub-agent's directory resolved to {}, outside its worktree in this project", p.display()),
             (_, Err(_)) => format!("HEAD has no {}, so the sub-agent's worktree has no copy of this directory; run --subagent from one HEAD has", prefix.display()),
         };
@@ -203,16 +189,14 @@ impl Worktree {
         }
         Err((2, reason))
     }
-
     fn finish(self, task: &str) -> (bool, String) {
         let (br, root) = (&self.branch, self.root.display());
         let branch = format!("refs/heads/{br}");
-        // Never commit onto another branch the child checked out.
-        let detached = match git(&self.root, &["symbolic-ref", "-q", "HEAD"]) {
-            Ok(head) if head == branch => Ok(()),
+        let det = match git(&self.root, &["symbolic-ref", "-q", "HEAD"]) {
+            Ok(h) if h == branch => Ok(()),
             _ => git(&self.root, &["update-ref", "--no-deref", "HEAD", "HEAD"]).map(drop),
         };
-        let tip = detached
+        let tip = det
             .and_then(|()| git(&self.root, &["add", "--all"]))
             .and_then(|_| {
                 if git(
@@ -224,48 +208,39 @@ impl Worktree {
                     return Ok(());
                 }
                 let msg = format!("openmax sub-agent: {}", headline(task));
-                let args = [
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "--quiet",
-                    "-m",
-                    &msg,
-                ];
-                git(&self.root, &args).map(drop)
+                git(
+                    &self.root,
+                    &[
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "--quiet",
+                        "-m",
+                        &msg,
+                    ],
+                )
+                .map(drop)
             })
             .and_then(|()| git(&self.root, &["rev-parse", "HEAD"]))
             .and_then(|tip| git(&self.root, &["update-ref", &branch, &tip]).map(|_| tip));
-        let tip = match tip {
-            Ok(tip) => tip,
-            Err(e) => {
-                return (
+        let tip =
+            match tip {
+                Ok(t) => t,
+                Err(e) => return (
                     false,
                     format!(
                         "the sub-agent's changes are not on branch {br} ({e}); they stay in {root}"
                     ),
-                )
-            }
-        };
-        match self.unsaved(&tip) {
-            Ok(left) if left.is_empty() => {}
-            Ok(left) => {
-                let paths = left.join(", ");
-                return (false, format!("the sub-agent's work in {paths} is not on branch {br}, as no commit here can hold it; it stays in {root}"));
-            }
-            Err(e) => {
-                return (
-                    false,
-                    format!(
-                    "the sub-agent's work may not all be on branch {br} ({e}); it stays in {root}"
                 ),
-                )
-            }
+            };
+        match self.unsaved(&tip) {
+            Ok(l) if l.is_empty() => {}
+            Ok(l) => return (false, format!("the sub-agent's work in {} is not on branch {br}, as no commit here can hold it; it stays in {root}", l.join(", "))),
+            Err(e) => return (false, format!("the sub-agent's work may not all be on branch {br} ({e}); it stays in {root}")),
         }
-        let removed = self.remove();
-        let unchanged = tip == self.base;
+        let (removed, unchanged) = (self.remove(), tip == self.base);
         let mut line = if unchanged {
-            "the sub-agent changed nothing".to_string()
+            "the sub-agent changed nothing".into()
         } else {
             let stat = match git(&self.parent, &["diff", "--shortstat", &self.base, &tip]) {
                 Ok(s) if s.is_empty() => ": no net change".into(),
@@ -287,47 +262,40 @@ impl Worktree {
         }
         (true, line)
     }
-
     fn unsaved(&self, tip: &str) -> Result<Vec<String>, String> {
-        let status = run_git(
+        let st = run_git(
             &self.root,
             &["status", "--porcelain", "-z", "--ignore-submodules=none"],
             Step::Settled,
         )?;
-        let (mut left, mut recs) = (
-            Vec::new(),
-            status.split(|&b| b == 0).filter(|r| !r.is_empty()),
-        );
+        let (mut left, mut recs) = (Vec::new(), st.split(|&b| b == 0).filter(|r| !r.is_empty()));
         while let Some(rec) = recs.next() {
-            if let Some(path) = rec.get(3..) {
-                left.push(path);
+            if let Some(p) = rec.get(3..) {
+                left.push(p);
             }
             if matches!(rec.first(), Some(b'R' | b'C')) {
                 let _ = recs.next();
             }
         }
-        let changes = run_git(
-            &self.root,
-            &[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--ignore-submodules=none",
-                &self.base,
-                tip,
-            ],
-            Step::Settled,
-        )?;
+        let dt = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--ignore-submodules=none",
+            &self.base,
+            tip,
+        ];
+        let changes = run_git(&self.root, &dt, Step::Settled)?;
         let mut fields = changes.split(|&b| b == 0);
-        while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
-            let Ok(change) = std::str::from_utf8(change) else {
+        while let (Some(ch), Some(p)) = (fields.next(), fields.next()) {
+            let Ok(ch) = std::str::from_utf8(ch) else {
                 continue;
             };
-            let mut parts = change.split(' ');
-            if parts.nth(1) != Some("160000") {
+            let mut ps = ch.split(' ');
+            if ps.nth(1) != Some("160000") {
                 continue;
             }
-            let Some(commit) = parts.nth(1) else { continue };
+            let Some(commit) = ps.nth(1) else { continue };
             let refs = [
                 "for-each-ref",
                 "--count=1",
@@ -335,18 +303,17 @@ impl Worktree {
                 commit,
                 "refs/remotes/",
             ];
-            let held =
-                git(&self.root.join(path_from_bytes(path)), &refs).is_ok_and(|s| !s.is_empty());
-            if !held && !left.contains(&path) {
-                left.push(path);
+            let pushed =
+                git(&self.root.join(path_from_bytes(p)), &refs).is_ok_and(|s| !s.is_empty());
+            if !pushed && !left.contains(&p) {
+                left.push(p);
             }
         }
         Ok(left.into_iter().map(path_report).collect())
     }
-
     fn remove(&self) -> Result<(), String> {
         let o = OsStr::new;
-        let removed = git(
+        let res = git(
             &self.parent,
             &[
                 o("worktree"),
@@ -356,76 +323,71 @@ impl Worktree {
             ],
         );
         let _ = std::fs::remove_dir(self.parent.join(DIR));
-        removed.map(drop)
+        res.map(drop)
     }
-
     fn drop_branch(&self) {
-        let branch = format!("refs/heads/{}", self.branch);
-        let _ = git(&self.parent, &["update-ref", "-d", &branch, &self.base]);
+        let b = format!("refs/heads/{}", self.branch);
+        let _ = git(&self.parent, &["update-ref", "-d", &b, &self.base]);
     }
 }
-
 fn exclude(parent: &Path) {
-    let Some(mut file) = lock(parent, Step::Settled) else {
+    let Some(mut f) = lock(parent, Step::Settled) else {
         return;
     };
     let mut text = String::new();
-    if file.read_to_string(&mut text).is_err() || text.lines().any(|l| l.trim() == EXCLUDE) {
+    if f.read_to_string(&mut text).is_err() || text.lines().any(|l| l.trim() == EXCLUDE) {
         return;
     }
-    let sep = if text.is_empty() || text.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let _ = file.write_all(format!("{sep}# openmax sub-agent worktrees\n{EXCLUDE}\n").as_bytes());
+    let sep = ["\n", ""][usize::from(text.is_empty() || text.ends_with('\n'))];
+    let _ = f.write_all(format!("{sep}# openmax sub-agent worktrees\n{EXCLUDE}\n").as_bytes());
 }
-
 fn lock(parent: &Path, step: Step) -> Option<std::fs::File> {
-    let args = [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "info/exclude",
-    ];
-    let raw = run_git(parent, &args, step).ok()?;
+    let raw = run_git(
+        parent,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+        step,
+    )
+    .ok()?;
     let path = path_from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw));
     let _ = path.parent().map(std::fs::create_dir_all);
-    let file = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .open(&path)
         .ok()?;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
+        match f.try_lock() {
+            Ok(()) => return Some(f),
             Err(std::fs::TryLockError::WouldBlock) if !crate::signalled() => {
-                std::thread::sleep(STOP_CHECK);
+                std::thread::sleep(STOP_CHECK)
             }
             Err(_) => return None,
         }
     }
 }
-
 fn name(task: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut slug = String::new();
-    for word in task
+    for w in task
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
     {
-        if slug.len() + word.len() > 32 {
+        if slug.len() + w.len() > 32 {
             break;
         }
-        slug.push_str(&word.to_ascii_lowercase());
+        slug.push_str(&w.to_ascii_lowercase());
         slug.push('-');
     }
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    (std::process::id(), std::time::SystemTime::now()).hash(&mut hash);
-    format!("{slug}{:08x}", hash.finish() as u32)
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (std::process::id(), std::time::SystemTime::now()).hash(&mut h);
+    format!("{slug}{:08x}", h.finish() as u32)
 }
-
 fn headline(task: &str) -> String {
     let line = one_line(task.trim().lines().next().unwrap_or_default());
     match line.char_indices().nth(60) {
@@ -433,18 +395,15 @@ fn headline(task: &str) -> String {
         None => line,
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Settled,
     Launch,
     Checkout,
 }
-
 fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String, String> {
-    run_git(dir, args, Step::Settled).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+    run_git(dir, args, Step::Settled).map(|o| String::from_utf8_lossy(&o).trim().into())
 }
-
 fn drain_pipe<R: Read + Send + 'static>(
     pipe: Option<R>,
     idx: usize,
@@ -458,18 +417,10 @@ fn drain_pipe<R: Read + Send + 'static>(
         let _ = tx.send((idx, bytes));
     });
 }
-
 fn run_git<S: AsRef<OsStr>>(dir: &Path, args: &[S], step: Step) -> Result<Vec<u8>, String> {
-    let grace = if step == Step::Settled {
-        crate::STOP_SETTLE
-    } else {
-        Duration::ZERO
-    };
-    // Serialize concurrent `git worktree` ops against the shared exclude lock.
-    let _turn = args
-        .first()
-        .filter(|a| a.as_ref() == OsStr::new("worktree"))
-        .and_then(|_| lock(dir, step));
+    let grace = [Duration::ZERO, crate::STOP_SETTLE][usize::from(step == Step::Settled)];
+    let is_wt = |a: &&S| a.as_ref() == OsStr::new("worktree");
+    let _turn = args.first().filter(is_wt).and_then(|_| lock(dir, step));
     if grace.is_zero() && crate::signalled() {
         return Err(STOPPED.into());
     }
@@ -483,19 +434,16 @@ fn run_git<S: AsRef<OsStr>>(dir: &Path, args: &[S], step: Step) -> Result<Vec<u8
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     let (tx, drained) = std::sync::mpsc::channel();
     drain_pipe(child.stdout.take(), 0, tx.clone());
     drain_pipe(child.stderr.take(), 1, tx);
-    let (mut output, mut open, mut stop_at) = ([Vec::new(), Vec::new()], 2usize, None);
+    let (mut out, mut open, mut stop_at) = ([Vec::new(), Vec::new()], 2usize, None);
     while open > 0 {
         match drained.recv_timeout(STOP_CHECK) {
             Ok((idx, bytes)) => {
-                output[idx] = bytes;
+                out[idx] = bytes;
                 open -= 1;
             }
             Err(_) if crate::signalled() => {
@@ -507,53 +455,49 @@ fn run_git<S: AsRef<OsStr>>(dir: &Path, args: &[S], step: Step) -> Result<Vec<u8
             Err(_) => {}
         }
     }
-    let status = child.wait().map_err(|e| format!("cannot run git: {e}"))?;
-    let [stdout, stderr] = output;
-    if !status.success() {
+    let st = child.wait().map_err(|e| format!("cannot run git: {e}"))?;
+    let [stdout, stderr] = out;
+    if !st.success() {
         return Err(one_line(String::from_utf8_lossy(&stderr).trim()));
     }
     Ok(stdout)
 }
-
 fn stop_group(
     child: &mut std::process::Child,
     drained: &std::sync::mpsc::Receiver<(usize, Vec<u8>)>,
     mut open: usize,
 ) {
     #[cfg(unix)]
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+    if let Ok(g) = libc::pid_t::try_from(child.id()) {
         // SAFETY: group id is the pid of this process's own unreaped child.
-        unsafe { libc::kill(-group, libc::SIGTERM) };
-        let deadline = Instant::now() + STOP_GRACE;
+        unsafe { libc::kill(-g, libc::SIGTERM) };
+        let dl = Instant::now() + STOP_GRACE;
         while open > 0
             && drained
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .recv_timeout(dl.saturating_duration_since(Instant::now()))
                 .is_ok()
         {
             open -= 1;
         }
         // SAFETY: child is reaped only below.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
+        unsafe { libc::kill(-g, libc::SIGKILL) };
     }
     #[cfg(not(unix))]
     let _ = (drained, &mut open);
     let _ = child.kill();
     let _ = child.wait();
 }
-
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(OsStr::from_bytes(bytes))
+        PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
     }
     #[cfg(not(unix))]
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
-
 fn path_report(path: &[u8]) -> String {
-    let printable = |b: u8| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\';
-    if path.iter().all(|&b| printable(b)) {
+    let ok = |b: u8| (0x20..=0x7e).contains(&b) && !matches!(b, b'"' | b'\\');
+    if path.iter().all(|&b| ok(b)) {
         return String::from_utf8_lossy(path).into_owned();
     }
     let mut out = String::from("\"");
@@ -564,7 +508,7 @@ fn path_report(path: &[u8]) -> String {
             b'\n' => out.push_str("\\n"),
             b'\t' => out.push_str("\\t"),
             b'\r' => out.push_str("\\r"),
-            b if printable(b) => out.push(b as char),
+            b if ok(b) => out.push(b as char),
             _ => out.push_str(&format!("\\x{b:02x}")),
         }
     }
@@ -627,12 +571,22 @@ mod tests {
         let base = crate::test_temp_dir("omx-subagent-bytes");
         std::fs::create_dir_all(&base).unwrap();
         let run = |dir: &Path, args: &[&OsStr]| -> String {
-            let out = Command::new("git").current_dir(dir).args(args)
-                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e")
-                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-                .output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let o = OsStr::new;
@@ -649,11 +603,22 @@ mod tests {
         run(&nested, &[o("add"), o("b.txt")]);
         run(&nested, &[o("commit"), o("-qm"), o("inner")]);
         let inner = run(&nested, &[o("rev-parse"), o("HEAD")]);
-        run(&nested, &[o("update-ref"), o("refs/remotes/origin/main"), o(&inner)]);
+        run(
+            &nested,
+            &[o("update-ref"), o("refs/remotes/origin/main"), o(&inner)],
+        );
         run(&base, &[o("add"), nname]);
         run(&base, &[o("commit"), o("-qm"), o("nested")]);
         let tip = run(&base, &[o("rev-parse"), o("HEAD")]);
-        let left = Worktree { parent: base.clone(), root: base.clone(), project: base.clone(), branch: "subagent/bytes".into(), base: made }.unsaved(&tip).unwrap();
+        let left = Worktree {
+            parent: base.clone(),
+            root: base.clone(),
+            project: base.clone(),
+            branch: "subagent/bytes".into(),
+            base: made,
+        }
+        .unsaved(&tip)
+        .unwrap();
         let _ = std::fs::remove_dir_all(&base);
         assert!(left.is_empty(), "{left:?}");
     }
