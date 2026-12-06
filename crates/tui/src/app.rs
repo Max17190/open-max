@@ -4741,6 +4741,7 @@ mod tests {
             tc("c2", "bash", r#"{"command":"./deploy.sh"}"#),
             tc("c3", "bash", r#"{"command":"./probe.sh"}"#),
             tc("c4", "write_file", r#"{"path":"./notes.md","content":"x"}"#),
+            tc("c5", "bash", r#"{"command":"./refused.sh"}"#),
         ];
         let msgs = [
             ChatMessage::user("go"),
@@ -4750,12 +4751,15 @@ mod tests {
             ChatMessage::tool("c2", &to),
             ChatMessage::tool("c3", format!("{to}\nprobe continues")),
             ChatMessage::tool("c4", "wrote notes.md (+3 −0)"),
+            ChatMessage::tool("c5", format!("Error: {}", open_max_core::agent::DECLINED_MESSAGE)),
         ];
         sessions::save_messages(&a2.core, &meta.id, &msgs, &mut 0, false);
         a2.replay(&meta.id);
         let text = btxt(&render_app(&mut a2, 100, 40));
         assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
         assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
+        // A declined call is saved after `Error: `: resumed, its row says the same word as when it was live.
+        assert!(text.contains("./refused.sh") && text.contains("  declined") && !text.contains("The user declined"), "{text}");
         assert!(text.contains("+3"));
         a2.slash("export out.md").await;
         assert!(fs::read_to_string(a2.project.join("out.md"))

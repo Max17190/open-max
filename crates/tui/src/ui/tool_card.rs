@@ -67,14 +67,15 @@ pub fn tool_block_timed(
 /// The shortest time a finished call shows beside its name.
 const SHOWN_FROM: Duration = Duration::from_millis(100);
 /// What the row says to the person reading it, where the call's result is a sentence written
-/// for the model about what that person did.
+/// for the model about what that person did. A saved session holds a failed call's result after
+/// `Error: `, so the sentence is known in that form too.
 pub(crate) fn reader_words(result: &str) -> &str {
     use open_max_core::agent::{APPROVAL_TIMEOUT_MESSAGE, DECLINED_MESSAGE, USER_CANCELLED};
-    match result {
+    match result.strip_prefix("Error: ").unwrap_or(result) {
         DECLINED_MESSAGE => "declined",
         APPROVAL_TIMEOUT_MESSAGE => "approval timed out",
         USER_CANCELLED => "cancelled",
-        other => other,
+        _ => result,
     }
 }
 pub fn running_line(name: &str, summary: &str) -> Line<'static> {
