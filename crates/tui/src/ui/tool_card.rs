@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use open_max_core::{text::one_line, util::plural};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -15,87 +16,79 @@ pub fn tool_block(
 ) -> Vec<Line<'static>> {
     tool_block_timed(name, summary, ok, output, diff, None)
 }
-
 pub fn tool_block_timed(
     name: &str,
     summary: &str,
     ok: bool,
     output: &str,
     diff: Option<&DiffText>,
-    duration: Option<Duration>,
+    dur: Option<Duration>,
 ) -> Vec<Line<'static>> {
-    let dim = Style::new().fg(theme::DIM);
-    let (glyph, glyph_style) = if ok {
-        ("✓", Style::new().fg(theme::OK))
-    } else {
-        ("✗", Style::new().fg(theme::ERR))
-    };
-    let mut header = vec![
-        Span::styled(glyph, glyph_style),
-        Span::raw(" "),
+    let fg = |c| Style::new().fg(c);
+    let dim = fg(theme::DIM);
+    let (g, gc) = [("✗ ", theme::ERR), ("✓ ", theme::OK)][usize::from(ok)];
+    let mut h = vec![
+        Span::styled(g, fg(gc)),
         Span::styled(human_name(name), theme::ACCENT_BOLD),
-        Span::raw(" "),
     ];
-    match diff {
-        Some(d) => header.extend([
-            Span::styled(clip_inline(&d.path, 90), dim),
-            Span::raw("  "),
-            Span::styled(format!("+{}", d.added), Style::new().fg(theme::OK)),
-            Span::raw(" "),
-            Span::styled(format!("−{}", d.removed), Style::new().fg(theme::ERR)),
-        ]),
-        None => header.push(Span::styled(clip_inline(summary, 90), dim)),
+    if let Some(d) = diff {
+        let p = format!(" {}", clip_inline(&d.path, 90));
+        let (a, r) = (format!("  +{}", d.added), format!(" −{}", d.removed));
+        h.extend([
+            Span::styled(p, dim),
+            Span::styled(a, fg(theme::OK)),
+            Span::styled(r, fg(theme::ERR)),
+        ]);
+    } else {
+        h.push(Span::styled(format!(" {}", clip_inline(summary, 90)), dim));
     }
-    if let Some(d) = duration {
-        let elapsed = if d.as_secs() > 0 {
-            format!("{:.1}s", d.as_secs_f64())
+    if let Some(d) = dur {
+        let el = if d.as_secs() > 0 {
+            format!("  {:.1}s", d.as_secs_f64())
         } else {
-            format!("{}ms", d.as_millis())
+            format!("  {}ms", d.as_millis())
         };
-        header.extend([Span::raw("  "), Span::styled(elapsed, dim)]);
+        h.push(Span::styled(el, dim));
     }
-    let mut lines = vec![Line::from(header)];
+    let mut out = vec![Line::from(h)];
     if !ok {
-        if let Some(reason) = output
+        if let Some(r) = output
             .lines()
             .map(strip_escapes)
             .find(|l| !l.trim().is_empty())
         {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(clip_inline(&reason, 110), Style::new().fg(theme::ERR)),
-            ]));
+            let err = format!("  {}", clip_inline(&r, 110));
+            out.push(Line::from(Span::styled(err, fg(theme::ERR))));
         }
     }
-    lines
+    out
 }
-
 pub fn running_line(name: &str, summary: &str) -> Line<'static> {
+    let fg = |c| Style::new().fg(c);
+    let s = format!(" {}", clip_inline(summary, 90));
     Line::from(vec![
-        Span::styled("⚙ ", Style::new().fg(theme::WARN)),
-        Span::styled(human_name(name), Style::new().fg(theme::ACCENT)),
-        Span::raw(" "),
-        Span::styled(clip_inline(summary, 90), Style::new().fg(theme::DIM)),
+        Span::styled("⚙ ", fg(theme::WARN)),
+        Span::styled(human_name(name), fg(theme::ACCENT)),
+        Span::styled(s, fg(theme::DIM)),
     ])
 }
-
 pub fn progress_line(line: &str, lines: u64, width: usize) -> Line<'static> {
-    let s = if lines == 1 { "" } else { "s" };
-    let clean: String = strip_escapes(line)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let text = if clean.trim().is_empty() {
-        format!("{lines} line{s}")
+    let (s, clean) = (
+        plural(lines as usize, "", "s"),
+        one_line(&strip_escapes(line)),
+    );
+    let t = clean.trim();
+    let tail = if t.is_empty() {
+        String::new()
     } else {
-        format!("{lines} line{s} · {}", clean.trim())
+        format!(" · {t}")
     };
-    Line::from(Span::styled(
-        format!("  └ {}", clip_inline(&text, width.saturating_sub(4))),
-        Style::new().fg(theme::DIM),
-    ))
+    let shown = format!(
+        "  └ {}",
+        clip_inline(&format!("{lines} line{s}{tail}"), width.saturating_sub(4))
+    );
+    Line::from(Span::styled(shown, Style::new().fg(theme::DIM)))
 }
-
 pub fn human_name(name: &str) -> String {
     match name {
         "read_file" => "Read".into(),
@@ -105,16 +98,15 @@ pub fn human_name(name: &str) -> String {
         "grep" => "Search".into(),
         "glob" => "Find".into(),
         "bash" => "Shell".into(),
-        other => {
-            let mut label = other.replace('_', " ");
-            if let Some(initial) = label.get_mut(0..1) {
-                initial.make_ascii_uppercase();
+        _ => {
+            let mut s = name.replace('_', " ");
+            if let Some(i) = s.get_mut(0..1) {
+                i.make_ascii_uppercase();
             }
-            label
+            s
         }
     }
 }
-
 pub struct DiffText {
     pub path: String,
     pub diff: String,
@@ -128,11 +120,39 @@ mod tests {
 
     #[test]
     fn tool_block_bounds_output_and_strips_ansi() {
-        let plain = |lines: &[Line<'static>]| lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n");
-        let ok = tool_block_timed("read_file", "src/main.rs", true, "one\ntwo", None, Some(Duration::from_millis(42)));
+        let plain = |lines: &[Line<'static>]| {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let ok = tool_block_timed(
+            "read_file",
+            "src/main.rs",
+            true,
+            "one\ntwo",
+            None,
+            Some(Duration::from_millis(42)),
+        );
         assert_eq!(ok.len(), 1);
         assert!(plain(&ok).contains("42ms") && !plain(&ok).contains("one"));
-        let fail = tool_block_timed("bash", "cargo build", false, "\u{1b}[0m\n\u{1b}[1;31merror\u{1b}[0m: linking failed\nmore", None, None);
-        assert_eq!((fail.len(), plain(&fail[1..]).as_str()), (2, "  error: linking failed"));
+        let fail = tool_block_timed(
+            "bash",
+            "cargo build",
+            false,
+            "\u{1b}[0m\n\u{1b}[1;31merror\u{1b}[0m: linking failed\nmore",
+            None,
+            None,
+        );
+        assert_eq!(
+            (fail.len(), plain(&fail[1..]).as_str()),
+            (2, "  error: linking failed")
+        );
     }
 }

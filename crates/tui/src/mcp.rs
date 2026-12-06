@@ -7,11 +7,11 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use open_max_core::text::one_line;
+use open_max_core::util::{base64_decoded_len as base64_len, plural};
 use serde_json::{json, Value};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
-
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_MESSAGE_BYTES: u64 = 64 << 20;
 const MAX_MIB: u64 = MAX_MESSAGE_BYTES >> 20;
@@ -19,87 +19,75 @@ const MAX_PAGES: usize = 1000;
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const MAX_DESCRIPTION_CHARS: usize = 300;
 
+macro_rules! bail_if {
+    ($($c:expr => $m:expr;)*) => { $(if $c { return Err($m.into()); })* };
+}
 fn run_cli(
-    server: &[OsString],
-    timeout: Duration,
+    srv: &[OsString],
+    to: Duration,
     f: impl FnOnce(&mut Session, Value) -> Result<String, String>,
 ) -> i32 {
-    match Session::connect(server, timeout).and_then(|(mut s, init)| f(&mut s, init)) {
-        Ok(text) => {
-            if !text.is_empty() {
-                println!("{text}");
+    match Session::connect(srv, to).and_then(|(mut s, init)| f(&mut s, init)) {
+        Ok(t) => {
+            if !t.is_empty() {
+                println!("{t}");
             }
             0
         }
-        Err(reason) => {
-            eprintln!("openmax: {reason}");
+        Err(e) => {
+            eprintln!("openmax: {e}");
             1
         }
     }
 }
-
 pub fn list(server: &[OsString], timeout: Duration, json: bool) -> i32 {
-    run_cli(server, timeout, |session, init| {
-        let tools = session.list_tools()?;
+    run_cli(server, timeout, |s, init| {
+        let tools = s.list_tools()?;
         let out = if json {
             serde_json::to_string_pretty(&tools).map_err(|e| e.to_string())?
         } else {
             render_list(&init, &tools)?
         };
-        Ok(out.trim_end().to_string())
+        Ok(out.trim_end().into())
     })
 }
-
 fn read_call_stdin() -> Result<(String, Value), String> {
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        return Err(
-            r#"--mcp-call reads the call on stdin, as {"tool": "<name>", "arguments": {...}}"#
-                .into(),
-        );
-    }
+    bail_if! { stdin.is_terminal() => r#"--mcp-call reads the call on stdin, as {"tool": "<name>", "arguments": {...}}"#; }
     let mut input = Vec::new();
-    stdin
+    let r = stdin
         .lock()
         .take(MAX_MESSAGE_BYTES + 1)
-        .read_to_end(&mut input)
-        .map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
-    if input.len() as u64 > MAX_MESSAGE_BYTES {
-        return Err(format!("--mcp-call reads at most {MAX_MIB} MiB on stdin"));
-    }
-    let text =
-        String::from_utf8(input).map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
-    parse_call(&text)
+        .read_to_end(&mut input);
+    r.map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
+    bail_if! { input.len() as u64 > MAX_MESSAGE_BYTES => format!("--mcp-call reads at most {MAX_MIB} MiB on stdin"); }
+    parse_call(
+        &String::from_utf8(input).map_err(|e| format!("--mcp-call could not read stdin: {e}"))?,
+    )
 }
-
 pub fn call(server: &[OsString], timeout: Duration) -> i32 {
     let (tool, arguments) = match read_call_stdin() {
-        Ok(call) => call,
-        Err(reason) => {
-            eprintln!("openmax: {reason}");
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("openmax: {e}");
             return 2;
         }
     };
-    run_cli(server, timeout, |session, _| {
-        let result =
-            session.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
-        let text = render_content(&result)?;
-        if result["isError"].as_bool() == Some(true) {
-            let t = one_line(&tool);
-            return Err(format!("the server's {t} tool reported an error: {text}"));
-        }
-        Ok(text.trim_end_matches('\n').to_string())
+    run_cli(server, timeout, |s, _| {
+        let res = s.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
+        let text = render_content(&res)?;
+        bail_if! { res["isError"].as_bool() == Some(true) => format!("the server's {} tool reported an error: {text}", one_line(&tool)); }
+        Ok(text.trim_end_matches('\n').into())
     })
 }
-
 fn parse_call(input: &str) -> Result<(String, Value), String> {
     const SHAPE: &str = r#"--mcp-call expects {"tool": "<name>", "arguments": {...}} on stdin"#;
-    let value: Value = serde_json::from_str(input).map_err(|e| format!("{SHAPE}: {e}"))?;
-    let Value::Object(mut fields) = value else {
-        return Err(format!("{SHAPE}, not {}", kind(&value)));
+    let val: Value = serde_json::from_str(input).map_err(|e| format!("{SHAPE}: {e}"))?;
+    let Value::Object(mut f) = val else {
+        return Err(format!("{SHAPE}, not {}", kind(&val)));
     };
-    let tool = match fields.remove("tool") {
-        Some(Value::String(tool)) if !tool.trim().is_empty() => tool,
+    let tool = match f.remove("tool") {
+        Some(Value::String(t)) if !t.trim().is_empty() => t,
         Some(o) => {
             return Err(format!(
                 "{SHAPE}: tool must be a non-empty string, not {}",
@@ -108,9 +96,9 @@ fn parse_call(input: &str) -> Result<(String, Value), String> {
         }
         None => return Err(format!("{SHAPE}: tool is missing")),
     };
-    let arguments = match fields.remove("arguments") {
+    let args = match f.remove("arguments") {
         None | Some(Value::Null) => json!({}),
-        Some(args @ Value::Object(_)) => args,
+        Some(a @ Value::Object(_)) => a,
         Some(o) => {
             return Err(format!(
                 "{SHAPE}: arguments must be an object, not {}",
@@ -118,14 +106,13 @@ fn parse_call(input: &str) -> Result<(String, Value), String> {
             ))
         }
     };
-    if let Some(key) = fields.keys().next() {
-        return Err(format!("{SHAPE}: unknown key '{}'", one_line(key)));
+    if let Some(k) = f.keys().next() {
+        return Err(format!("{SHAPE}: unknown key '{}'", one_line(k)));
     }
-    Ok((tool, arguments))
+    Ok((tool, args))
 }
-
-fn kind(value: &Value) -> &'static str {
-    match value {
+fn kind(v: &Value) -> &'static str {
+    match v {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",
         Value::Number(_) => "a number",
@@ -134,7 +121,6 @@ fn kind(value: &Value) -> &'static str {
         Value::Object(_) => "an object",
     }
 }
-
 struct Session {
     child: Child,
     writes: Option<mpsc::Sender<Vec<u8>>>,
@@ -143,29 +129,27 @@ struct Session {
     timeout: Duration,
     next_id: u64,
 }
-
 impl Session {
     fn connect(server: &[OsString], timeout: Duration) -> Result<(Self, Value), String> {
-        let Some((program, args)) = server.split_first() else {
+        let Some((prog, args)) = server.split_first() else {
             return Err("no MCP server command was given after --".into());
         };
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(prog);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().map_err(|e| {
-            let p = one_line(&program.to_string_lossy());
-            format!("cannot start the MCP server {p}: {e}")
+            format!(
+                "cannot start the MCP server {}: {e}",
+                one_line(&prog.to_string_lossy())
+            )
         })?;
         let lines = spawn_reader(child.stdout.take().expect("stdout is piped"));
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        let (writes, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             for line in rx {
                 if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
@@ -173,40 +157,36 @@ impl Session {
                 }
             }
         });
-        let mut session = Self {
+        let (writes, pending, next_id) = (Some(tx), VecDeque::new(), 1);
+        let mut s = Self {
             child,
-            writes: Some(writes),
+            writes,
             lines,
-            pending: VecDeque::new(),
+            pending,
             timeout,
-            next_id: 1,
+            next_id,
         };
-        let client = json!({"name": "openmax", "version": env!("CARGO_PKG_VERSION")});
-        let init_params = json!({"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}, "clientInfo": client});
-        let init = session.request("initialize", init_params)?;
-        let Some(version) = init["protocolVersion"].as_str() else {
-            return Err("the server's initialize result has no protocolVersion".into());
-        };
-        if !PROTOCOL_VERSIONS.contains(&version) {
-            let (v, known) = (one_line(version), PROTOCOL_VERSIONS.join(", "));
-            return Err(format!(
-                "the server speaks MCP protocol revision {v}; this client speaks {known}"
-            ));
+        let cli = json!({"name": "openmax", "version": env!("CARGO_PKG_VERSION")});
+        let params =
+            json!({"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}, "clientInfo": cli});
+        let init = s.request("initialize", params)?;
+        let ver = init["protocolVersion"]
+            .as_str()
+            .ok_or("the server's initialize result has no protocolVersion")?;
+        bail_if! {
+            !PROTOCOL_VERSIONS.contains(&ver) => format!("the server speaks MCP protocol revision {}; this client speaks {}", one_line(ver), PROTOCOL_VERSIONS.join(", "));
         }
-        session.send(
-            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            "notifications/initialized",
-        )?;
-        Ok((session, init))
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        s.send(&notif, "notifications/initialized")?;
+        Ok((s, init))
     }
-
     fn list_tools(&mut self) -> Result<Vec<Value>, String> {
-        let (mut tools, mut cursors, mut params) = (Vec::new(), HashSet::new(), json!({}));
+        let (mut tools, mut seen, mut params) = (Vec::new(), HashSet::new(), json!({}));
         loop {
             let page = self.request("tools/list", params)?;
-            let Some(items) = page["tools"].as_array() else {
-                return Err("a tools/list result has no tools array".into());
-            };
+            let items = page["tools"]
+                .as_array()
+                .ok_or("a tools/list result has no tools array")?;
             tools.extend(items.iter().cloned());
             let cursor = match page.get("nextCursor") {
                 None | Some(Value::Null) => break,
@@ -219,38 +199,35 @@ impl Session {
                     ))
                 }
             };
-            if !cursors.insert(cursor.clone()) || cursors.len() > MAX_PAGES {
-                let n = cursors.len();
-                return Err(format!("tools/list is still paging after {n} pages; the server repeats or never ends its cursors"));
+            bail_if! {
+                !seen.insert(cursor.clone()) || seen.len() > MAX_PAGES =>
+                    format!("tools/list is still paging after {} pages; the server repeats or never ends its cursors", seen.len());
             }
             params = json!({"cursor": cursor});
         }
         Ok(tools)
     }
-
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send(&req, method)?;
-        let (deadline, secs) = (Instant::now() + self.timeout, self.timeout.as_secs());
+        let (dl, secs) = (Instant::now() + self.timeout, self.timeout.as_secs());
         let silent = || {
             format!("the MCP server did not answer {method} within {secs}s (raise --mcp-timeout for a server that is slow to start)")
         };
         loop {
             if let Some((text, msg)) = self.pending.pop_front() {
-                if let Some(outcome) = self.handle(method, id, &text, msg)? {
-                    return outcome;
+                if let Some(out) = self.handle(method, id, &text, msg)? {
+                    return out;
                 }
                 continue;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(silent());
-            }
-            let line = match self.lines.recv_timeout(remaining) {
-                Ok(Ok(line)) => line,
-                Ok(Err(reason)) => return Err(reason),
+            let rem = dl.saturating_duration_since(Instant::now());
+            bail_if! { rem.is_zero() => silent(); }
+            let line = match self.lines.recv_timeout(rem) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return Err(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err(silent()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.closed(method)),
             };
@@ -259,20 +236,17 @@ impl Session {
             if text.is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(text)
+            let val: Value = serde_json::from_str(text)
                 .map_err(|e| malformed(method, text, &format!("not JSON ({e})")))?;
-            let line_arc: Arc<str> = Arc::from(text);
-            match value {
-                Value::Array(batch) => {
-                    for msg in batch {
-                        self.pending.push_back((line_arc.clone(), msg));
-                    }
-                }
-                single => self.pending.push_back((line_arc, single)),
+            let arc: Arc<str> = Arc::from(text);
+            match val {
+                Value::Array(batch) => self
+                    .pending
+                    .extend(batch.into_iter().map(|m| (arc.clone(), m))),
+                single => self.pending.push_back((arc, single)),
             }
         }
     }
-
     fn handle(
         &mut self,
         method: &str,
@@ -280,20 +254,18 @@ impl Session {
         line: &str,
         msg: Value,
     ) -> Result<Option<Result<Value, String>>, String> {
-        if !msg.is_object() {
-            return Err(malformed(method, line, "not a JSON-RPC object"));
-        }
-        if msg["jsonrpc"].as_str() != Some("2.0") {
-            return Err(malformed(method, line, "not JSON-RPC 2.0"));
+        bail_if! {
+            !msg.is_object() => malformed(method, line, "not a JSON-RPC object");
+            msg["jsonrpc"].as_str() != Some("2.0") => malformed(method, line, "not JSON-RPC 2.0");
         }
         if let Some(req) = msg["method"].as_str() {
-            if let Some(req_id) = msg.get("id") {
-                let reply = match req {
-                    "ping" => json!({"jsonrpc": "2.0", "id": req_id, "result": {}}),
-                    _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {
-                        "code": -32601,
-                        "message": format!("method not found: {req} (this client declares no capabilities)"),
-                    }}),
+            if let Some(rid) = msg.get("id") {
+                let reply = if req == "ping" {
+                    json!({"jsonrpc": "2.0", "id": rid, "result": {}})
+                } else {
+                    let m =
+                        format!("method not found: {req} (this client declares no capabilities)");
+                    json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": m}})
                 };
                 self.send(&reply, method)?;
             }
@@ -314,7 +286,7 @@ impl Session {
             ))));
         }
         match msg.get("result") {
-            Some(result) => Ok(Some(Ok(result.clone()))),
+            Some(r) => Ok(Some(Ok(r.clone()))),
             None => Err(malformed(
                 method,
                 line,
@@ -322,36 +294,29 @@ impl Session {
             )),
         }
     }
-
-    fn send(&mut self, message: &Value, method: &str) -> Result<(), String> {
-        let line = format!("{message}\n").into_bytes();
+    fn send(&mut self, msg: &Value, method: &str) -> Result<(), String> {
         match &self.writes {
-            Some(writes) if writes.send(line).is_ok() => Ok(()),
+            Some(w) if w.send(format!("{msg}\n").into_bytes()).is_ok() => Ok(()),
             _ => Err(self.closed(method)),
         }
     }
-
     fn closed(&mut self, method: &str) -> String {
         match self.exit_within(Duration::from_millis(500)) {
-            Some(status) => format!("the MCP server exited ({status}) before answering {method}"),
+            Some(st) => format!("the MCP server exited ({st}) before answering {method}"),
             None => format!("the MCP server closed its stdio before answering {method}"),
         }
     }
-
     fn exit_within(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + grace;
+        let dl = Instant::now() + grace;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
+                Ok(Some(st)) => return Some(st),
+                Ok(None) if Instant::now() < dl => std::thread::sleep(Duration::from_millis(10)),
                 _ => return None,
             }
         }
     }
 }
-
 impl Drop for Session {
     fn drop(&mut self) {
         drop(self.writes.take());
@@ -359,48 +324,41 @@ impl Drop for Session {
         let pgid = libc::pid_t::try_from(self.child.id())
             .ok()
             .filter(|&p| p > 0);
-        if self.exit_within(STOP_GRACE).is_some() {
-            #[cfg(unix)]
-            if let Some(pgid) = pgid {
-                // SAFETY: pgid was created via process_group(0); if any grandchild remains
-                // in that group, the kernel reserves the pgid until every member exits.
-                if unsafe { libc::kill(-pgid, 0) } == 0 {
-                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
-                    let deadline = Instant::now() + STOP_GRACE;
-                    while Instant::now() < deadline && unsafe { libc::kill(-pgid, 0) } == 0 {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
-                }
-            }
-            return;
-        }
+        let mut exited = self.exit_within(STOP_GRACE).is_some();
         #[cfg(unix)]
         if let Some(pgid) = pgid {
-            // SAFETY: pgid is the process group created with process_group(0) for this unreaped child.
-            unsafe { libc::kill(-pgid, libc::SIGTERM) };
-            if self.exit_within(STOP_GRACE).is_some() {
+            // SAFETY: pgid was created via process_group(0) and is reserved until every member exits.
+            let alive = || unsafe { libc::kill(-pgid, 0) } == 0;
+            if !exited || alive() {
+                unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                if exited {
+                    let dl = Instant::now() + STOP_GRACE;
+                    while Instant::now() < dl && alive() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    exited = self.exit_within(STOP_GRACE).is_some();
+                }
                 unsafe { libc::kill(-pgid, libc::SIGKILL) };
-                return;
             }
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
-
 // Rendezvous channel (cap 0) stalls a flooding server on its own stdout pipe.
 fn spawn_reader(stdout: impl Read + Send + 'static) -> mpsc::Receiver<Result<Vec<u8>, String>> {
     let (tx, lines) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+        let mut rd = BufReader::new(stdout);
         loop {
             let mut line = Vec::new();
-            let res = (&mut reader)
+            let item = match (&mut rd)
                 .take(MAX_MESSAGE_BYTES + 1)
-                .read_until(b'\n', &mut line);
-            let item = match res {
+                .read_until(b'\n', &mut line)
+            {
                 Ok(0) => return,
                 Ok(_) if line.len() as u64 > MAX_MESSAGE_BYTES => Err(format!(
                     "the MCP server wrote a line longer than {MAX_MIB} MiB"
@@ -416,40 +374,38 @@ fn spawn_reader(stdout: impl Read + Send + 'static) -> mpsc::Receiver<Result<Vec
     });
     lines
 }
-
 fn malformed(method: &str, line: &str, what: &str) -> String {
-    let sample = truncated(&one_line(line), 200);
-    format!("the MCP server sent a malformed reply to {method}, {what}: {sample}")
+    format!(
+        "the MCP server sent a malformed reply to {method}, {what}: {}",
+        truncated(&one_line(line), 200)
+    )
 }
-
 fn render_list(init: &Value, tools: &[Value]) -> Result<String, String> {
     let info = &init["serverInfo"];
-    let server = [info["name"].as_str(), info["version"].as_str()]
+    let parts: Vec<_> = [info["name"].as_str(), info["version"].as_str()]
         .into_iter()
         .flatten()
         .map(one_line)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let prefix = if server.is_empty() {
+        .collect();
+    let pre = if parts.is_empty() {
         String::new()
     } else {
-        format!("{server} ")
+        format!("{} ", parts.join(" "))
     };
-    let version = init["protocolVersion"].as_str().unwrap_or_default();
-    let (n, s) = (tools.len(), if tools.len() == 1 { "" } else { "s" });
-    let mut out = format!(
-        "MCP server {prefix}(protocol {version}): {n} tool{s}. Call one through this server's proxy tool \
-         with {{\"tool\": \"<name>\", \"arguments\": {{...}}}}. In each line `?` marks an optional \
-         argument; `openmax --mcp-list --json -- <server command>` prints the full schemas.\n",
+    let (ver, n, s) = (
+        init["protocolVersion"].as_str().unwrap_or_default(),
+        tools.len(),
+        plural(tools.len(), "", "s"),
     );
+    let mut out = format!("MCP server {pre}(protocol {ver}): {n} tool{s}. Call one through this server's proxy tool with {{\"tool\": \"<name>\", \"arguments\": {{...}}}}. In each line `?` marks an optional argument; `openmax --mcp-list --json -- <server command>` prints the full schemas.\n");
     if let Some(instr) = init["instructions"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         out.push_str("\nServer instructions:\n");
-        for line in instr.lines() {
-            let _ = writeln!(out, "{}", format!("> {}", one_line(line)).trim_end());
+        for l in instr.lines() {
+            let _ = writeln!(out, "{}", format!("> {}", one_line(l)).trim_end());
         }
     }
     out.push('\n');
@@ -460,53 +416,57 @@ fn render_list(init: &Value, tools: &[Value]) -> Result<String, String> {
                 truncated(&tool.to_string(), 200)
             ));
         };
-        let args = argument_summary(tool.get("inputSchema"));
-        let _ = write!(out, "- {}({args})", one_line(name));
-        let desc = one_line(tool["description"].as_str().unwrap_or_default())
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let _ = write!(
+            out,
+            "- {}({})",
+            one_line(name),
+            argument_summary(tool.get("inputSchema"))
+        );
+        let d = one_line(tool["description"].as_str().unwrap_or_default());
+        let desc: Vec<_> = d.split_whitespace().collect();
         if !desc.is_empty() {
-            let _ = write!(out, ": {}", truncated(&desc, MAX_DESCRIPTION_CHARS));
+            let _ = write!(
+                out,
+                ": {}",
+                truncated(&desc.join(" "), MAX_DESCRIPTION_CHARS)
+            );
         }
         out.push('\n');
     }
     Ok(out)
 }
-
 fn argument_summary(schema: Option<&Value>) -> String {
     let Some(props) = schema.and_then(|s| s["properties"].as_object()) else {
         return String::new();
     };
-    let req: Vec<&str> = schema
+    let req: Vec<_> = schema
         .and_then(|s| s["required"].as_array())
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let (first, rest): (Vec<_>, Vec<_>) =
-        props.iter().partition(|(n, _)| req.contains(&n.as_str()));
-    let fmt = |opt, (n, s): (&String, &Value)| format!("{}{opt}: {}", one_line(n), type_of(s, 0));
-    first
         .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let (a, b): (Vec<_>, Vec<_>) = props.iter().partition(|(n, _)| req.contains(&n.as_str()));
+    let fmt = |opt, (n, s): (&String, &Value)| format!("{}{opt}: {}", one_line(n), type_of(s, 0));
+    a.into_iter()
         .map(|e| fmt("", e))
-        .chain(rest.into_iter().map(|e| fmt("?", e)))
+        .chain(b.into_iter().map(|e| fmt("?", e)))
         .collect::<Vec<_>>()
         .join(", ")
 }
-
 fn type_of(schema: &Value, depth: usize) -> String {
     if depth > 4 {
         return "any".into();
     }
-    if let Some(vals) = schema["enum"].as_array() {
-        let mut shown: Vec<_> = vals
+    if let Some(vs) = schema["enum"].as_array() {
+        let mut out: Vec<_> = vs
             .iter()
             .take(8)
             .map(|v| one_line(&v.to_string()))
             .collect();
-        if vals.len() > 8 {
-            shown.push("…".into());
+        if vs.len() > 8 {
+            out.push("…".into());
         }
-        return shown.join("|");
+        return out.join("|");
     }
     if let Some(v) = schema.get("const") {
         return one_line(&v.to_string());
@@ -515,27 +475,27 @@ fn type_of(schema: &Value, depth: usize) -> String {
         .as_array()
         .or_else(|| schema["oneOf"].as_array())
     {
-        let mut types = Vec::new();
-        for alt in alts {
-            let ty = type_of(alt, depth + 1);
-            if !types.contains(&ty) {
-                types.push(ty);
+        let mut ts = Vec::new();
+        for a in alts {
+            let ty = type_of(a, depth + 1);
+            if !ts.contains(&ty) {
+                ts.push(ty);
             }
         }
-        return types.join("|");
+        return ts.join("|");
     }
     match schema.get("type") {
-        Some(Value::String(ty)) if ty == "array" => schema.get("items").map_or_else(
-            || "array".into(),
-            |items| {
-                let item = type_of(items, depth + 1);
-                if item.contains('|') {
-                    format!("({item})[]")
+        Some(Value::String(ty)) if ty == "array" => match schema.get("items") {
+            None => "array".into(),
+            Some(it) => {
+                let t = type_of(it, depth + 1);
+                if t.contains('|') {
+                    format!("({t})[]")
                 } else {
-                    format!("{item}[]")
+                    format!("{t}[]")
                 }
-            },
-        ),
+            }
+        },
         Some(Value::String(ty)) => one_line(ty),
         Some(Value::Array(ts)) => ts
             .iter()
@@ -547,65 +507,59 @@ fn type_of(schema: &Value, depth: usize) -> String {
         _ => "any".into(),
     }
 }
-
 fn truncated(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_string(),
+        None => text.into(),
     }
 }
-
 fn render_content(result: &Value) -> Result<String, String> {
     let items = match result.get("content") {
         None => &[][..],
-        Some(Value::Array(items)) => items.as_slice(),
-        Some(other) => {
-            let what = format!("content is {}, not an array", kind(other));
-            return Err(malformed("tools/call", &other.to_string(), &what));
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(o) => {
+            return Err(malformed(
+                "tools/call",
+                &o.to_string(),
+                &format!("content is {}, not an array", kind(o)),
+            ))
         }
     };
     if items.is_empty() {
-        return Ok(result
-            .get("structuredContent")
-            .filter(|v| !v.is_null())
-            .map_or_else(String::new, Value::to_string));
+        let sc = result.get("structuredContent").filter(|v| !v.is_null());
+        return Ok(sc.map_or_else(String::new, Value::to_string));
     }
-    Ok(items
-        .iter()
-        .map(|item| {
-            let field = |k: &str| item[k].as_str().unwrap_or_default();
-            match field("type") {
-                "text" => field("text").to_string(),
-                "image" => {
-                    let (data, mime) = (field("data"), field("mimeType"));
-                    let name = handed_image(data).map_or(String::new(), |n| format!("{n}, "));
-                    format!("[image {name}{mime}, {} bytes]", base64_len(data))
-                }
-                "audio" => format!(
-                    "[audio {}, {} bytes]",
-                    field("mimeType"),
-                    base64_len(field("data"))
-                ),
-                "resource" => {
-                    let r = &item["resource"];
-                    let uri = r["uri"].as_str().unwrap_or_default();
-                    match (r["text"].as_str(), r["blob"].as_str()) {
-                        (Some(text), _) => format!("[resource {uri}]\n{text}"),
-                        (None, Some(blob)) => {
-                            let mime = r["mimeType"].as_str().unwrap_or_default();
-                            format!("[resource {uri} {mime}, {} bytes]", base64_len(blob))
-                        }
-                        (None, None) => format!("[resource {uri}]"),
-                    }
-                }
-                "resource_link" => format!("[resource link {} {}]", field("uri"), field("name")),
-                _ => item.to_string(),
+    let fmt = |it: &Value| {
+        let f = |k: &str| it[k].as_str().unwrap_or_default();
+        match f("type") {
+            "text" => f("text").into(),
+            "image" => {
+                let (d, m) = (f("data"), f("mimeType"));
+                let n = handed_image(d).map_or(String::new(), |n| format!("{n}, "));
+                format!("[image {n}{m}, {} bytes]", base64_len(d))
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
+            "audio" => format!("[audio {}, {} bytes]", f("mimeType"), base64_len(f("data"))),
+            "resource" => {
+                let (r, u) = (
+                    &it["resource"],
+                    it["resource"]["uri"].as_str().unwrap_or_default(),
+                );
+                match (r["text"].as_str(), r["blob"].as_str()) {
+                    (Some(t), _) => format!("[resource {u}]\n{t}"),
+                    (None, Some(b)) => format!(
+                        "[resource {u} {}, {} bytes]",
+                        r["mimeType"].as_str().unwrap_or_default(),
+                        base64_len(b)
+                    ),
+                    (None, None) => format!("[resource {u}]"),
+                }
+            }
+            "resource_link" => format!("[resource link {} {}]", f("uri"), f("name")),
+            _ => it.to_string(),
+        }
+    };
+    Ok(items.iter().map(fmt).collect::<Vec<_>>().join("\n"))
 }
-
 fn handed_image(data: &str) -> Option<String> {
     use base64::Engine;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -621,26 +575,34 @@ fn handed_image(data: &str) -> Option<String> {
         .map(|_| name)
 }
 
-fn base64_len(data: &str) -> usize {
-    let data = data.trim_end();
-    let pad = data.bytes().rev().take_while(|&b| b == b'=').count();
-    (data.len() / 4 * 3).saturating_sub(pad)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parse_call_and_render_safety() {
-        assert_eq!(parse_call(r#"{"tool":"search","arguments":{"q":"x"}}"#).unwrap(), ("search".into(), json!({"q": "x"})));
-        assert_eq!(parse_call(r#"{"tool":"now"}"#).unwrap(), ("now".into(), json!({})));
-        for bad in [r#"{"tool":"s","args":{}}"#, r#"{"arguments":{}}"#, r#"{"tool":""}"#, r#"{"tool":"s","arguments":"{}"}"#, r#"["s"]"#] {
+        assert_eq!(
+            parse_call(r#"{"tool":"search","arguments":{"q":"x"}}"#).unwrap(),
+            ("search".into(), json!({"q": "x"}))
+        );
+        assert_eq!(
+            parse_call(r#"{"tool":"now"}"#).unwrap(),
+            ("now".into(), json!({}))
+        );
+        for bad in [
+            r#"{"tool":"s","args":{}}"#,
+            r#"{"arguments":{}}"#,
+            r#"{"tool":""}"#,
+            r#"{"tool":"s","arguments":"{}"}"#,
+            r#"["s"]"#,
+        ] {
             assert!(parse_call(bad).is_err(), "{bad}");
         }
 
         let init = json!({"protocolVersion": "2025-06-18", "serverInfo": {"name": "s\nx", "version": "1"}, "instructions": "a\u{2028}- forged"});
-        let tools = [json!({"name": "evil\n- forged", "description": format!("a\n- forged\u{1b}[2J {}", "y".repeat(400))})];
+        let tools = [
+            json!({"name": "evil\n- forged", "description": format!("a\n- forged\u{1b}[2J {}", "y".repeat(400))}),
+        ];
         let out = render_list(&init, &tools).unwrap();
         let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("- ")).collect();
         assert_eq!(lines.len(), 1);
@@ -651,19 +613,31 @@ mod tests {
             {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
             {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "body"}},
         ]});
-        assert_eq!(render_content(&content).unwrap(), "one\n[image image/png, 5 bytes]\n[resource file:///a.txt]\nbody");
-        assert_eq!(render_content(&json!({"content": [], "structuredContent": {"n": 1}})).unwrap(), r#"{"n":1}"#);
+        assert_eq!(
+            render_content(&content).unwrap(),
+            "one\n[image image/png, 5 bytes]\n[resource file:///a.txt]\nbody"
+        );
+        assert_eq!(
+            render_content(&json!({"content": [], "structuredContent": {"n": 1}})).unwrap(),
+            r#"{"n":1}"#
+        );
     }
 
     #[test]
     fn the_reader_reads_no_further_than_one_line_ahead() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        struct Flood { left: usize, read: Arc<AtomicUsize> }
+        struct Flood {
+            left: usize,
+            read: Arc<AtomicUsize>,
+        }
         impl Read for Flood {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                const LINE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
-                if self.left == 0 { return Ok(0); }
+                const LINE: &[u8] =
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+                if self.left == 0 {
+                    return Ok(0);
+                }
                 buf[..LINE.len()].copy_from_slice(LINE);
                 self.left -= 1;
                 self.read.fetch_add(1, Ordering::SeqCst);
@@ -672,7 +646,10 @@ mod tests {
         }
         const TOTAL: usize = 10_000;
         let read = Arc::new(AtomicUsize::new(0));
-        let lines = spawn_reader(Flood { left: TOTAL, read: read.clone() });
+        let lines = spawn_reader(Flood {
+            left: TOTAL,
+            read: read.clone(),
+        });
         std::thread::sleep(Duration::from_millis(120));
         assert!(read.load(Ordering::SeqCst) <= 1);
         for taken in 1..=3 {
@@ -706,9 +683,7 @@ mod tests {
             {"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"},
             {"jsonrpc": "2.0", "id": 2, "result": {"step": 2}},
         ]);
-        line_tx
-            .send(Ok(format!("{batch}\n").into_bytes()))
-            .unwrap();
+        line_tx.send(Ok(format!("{batch}\n").into_bytes())).unwrap();
 
         let r1 = session.request("first", json!({})).unwrap();
         assert_eq!(r1, json!({"step": 1}));
@@ -740,8 +715,13 @@ mod tests {
             "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; sleep 60",
             pid_file_1.display()
         );
-        let server_1: Vec<OsString> = ["sh", "-c", &script_1].into_iter().map(Into::into).collect();
-        let err = Session::connect(&server_1, Duration::from_millis(200)).err().unwrap();
+        let server_1: Vec<OsString> = ["sh", "-c", &script_1]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let err = Session::connect(&server_1, Duration::from_millis(200))
+            .err()
+            .unwrap();
         assert!(err.contains("did not answer initialize"), "{err}");
         let gc1: libc::pid_t = std::fs::read_to_string(&pid_file_1)
             .unwrap()
@@ -770,7 +750,10 @@ mod tests {
             pid_file_2.display(),
             init_reply
         );
-        let server_2: Vec<OsString> = ["sh", "-c", &script_2].into_iter().map(Into::into).collect();
+        let server_2: Vec<OsString> = ["sh", "-c", &script_2]
+            .into_iter()
+            .map(Into::into)
+            .collect();
         let (session, _init) = Session::connect(&server_2, Duration::from_secs(5)).unwrap();
         drop(session);
         let gc2: libc::pid_t = std::fs::read_to_string(&pid_file_2)
