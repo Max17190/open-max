@@ -64,12 +64,9 @@ strip = true
 opt-level = "s"
 
 [profile.release.package]
-open-max-core.opt-level = 3
-openmax.opt-level = 3
 serde_json.opt-level = 3
 similar.opt-level = 3
 memchr.opt-level = 3
-regex-automata.opt-level = 3
 ring.opt-level = 3
 ratatui-core.opt-level = 3
 hashbrown.opt-level = 3
