@@ -1467,12 +1467,29 @@ fn prop_t1_06_reasoning_replay_duplicate_omission_and_think_stripping() {
         assert!(m0["reasoning_details"].to_string().contains("ENC=="), "encrypted block must be preserved!");
         assert_eq!(m0["tool_calls"][0]["extra_content"], ex_sig, "extra_content must round-trip on same origin");
 
-        // Distinct plaintext must keep BOTH reasoning_content and reasoning_details!
+        // When prefer_reasoning_details is true (OpenRouter / compat), distinct plaintext is STILL suppressed
+        // in favor of reasoning_details (0 double-reasoning bloat!).
         let mut msg_dist = msg_dup.clone();
-        msg_dist.reasoning_content = Some(distinct);
+        msg_dist.reasoning_content = Some(distinct.clone());
         let wire_dist: Value = serde_json::from_slice(&serialize_chat_for_test(&c_or, &[msg_dist], 64, "[]").unwrap()).unwrap();
-        assert!(wire_dist["messages"][0].get("reasoning_content").is_some());
+        assert!(wire_dist["messages"][0].get("reasoning_content").is_none());
         assert!(wire_dist["messages"][0].get("reasoning_details").is_some());
+
+        // On a standard endpoint without prefer_reasoning_details, verbatim duplicate is omitted while distinct plaintext keeps BOTH!
+        let c_std = ChatClient::new("https://api.example.invalid/v1".into(), None, "m".into(), None, 64);
+        let std_origin = c_std.origin();
+        let mut msg_std_dup = msg_dup.clone();
+        msg_std_dup.reasoning_origin = Some(std_origin.clone());
+        let wire_std_dup: Value = serde_json::from_slice(&serialize_chat_for_test(&c_std, &[msg_std_dup], 64, "[]").unwrap()).unwrap();
+        assert!(wire_std_dup["messages"][0].get("reasoning_content").is_none());
+        assert!(wire_std_dup["messages"][0].get("reasoning_details").is_some());
+
+        let mut msg_std_dist = msg_dup.clone();
+        msg_std_dist.reasoning_origin = Some(std_origin);
+        msg_std_dist.reasoning_content = Some(distinct);
+        let wire_std_dist: Value = serde_json::from_slice(&serialize_chat_for_test(&c_std, &[msg_std_dist], 64, "[]").unwrap()).unwrap();
+        assert!(wire_std_dist["messages"][0].get("reasoning_content").is_some());
+        assert!(wire_std_dist["messages"][0].get("reasoning_details").is_some());
 
         // Foreign origin must strip reasoning AND extra_content!
         let mut msg_foreign = msg_dup;
@@ -2669,7 +2686,7 @@ fn prop_t1_12_stale_observation_pruner() {
 }
 
 // ---------------------------------------------------------------------------
-// T1-13: Sliding Session Image Byte & Count Cap (MAX_SESSION_IMAGES=8) & Filename Interleaving
+// T1-13: Sliding Session Image Byte & Count Cap (MAX_SESSION_IMAGES=16) & Filename Interleaving
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -2740,7 +2757,10 @@ async fn prop_t1_13_sliding_session_image_cap_and_filename_interleaving() {
         // 3. Count cap & byte cap respected: any remaining excess can ONLY come from newest turn (older must be empty).
         let older_remaining: usize = ms[..at].iter().filter_map(|m| m.images.as_ref().map(Vec::len)).sum();
         if after_cnt > MAX_SESSION_IMAGES_TEST {
-            assert_eq!(older_remaining, 0, "trial {trial}: count={after_cnt} > 8 with {older_remaining} older images left");
+            assert_eq!(older_remaining, 0, "trial {trial}: count={after_cnt} > {MAX_SESSION_IMAGES_TEST} with {older_remaining} older images left");
+        }
+        if orig_cnt > MAX_SESSION_IMAGES_TEST && older_remaining > 0 {
+            assert!(after_cnt <= 4, "trial {trial}: count eviction batch must drop to <= 4 when older images remain, got {after_cnt}");
         }
         if after_bytes > eff_cap {
             assert_eq!(older_remaining, 0, "trial {trial}: bytes={after_bytes} > {eff_cap} with {older_remaining} older images left");

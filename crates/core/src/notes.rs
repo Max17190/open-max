@@ -500,6 +500,28 @@ fn is_verify_artifact_path(p: &Path) -> bool {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     is_artifact_path(p) || (!has_ci(CFG, n) && has_ext(p, EXTRA))
 }
+fn is_ephemeral_cleanup_path(p: &Path) -> bool {
+    const DIRS: &str = "__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.cache|build|dist|target|.tox|.nox|htmlcov";
+    const EXTS: &str = "pyc|pyo|tmp|bak|orig|o|obj|d";
+    if has_ext(p, EXTS) || p.file_name().is_some_and(|n| n == ".DS_Store") {
+        return true;
+    }
+    let dir_hit = p.parent().is_some_and(|d| {
+        d.components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .any(|c| has_tok(DIRS, c))
+    });
+    dir_hit
+        || p.components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .any(|c| c.ends_with(".egg-info") || c.ends_with(".dist-info"))
+}
+fn is_code_path(p: &Path) -> bool {
+    const CODE_EXTS: &str = "py|pyi|pyx|rs|c|h|cc|cpp|cxx|hh|hpp|hxx|js|mjs|cjs|jsx|ts|mts|cts|tsx|go|java|kt|kts|scala|sh|bash|zsh|fish|rb|pl|pm|php|lua|r|swift|m|mm|cs|fs|zig|nim|hs|ml|mli|ex|exs|erl|clj|cljs|el|vim|sql|s|asm|cu|cuh|f|f90|f95|jl|dart|v|sv|vhd|vhdl|mk|cmake|tf|hcl";
+    const MANIFESTS: &str = "makefile|dockerfile|cmakelists.txt|justfile|rakefile|gemfile|cargo.toml|pyproject.toml|package.json|tsconfig.json|jsconfig.json|go.mod|pom.xml|build.xml";
+    let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+    has_ci(MANIFESTS, n) || has_ext(p, CODE_EXTS)
+}
 fn is_shared_meta_dir(c: &str) -> bool {
     has_tok(
         ".openmax|.agents|.git|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.coverage",
@@ -1714,6 +1736,19 @@ fn detached_from_output(output: &str) -> Vec<Daemon> {
         .collect()
 }
 const COMPILERS: &str = "gcc|g++|clang|clang++|cc|c++|rustc|javac|ar|ld|as";
+fn is_build_cmd(s: &str) -> bool {
+    let ws = shell_words(clean_seg(s));
+    let (w, a) = seg_cmd_slice(&ws);
+    match w {
+        "" => false,
+        w if has_tok(COMPILERS, w) => true,
+        "make" => !a.iter().any(|&x| has_tok("test|check|verify", x)),
+        "cmake" | "ninja" => true,
+        "cargo" => a.iter().copied().find(|x| !x.starts_with('+')) == Some("build"),
+        "go" => a.first().copied() == Some("build"),
+        _ => false,
+    }
+}
 fn file_redir_state(s: &str) -> (bool, bool) {
     let mut art = true;
     let any = scan_file_redirs(s, |tok| {
@@ -2401,6 +2436,13 @@ pub(crate) struct BashSnapshot(Stamps, Opt<HashSet<u32>>, Vec<u32>);
 type RepeatSig = ([u8; 32], [u8; 32], bool);
 type RegSig = (u32, u32, u32, u32);
 type CpTrack = (u32, u8, u8, Opt<u32>, Opt<u32>, Opt<RegSig>);
+struct WaveRecord {
+    code_or_del: bool,
+    benign: Vec<PathBuf>,
+    clean_ok: bool,
+    prev_full_suite: bool,
+    prev_ed_after: bool,
+}
 #[derive(Default)]
 pub(crate) struct ClosingState {
     pub(crate) mutated: Stamps,
@@ -2434,6 +2476,7 @@ pub(crate) struct ClosingState {
     pub(crate) last_green: Opt<GreenCheckpoint>,
     cp_seq: CpTrack,
     cp_hint: Os,
+    last_wave: Opt<WaveRecord>,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -2583,6 +2626,19 @@ impl<'a> ClosingCheck<'a> {
         )
     }
     pub(crate) fn mark_par_wave_dirty(&mut self) {
+        if let Some(w) = self.st.last_wave.take() {
+            if w.clean_ok && !w.code_or_del {
+                for fp in w.benign {
+                    let st = file_stamp(&fp, true);
+                    self.st.mutated.insert(fp.clone(), st);
+                    self.st.verified.insert(fp, st);
+                }
+                self.st.had_full_suite_pass |= w.prev_full_suite;
+                self.st.ed_after = w.prev_ed_after;
+                self.st.dirty_cache.store(0, Relaxed);
+                return;
+            }
+        }
         self.st.verified.clear();
         self.st.had_full_suite_pass = false;
         self.st.dirty_cache.store(0, Relaxed);
@@ -2929,6 +2985,7 @@ impl<'a> ClosingCheck<'a> {
         )
     }
     fn record_file_edit(&mut self, args: &Val, ok: bool, output: &str) -> bool {
+        self.st.last_wave = None;
         if !ok {
             self.st.cp_seq.1 = self.st.cp_seq.1.saturating_add(1);
             self.check_rabbit_hole();
@@ -3069,7 +3126,10 @@ impl<'a> ClosingCheck<'a> {
             };
             dels.extend(snap.0.keys().filter(gone).cloned());
             for fp in dels {
-                if !self.st.tool_edited.contains(&fp) && self.st.bash_created.remove(&fp) {
+                if !self.st.tool_edited.contains(&fp)
+                    && (self.st.bash_created.remove(&fp)
+                        || is_ephemeral_cleanup_path(self.disp_rel(&fp)))
+                {
                     self.st.mutated.remove(&fp);
                     self.st.verified.remove(&fp);
                     self.st.edit_counts.remove(&fp);
@@ -3094,6 +3154,18 @@ impl<'a> ClosingCheck<'a> {
         };
         let pure_wr =
             !is_py && (is_pure_file_write_cmd(&cmd) || (changed && segs.iter().all(pw_seg)));
+        let had_dirty_code = was_dirty
+            && pure_wr
+            && self.st.mutated.iter().any(|(p, rec)| {
+                is_code_path(self.disp_rel(p)) && {
+                    let cur = file_stamp(p, true);
+                    self.st
+                        .verified
+                        .get(p)
+                        .copied()
+                        .map_or(cur.is_some() || rec.is_none(), |v| cur != v)
+                }
+            });
         let b_seg = |(s, _): &(&str, ShellOp)| {
             let w = cmd_head(clean_seg(s)).0;
             w.is_empty() || has_tok(COMPILERS, w) || has_tok("cd|export|set|mkdir", w)
@@ -3101,7 +3173,39 @@ impl<'a> ClosingCheck<'a> {
         let b_bin = chg
             .iter()
             .any(|(x, _)| has_ext(x, "o|a|so|dylib|dll") || is_compiled_binary(x));
-        let bld = !is_py && was_dirty && (b_bin || segs.iter().all(b_seg));
+        let is_post_exec = |raw: &str| {
+            let c = clean_seg(raw);
+            let w = cmd_head(c).0;
+            !c.is_empty()
+                && !is_build_cmd(c)
+                && !is_triv(c)
+                && !is_pure_file_write_cmd(c)
+                && !is_recall_only_cmd(c)
+                && !is_bash_file_edit(c)
+                && (!has_file_redir(raw) || is_art_redir_v(raw.trim()))
+                && !raw.contains("<<")
+                && !has_tok(
+                    "cd|export|set|unset|shopt|umask|local|readonly|true|:|mkdir|rm|chmod|touch|ln",
+                    w,
+                )
+        };
+        let has_post_exec = segs
+            .iter()
+            .rposition(|(s, _)| is_build_cmd(s))
+            .is_some_and(|bi| {
+                let mut prev_op = segs[bi].1;
+                for &(s, op) in &segs[bi + 1..] {
+                    if matches!(prev_op, ShellOp::Or | ShellOp::Bg) {
+                        return false;
+                    }
+                    if is_post_exec(s) {
+                        return true;
+                    }
+                    prev_op = op;
+                }
+                false
+            });
+        let bld = !is_py && was_dirty && (segs.iter().all(b_seg) || (b_bin && !has_post_exec));
         let pure_redir = !is_py
             && (cmd.contains("<<")
                 || segs
@@ -3117,6 +3221,40 @@ impl<'a> ClosingCheck<'a> {
         let no_te = chg.iter().all(|(x, _)| !self.st.tool_edited.contains(x));
         let art_like = non_triv && !del && !chg.is_empty() && no_te && (art_ok || va_ok);
         let ws_code = !art_like && chg.iter().any(|(x, _)| !is_scr(x) && !is_artifact_path(x));
+        let (prev_full_suite, prev_ed_after) = (self.st.had_full_suite_pass, self.st.ed_after);
+        if post_ws.is_some() {
+            let mut wave_code_or_del = del;
+            let mut wave_benign = Vec::new();
+            for (fp, st) in &chg {
+                let rel = self.disp_rel(fp);
+                let benign = st.is_some()
+                    && (self
+                        .st
+                        .verified
+                        .get(fp)
+                        .is_some_and(|v| v.is_some() && *v == file_stamp(fp, true))
+                        || (!self.st.tool_edited.contains(fp)
+                            && !is_code_path(rel)
+                            && (fs::symlink_metadata(fp).ok().is_some_and(|m| {
+                                (m.file_type().is_symlink()
+                                    && !fs::read_link(fp).is_ok_and(|t| is_code_path(&t)))
+                                    || (m.file_type().is_file() && m.len() == 0)
+                            }) || is_verify_artifact_path(fp)
+                                || is_ephemeral_cleanup_path(rel))));
+                if benign {
+                    wave_benign.push(fp.clone());
+                } else {
+                    wave_code_or_del = true;
+                }
+            }
+            self.st.last_wave = Some(WaveRecord {
+                code_or_del: wave_code_or_del,
+                benign: wave_benign,
+                clean_ok: clean && eff_ok && !del,
+                prev_full_suite,
+                prev_ed_after,
+            });
+        }
         let prev_mut = self.st.mutated.len();
         for (fp, st) in chg {
             if art_like {
@@ -3153,7 +3291,7 @@ impl<'a> ClosingCheck<'a> {
                 slot => *slot = Some((sig, 1, false)),
             }
         }
-        let trailing_v = has_trailing_verify(&segs);
+        let trailing_v = has_trailing_verify(&segs) && !(pure_wr && had_dirty_code);
         let q_assert = segs
             .iter()
             .any(|(s, _)| match seg_cmd_slice(&shell_words(s)) {
@@ -3212,7 +3350,7 @@ impl<'a> ClosingCheck<'a> {
     }
     fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, r: &str, e: Opt<&str>) -> Os {
         let gate = !ro && !Self::is_check_env(e) && self.st.executed_rounds >= 2;
-        (gate && i + 1 < n && self.st.emitted_count < 2).then_some(())?;
+        (gate && i + 1 < n && self.st.emitted_count < 1).then_some(())?;
         let dirty = self.is_dirty();
         let ze = !self.st.asked[2] && self.st.executed_rounds >= 5 && self.st.mutated.is_empty();
         let ze = ze && looks_incomplete_reply(r) && !self.has_workspace_changes();
@@ -3254,8 +3392,8 @@ impl<'a> ClosingCheck<'a> {
     }
 }
 fn has_trailing_verify(segs: &[(&str, ShellOp)]) -> bool {
-    const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file";
-    const HSH: &str = "sha256sum|md5sum|sha1sum|cksum";
+    const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file|pwd|nl|du|df|od|xxd|hexdump";
+    const HSH: &str = "sha256sum|md5sum|sha1sum|sha512sum|shasum|cksum";
     const NON_WK: &str =
         "cd|export|set|unset|shopt|umask|local|readonly|true|:|mkdir|rm|chmod|touch|ln";
     let is_ro = |raw: &str| {
@@ -3268,54 +3406,108 @@ fn has_trailing_verify(segs: &[(&str, ShellOp)]) -> bool {
         t.is_empty()
             || (!has_file_redir(raw) && !has_sub(raw, "$(|`|<<|<(") && (is_triv(t) || ok_w()))
     };
-    let mut end = segs.len()
+    let orig_end = segs.len()
         - segs
             .iter()
             .rev()
             .take_while(|(s, _)| s.trim().is_empty())
             .count();
+    let mut end = orig_end;
     while end > 1 {
         let k = segs[..end - 1]
             .iter()
             .rposition(|x| x.1 != ShellOp::Pipe)
             .map_or(0, |j| j + 1);
-        let ok =
-            k > 0 && segs[k - 1].1 == ShellOp::And && segs[k..end].iter().all(|(s, _)| is_ro(s));
+        let ok = k > 0
+            && matches!(segs[k - 1].1, ShellOp::And | ShellOp::Semi)
+            && segs[k..end].iter().all(|(s, _)| is_ro(s));
         let true = ok else { break };
         end = k;
     }
-    let Some(i) = segs[..end.saturating_sub(1)]
-        .iter()
-        .rposition(|(_, op)| *op == ShellOp::And)
-    else {
-        return false;
-    };
     let is_mut = |t: &str| match seg_cmd_slice(&shell_words(clean_seg(t))) {
-        ("cargo", a) => a.first() == Some(&"fmt"),
+        ("cargo", a) => a.first() == Some(&"fmt") || is_build_cmd(t),
         ("git", a) => matches!(
             a.first().copied(),
             Some("checkout" | "restore" | "reset" | "apply" | "stash")
         ),
-        (w, _) if has_tok(COMPILERS, w) => true,
+        _ if is_build_cmd(t) => true,
         _ => is_bash_file_edit(t),
     };
-    let r = &segs[i + 1..end];
-    let has_wk = segs[..=i].iter().any(|(s, _)| {
-        let w = cmd_head(clean_seg(s)).0;
-        !w.is_empty() && !has_tok(NON_WK, w)
-    });
-    let all_ok = r.iter().all(|(s, _)| {
-        (!has_file_redir(s) || is_art_redir_v(s.trim())) && !s.contains("<<") && !is_mut(s.trim())
-    });
-    let any_v = r.iter().any(|(s, _)| {
-        let t = s.trim();
-        !t.is_empty()
-            && !is_triv(t)
-            && !is_pure_file_write_cmd(t)
-            && !is_recall_only_cmd(t)
-            && !is_mut(t)
-    });
-    has_wk && !r.is_empty() && all_ok && any_v
+    if let Some(i) = segs[..end.saturating_sub(1)]
+        .iter()
+        .rposition(|(_, op)| matches!(*op, ShellOp::And | ShellOp::Semi))
+    {
+        let r = &segs[i + 1..end];
+        let has_wk = segs[..=i].iter().any(|(s, _)| {
+            let w = cmd_head(clean_seg(s)).0;
+            !w.is_empty() && !has_tok(NON_WK, w)
+        });
+        let ops_ok = r[..r.len().saturating_sub(1)]
+            .iter()
+            .all(|(_, op)| !matches!(op, ShellOp::Or | ShellOp::Bg));
+        let all_ok = ops_ok
+            && r.iter().all(|(s, _)| {
+                (!has_file_redir(s) || is_art_redir_v(s.trim()))
+                    && !s.contains("<<")
+                    && !is_mut(s.trim())
+            });
+        let any_v = r.iter().any(|(s, _)| {
+            let t = s.trim();
+            !t.is_empty()
+                && !is_triv(t)
+                && !is_pure_file_write_cmd(t)
+                && !is_recall_only_cmd(t)
+                && !is_mut(t)
+        });
+        if has_wk && !r.is_empty() && all_ok && any_v {
+            return true;
+        }
+    }
+    if end > 0 && end < orig_end {
+        let pre_setup_only = segs[..end - 1].iter().all(|(s, op)| {
+            let c = clean_seg(s);
+            let w = cmd_head(c).0;
+            !matches!(op, ShellOp::Or | ShellOp::Bg)
+                && (c.is_empty() || (!has_file_redir(s) && !s.contains("<<") && has_tok(NON_WK, w)))
+        });
+        let wr = segs[end - 1].0;
+        let wr_w = cmd_head(clean_seg(wr)).0;
+        if pre_setup_only && has_tok("echo|printf|cat", wr_w) {
+            let mut targets = Vec::new();
+            let mut all_non_code = true;
+            let any_redir = scan_file_redirs(wr, |tok| {
+                let ok = !tok.is_empty()
+                    && !tok.starts_with(['&', '$', '('])
+                    && !is_code_path(Path::new(tok));
+                all_non_code &= ok;
+                if ok {
+                    targets.push(tok.to_owned());
+                }
+            });
+            if any_redir && all_non_code && !targets.is_empty() {
+                fn norm(s: &str) -> &str {
+                    let u = s.trim_matches(['\'', '"']);
+                    u.strip_prefix("./").unwrap_or(u)
+                }
+                let inspected = |tgt: &str| {
+                    let nt = norm(tgt);
+                    segs[end..orig_end].iter().any(|(s, _)| {
+                        let ws = shell_words(clean_seg(s));
+                        let (w, a) = seg_cmd_slice(&ws);
+                        has_tok("cat|head|tail|wc", w)
+                            && a.iter().any(|&arg| {
+                                let arg = arg.strip_prefix('<').unwrap_or(arg);
+                                norm(arg) == nt
+                            })
+                    })
+                };
+                if targets.iter().all(|t| inspected(t)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 fn py_repeat_key(args: &Val) -> Os {
     let code = args["code"].as_str()?;
@@ -4255,6 +4447,7 @@ mod tests {
             cc.note_if_due_with_env(7, 20, false, None).as_deref(),
             Some(FAILING_BASH_NOTE)
         );
+        // Cap of 1 closing check per session suppresses any 2nd note even after a new unverified edit.
         fs::write(dir.join("a.txt"), "v3\n").unwrap();
         rec_edit(
             &mut cc,
@@ -4263,13 +4456,26 @@ mod tests {
             Some("cargo test"),
             "edited\n[verify skipped: denied]",
         );
+        assert!(cc.note_if_due_with_env(8, 20, false, None).is_none());
+        assert_eq!(cc.st.emitted_count, 1);
+        // Individually verify skipped inline verify triggers UNVERIFIED_EDIT_NOTE on a fresh session.
+        let mut cc_skip = ClosingCheck::new(&dir);
+        cc_skip.st.executed_rounds = 4;
+        fs::write(dir.join("a.txt"), "v4\n").unwrap();
+        rec_edit(
+            &mut cc_skip,
+            "edit_file",
+            "a.txt",
+            Some("cargo test"),
+            "edited\n[verify skipped: denied]",
+        );
         assert_eq!(
-            cc.note_if_due_with_env(8, 20, false, None).as_deref(),
+            cc_skip.note_if_due_with_env(8, 20, false, None).as_deref(),
             Some(UNVERIFIED_EDIT_NOTE)
         );
-        fs::write(dir.join("a.txt"), "v4\n").unwrap();
-        rec_edit(&mut cc, "edit_file", "a.txt", None, "ok");
-        assert!(cc.note_if_due_with_env(9, 20, false, None).is_none());
+        fs::write(dir.join("a.txt"), "v5\n").unwrap();
+        rec_edit(&mut cc_skip, "edit_file", "a.txt", None, "ok");
+        assert!(cc_skip.note_if_due_with_env(9, 20, false, None).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4752,7 +4958,7 @@ mod tests {
                 Some(UNVERIFIED_EDIT_NOTE)
             );
             assert!(!cc2.st.asked[0] && !cc2.st.asked[1]);
-            // Failing bash fires next; asked_daemon still NOT clobbered!
+            // Cap of 1 closing note per session suppresses any 2nd closing note (emitted_count cap == 1).
             rec_bash(
                 &mut cc2,
                 "python3 app.py",
@@ -4760,18 +4966,10 @@ mod tests {
                 "Error: exit code 1\nboom",
                 || {},
             );
-            assert_eq!(
-                cc2.note_if_due_with_env(4, 20, false, None).as_deref(),
-                Some(FAILING_BASH_NOTE)
-            );
-            assert!(cc2.st.asked[0] && !cc2.st.asked[1]);
-            // Clean verify after 2 closing notes stays quiet (emitted_count cap == 2).
-            rec_bash(&mut cc2, "python3 app.py", true, "ok", || {});
-            cc2.st.executed_rounds = 6;
-            assert_eq!(cc2.note_if_due_with_env(6, 20, false, None), None);
-            assert_eq!(cc2.st.emitted_count, 2);
+            assert_eq!(cc2.note_if_due_with_env(4, 20, false, None), None);
+            assert_eq!(cc2.st.emitted_count, 1);
 
-            // Dead daemon fires independently after FAILING_BASH_NOTE when cap still allows a 2nd note.
+            // FAILING_BASH_NOTE fires independently without clobbering asked_daemon, and respects cap == 1.
             let mut cc2b = ClosingCheck::new(&dir);
             cc2b.st.executed_rounds = 3;
             fs::write(&app, "x = 5\n").unwrap();
@@ -4791,11 +4989,21 @@ mod tests {
                 Some(FAILING_BASH_NOTE)
             );
             assert!(cc2b.st.asked[0] && !cc2b.st.asked[1]);
-            assert!(cc2b
+            assert_eq!(cc2b.note_if_due_with_env(4, 20, false, None), None);
+            assert_eq!(cc2b.st.emitted_count, 1);
+
+            // Dead daemon check fires independently when it is the active closing issue.
+            let mut cc2c = ClosingCheck::new(&dir);
+            cc2c.st.executed_rounds = 3;
+            cc2c.st
+                .daemons
+                .push((std::process::id(), 1, "deadsvc".into()));
+            assert!(cc2c
                 .note_if_due_with_env(4, 20, false, None)
                 .unwrap()
                 .contains("deadsvc"));
-            assert!(cc2b.st.asked[1]);
+            assert!(cc2c.st.asked[1]);
+            assert_eq!(cc2c.st.emitted_count, 1);
         }
 
         // Bug 3: FAILING_BASH_NOTE at executed_rounds == 2 and non-file mutating bash failure.
@@ -6849,5 +7057,389 @@ mod tests {
 
             let _ = fs::remove_dir_all(&repo);
         }
+    }
+
+    #[test]
+    fn v19_b3_closing_check_zero_fp_dev12_regressions() {
+        let dir = temp_ws("v19-b3-dev12");
+
+        // 1. Ephemeral cleanup path deletions (`rm -rf build dist foo.egg-info __pycache__`) after verified edit
+        //    must NOT dirty, bump edit_cycle, or trigger UNVERIFIED_EDIT_NOTE.
+        for ephem in [
+            "build/lib/pkg.py",
+            "dist/pkg-0.1.tar.gz",
+            "foo.egg-info/PKG-INFO",
+            "foo-1.0.dist-info/METADATA",
+            "pkg/__pycache__/mod.cpython-311.pyc",
+            ".pytest_cache/v/cache/lastfailed",
+            ".mypy_cache/3.11/app.meta.json",
+            ".ruff_cache/0.4/cache",
+            ".cache/pip/http.db",
+            "target/debug/app",
+            ".tox/py311/bin/pytest",
+            ".nox/test/lib.py",
+            "htmlcov/index.html",
+            "node_modules/.cache/babel/x.json",
+            "a.pyc",
+            "a.pyo",
+            "a.tmp",
+            "a.bak",
+            "a.orig",
+            "main.o",
+            "main.obj",
+            "main.d",
+            "sub/.DS_Store",
+        ] {
+            assert!(
+                is_ephemeral_cleanup_path(Path::new(ephem)),
+                "expected ephemeral cleanup path: {ephem}"
+            );
+        }
+        for keep in [
+            "src/app.py",
+            "out/base.txt",
+            "node_modules/pkg/index.js",
+            "build",
+            "dist",
+            "move.txt",
+        ] {
+            assert!(
+                !is_ephemeral_cleanup_path(Path::new(keep)),
+                "must NOT classify non-ephemeral path as cleanup: {keep}"
+            );
+        }
+
+        let srv = dir.join("server.py");
+        fs::write(&srv, "PORT = 8000\n").unwrap();
+        for p in [
+            "build/lib/pkg.py",
+            "dist/pkg-0.1.tar.gz",
+            "foo.egg-info/PKG-INFO",
+            "foo.egg-info/SOURCES.txt",
+            "__pycache__/server.cpython-311.pyc",
+            "scratch.tmp",
+            ".DS_Store",
+        ] {
+            let full = dir.join(p);
+            if let Some(par) = full.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(&full, "x\n").unwrap();
+        }
+        let mut cc1 = ClosingCheck::new(&dir);
+        cc1.st.executed_rounds = 5;
+        // Also simulate a previously tracked/verified build file (not tool_edited).
+        let bld_f = fs::canonicalize(dir.join("build/lib/pkg.py")).unwrap();
+        let bld_st = file_stamp(&bld_f, true);
+        cc1.st.mutated.insert(bld_f.clone(), bld_st);
+        cc1.st.verified.insert(bld_f.clone(), bld_st);
+        cc1.invalidate_ws_cache();
+        fs::write(&srv, "PORT = 8080\n").unwrap();
+        rec_edit(&mut cc1, "edit_file", "server.py", None, "ok");
+        rec_bash(&mut cc1, "pytest -q", true, "3 passed", || {});
+        assert!(!cc1.is_dirty());
+        let cyc1 = cc1.st.edit_cycle;
+        let rm_chg = rec_bash(
+            &mut cc1,
+            "rm -rf build dist foo.egg-info __pycache__ scratch.tmp .DS_Store",
+            true,
+            "",
+            || {
+                for d in ["build", "dist", "foo.egg-info", "__pycache__"] {
+                    let _ = fs::remove_dir_all(dir.join(d));
+                }
+                let _ = fs::remove_file(dir.join("scratch.tmp"));
+                let _ = fs::remove_file(dir.join(".DS_Store"));
+            },
+        );
+        assert!(!rm_chg, "ephemeral cleanup rm -rf must not report changed");
+        assert_eq!(cc1.st.edit_cycle, cyc1);
+        assert!(
+            !cc1.is_dirty(),
+            "rm -rf build dist foo.egg-info __pycache__ must stay clean"
+        );
+        assert_eq!(
+            cc1.note_if_due_with_env(5, 20, false, None),
+            None,
+            "ephemeral cleanup must NOT trigger UNVERIFIED_EDIT_NOTE"
+        );
+        // Deleting a tool_edited file matching an ephemeral cleanup pattern MUST still dirty!
+        fs::create_dir_all(dir.join("foo.egg-info")).unwrap();
+        let te_ephem = dir.join("foo.egg-info/manual.txt");
+        fs::write(&te_ephem, "keep\n").unwrap();
+        rec_edit(
+            &mut cc1,
+            "write_file",
+            "foo.egg-info/manual.txt",
+            None,
+            "ok",
+        );
+        rec_bash(&mut cc1, "pytest -q", true, "3 passed", || {});
+        assert!(!cc1.is_dirty());
+        assert!(rec_bash(
+            &mut cc1,
+            "rm foo.egg-info/manual.txt",
+            true,
+            "",
+            || {
+                let _ = fs::remove_file(&te_ephem);
+            }
+        ));
+        assert!(
+            cc1.is_dirty(),
+            "deleting tool_edited file must still mark dirty"
+        );
+
+        // 2. `cat > script.sh && ./script.sh && cmp a b && wc -c a` (and `;`-joined inspection variants)
+        //    must satisfy `has_trailing_verify` and NOT trigger UNVERIFIED_EDIT_NOTE.
+        for cmd in [
+            "cat > script.sh && ./script.sh && cmp a b && wc -c a",
+            "cat > script.sh && ./script.sh && cmp a b; wc -c a",
+            "set -e; cat > script.sh; ./script.sh; cmp a b; wc -c a",
+            "cat > script.sh && chmod +x script.sh && ./script.sh && diff -u a b && sha256sum a && stat a",
+        ] {
+            let segs = split_shell_segments(cmd);
+            assert!(
+                has_trailing_verify(&segs),
+                "expected has_trailing_verify == true for `{cmd}`"
+            );
+        }
+        let mut cc2 = ClosingCheck::new(&dir);
+        cc2.st.executed_rounds = 5;
+        rec_bash(
+            &mut cc2,
+            "cat > script.sh && ./script.sh && cmp a b && wc -c a",
+            true,
+            "12 a\n",
+            || {
+                fs::write(dir.join("script.sh"), "#!/bin/sh\necho ok > a\n").unwrap();
+                fs::write(dir.join("a"), "ok\n").unwrap();
+                fs::write(dir.join("b"), "ok\n").unwrap();
+            },
+        );
+        assert!(
+            !cc2.is_dirty(),
+            "cat > script.sh && ./script.sh && cmp a b && wc -c a must count as verified"
+        );
+        assert_eq!(cc2.note_if_due_with_env(5, 20, false, None), None);
+
+        // Also test `set -e; ...; cmp a b; wc -c a` end-to-end!
+        let mut cc2b = ClosingCheck::new(&dir);
+        cc2b.st.executed_rounds = 5;
+        rec_bash(
+            &mut cc2b,
+            "set -e; cat > script2.sh; ./script2.sh; cmp a b; wc -c a",
+            true,
+            "3 a\n",
+            || {
+                fs::write(dir.join("script2.sh"), "#!/bin/sh\necho ok > a\n").unwrap();
+            },
+        );
+        assert!(!cc2b.is_dirty());
+        assert_eq!(cc2b.note_if_due_with_env(5, 20, false, None), None);
+
+        // 3. `g++ -O2 solve.cpp -o solve && ./solve` (and make / go build / cargo build chains)
+        //    producing binary + prediction.txt counts as verified; compile-only stays dirty!
+        let cpp = dir.join("solve.cpp");
+        fs::write(&cpp, "int main(){return 0;}\n").unwrap();
+        let mut cc3 = ClosingCheck::new(&dir);
+        cc3.st.executed_rounds = 5;
+        rec_edit(&mut cc3, "write_file", "solve.cpp", None, "ok");
+        assert!(cc3.is_dirty());
+        // Compile-only MUST still stay dirty (including trailing trivial ls/echo).
+        rec_bash(&mut cc3, "g++ -O2 solve.cpp -o solve", true, "", || {
+            fs::write(dir.join("solve"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        });
+        assert!(cc3.is_dirty(), "compile-only g++ must stay dirty");
+        rec_bash(
+            &mut cc3,
+            "g++ -O2 solve.cpp -o solve && ls -la solve",
+            true,
+            "solve\n",
+            || {
+                fs::write(dir.join("solve"), b"\x7fELF\x02\x01\x01\x01").unwrap();
+            },
+        );
+        assert!(cc3.is_dirty(), "compile + trivial ls must stay dirty");
+        // Compile + execute producing ELF binary + prediction.txt MUST clear dirty!
+        rec_bash(
+            &mut cc3,
+            "g++ -O2 solve.cpp -o solve && ./solve",
+            true,
+            "done\n",
+            || {
+                fs::write(dir.join("solve"), b"\x7fELF\x02\x01\x01\x02").unwrap();
+                fs::write(dir.join("prediction.txt"), "42\n").unwrap();
+            },
+        );
+        assert!(
+            !cc3.is_dirty(),
+            "g++ -O2 solve.cpp -o solve && ./solve producing binary + prediction.txt must count as verified"
+        );
+        assert_eq!(cc3.note_if_due_with_env(5, 20, false, None), None);
+
+        // Also verify `set -e; g++ -O2 solve.cpp -o solve; ./solve`, `make && ./solve`, and `go build -o solve . && ./solve`!
+        for (i, chain) in [
+            "set -e; g++ -O2 solve.cpp -o solve; ./solve",
+            "make && ./solve",
+            "go build -o solve . && ./solve",
+            "cargo build && ./solve",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(&cpp, format!("int main(){{return {};}}\n", i + 1)).unwrap();
+            rec_edit(&mut cc3, "edit_file", "solve.cpp", None, "ok");
+            assert!(cc3.is_dirty());
+            rec_bash(&mut cc3, chain, true, "ok\n", || {
+                fs::write(dir.join("solve"), [0x7f, b'E', b'L', b'F', (i + 10) as u8]).unwrap();
+                fs::write(dir.join("prediction.txt"), format!("{}\n", i + 1)).unwrap();
+            });
+            assert!(
+                !cc3.is_dirty(),
+                "compile+run chain `{chain}` must count as verified"
+            );
+        }
+
+        // 4. `printf "e2e4\n" > move.txt && cat move.txt` (non-code text deliverable + inspect) counts as verified;
+        //    code files (`.py`, `.rs`, `.sh`, etc.) and unrelated dirty code edits stay dirty!
+        for ok_deliv in [
+            "printf \"e2e4\\n\" > move.txt && cat move.txt",
+            "printf 'e2e4\\n' > move.txt && head -n 1 move.txt",
+            "echo e2e4 > move.txt && tail -1 move.txt",
+            "printf 'e2e4\\n' > ./move.txt && wc -c move.txt",
+            "mkdir -p out && printf 'e2e4\\n' > out/move.txt && cat out/move.txt",
+        ] {
+            assert!(
+                has_trailing_verify(&split_shell_segments(ok_deliv)),
+                "expected has_trailing_verify == true for `{ok_deliv}`"
+            );
+        }
+        for bad_deliv in [
+            "printf 'print(1)\\n' > app.py && cat app.py",
+            "printf 'fn main(){}\\n' > main.rs && cat main.rs",
+            "printf 'int main(){}\\n' > a.c && cat a.c",
+            "printf 'int main(){}\\n' > a.cpp && cat a.cpp",
+            "printf 'console.log(1)\\n' > a.js && cat a.js",
+            "printf 'const x: number = 1\\n' > a.ts && cat a.ts",
+            "printf 'package main\\n' > a.go && cat a.go",
+            "printf 'class A {}\\n' > A.java && cat A.java",
+            "printf 'echo hi\\n' > run.sh && cat run.sh",
+            "printf 'e2e4\\n' > move.txt && cat other.txt",
+            "printf 'e2e4\\n' > move.txt && echo done",
+            "cat > app.py && printf 'e2e4\\n' > move.txt && cat move.txt",
+        ] {
+            assert!(
+                !has_trailing_verify(&split_shell_segments(bad_deliv)),
+                "must NOT treat `{bad_deliv}` as verified"
+            );
+        }
+        let mut cc4 = ClosingCheck::new(&dir);
+        cc4.st.executed_rounds = 5;
+        rec_bash(
+            &mut cc4,
+            "printf \"e2e4\\n\" > move.txt && cat move.txt",
+            true,
+            "e2e4\n",
+            || {
+                fs::write(dir.join("move.txt"), "e2e4\n").unwrap();
+            },
+        );
+        assert!(
+            !cc4.is_dirty(),
+            "printf > move.txt && cat move.txt must count as verified"
+        );
+        assert_eq!(cc4.note_if_due_with_env(5, 20, false, None), None);
+        // Unrelated dirty code edit MUST NOT be cleared by `printf > move.txt && cat move.txt`!
+        let app = dir.join("app.py");
+        fs::write(&app, "x = 1\n").unwrap();
+        let mut cc4_dirty = ClosingCheck::new(&dir);
+        cc4_dirty.st.executed_rounds = 5;
+        fs::write(&app, "x = 2\n").unwrap();
+        rec_edit(&mut cc4_dirty, "edit_file", "app.py", None, "ok");
+        rec_bash(
+            &mut cc4_dirty,
+            "printf \"e2e4\\n\" > move.txt && cat move.txt",
+            true,
+            "e2e4\n",
+            || {
+                fs::write(dir.join("move.txt"), "e2e4\n").unwrap();
+            },
+        );
+        assert!(
+            cc4_dirty.is_dirty(),
+            "writing+catting move.txt must NOT verify unrelated dirty app.py"
+        );
+        assert_eq!(
+            cc4_dirty
+                .note_if_due_with_env(5, 20, false, None)
+                .as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+
+        // 5. Parallel wave `mark_par_wave_dirty` preserves already-verified source edits on benign
+        //    non-code symlink / touch / artifact waves, but still dirties on real code mutations!
+        #[cfg(unix)]
+        {
+            let pdir = temp_ws("v19-b3-parwave");
+            let papp = pdir.join("app.py");
+            let data = pdir.join("data.txt");
+            fs::write(&papp, "def f(): return 1\n").unwrap();
+            fs::write(&data, "payload\n").unwrap();
+            let mut pcc = ClosingCheck::new(&pdir);
+            pcc.st.executed_rounds = 5;
+            fs::write(&papp, "def f(): return 2\n").unwrap();
+            rec_edit(&mut pcc, "edit_file", "app.py", None, "ok");
+            rec_bash(&mut pcc, "pytest", true, "=== 4 passed in 0.10s ===", || {});
+            assert!(!pcc.is_dirty() && pcc.st.had_full_suite_pass);
+
+            // Parallel wave creates a non-code symlink + 0-byte touch marker + report.json artifact.
+            let mutated = rec_bash(&mut pcc, "pytest -q", true, "4 passed", || {
+                std::os::unix::fs::symlink("data.txt", pdir.join("latest")).unwrap();
+                fs::write(pdir.join(".ready"), "").unwrap();
+                fs::write(pdir.join("report.json"), "{\"ok\":true}\n").unwrap();
+            });
+            assert!(mutated);
+            pcc.mark_par_wave_dirty();
+            assert!(
+                !pcc.is_dirty() && pcc.st.had_full_suite_pass,
+                "benign non-code symlink/touch/artifact parallel wave must NOT wipe verified app.py"
+            );
+            assert_eq!(pcc.note_if_due_with_env(5, 20, false, None), None);
+
+            // Parallel wave mutating an actual code file MUST still mark dirty!
+            let code_mut = rec_bash(&mut pcc, "pytest -q", true, "4 passed", || {
+                fs::write(pdir.join("helper.py"), "y = 1\n").unwrap();
+            });
+            assert!(code_mut);
+            pcc.mark_par_wave_dirty();
+            assert!(
+                pcc.is_dirty() && !pcc.st.had_full_suite_pass,
+                "parallel wave mutating helper.py MUST still mark dirty"
+            );
+            let _ = fs::remove_dir_all(&pdir);
+        }
+
+        // 6. Genuine unverified code edit still triggers UNVERIFIED_EDIT_NOTE (1st time),
+        //    and max 1 closing check fires per session!
+        let mut cc5 = ClosingCheck::new(&dir);
+        cc5.st.executed_rounds = 4;
+        fs::write(&app, "x = 99\n").unwrap();
+        rec_edit(&mut cc5, "edit_file", "app.py", None, "ok");
+        assert!(cc5.is_dirty());
+        assert_eq!(
+            cc5.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+        assert_eq!(cc5.st.emitted_count, 1);
+        // Even after another unverified edit or failing bash, max 1 closing check fires per session!
+        fs::write(&app, "x = 100\n").unwrap();
+        rec_edit(&mut cc5, "edit_file", "app.py", None, "ok");
+        assert_eq!(cc5.note_if_due_with_env(5, 20, false, None), None);
+        rec_bash(&mut cc5, "pytest", false, "1 failed", || {});
+        assert_eq!(cc5.note_if_due_with_env(6, 20, false, None), None);
+        assert_eq!(cc5.st.emitted_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1003,6 +1003,7 @@ pub struct Registry {
     pub(crate) frozen_memory_rows: Option<Vec<(String, usize)>>,
     pub prompt_index: Arc<crate::prompt::PromptIndex>,
     pub memory_scanned: bool,
+    pub py_available: bool,
     schemas: Arc<Value>,
     schemas_wire: Arc<str>,
     by_name: Arc<HashMap<String, usize>>,
@@ -1019,6 +1020,7 @@ struct BuiltExtCache {
     tools_omitted: usize,
     skills_omitted: usize,
     image_input: bool,
+    py_available: bool,
 }
 #[derive(Clone)]
 pub(crate) struct ExtensionSnapshot {
@@ -1248,8 +1250,84 @@ fn sort_cap<T>(xs: &mut Vec<T>, cap: usize, key: impl Fn(&T) -> &str) -> usize {
     xs.truncate(cap);
     om
 }
-fn build_tool_index(mut ext: Vec<ToolSpec>) -> ToolIndex {
-    let mut list = builtin_specs();
+fn is_python3_bin(p: &Path) -> bool {
+    for i in 0..4 {
+        match std::process::Command::new(p)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(o) => {
+                return o.status.success()
+                    && (o.stdout.starts_with(b"Python 3.") || o.stderr.starts_with(b"Python 3."));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && i < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+fn has_py_repl_bin_in(
+    root: &Path,
+    venv: Option<&std::ffi::OsStr>,
+    conda: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    env_prefixes: &[&str],
+    sys_prefixes: &[&str],
+) -> bool {
+    let has_dir = |dir: PathBuf, both: bool| {
+        tools::is_exec_file(&dir.join("python3"))
+            || (both && tools::is_exec_file(&dir.join("python")))
+    };
+    let venv_dirs = [
+        Some(root.join(".venv/bin")),
+        Some(root.join("venv/bin")),
+        venv.map(|v| PathBuf::from(v).join("bin")),
+        conda.map(|v| PathBuf::from(v).join("bin")),
+    ];
+    if venv_dirs.into_iter().flatten().any(|d| has_dir(d, true))
+        || path_env.is_some_and(|pe| std::env::split_paths(pe).any(|d| has_dir(d, false)))
+        || env_prefixes
+            .iter()
+            .any(|p| has_dir(Path::new(p).join("bin"), true))
+        || sys_prefixes
+            .iter()
+            .any(|p| has_dir(Path::new(p).join("bin"), false))
+    {
+        return true;
+    }
+    let py3_fallback = |d: PathBuf| {
+        let p = d.join("python");
+        tools::is_exec_file(&p) && is_python3_bin(&p)
+    };
+    path_env.is_some_and(|pe| std::env::split_paths(pe).any(py3_fallback))
+        || sys_prefixes
+            .iter()
+            .any(|p| py3_fallback(Path::new(p).join("bin")))
+}
+/// Mirrors `crate::worker::resolve_py_repl_bin(root).is_some()` so discovery
+/// omits the `py` tool on containers without Python 3.
+pub(crate) fn py_repl_available(root: &Path) -> bool {
+    const ENV_PREFIXES: &[&str] = &[
+        "/opt/venv",
+        "/opt/conda",
+        "/opt/miniconda3",
+        "/root/miniconda3",
+    ];
+    const SYS_PREFIXES: &[&str] = &["/usr/local", "/usr"];
+    has_py_repl_bin_in(
+        root,
+        std::env::var_os("VIRTUAL_ENV").as_deref(),
+        std::env::var_os("CONDA_PREFIX").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        ENV_PREFIXES,
+        SYS_PREFIXES,
+    )
+}
+fn build_tool_index(mut ext: Vec<ToolSpec>, py_available: bool) -> ToolIndex {
+    let mut list = builtin_specs(py_available);
     ext.retain(|t| !tools::TOOL_NAMES.contains(&t.name.as_str()));
     ext.sort_by(|a, b| a.name.cmp(&b.name));
     list.extend(ext);
@@ -1257,6 +1335,7 @@ fn build_tool_index(mut ext: Vec<ToolSpec>) -> ToolIndex {
         list.iter()
             .filter(|s| !matches!(s.kind, ToolKind::Builtin))
             .map(schema_entry),
+        py_available,
     );
     let wire: Arc<str> = schemas.to_string().into();
     let by = Arc::new(
@@ -1282,7 +1361,10 @@ fn record_file(
 pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot {
     let ckey = (root.to_path_buf(), data.to_path_buf());
     let cur_img = tools::IMAGE_INPUT.load(Ordering::Relaxed);
-    if let Some(snap) = EXT_SNAP_CACHE.get_if(&ckey, |s| s.built.image_input == cur_img) {
+    let py_available = py_repl_available(root);
+    if let Some(snap) = EXT_SNAP_CACHE.get_if(&ckey, |s| {
+        s.built.image_input == cur_img && s.built.py_available == py_available
+    }) {
         return snap;
     }
     let (mut g, mut h, mut rp) = (WatchGuard::new(), DefaultHasher::new(), HashMap::new());
@@ -1405,7 +1487,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
     #[cfg(test)]
     let (test_ext, test_broken) = (ext.clone(), broken.clone());
     let built = Arc::new(BuiltExtCache {
-        index: build_tool_index(ext),
+        index: build_tool_index(ext, py_available),
         skills,
         read_paths: rp,
         broken,
@@ -1415,6 +1497,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
         tools_omitted,
         skills_omitted,
         image_input: cur_img,
+        py_available,
     });
     let snap = ExtensionSnapshot {
         fingerprint,
@@ -1450,6 +1533,11 @@ pub struct RegistryManifest {
     pub frozen_tools: Vec<Value>,
     pub prompt_index: crate::prompt::PromptIndex,
     pub tools_omitted: usize,
+    #[serde(default = "default_py_available")]
+    pub py_available: bool,
+}
+fn default_py_available() -> bool {
+    true
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExternalToolManifest {
@@ -1477,6 +1565,7 @@ impl Registry {
     fn from_parts(
         (tools, schemas, schemas_wire, by_name): ToolIndex,
         skills: Vec<SkillSpec>,
+        py_available: bool,
     ) -> Self {
         Self {
             tools,
@@ -1494,6 +1583,7 @@ impl Registry {
             frozen_memory_rows: None,
             prompt_index: Arc::default(),
             memory_scanned: false,
+            py_available,
             schemas,
             schemas_wire,
             by_name,
@@ -1510,7 +1600,7 @@ impl Registry {
             read_paths: Some(b.read_paths.clone()),
             broken_tools: b.broken_tools.clone(),
             shadowed_skills: b.shadowed_skills.clone(),
-            ..Self::from_parts(b.index.clone(), b.skills.clone())
+            ..Self::from_parts(b.index.clone(), b.skills.clone(), b.py_available)
         };
         r.scan_memory(&s.project_root);
         r.frozen_memory_rows = Some(
@@ -1547,10 +1637,20 @@ impl Registry {
         Self::assemble(vec![], vec![])
     }
     pub(crate) fn assemble(ext: Vec<ToolSpec>, skills: Vec<SkillSpec>) -> Self {
-        Self::from_parts(build_tool_index(ext), skills)
+        Self::assemble_with_py(ext, skills, true)
+    }
+    pub(crate) fn assemble_with_py(
+        ext: Vec<ToolSpec>,
+        skills: Vec<SkillSpec>,
+        py_available: bool,
+    ) -> Self {
+        Self::from_parts(build_tool_index(ext, py_available), skills, py_available)
     }
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
         self.by_name.get(name).map(|&i| &self.tools[i])
+    }
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.get(name).is_some()
     }
     pub fn is_mutating(&self, name: &str) -> bool {
         self.get(name).is_some_and(|s| s.mutating)
@@ -1656,6 +1756,11 @@ impl Registry {
             .and_then(|(p, _)| self.broken.iter().find(|(bp, _)| bp == p))
             .or_else(|| self.broken.iter().find(by_stem));
         let names = self.tool_names().join(", ");
+        if name == "py" && !self.py_available {
+            return ToolOutcome::err(format!(
+                "py unavailable: no python3 interpreter found; use bash instead. The available tools are {names}"
+            ));
+        }
         match hit {
             Some((p, r)) => {
                 let d = p.strip_prefix(root).unwrap_or(p).display();
@@ -1703,6 +1808,10 @@ impl Registry {
             .filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e)))
             .cloned()
             .collect();
+        let py_available = self
+            .schemas
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| entry_name(e) == "py"));
         RegistryManifest {
             version: MANIFEST_VERSION,
             external_tools,
@@ -1714,6 +1823,7 @@ impl Registry {
             frozen_tools,
             prompt_index: self.prompt_index.as_ref().clone(),
             tools_omitted: self.tools_omitted,
+            py_available,
         }
     }
     pub fn from_manifest(m: RegistryManifest) -> Self {
@@ -1742,7 +1852,7 @@ impl Registry {
             .frozen_tools
             .into_iter()
             .filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e)));
-        let schemas = Arc::new(with_builtins(kept));
+        let schemas = Arc::new(with_builtins(kept, m.py_available));
         Self {
             ext_fingerprint: m.ext_fingerprint,
             tools_omitted: m.tools_omitted,
@@ -1752,7 +1862,7 @@ impl Registry {
             schemas_wire: schemas.to_string().into(),
             schemas,
             prompt_index: Arc::new(m.prompt_index),
-            ..Self::assemble(ext, m.skills)
+            ..Self::assemble_with_py(ext, m.skills, m.py_available)
         }
     }
 }
@@ -1776,9 +1886,12 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
         .unwrap_or(name)
         .into()
 }
-fn with_builtins(entries: impl IntoIterator<Item = Value>) -> Value {
+fn with_builtins(entries: impl IntoIterator<Item = Value>, py_available: bool) -> Value {
     let mut s = tools::tool_schemas().clone();
     if let Some(arr) = s.as_array_mut() {
+        if !py_available {
+            arr.retain(|e| entry_name(e) != "py");
+        }
         if tools::IMAGE_INPUT.load(Ordering::Relaxed) {
             for e in arr.iter_mut().filter(|e| entry_name(e) == "read_file") {
                 e["function"]["description"] = tools::READ_FILE_IMAGE_DESCRIPTION.into();
@@ -1794,11 +1907,12 @@ pub(crate) fn schema_entry(s: &ToolSpec) -> Value {
 pub(crate) fn entry_name(e: &Value) -> &str {
     e["function"]["name"].as_str().unwrap_or_default()
 }
-fn builtin_specs() -> Vec<ToolSpec> {
+fn builtin_specs(py_available: bool) -> Vec<ToolSpec> {
     tools::tool_schemas()
         .as_array()
         .expect("builtin schemas are an array")
         .iter()
+        .filter(|e| py_available || entry_name(e) != "py")
         .map(|e| {
             let f = &e["function"];
             let name = f["name"]
@@ -4054,5 +4168,98 @@ mod tests {
         assert!(
             script_warm_safe_meta(&proj, "moved_dir/s.py", 0, python_src_is_warm_safe).is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn v19_py_availability_gate_omits_py_schema_and_falls_back_cleanly() {
+        // Default / builtin_only keeps py_available = true and advertises `py`.
+        let def = Registry::default();
+        assert!(def.py_available && def.has_tool("py") && def.get("py").is_some());
+        assert!(def
+            .tool_schemas_json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| entry_name(e) == "py"));
+        assert!(def.tool_schemas_wire().contains("\"name\":\"py\""));
+
+        // When py_available = false, `py` is omitted from tools, lookup, and all schema views.
+        let no_py = Registry::assemble_with_py(vec![], vec![], false);
+        assert!(!no_py.py_available);
+        assert!(!no_py.has_tool("py") && no_py.get("py").is_none());
+        assert!(no_py.has_tool("bash") && no_py.has_tool("read_file"));
+        assert!(!no_py.tool_names().iter().any(|n| n == "py"));
+        assert_eq!(no_py.tools.len(), tools::TOOL_NAMES.len() - 1);
+        assert!(!no_py
+            .tool_schemas_json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| entry_name(e) == "py"));
+        assert!(!no_py.tool_schemas_wire().contains("\"name\":\"py\""));
+        assert!(!no_py.schemas_wire_for(false).contains("\"name\":\"py\""));
+        assert!(!no_py.schemas_wire_for(true).contains("\"name\":\"py\""));
+
+        // Manifest persistence preserves py_available = false across resume (0-byte prefix drift),
+        // while legacy manifests without `py_available` default to true.
+        let mf_json = serde_json::to_string(&no_py.to_manifest()).unwrap();
+        let resumed = Registry::from_manifest(serde_json::from_str(&mf_json).unwrap());
+        assert!(!resumed.py_available && !resumed.has_tool("py"));
+        assert_eq!(resumed.tool_schemas_wire(), no_py.tool_schemas_wire());
+        let mut legacy_val: Value = serde_json::from_str(&mf_json).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("py_available");
+        let legacy = Registry::from_manifest(serde_json::from_value(legacy_val).unwrap());
+        assert!(legacy.py_available && legacy.has_tool("py"));
+
+        // Calling `py` anyway when unavailable returns a clean fallback error pointing at bash.
+        let dir = TempDir::new("py-gate");
+        let out = no_py
+            .execute(
+                "py",
+                &json!({"code": "1+1"}),
+                &dir.join("data"),
+                dir.path(),
+                tools::OutputCaps::default(),
+                no_cancel(),
+            )
+            .await;
+        assert!(
+            !out.ok && out.output.contains("py unavailable") && out.output.contains("bash"),
+            "unexpected fallback error: ok={} output={:?}",
+            out.ok,
+            out.output,
+        );
+
+        // Availability probe rejects missing Python 3 & Python 2, and accepts venv/PATH Python 3.
+        assert!(!has_py_repl_bin_in(dir.path(), None, None, None, &[], &[]));
+        #[cfg(unix)]
+        {
+            let p2_dir = dir.join("p2bin");
+            fs::create_dir_all(&p2_dir).unwrap();
+            write_script(&p2_dir, "python", "#!/bin/sh\necho 'Python 2.7.18' >&2\n");
+            assert!(!has_py_repl_bin_in(
+                dir.path(),
+                None,
+                None,
+                Some(p2_dir.as_os_str()),
+                &[],
+                &[],
+            ));
+            let p3_dir = dir.join("p3bin");
+            fs::create_dir_all(&p3_dir).unwrap();
+            write_script(&p3_dir, "python", "#!/bin/sh\necho 'Python 3.12.1'\n");
+            assert!(has_py_repl_bin_in(
+                dir.path(),
+                None,
+                None,
+                Some(p3_dir.as_os_str()),
+                &[],
+                &[],
+            ));
+            let venv_bin = dir.join(".venv/bin");
+            fs::create_dir_all(&venv_bin).unwrap();
+            write_script(&venv_bin, "python3", "#!/bin/sh\necho 'Python 3.12.1'\n");
+            assert!(has_py_repl_bin_in(dir.path(), None, None, None, &[], &[]));
+        }
     }
 }

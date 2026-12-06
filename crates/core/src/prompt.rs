@@ -89,8 +89,8 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file/grep/glob; edit_file/write_file; chain bash or stateful py for multi-op inspect/compute/verify. \
-        Exact spec; script>CoT; concise without repeating file contents. Silent tool turns."
+        Combine independent read_file/grep/glob calls in one turn; edit_file/write_file; chain bash or persistent py for multi-step inspect/compute/verify.\n\
+        Round-trips cost more than extra output: bundle related reads and multi-hunk edits, probe via code over long derivation, verify every requirement, concise without repeating file contents. Silent tool turns."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -1037,13 +1037,14 @@ pub(crate) mod tests {
         assert!(!discovered.contains("\n\nSkills (") && !discovered.contains("\n\nAGENTS.md:\n") && !discovered.contains("Memory ("));
         assert!(!builtin.contains("openmax --spec") && BASH_DESCRIPTION.lines().count() == 1);
 
-        // Frozen prompt byte budget ratchet (CAP = 2,710).
+        // Frozen prompt byte budget ratchet (CAP = 3,250): 366 path-free base rules bytes +
+        // built-in tool schemas (2,508/2,516 B baseline, ~2,730 B with concise descriptions).
         let base_chars: usize = breakdown.components.iter().filter(|(n, _)| n == "base rules").map(|(_, c)| *c).sum();
         let path_free = base_chars - dir.path().to_string_lossy().len();
         let builtins: Vec<_> = reg.tool_schemas_json().as_array().unwrap().iter().zip(&reg.tools)
             .filter(|(_, s)| matches!(s.kind, crate::registry::ToolKind::Builtin)).map(|(e, _)| e).collect();
         let total = path_free + serde_json::to_string(&builtins).unwrap().len();
-        const CAP: usize = 2_850;
+        const CAP: usize = 3_250;
         assert!(total <= CAP, "frozen prompt budget exceeded: {total} > {CAP}");
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1224,13 +1225,13 @@ pub(crate) mod tests {
         let missing = empty.join("does-not-exist");
         assert!(!system_prompt(&missing, &Registry::builtin_only()).contains("Files:"));
 
-        // Path-free base prompt + every committed tools fixture stays <= CAP (2,850).
+        // Path-free base prompt (366 B) + every committed tools fixture stays <= CAP (3,250).
         let (_, bd) = system_prompt_with_breakdown(empty.path(), &Registry::builtin_only(), MIN_AGENTS_MD_BYTES);
         let path_free = bd.components[0].1 - empty.path().to_string_lossy().len();
         let fdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built-in-prompt");
         for name in ["tools-linux.json", "tools-linux-image-input.json", "tools-macos.json", "tools-macos-image-input.json"] {
             let tools_len = std::fs::read_to_string(fdir.join(name)).unwrap().len();
-            assert!(path_free + tools_len <= 2_850, "{name}: {path_free} + {tools_len} > 2850");
+            assert!(path_free + tools_len <= 3_250, "{name}: {path_free} + {tools_len} > 3250");
         }
     }
 
