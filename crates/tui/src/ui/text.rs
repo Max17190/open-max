@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, StyledGrapheme};
@@ -8,19 +8,127 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub const TAB_WIDTH: usize = 4;
+pub(crate) const SPACES_128: &str = "                                                                                                                                ";
+const _: () = assert!(SPACES_128.len() == 128);
 
 pub fn width(text: &str) -> usize {
     text.width()
 }
-
-pub fn cell_width(grapheme: &str) -> usize {
-    if grapheme == "\t" {
+pub fn cell_width(g: &str) -> usize {
+    if g == "\t" {
         TAB_WIDTH
-    } else if grapheme.contains(char::is_control) {
+    } else if g.contains(char::is_control) {
         0
     } else {
-        grapheme.width()
+        g.width()
     }
+}
+#[inline]
+pub(crate) fn str_chars(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+pub(crate) fn char_to_byte(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map_or(s.len(), |(b, _)| b)
+}
+pub(crate) fn indent_cells(lead: &str) -> usize {
+    lead.chars()
+        .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
+        .sum()
+}
+#[inline]
+pub(crate) fn indent_span(n: usize) -> Span<'static> {
+    if n <= SPACES_128.len() {
+        Span::raw(&SPACES_128[..n])
+    } else {
+        Span::raw(" ".repeat(n))
+    }
+}
+
+pub(crate) fn push_indent_spans(
+    spans: &mut Vec<Span<'static>>,
+    indent: usize,
+    rail: Option<Style>,
+) {
+    if let (2.., Some(style)) = (indent, rail) {
+        spans.extend([Span::styled("│ ", style), indent_span(indent - 2)]);
+    } else if indent > 0 {
+        spans.push(indent_span(indent));
+    }
+}
+
+pub(crate) fn col_to_pos(s: &str, col: usize, w: impl Fn(&str) -> usize) -> (usize, usize) {
+    let (mut used, mut chars, mut bytes) = (0, 0, 0);
+    for g in s.graphemes(true) {
+        let gw = w(g);
+        if used + gw > col {
+            break;
+        }
+        (used, chars, bytes) = (used + gw, chars + str_chars(g), bytes + g.len());
+    }
+    (chars, bytes)
+}
+
+pub(crate) fn grapheme_boundary(s: &str, col: usize, backward: bool, inclusive: bool) -> usize {
+    let stop = |b| {
+        if backward != inclusive {
+            b >= col
+        } else {
+            b > col
+        }
+    };
+    let (mut prev, mut cur) = (0, 0);
+    for g in s.graphemes(true) {
+        if stop(cur) {
+            return if backward { prev } else { cur };
+        }
+        (prev, cur) = (cur, cur + str_chars(g));
+    }
+    if backward && stop(cur) {
+        prev
+    } else {
+        cur
+    }
+}
+
+#[inline]
+pub(crate) fn ascii_wrap_cut(bytes: &[u8], start: usize, avail: usize) -> usize {
+    let end = (start + avail).min(bytes.len());
+    if end == bytes.len() {
+        end
+    } else {
+        memchr::memrchr(b' ', &bytes[start + 1..end]).map_or(end, |r| start + r + 2)
+    }
+}
+
+#[inline]
+pub(crate) fn greedy_cut(
+    start: usize,
+    len: usize,
+    avail: usize,
+    lead: bool,
+    item: impl Fn(usize) -> (usize, bool),
+) -> usize {
+    let (mut used, mut end, mut space) = (0, start, None);
+    while end < len {
+        let (w, sp) = item(end);
+        if used + w > avail {
+            break;
+        }
+        if sp {
+            space = Some(end);
+        }
+        (used, end) = (used + w, end + 1);
+    }
+    if end == len {
+        return end;
+    }
+    space
+        .filter(|&s| s > start || (lead && s == start))
+        .map_or(end.max(start + 1), |s| s + 1)
 }
 
 pub fn strip_escapes(text: &str) -> Cow<'_, str> {
@@ -33,48 +141,37 @@ pub fn strip_escapes(text: &str) -> Cow<'_, str> {
 }
 
 pub fn push_stripped(out: &mut String, text: &str) {
-    let mut kept = 0usize;
-    let mut at = 0usize;
-    while let Some(found) = text[at..].find('\u{1b}') {
+    let (bytes, mut at) = (text.as_bytes(), 0);
+    while let Some(found) = memchr::memchr(0x1b, &bytes[at..]) {
         let esc = at + found;
-        match escape_len(&text.as_bytes()[esc..]) {
-            Some(len) => {
-                out.push_str(&text[kept..esc]);
-                at = esc + len;
-                kept = at;
+        out.push_str(&text[at..esc]);
+        let seq = &bytes[esc..];
+        let len = match seq.get(1).copied() {
+            Some(b'(' | b')' | b'*' | b'+') => seq
+                .get(2)
+                .is_some_and(|b| (0x30..=0x7e).contains(b))
+                .then_some(3),
+            Some(b'[') => seq[2..]
+                .iter()
+                .position(|b| !(0x20..=0x3f).contains(b))
+                .and_then(|p| (0x40..=0x7e).contains(&seq[2 + p]).then_some(3 + p)),
+            Some(b']') => {
+                memchr::memchr3(0x07, 0x1b, b'\n', &seq[2..]).and_then(|p| match seq[2 + p] {
+                    0x07 => Some(3 + p),
+                    0x1b if seq.get(3 + p) == Some(&b'\\') => Some(4 + p),
+                    _ => None,
+                })
             }
-            None => {
-                out.push_str(&text[kept..esc]);
-                out.push(' ');
-                at = esc + 1;
-                kept = at;
-            }
+            _ => None,
+        };
+        if let Some(len) = len {
+            at = esc + len;
+        } else {
+            out.push(' ');
+            at = esc + 1;
         }
     }
-    out.push_str(&text[kept..]);
-}
-
-// Byte length of a complete CSI, OSC (BEL or ST), or charset sequence; all terminators are ASCII.
-fn escape_len(seq: &[u8]) -> Option<usize> {
-    match seq.get(1)? {
-        b'(' | b')' | b'*' | b'+' => (0x30..=0x7e).contains(seq.get(2)?).then_some(3),
-        b'[' => {
-            let end = 2 + seq[2..].iter().position(|b| !(0x20..=0x3f).contains(b))?;
-            (0x40..=0x7e).contains(&seq[end]).then_some(end + 1)
-        }
-        b']' => {
-            for (i, &b) in seq.iter().enumerate().skip(2) {
-                match b {
-                    0x07 => return Some(i + 1),
-                    0x1b => return (seq.get(i + 1) == Some(&b'\\')).then_some(i + 2),
-                    b'\n' => return None,
-                    _ => {}
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    out.push_str(&text[at..]);
 }
 
 const ASCII_PRINTABLE: &[u8; 95] =
@@ -83,42 +180,43 @@ const ASCII_PRINTABLE: &[u8; 95] =
 #[inline]
 pub(crate) fn is_printable_ascii(bytes: &[u8]) -> bool {
     let (chunks, tail) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        let w = u64::from_ne_bytes(chunk);
-        if ((w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101))
+    chunks.iter().all(|&c| {
+        let w = u64::from_ne_bytes(c);
+        ((w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101))
             & 0x8080_8080_8080_8080)
-            != 0
-        {
-            return false;
-        }
-    }
-    tail.iter().all(|&b| (0x20..=0x7E).contains(&b))
+            == 0
+    }) && tail.iter().all(|&b| (0x20..=0x7E).contains(&b))
 }
 
 #[inline(always)]
 fn ascii_symbol(b: u8) -> &'static str {
     debug_assert!((0x20..=0x7E).contains(&b));
     let i = usize::from(b - 0x20);
-    // SAFETY: `ASCII_PRINTABLE` holds only single-byte printable ASCII (`0x20..=0x7E`), and
-    // callers guarantee `b` is in `0x20..=0x7E` via `is_printable_ascii`, so `i < 95`.
-    unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_ref(ASCII_PRINTABLE.get_unchecked(i)))
-    }
+    // SAFETY: `ASCII_PRINTABLE` holds only single-byte printable ASCII (`0x20..=0x7E`), and callers guarantee `b` in range.
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_ref(ASCII_PRINTABLE.get_unchecked(i))) }
 }
 
-#[inline(always)]
-fn apply_style(cell: &mut ratatui::buffer::Cell, style: Style) {
-    if let Some(c) = style.fg {
-        cell.fg = c;
+#[inline]
+fn paint_graphemes<'a>(
+    row: &mut [Cell],
+    x: &mut usize,
+    max: usize,
+    iter: impl Iterator<Item = StyledGrapheme<'a>>,
+) -> bool {
+    for StyledGrapheme { symbol, style } in iter {
+        let w = usize::from(symbol.cell_width());
+        if w > max || w == 0 {
+            continue;
+        }
+        if *x + w > max {
+            return false;
+        }
+        row[*x]
+            .set_symbol(if symbol.is_empty() { " " } else { symbol })
+            .set_style(style);
+        *x += w;
     }
-    if let Some(c) = style.bg {
-        cell.bg = c;
-    }
-    if let Some(c) = style.underline_color {
-        cell.underline_color = c;
-    }
-    cell.modifier.insert(style.add_modifier);
-    cell.modifier.remove(style.sub_modifier);
+    true
 }
 
 // Paints a borrowed line into a 1-row area identically to an unwrapped Paragraph, avoiding clones.
@@ -127,14 +225,13 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
     if area.is_empty() {
         return;
     }
-    let line_style = Style::new().patch(line.style);
-    let max = usize::from(area.width);
+    let (line_style, max) = (Style::new().patch(line.style), usize::from(area.width));
     let row_start = buf.index_of(area.x, area.y);
     let row = &mut buf.content[row_start..row_start + max];
     let alignment = line.alignment.unwrap_or(Alignment::Left);
     if alignment == Alignment::Left {
-        let mut x = 0usize;
-        for span in prefix.into_iter().chain(line.spans.iter()) {
+        let mut x = 0;
+        for span in prefix.into_iter().chain(&line.spans) {
             if x >= max {
                 break;
             }
@@ -143,10 +240,8 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
                 continue;
             }
             let take = bytes.len().min(max - x);
-            // Include the next byte (if any) so a following combining mark cannot merge with the
-            // last painted ASCII byte; printable ASCII bytes always start a new grapheme cluster.
-            let check_len = (take + 1).min(bytes.len());
-            if is_printable_ascii(&bytes[..check_len]) {
+            // Include next byte (if any) so a following combining mark cannot merge with the last painted ASCII byte.
+            if is_printable_ascii(&bytes[..(take + 1).min(bytes.len())]) {
                 let style = line_style.patch(span.style);
                 if style == Style::new() {
                     for (cell, &b) in row[x..x + take].iter_mut().zip(&bytes[..take]) {
@@ -155,26 +250,17 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
                 } else {
                     for (cell, &b) in row[x..x + take].iter_mut().zip(&bytes[..take]) {
                         cell.set_symbol(ascii_symbol(b));
-                        apply_style(cell, style);
+                        cell.fg = style.fg.unwrap_or(cell.fg);
+                        cell.bg = style.bg.unwrap_or(cell.bg);
+                        cell.underline_color =
+                            style.underline_color.unwrap_or(cell.underline_color);
+                        cell.modifier.insert(style.add_modifier);
+                        cell.modifier.remove(style.sub_modifier);
                     }
                 }
                 x += take;
-            } else {
-                for StyledGrapheme { symbol, style } in span.styled_graphemes(line_style) {
-                    let w = usize::from(symbol.cell_width());
-                    if w > max {
-                        continue;
-                    }
-                    if x + w > max {
-                        return;
-                    }
-                    if w == 0 {
-                        continue;
-                    }
-                    let symbol = if symbol.is_empty() { " " } else { symbol };
-                    row[x].set_symbol(symbol).set_style(style);
-                    x += w;
-                }
+            } else if !paint_graphemes(row, &mut x, max, span.styled_graphemes(line_style)) {
+                return;
             }
         }
         return;
@@ -182,42 +268,25 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
     let graphemes = || {
         prefix
             .into_iter()
-            .flat_map(move |span| span.styled_graphemes(line_style))
+            .flat_map(move |s| s.styled_graphemes(line_style))
             .chain(line.styled_graphemes(Style::new()))
     };
-    let mut used = 0usize;
+    let mut used = 0;
     for g in graphemes() {
         let w = usize::from(g.symbol.cell_width());
-        if w > max {
-            continue;
-        }
-        if used + w > max {
+        if w <= max && used + w > max {
             break;
         }
-        used += w;
+        if w <= max {
+            used += w;
+        }
     }
-    let used = used as u16;
-    let mut x = usize::from(match alignment {
-        Alignment::Center => (area.width / 2).saturating_sub(used / 2),
-        _ => area.width.saturating_sub(used),
+    let start_x = usize::from(if alignment == Alignment::Center {
+        (area.width / 2).saturating_sub(used as u16 / 2)
+    } else {
+        area.width.saturating_sub(used as u16)
     });
-    let mut used = 0usize;
-    for StyledGrapheme { symbol, style } in graphemes() {
-        let w = usize::from(symbol.cell_width());
-        if w > max {
-            continue;
-        }
-        if used + w > max {
-            break;
-        }
-        used += w;
-        if w == 0 {
-            continue;
-        }
-        let symbol = if symbol.is_empty() { " " } else { symbol };
-        row[x].set_symbol(symbol).set_style(style);
-        x += w;
-    }
+    paint_graphemes(&mut row[start_x..], &mut 0, max, graphemes());
 }
 
 pub fn clip(text: &str, max: usize) -> String {
@@ -225,19 +294,11 @@ pub fn clip(text: &str, max: usize) -> String {
         return String::new();
     }
     if text.width() <= max {
-        return text.to_string();
+        return text.to_owned();
     }
-    let content_max = max.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for grapheme in text.graphemes(true) {
-        let next = grapheme.width();
-        if used + next > content_max {
-            break;
-        }
-        out.push_str(grapheme);
-        used += next;
-    }
+    let (_, b) = col_to_pos(text, max - 1, width);
+    let mut out = String::with_capacity(b + 3);
+    out.push_str(&text[..b]);
     out.push('…');
     out
 }
@@ -256,16 +317,20 @@ pub fn pad_right(text: &str, target: usize) -> String {
     out
 }
 
-fn char_at_clamped(text: &str, offset: usize) -> Option<(usize, usize, char)> {
-    text.char_indices()
-        .enumerate()
-        .take(offset.saturating_add(1))
-        .last()
-        .map(|(ci, (bi, ch))| (ci, bi, ch))
+fn scan_bounds(text: &str, at: usize, b: usize, ok: impl Fn(char) -> bool) -> (usize, usize) {
+    (
+        at - text[..b].chars().rev().take_while(|&c| ok(c)).count(),
+        at + text[b..].chars().take_while(|&c| ok(c)).count(),
+    )
 }
 
 pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let Some((at, at_byte, ch)) = char_at_clamped(text, offset) else {
+    let Some((at, (b, ch))) = text
+        .char_indices()
+        .enumerate()
+        .take(offset.saturating_add(1))
+        .last()
+    else {
         return (0, 0);
     };
     if ch == '\n' {
@@ -282,53 +347,41 @@ pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
     };
     let here = class(ch);
     if here == 2 {
-        return (at, at + 1);
+        (at, at + 1)
+    } else {
+        scan_bounds(text, at, b, |c| c != '\n' && class(c) == here)
     }
-    let back = text[..at_byte]
-        .chars()
-        .rev()
-        .take_while(|&c| c != '\n' && class(c) == here)
-        .count();
-    let fwd = text[at_byte + ch.len_utf8()..]
-        .chars()
-        .take_while(|&c| c != '\n' && class(c) == here)
-        .count();
-    (at - back, at + 1 + fwd)
 }
 
 pub fn line_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let Some((at, at_byte, _)) = char_at_clamped(text, offset) else {
+    let Some((at, (b, _))) = text
+        .char_indices()
+        .enumerate()
+        .take(offset.saturating_add(1))
+        .last()
+    else {
         return (0, 0);
     };
-    let back = text[..at_byte]
-        .chars()
-        .rev()
-        .take_while(|&c| c != '\n')
-        .count();
-    let fwd = text[at_byte..].chars().take_while(|&c| c != '\n').count();
-    (at - back, at + fwd)
+    scan_bounds(text, at, b, |c| c != '\n')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection<P> {
     pub anchor: P,
     pub head: P,
-    // Distinguishes a 1-char gesture range from an unmoved plain press.
     pub explicit: bool,
-    // Initial inclusive range; drags extend from it without shrinking below it.
     pub origin: (P, P),
 }
 
 impl<P: Copy + Ord> Selection<P> {
-    pub fn press(point: P) -> Self {
+    pub fn press(p: P) -> Self {
         Self {
-            anchor: point,
-            head: point,
+            anchor: p,
+            head: p,
             explicit: false,
-            origin: (point, point),
+            origin: (p, p),
         }
     }
-
     pub fn range(lo: P, hi: P) -> Self {
         Self {
             anchor: lo,
@@ -337,11 +390,15 @@ impl<P: Copy + Ord> Selection<P> {
             origin: (lo, hi),
         }
     }
-
     pub fn is_empty(&self) -> bool {
         !self.explicit && self.anchor == self.head
     }
-
+    pub fn ordered(&self) -> (P, P) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+    pub fn bounds(&self) -> Option<(P, P)> {
+        (!self.is_empty()).then(|| self.ordered())
+    }
     pub fn drag_to(&mut self, point: P) {
         let (lo, hi) = self.origin;
         (self.anchor, self.head) = if point > hi {
@@ -352,22 +409,12 @@ impl<P: Copy + Ord> Selection<P> {
             (lo, hi)
         };
     }
-
-    pub fn ordered(&self) -> (P, P) {
-        (self.anchor.min(self.head), self.anchor.max(self.head))
-    }
-
-    pub fn bounds(&self) -> Option<(P, P)> {
-        (!self.is_empty()).then(|| self.ordered())
-    }
-
     pub fn map(self, f: impl Fn(P) -> P) -> Self {
-        let (lo, hi) = self.origin;
         Self {
             anchor: f(self.anchor),
             head: f(self.head),
             explicit: self.explicit,
-            origin: (f(lo), f(hi)),
+            origin: (f(self.origin.0), f(self.origin.1)),
         }
     }
 }
