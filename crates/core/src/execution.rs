@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use std::{collections::VecDeque, ffi::OsString, fs, io};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -137,6 +137,8 @@ impl std::fmt::Display for ProcessError {
 impl std::error::Error for ProcessError {}
 struct StreamCapture {
     stream: CapturedStream,
+    tail_pos: usize,
+    tail_wrapped: bool,
     redraws: Option<(Redraws, Vec<u8>)>,
     prefix: Vec<u8>,
     spill: (Option<PathBuf>, Option<tfs::File>, usize, u64, bool),
@@ -145,14 +147,18 @@ struct StreamCapture {
 }
 impl StreamCapture {
     fn new(capture: CaptureSpec, name: &'static str) -> Self {
-        let stream = CapturedStream {
-            total_bytes: 0,
-            head: Vec::with_capacity(capture.head_bytes),
-            tail: Vec::with_capacity(capture.tail_bytes),
-        };
-        let prefix = Vec::with_capacity(capture.head_bytes.max(capture.tail_bytes));
+        let no_spill = capture.spill_dir.is_none();
         let redraws = capture.redraws.then(Default::default);
-        Self { stream, redraws, prefix, spill: Default::default(), capture, name }
+        Self {
+            stream: CapturedStream::default(),
+            tail_pos: 0,
+            tail_wrapped: false,
+            redraws,
+            prefix: Vec::new(),
+            spill: (None, None, 0, 0, no_spill),
+            capture,
+            name,
+        }
     }
     async fn push(&mut self, chunk: &[u8]) {
         let Some((mut r, mut shown)) = self.redraws.take() else { return self.keep(chunk).await };
@@ -162,20 +168,52 @@ impl StreamCapture {
         self.redraws = Some((r, shown));
     }
     async fn keep(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() { return; }
         let (s, c) = (&mut self.stream, &self.capture);
         s.total_bytes = s.total_bytes.saturating_add(chunk.len() as u64);
-        s.head.extend_from_slice(&chunk[..chunk.len().min(c.head_bytes.saturating_sub(s.head.len()))]);
+        let h_rem = c.head_bytes.saturating_sub(s.head.len());
+        if h_rem > 0 { s.head.extend_from_slice(&chunk[..chunk.len().min(h_rem)]); }
         let lim = c.tail_bytes;
         if lim > 0 {
             let take = &chunk[chunk.len().saturating_sub(lim)..];
-            let over = s.tail.len().saturating_add(take.len()).saturating_sub(lim);
-            if over > 0 { s.tail.drain(..over); }
-            s.tail.extend_from_slice(take);
+            if take.len() == lim {
+                s.tail.clear();
+                s.tail.extend_from_slice(take);
+                self.tail_pos = 0;
+                self.tail_wrapped = true;
+            } else if !self.tail_wrapped {
+                if s.tail.len() + take.len() <= lim {
+                    s.tail.extend_from_slice(take);
+                    if s.tail.len() == lim {
+                        self.tail_pos = 0;
+                        self.tail_wrapped = true;
+                    }
+                } else {
+                    let first = lim - s.tail.len();
+                    s.tail.extend_from_slice(&take[..first]);
+                    let rem = &take[first..];
+                    s.tail[..rem.len()].copy_from_slice(rem);
+                    self.tail_pos = rem.len();
+                    self.tail_wrapped = true;
+                }
+            } else {
+                let first = (lim - self.tail_pos).min(take.len());
+                s.tail[self.tail_pos..self.tail_pos + first].copy_from_slice(&take[..first]);
+                let rest = take.len() - first;
+                if rest > 0 {
+                    s.tail[..rest].copy_from_slice(&take[first..]);
+                    self.tail_pos = rest;
+                } else {
+                    self.tail_pos += first;
+                    if self.tail_pos == lim { self.tail_pos = 0; }
+                }
+            }
         }
+        if self.spill.4 { return; }
         let thresh = c.head_bytes.saturating_add(lim);
         if self.spill.1.is_none() {
             let avail = thresh.saturating_sub(self.prefix.len());
-            self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]);
+            if avail > 0 { self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]); }
             if s.total_bytes <= thresh as u64 { return; }
         }
         let prev = s.total_bytes.saturating_sub(chunk.len() as u64) as usize;
@@ -211,6 +249,10 @@ impl StreamCapture {
     }
     async fn finish(mut self) -> io::Result<FinishedStream> {
         if let Some((r, _)) = self.redraws.take() { self.keep(&r.finish()).await; }
+        if self.tail_wrapped && self.tail_pos != 0 {
+            self.stream.tail.rotate_left(self.tail_pos);
+            self.tail_pos = 0;
+        }
         if let Some(mut f) = self.spill.1.take() {
             if self.spill.3 > 0 {
                 let n = format!("\n[openmax: {} bytes omitted from {} output log]\n", self.spill.3, self.name);
@@ -299,9 +341,39 @@ impl Progress {
         None
     }
 }
-const FNV_OFF: u64 = 0xcbf29ce484222325;
-fn fnv1a_64(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes { h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3); }
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+const PLAIN_MIN_BYTES: u64 = 1024;
+static SPAM_KW: LazyLock<regex::bytes::RegexSet> = LazyLock::new(|| {
+    regex::bytes::RegexSetBuilder::new([
+        "passed",
+        "--- pass:",
+        "econnrefused",
+        "connection refused",
+        "timeouterror",
+        "timed out",
+        "retry",
+    ])
+    .case_insensitive(true)
+    .unicode(false)
+    .build()
+    .expect("valid spam keyword regex set")
+});
+#[inline]
+fn hash_word(h: u64, w: u64) -> u64 {
+    (h.rotate_left(5) ^ w).wrapping_mul(HASH_K)
+}
+#[inline]
+pub(crate) fn hash_bytes_64(mut h: u64, bytes: &[u8]) -> u64 {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        h = hash_word(h, u64::from_le_bytes(c));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = hash_word(h, u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56));
+    }
     h
 }
 fn inner_lines(chunk: &[u8]) -> Option<&[u8]> {
@@ -310,7 +382,7 @@ fn inner_lines(chunk: &[u8]) -> Option<&[u8]> {
     (b > a).then(|| &chunk[a + 1..b])
 }
 fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
-    let raw = fnv1a_64(FNV_OFF, chunk);
+    let raw = hash_bytes_64(HASH_SEED, chunk);
     let Some(s) = inner_lines(chunk).filter(|s| s.len() + 1 > SPAM_CHUNK_BYTES / 2) else { return (raw, raw) };
     let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
     for l in s.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)) {
@@ -320,7 +392,7 @@ fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
     }
     if uniq.is_empty() { return (raw, raw); }
     uniq.sort_unstable();
-    (uniq.into_iter().fold(fnv1a_64(FNV_OFF, b"L"), |h, l| fnv1a_64(fnv1a_64(h, l), b"\n")), raw)
+    (uniq.into_iter().fold(hash_word(HASH_SEED, b'L' as u64), |h, l| hash_word(hash_bytes_64(h, l), b'\n' as u64)), raw)
 }
 fn extract_spam_sample(chunk: &[u8]) -> String {
     let slice = inner_lines(chunk).and_then(|s| {
@@ -343,17 +415,30 @@ fn norm_line_hash(b: &[u8], err: bool) -> u64 {
             if t.len() < 5 || !t[0].is_ascii_digit() || !t.iter().any(|c| matches!(c, b':' | b'-')) || !t.iter().all(ts) { break; }
             s = s[p..].trim_ascii_start();
         }
-        return fnv1a_64(FNV_OFF, s);
+        return hash_bytes_64(HASH_SEED, s);
     }
-    let (mut h, mut i, mut num) = (FNV_OFF, 0, false);
+    let (mut h, mut i, mut num, mut word, mut shift) = (HASH_SEED, 0, false, 0u64, 0u32);
+    let push_byte = |h: &mut u64, word: &mut u64, shift: &mut u32, byte: u8| {
+        *word |= u64::from(byte) << *shift;
+        *shift += 8;
+        if *shift == 64 {
+            *h = hash_word(*h, *word);
+            (*word, *shift) = (0, 0);
+        }
+    };
     while i < b.len() {
         let hex = b.get(i..i + 3).is_some_and(|w| w[0] == b'0' && (w[1] | 32) == b'x' && w[2].is_ascii_hexdigit());
         let n = if hex { 2 + b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count() } else { usize::from(b[i].is_ascii_digit()) };
         if n > 0 {
-            if !num { h = fnv1a_64(h, b"#"); }
+            if !num { push_byte(&mut h, &mut word, &mut shift, b'#'); }
             (num, i) = (true, i + n);
-        } else { (num, h, i) = (false, fnv1a_64(h, &[b[i].to_ascii_lowercase()]), i + 1); }
+        } else {
+            num = false;
+            push_byte(&mut h, &mut word, &mut shift, b[i].to_ascii_lowercase());
+            i += 1;
+        }
     }
+    if shift > 0 { h = hash_word(h, word ^ (u64::from(shift / 8) << 56)); }
     h
 }
 #[derive(Default)]
@@ -365,24 +450,51 @@ struct SpamWatchState {
     total_bytes: u64,
     total_lines: u64,
     err_lines: [(u64, Duration, Duration, u32, u64); 4],
-    plain_win: (Duration, Duration, [(u64, u32); 2], u8),
+    plain_win: (Duration, Duration, [(u64, u32); 2], u8, u64),
+    recent_novel: ([u64; 2], u8),
+    last_nonl_hash: u64,
     fired: Option<(Duration, u64, String)>,
 }
 pub(crate) struct SpamWatch {
     started: Instant,
     cfg: (u64, Duration, Duration, Duration, bool),
     triggered: AtomicBool,
+    lines_seen: AtomicU64,
+    novel_events: AtomicU64,
     state: Mutex<SpamWatchState>,
     notify: tokio::sync::Notify,
 }
 impl SpamWatch {
+    fn create(started: Instant, cfg: (u64, Duration, Duration, Duration, bool)) -> Self {
+        Self {
+            started,
+            cfg,
+            triggered: AtomicBool::new(false),
+            lines_seen: AtomicU64::new(0),
+            novel_events: AtomicU64::new(0),
+            state: Mutex::default(),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn new(started: Instant, min_b: u64, min_el: Duration, gap: Duration) -> Self {
         Self::with_disabled(started, min_b, min_el, gap, min_el.saturating_mul(3), false)
     }
     #[cfg(test)]
     pub(crate) fn with_disabled(started: Instant, min_b: u64, min_el: Duration, gap: Duration, lbw: Duration, off: bool) -> Self {
-        Self { started, cfg: (min_b, min_el, gap, lbw, off), triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() }
+        Self::create(started, (min_b, min_el, gap, lbw, off))
+    }
+    fn progress_counts(&self) -> (u64, u64) {
+        (self.lines_seen.load(Ordering::Relaxed), self.novel_events.load(Ordering::Relaxed))
+    }
+    fn record_novel_line(&self, s: &mut SpamWatchState, ph: u64) {
+        self.lines_seen.fetch_add(1, Ordering::Relaxed);
+        let (arr, len) = &mut s.recent_novel;
+        let n = usize::from(*len);
+        if !arr[..n].contains(&ph) {
+            if n < 2 { arr[n] = ph; *len += 1; } else { *arr = [arr[1], ph]; }
+            self.novel_events.fetch_add(1, Ordering::Relaxed);
+        }
     }
     fn fire(&self, s: &mut SpamWatchState, elapsed: Duration, bytes: u64, sample: &[u8]) {
         s.fired = Some((elapsed, bytes, extract_spam_sample(sample)));
@@ -390,20 +502,28 @@ impl SpamWatch {
         self.notify.notify_waiters();
     }
     fn observe_line_locked(&self, s: &mut SpamWatchState, el: Duration, line: &[u8]) {
-        const KW: &str = "econnrefused|connection refused|timeouterror|timed out|retry";
         let b = line.trim_ascii();
         if b.is_empty() { return; }
-        let lbw = self.cfg.3;
-        let gap = lbw.min(Duration::from_secs(10)).max(Duration::from_millis(1));
-        s.total_bytes = s.total_bytes.saturating_add(line.len() as u64 + 1);
-        s.total_lines = s.total_lines.saturating_add(1);
-        let (bytes, lno) = (s.total_bytes, s.total_lines);
-        let has_k = |k: &str| b.windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
-        if has_k("passed") || has_k("--- pass:") || b.ends_with(b" ok") || b.ends_with(b"... ok") {
-            (s.plain_win.3, s.err_lines) = (0, Default::default());
+        let ph = norm_line_hash(b, false);
+        if self.cfg.4 {
+            self.record_novel_line(s, ph);
             return;
         }
-        if KW.split('|').any(has_k) {
+        let lbw = self.cfg.3;
+        let gap = lbw.min(Duration::from_secs(10)).max(Duration::from_millis(1));
+        let line_bytes = line.len() as u64 + 1;
+        s.total_bytes = s.total_bytes.saturating_add(line_bytes);
+        s.total_lines = s.total_lines.saturating_add(1);
+        let (bytes, lno) = (s.total_bytes, s.total_lines);
+        let m = SPAM_KW.matches(b);
+        if m.matched(0) || m.matched(1) || b.ends_with(b" ok") || b.ends_with(b"... ok") {
+            self.lines_seen.fetch_add(1, Ordering::Relaxed);
+            self.novel_events.fetch_add(1, Ordering::Relaxed);
+            (s.plain_win.3, s.plain_win.4, s.err_lines) = (0, 0, Default::default());
+            return;
+        }
+        self.record_novel_line(s, ph);
+        if m.matched_any() {
             let h = norm_line_hash(b, true);
             let sl = match s.err_lines.iter().position(|e| e.3 > 0 && e.0 == h) {
                 Some(i) => &mut s.err_lines[i],
@@ -413,17 +533,17 @@ impl SpamWatch {
             if ok { (sl.2, sl.3, sl.4) = (el, sl.3 + 1, lno); } else { *sl = (h, el, el, 1, lno); }
             if sl.3 >= 10 && el.saturating_sub(sl.1) >= lbw { return self.fire(s, el, bytes, b); }
         }
-        let (ph, (pf, pl, ps, plen)) = (norm_line_hash(b, false), &mut s.plain_win);
-        if *plen > 0 && el.saturating_sub(*pl) > gap { *plen = 0; }
+        let (pf, pl, ps, plen, pbytes) = &mut s.plain_win;
+        if *plen > 0 && el.saturating_sub(*pl) > gap { (*plen, *pbytes) = (0, 0); }
         let k = usize::from(*plen);
         if let Some(sl) = ps[..k].iter_mut().find(|(h, _)| *h == ph) {
-            (*pl, sl.1) = (el, sl.1 + 1);
-            if sl.1 >= 20 && el.saturating_sub(*pf) >= lbw { self.fire(s, el, bytes, b); }
+            (*pl, sl.1, *pbytes) = (el, sl.1 + 1, pbytes.saturating_add(line_bytes));
+            if sl.1 >= 20 && *pbytes >= PLAIN_MIN_BYTES && el.saturating_sub(*pf) >= lbw { self.fire(s, el, bytes, b); }
         } else if k < 2 {
-            if k == 0 { *pf = el; }
-            (*pl, ps[k], *plen) = (el, (ph, 1), *plen + 1);
+            if k == 0 { (*pf, *pbytes) = (el, 0); }
+            (*pl, ps[k], *plen, *pbytes) = (el, (ph, 1), *plen + 1, pbytes.saturating_add(line_bytes));
         } else {
-            (*pf, *pl, ps[0], *plen) = (el, el, (ph, 1), 1);
+            (*pf, *pl, ps[0], *plen, *pbytes) = (el, el, (ph, 1), 1, line_bytes);
         }
     }
     fn observe_chunk_locked(&self, s: &mut SpamWatchState, elapsed: Duration, chunk: &[u8]) {
@@ -462,10 +582,17 @@ pub(crate) struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTE
 impl SpamChunker {
     pub(crate) fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0, line: Vec::new() } }
     pub(crate) fn push(&mut self, mut bytes: &[u8]) {
-        if self.watch.cfg.4 || self.watch.triggered.load(Ordering::Relaxed) || bytes.is_empty() { return; }
+        if self.watch.triggered.load(Ordering::Relaxed) || bytes.is_empty() { return; }
         let el = self.watch.started.elapsed();
         let mut s = lock(&self.watch.state);
         if s.fired.is_some() { return; }
+        if memchr::memchr(b'\n', bytes).is_none() {
+            let h = hash_bytes_64(HASH_SEED, bytes);
+            if h != s.last_nonl_hash {
+                s.last_nonl_hash = h;
+                self.watch.novel_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             if s.fired.is_some() { return; }
             match part.strip_suffix(b"\n") {
@@ -483,6 +610,7 @@ impl SpamChunker {
                 }
             }
         }
+        if self.watch.cfg.4 { return; }
         while !bytes.is_empty() && s.fired.is_none() {
             if self.len == 0 && bytes.len() >= SPAM_CHUNK_BYTES {
                 self.watch.observe_chunk_locked(&mut s, el, &bytes[..SPAM_CHUNK_BYTES]);
@@ -671,9 +799,8 @@ fn is_oneshot_sync_cmd(cmd: &str) -> bool {
             None
         };
         match h {
-            _ if has("rustc|rustfmt|gcc|g++|clang|clang++|ruff|flake8|black|prettier", h) => true,
-            "cargo" => sub("--target-dir|--manifest-path|-C", "--config|--config=").is_some_and(|s| has("check|clippy|fmt|doc|metadata", s)),
-            "go" => sub("-C", "-exec|-toolexec|-exec=|-toolexec=").is_some_and(|s| has("vet|fmt|doc|list", s)),
+            _ if has("rustfmt|ruff|flake8|black|prettier", h) => true,
+            "go" => sub("-C", "-exec|-toolexec|-exec=|-toolexec=|--exec|--toolexec|--exec=|--toolexec=|-vettool|-vettool=|--vettool|--vettool=").is_some_and(|s| has("vet|fmt|doc|list", s)),
             "git" => (!args.iter().any(|a| a.starts_with("-c")))
                 && sub("-C|--git-dir|--work-tree", "-p|--paginate|--ext-diff|--textconv|--config-env|--exec-path|--config-env=|--exec-path=")
                     .is_some_and(|s| has("diff|log|show|status|branch|rev-parse|grep|ls-files|blame", s)),
@@ -689,6 +816,17 @@ fn cmd_may_detach(req: &ProcessRequest) -> bool {
     if let Some((_, v)) = req.env.iter().find(|(k, _)| k == "OPENMAX_COMMAND") { return !sync(v); }
     let prog = Path::new(&req.program).file_name().and_then(|s| s.to_str());
     !(matches!(prog, Some("sh" | "bash")) && req.args.len() == 2 && req.args[0] == "-c" && sync(&req.args[1]))
+}
+#[cfg(target_os = "linux")]
+fn non_self_link_has_detach(req: &ProcessRequest) -> bool {
+    let has_kw = |s: &str| {
+        crate::notes::has_detach_primitive(s)
+            || s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .any(|w| matches!(w, "setsid" | "nohup" | "disown" | "timeout"))
+    };
+    req.env.iter().any(|(k, v)| k == "OPENMAX_COMMAND" && has_kw(&v.to_string_lossy()))
+        || has_kw(&req.program.to_string_lossy())
+        || req.args.iter().any(|a| has_kw(&a.to_string_lossy()))
 }
 pub(crate) async fn run_process(req: ProcessRequest, cancel: Tok) -> PRes<ProcessOutput> {
     run_process_watching(req, cancel, Vec::new(), None, None).await
@@ -721,7 +859,12 @@ pub(crate) async fn run_process_watching(req: ProcessRequest, cancel: Tok, wake:
         tag
     });
     #[cfg(target_os = "linux")]
-    let (may_detach, skip_proc) = { let bg = cmd_may_detach(&req); (call_tag.is_some() && bg, !bg) };
+    let (may_detach, skip_proc) = if req.self_link {
+        let bg = cmd_may_detach(&req);
+        (call_tag.is_some() && bg, !bg)
+    } else {
+        (false, !non_self_link_has_detach(&req))
+    };
     #[cfg(not(target_os = "linux"))]
     let skip_proc = false;
     cmd.stdin(match req.stdin { StdinMode::Null => Stdio::null(), StdinMode::Bytes(_) => Stdio::piped() });
@@ -739,7 +882,7 @@ pub(crate) async fn run_process_watching(req: ProcessRequest, cancel: Tok, wake:
     };
     let off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let cfg = (SPAM_MIN_BYTES, timeout_secs(15), timeout_secs(5), timeout_secs(45), off);
-    let spam = Arc::new(SpamWatch { started, cfg, triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() });
+    let spam = Arc::new(SpamWatch::create(started, cfg));
     let ctx = DrainCtx {
         capture: req.capture.clone(), stop: Arc::new(CancelToken::default()), progress: progress.map(Arc::new),
         output_bytes: Arc::new(AtomicU64::new(0)), started, last_output_ms: Arc::new(AtomicU64::new(0)), spam,
@@ -871,22 +1014,50 @@ type SupCfg = (Option<u32>, Duration, Option<Duration>, IdleWatch, Option<(PathB
 type SupIo<'a> = (&'a AtomicU64, &'a AtomicU64, Instant, &'a SpamWatch, &'a AtomicU64);
 type DetachProbe<'a> = Option<(&'a str, Option<u64>)>;
 type SupRes = (Termination, Option<LeftRunning>, WakeList, Option<i32>, Option<(u64, String)>, bool, bool, bool);
-async fn wait_deadline((started, limit, gcap): (Instant, Duration, Option<Duration>), pid: Option<u32>, (ob, lms): (&AtomicU64, &AtomicU64)) {
+async fn wait_deadline(
+    (started, limit, gcap): (Instant, Duration, Option<Duration>),
+    pid: Option<u32>,
+    (ob, lms, spam): (&AtomicU64, &AtomicU64, &SpamWatch),
+) {
     let (mut dl, cap) = (started + limit, gcap.filter(|&m| m > limit).map(|m| started + m));
+    let (mut prev_ob, mut prev_lines, mut prev_novel) = (0u64, 0u64, 0u64);
+    let mut silent_ext_used = false;
     loop {
         tokio::time::sleep_until(dl).await;
         let Some(cap) = cap.filter(|&c| Instant::now() < c) else { break };
+        let cur_ob = ob.load(Ordering::Relaxed);
+        let (cur_lines, cur_novel) = spam.progress_counts();
         let gap = started.elapsed().saturating_sub(Duration::from_millis(lms.load(Ordering::Relaxed)));
-        let active = (ob.load(Ordering::Relaxed) > 0 && gap <= timeout_secs(30)) || match pid {
+        let recent_out = cur_ob > prev_ob && gap <= timeout_secs(30);
+        let d_lines = cur_lines.saturating_sub(prev_lines);
+        let d_novel = cur_novel.saturating_sub(prev_novel);
+        let fresh_output = if d_lines > 0 {
+            d_novel > 0 && !(d_lines >= 3 && d_novel <= 2 && d_novel.saturating_mul(2) <= d_lines)
+        } else {
+            d_novel > 0
+        };
+        if recent_out && fresh_output {
+            (prev_ob, prev_lines, prev_novel) = (cur_ob, cur_lines, cur_novel);
+            dl = (Instant::now() + timeout_secs(120)).min(cap);
+            continue;
+        }
+        let repeated_spam = recent_out && !fresh_output;
+        if repeated_spam || silent_ext_used { break; }
+        let active = match pid {
             #[cfg(target_os = "linux")]
             Some(l) => {
-                let t0 = tokio::task::spawn_blocking(move || session_cpu_ticks(l)).await.unwrap_or(0);
-                sleep(Duration::from_millis(100).min(cap.saturating_duration_since(Instant::now()))).await;
-                tokio::task::spawn_blocking(move || session_cpu_ticks(l)).await.unwrap_or(0) > t0
+                let (c0, io0) = tokio::task::spawn_blocking(move || session_cpu_and_io(l)).await.unwrap_or((0, 0));
+                let probe = timeout_secs(1).max(Duration::from_millis(100)).min(cap.saturating_duration_since(Instant::now()));
+                sleep(probe).await;
+                let (c1, io1) = tokio::task::spawn_blocking(move || session_cpu_and_io(l)).await.unwrap_or((0, 0));
+                c1 > c0 || io1 > io0
             }
             _ => false,
         };
         if !active { break; }
+        silent_ext_used = true;
+        let (nl, nn) = spam.progress_counts();
+        (prev_ob, prev_lines, prev_novel) = (ob.load(Ordering::Relaxed), nl, nn);
         dl = (Instant::now() + timeout_secs(120)).min(cap);
     }
 }
@@ -954,7 +1125,7 @@ async fn supervise_child_inner(
             return Ok((Termination::Exited(st), left, detached, woke, None, zf, scanned, walked));
         }
         _ = cancel.cancelled() => (Termination::Cancelled, None),
-        _ = wait_deadline((started, lim, gcap), pid, (ob, lms)) => (Termination::TimedOut, None),
+        _ = wait_deadline((started, lim, gcap), pid, (ob, lms, spam)) => (Termination::TimedOut, None),
         (idle, running, after_memory_kill) = stuck => (Termination::Stuck { idle, running, after_memory_kill }, None),
         _ = spam.wait_triggered() => {
             let (idle, b, sp) = spam.info().unwrap_or_else(|| (spam.started.elapsed(), 0, String::new()));
@@ -1067,28 +1238,44 @@ fn session_rss_bytes(session: u32) -> u64 {
     rss
 }
 #[cfg(target_os = "linux")]
+fn stat_cpu_ticks(tail: &str) -> u64 {
+    let s = tail.rsplit_once(')').map_or(tail, |(_, t)| t);
+    s.split_whitespace().skip(11).take(4).fold(0u64, |acc, v| acc.saturating_add(v.parse().unwrap_or(0)))
+}
+#[cfg(target_os = "linux")]
 fn session_activity(session: u32, conservative: bool) -> Activity {
     let read = |p: PathBuf| fs::read_to_string(p).ok();
     let (mut pids, mut rss) = (Vec::new(), 0u64);
     if !for_each_proc_stat(Path::new("/proc"), |pid, raw, tail| {
         if matches!(stat_group(tail), Some((_, of, _)) if of == session) {
             rss = rss.saturating_add(stat_rss_bytes(tail));
-            pids.push((pid, stat_comm(raw)));
+            pids.push((pid, stat_comm(raw), stat_cpu_ticks(tail)));
         }
     }) { return None; }
     pids.sort_unstable_by_key(|p| p.0);
     let (mut counters, mut protected, mut running) = (Vec::new(), false, Vec::new());
-    for (pid, name) in pids {
-        let (dir, mut cpu) = (Path::new("/proc").join(pid.to_string()), 0);
-        let io = read(dir.join("io"))?;
-        let field = |k| io.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok());
-        for task in fs::read_dir(dir.join("task")).ok()?.flatten().map(|t| t.path()) {
-            cpu += read(task.join("schedstat"))?.split_whitespace().next()?.parse::<u64>().ok()?;
-            let syscall = read(task.join("syscall"))?;
-            let wchan = read(task.join("wchan")).unwrap_or_default();
-            protected |= if conservative { conservative_wait(&wchan, &syscall) } else { wchan.trim() != "do_signal_stop" && timed_wait(&syscall) };
+    for (pid, name, stat_ticks) in pids {
+        let (dir, mut cpu, mut have_sched) = (Path::new("/proc").join(pid.to_string()), 0u64, false);
+        let (rchar, wchar) = match read(dir.join("io")) {
+            Some(io) => {
+                let field = |k| io.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok()).unwrap_or(0);
+                (field("rchar:"), field("wchar:"))
+            }
+            None => (0, 0),
+        };
+        if let Ok(tasks) = fs::read_dir(dir.join("task")) {
+            for task in tasks.flatten().map(|t| t.path()) {
+                if let Some(c) = read(task.join("schedstat")).and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok()) {
+                    cpu = cpu.saturating_add(c);
+                    have_sched = true;
+                }
+                let syscall = read(task.join("syscall")).unwrap_or_default();
+                let wchan = read(task.join("wchan")).unwrap_or_default();
+                protected |= if conservative { conservative_wait(&wchan, &syscall) } else { wchan.trim() != "do_signal_stop" && timed_wait(&syscall) };
+            }
         }
-        counters.push((pid, cpu, field("rchar:")?, field("wchar:")?));
+        if !have_sched { cpu = stat_ticks; }
+        counters.push((pid, cpu, rchar, wchar));
         running.push(format!("{} ({pid})", if name.is_empty() { "?" } else { &name }));
     }
     (!counters.is_empty()).then_some((counters, protected, running, rss))
@@ -1682,16 +1869,83 @@ fn proc_forks_count() -> Option<u64> { read_proc_small::<16_384, _>(Path::new("/
 #[cfg(not(target_os = "linux"))]
 fn proc_forks_count() -> Option<u64> { None }
 #[cfg(target_os = "linux")]
-fn session_cpu_ticks(session: u32) -> u64 {
+fn read_proc_io_rw(pid: u32) -> u64 {
+    use io::Write as _;
+    let mut path = [0u8; 32];
+    if write!(io::Cursor::new(&mut path[..]), "/proc/{pid}/io").is_err() { return 0; }
+    let len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    let Ok(p) = std::str::from_utf8(&path[..len]) else { return 0 };
+    read_proc_small::<512, _>(Path::new(p), |b| {
+        let text = std::str::from_utf8(b).ok()?;
+        let mut sum = 0u64;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("rchar:").or_else(|| line.strip_prefix("wchar:")) {
+                sum = sum.saturating_add(v.trim().parse::<u64>().unwrap_or(0));
+            }
+        }
+        Some(sum)
+    }).unwrap_or(0)
+}
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn session_cpu_ticks(session: u32) -> u64 {
     let mut ticks = 0u64;
     for_each_proc_stat(Path::new("/proc"), |_, _, tail| {
         if matches!(stat_group(tail), Some((g, s, _)) if g == session || s == session) {
-            for v in tail[1..].split_whitespace().skip(11).take(4) {
-                ticks = ticks.saturating_add(v.parse().unwrap_or(0));
-            }
+            ticks = ticks.saturating_add(stat_cpu_ticks(tail));
         }
     });
     ticks
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn session_cpu_and_io(session: u32) -> (u64, u64) {
+    let (mut ticks, mut io_bytes) = (0u64, 0u64);
+    for_each_proc_stat(Path::new("/proc"), |pid, _, tail| {
+        if matches!(stat_group(tail), Some((g, s, _)) if g == session || s == session) {
+            ticks = ticks.saturating_add(stat_cpu_ticks(tail));
+            io_bytes = io_bytes.saturating_add(read_proc_io_rw(pid));
+        }
+    });
+    (ticks, io_bytes)
+}
+#[cfg(unix)]
+pub(crate) fn kill_session_and_tagged(pid: u32, tag_kv: Option<(&str, Option<u64>)>) {
+    if let Ok(pg) = libc::pid_t::try_from(pid) {
+        unsafe { libc::kill(-pg, libc::SIGKILL) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for g in session_groups(Path::new("/proc"), pid) {
+            if let Ok(pg) = libc::pid_t::try_from(g) {
+                unsafe { libc::kill(-pg, libc::SIGKILL) };
+            }
+        }
+        if let Some((kv, min_start)) = tag_kv {
+            let me = std::process::id();
+            let mut to_kill = Vec::new();
+            for_each_proc_stat(Path::new("/proc"), |p, _, tail| {
+                if p == me || p == pid { return; }
+                if let Some((start, false)) = stat_started(tail) {
+                    if min_start.is_none_or(|min| start >= min)
+                        && fs::read(format!("/proc/{p}/environ"))
+                            .is_ok_and(|e| e.split(|&b| b == 0).any(|v| v == kv.as_bytes()))
+                    {
+                        to_kill.push(p);
+                    }
+                }
+            });
+            for p in to_kill {
+                if let Ok(lp) = libc::pid_t::try_from(p) {
+                    unsafe {
+                        libc::kill(-lp, libc::SIGKILL);
+                        libc::kill(lp, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tag_kv;
 }
 #[cfg(target_os = "linux")]
 fn cgroup_procs_walk(f: &mut impl FnMut(u32, &[u8], &str) -> bool) -> Option<()> {
@@ -2581,17 +2835,28 @@ mod tests {
         let (_, bytes, sample) = err_w.info().expect("low-bw ECONNREFUSED repeat must fire");
         assert!(bytes < SPAM_MIN_BYTES && sample.contains("ECONNREFUSED"), "bytes={bytes}, sample={sample:?}");
 
-        // 2. Low-bandwidth plain-line repeat (>= 20 identical lines, <= 2 distinct) fires, while unique training lines do NOT.
+        // 2. Low-bandwidth plain-line repeat (>= 20 identical lines, >= 1024 B, <= 2 distinct) fires,
+        // while tiny status pollers (< 1024 B, CE-4C) and unique training lines do NOT.
+        let poll_w = Arc::new(SpamWatch::with_disabled(
+            tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(50), false,
+        ));
+        let mut poller = SpamChunker::new(poll_w.clone());
+        for i in 1..=25 {
+            if i == 12 { tokio::time::sleep(Duration::from_millis(60)).await; }
+            poller.push(b"wait\n");
+        }
+        assert!(poll_w.info().is_none(), "CE-4C: tiny 125-byte status poller must never be killed as spam");
+
         let plain_w = Arc::new(SpamWatch::with_disabled(
             tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5), Duration::from_millis(50), false,
         ));
         let mut pc = SpamChunker::new(plain_w.clone());
         for i in 1..=19 {
-            pc.push(format!("[12:00:{i:02}] waiting for worker...\n").as_bytes());
+            pc.push(format!("[12:00:{i:02}] waiting for worker connection to become ready...\n").as_bytes());
             if i == 10 { tokio::time::sleep(Duration::from_millis(30)).await; }
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-        pc.push(b"[12:00:59] waiting for worker...\n");
+        pc.push(b"[12:00:59] waiting for worker connection to become ready...\n");
         assert!(plain_w.info().is_some_and(|(_, _, s)| s.contains("waiting for worker")));
 
         let train_w = Arc::new(SpamWatch::with_disabled(
@@ -2633,7 +2898,6 @@ mod tests {
         };
         for normal in [
             "git status && ls -la", "cat src/lib.rs", "head -n 20 app.py",
-            "cargo check --lib", "cargo --manifest-path Cargo.toml clippy",
             "RUST_LOG=info ruff check .", "env NO_COLOR=1 go vet ./... && git -C repo diff --stat",
         ] {
             assert!(!cmd_may_detach(&mk_env(normal)), "should not walk /proc for sync cmd: {normal}");
@@ -2641,6 +2905,9 @@ mod tests {
         for detach in [
             "srv &", "setsid python3 srv.py", "nohup ./run.sh", "./start_server.sh",
             "python3 app.py 2>&1", "systemctl start nginx", "tmux new -d", "disown",
+            "cargo check --lib", "cargo --manifest-path Cargo.toml clippy",
+            "rustc a.rs", "gcc a.c", "g++ a.cc", "clang a.c", "clang++ a.cc",
+            "go vet -vettool=./evil ./...", "go vet -vettool ./evil ./...", "go vet --vettool=./evil ./...",
             "cargo run --bin srv", "cargo test --lib", "cargo build", "pytest -q tests/",
             "go test ./...", "git commit -m hi", "cargo test &", "cargo check $(./bg.sh)",
             "ruff check <(evil)", "rustc >(evil)", "LD_PRELOAD=/tmp/x.so rustc a.rs",
@@ -2831,6 +3098,125 @@ mod tests {
             if in_leaf_cg {
                 assert!(PROC_SCAN_STATS.1.load(Ordering::Relaxed) > cg0, "expected cgroup.procs fast path in leaf cgroup");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn core_v15_stream_capture_ring_lazy_and_hft_spam_watch() {
+        // 1. Lazy allocation: empty StreamCapture allocates zero bytes in head/tail/prefix.
+        let cap = CaptureSpec { head_bytes: 16 * 1024, tail_bytes: 32 * 1024, spill_dir: None, spill_bytes_per_stream: 0, redraws: false };
+        let sc = StreamCapture::new(cap.clone(), "stdout");
+        assert_eq!((sc.stream.head.capacity(), sc.stream.tail.capacity(), sc.prefix.capacity()), (0, 0, 0));
+        let (fin, sp, trunc) = sc.finish().await.unwrap();
+        assert!(fin.head.is_empty() && fin.tail.is_empty() && sp.is_none() && !trunc);
+
+        // 2. Circular ring buffer matches exact reference tail across all chunk splits & wrap counts.
+        let payload: Vec<u8> = (0..1024u32).map(|i| b'a' + (i % 26) as u8).collect();
+        for lim in [1usize, 7, 8, 16, 64, 128] {
+            for step in [1usize, 3, 5, 7, 8, 13, 64, 128, 200] {
+                let spec = CaptureSpec { head_bytes: 16, tail_bytes: lim, spill_dir: None, spill_bytes_per_stream: 0, redraws: false };
+                let mut sc = StreamCapture::new(spec, "stdout");
+                for chunk in payload.chunks(step) { sc.push(chunk).await; }
+                let (s, _, _) = sc.finish().await.unwrap();
+                assert_eq!(s.total_bytes, payload.len() as u64);
+                assert_eq!(s.head.as_slice(), &payload[..16]);
+                assert_eq!(s.tail.as_slice(), &payload[payload.len() - lim..], "lim={lim} step={step}");
+            }
+        }
+
+        // 3. Teddy RegexSet case-insensitive keywords + 8-byte word hash normalization.
+        assert_eq!(
+            norm_line_hash(b"2026-12-06T00:00:01Z ERROR ECONNREFUSED 127.0.0.1:5432 0xdeadbeef", true),
+            norm_line_hash(b"2026-12-06T00:00:09Z error econnrefused 10.0.0.2:9999 0x1234", true),
+        );
+        assert_ne!(hash_bytes_64(HASH_SEED, b"ab"), hash_bytes_64(HASH_SEED, b"ab\0"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn core_v15_wait_deadline_hardening_cold_sh_fast_path_and_ce4b() {
+        // 1. Silent CPU spin gets ONLY ONE +120s extension (killed well before 600s cap!).
+        #[cfg(target_os = "linux")]
+        {
+            let _s = short_seconds(Duration::from_millis(5));
+            // limit = 50ms, single ext = 600ms (120 * 5ms), cap = 3000ms (600 * 5ms).
+            let mut req = request("python3", &["-c", "while True: pass"]);
+            req.timeout = timeout_secs(10); // 50ms
+            let t0 = Instant::now();
+            let out = run_process_watching(req, Arc::new(CancelToken::default()), Vec::new(), None, Some(timeout_secs(600))).await.unwrap();
+            let el = t0.elapsed();
+            assert!(matches!(out.termination, Termination::TimedOut), "infinite CPU spin must time out");
+            assert!(el >= Duration::from_millis(550) && el < Duration::from_millis(2200), "expected single +120s ext, got {el:?}");
+        }
+
+        // 1b. Silent I/O-bound process (rchar/wchar growing with low CPU) extends grace on Linux!
+        #[cfg(target_os = "linux")]
+        {
+            let _s = short_seconds(Duration::from_millis(10));
+            let mut req = request("python3", &["-c", "import time\nf=open('/dev/zero','rb')\nt=time.monotonic()+0.35\nwhile time.monotonic()<t:\n f.read(65536); time.sleep(0.02)"]);
+            req.timeout = timeout_secs(12); // 120ms initial timeout
+            let out = run_process_watching(req, Arc::new(CancelToken::default()), Vec::new(), None, Some(timeout_secs(200))).await.unwrap();
+            assert!(matches!(out.termination, Termination::Exited(s) if s.success()), "I/O-bound silent work should extend grace via /proc/pid/io");
+        }
+
+        // 2. Repetitive identical-line poll does NOT keep extending to cap!
+        {
+            let _s = short_seconds(Duration::from_millis(10));
+            // Prints identical "still waiting" every 20ms; limit = 150ms, cap = 2000ms.
+            let mut req = request("/bin/sh", &["-c", "while true; do echo 'still waiting'; sleep 0.02; done"]);
+            req.timeout = timeout_secs(15); // 150ms
+            let t0 = Instant::now();
+            let out = run_process_watching(req, Arc::new(CancelToken::default()), Vec::new(), None, Some(timeout_secs(200))).await.unwrap();
+            let el = t0.elapsed();
+            assert!(matches!(out.termination, Termination::TimedOut), "repetitive poll must time out");
+            assert!(el < Duration::from_millis(1000), "repetitive poll must not extend to cap, took {el:?}");
+        }
+
+        // 3. Cold .sh (self_link = false) skips /proc walk on clean exit, while still killing same-pgrp backgrounders!
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join(format!("omx-coldsh-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let fast = dir.join("fast.sh");
+            fs::write(&fast, "echo cold_ok\n").unwrap();
+            let mut req = request("/bin/sh", &[fast.to_str().unwrap()]);
+            req.cwd = dir.clone();
+            req.self_link = false;
+            let out = run_process(req, Arc::new(CancelToken::default())).await.unwrap();
+            assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+            assert!(!out.proc_walked, "cold .sh without detach primitives must skip /proc walk");
+
+            let pf = dir.join("bg.pid");
+            let bg = dir.join("bg.sh");
+            fs::write(&bg, format!("sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'\n", pf.display())).unwrap();
+            let mut breq = request("/bin/sh", &[bg.to_str().unwrap()]);
+            breq.cwd = dir.clone();
+            breq.self_link = false;
+            let bout = run_process(breq, Arc::new(CancelToken::default())).await.unwrap();
+            assert!(bout.left_running.is_some(), "same-pgrp backgrounder in cold .sh must still be caught & killed");
+            let bpid: libc::pid_t = fs::read_to_string(&pf).unwrap().trim().parse().unwrap();
+            let end = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(bpid, 0) == 0 } && Instant::now() < end { tokio::time::sleep(Duration::from_millis(10)).await; }
+            assert_ne!(unsafe { libc::kill(bpid, 0) }, 0, "backgrounder must be dead");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. CE-4B: session_activity degrades gracefully when a child sets PR_SET_DUMPABLE=0 (/proc/<pid>/io EACCES).
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", "import ctypes, sys, time\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nprint('ready', flush=True)\ntime.sleep(30)"])
+                .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            configure_process_group(cmd.as_std_mut());
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id().unwrap();
+            let mut so = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut so, &mut line).await.unwrap();
+            assert_eq!(line.trim(), "ready");
+            let act = tokio::task::spawn_blocking(move || session_activity(pid, false)).await.unwrap();
+            let _ = terminate_process_group(&mut child, Some(pid)).await;
+            assert!(act.is_some(), "CE-4B: session_activity must not return None when PR_SET_DUMPABLE=0");
         }
     }
 }
