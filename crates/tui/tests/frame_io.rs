@@ -1578,6 +1578,8 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     assert!(card.contains("│  row 01") && !card.contains("- row 01") && !card.contains("+ row 01"), "{card}");
     // The call that was declined shows no time: it did not run.
     let row = card.lines().position(|row| row.contains("✗ Shell")).expect("the declined call is in view");
+    // It says so in a word, not in the sentence the model is told.
+    assert!(card.lines().nth(row + 1).is_some_and(|under| under.trim() == "declined") && !card.contains("The user declined"), "{card}");
     assert!(!card.lines().skip(row).take(2).any(|row| row.trim_end().ends_with("ms") || row.trim_end().ends_with('s')), "{card}");
     s.pump_ms(400);
     s.write(b"y");

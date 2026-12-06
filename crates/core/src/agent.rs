@@ -1,5 +1,5 @@
-pub use crate::batch::APPROVAL_TIMEOUT_MESSAGE;
-use crate::batch::{EagerPool, ToolRoundCtx, USER_CANCELLED};
+pub use crate::batch::{APPROVAL_TIMEOUT_MESSAGE, DECLINED_MESSAGE, USER_CANCELLED};
+use crate::batch::{EagerPool, ToolRoundCtx};
 use crate::client::{ChatClient, StreamDelta, TRUNCATED};
 use crate::compaction as cmp;
 use crate::config::{ApprovalMode, Settings};

@@ -827,8 +827,9 @@ impl App {
                             serde_json::from_str(&call.function.arguments).unwrap_or_default();
                         let sum = registry::summarize_call(name, &args);
                         let body = tm.content.as_deref().unwrap_or("");
-                        let ok =
-                            !body.starts_with("Error:") && body != agent::APPROVAL_TIMEOUT_MESSAGE;
+                        // A timed-out approval and a cancelled turn are saved without `Error:`.
+                        let ok = !body.starts_with("Error:")
+                            && !matches!(body, agent::APPROVAL_TIMEOUT_MESSAGE | agent::USER_CANCELLED);
                         let first = body.lines().next().unwrap_or("");
                         let wr = first
                             .strip_prefix("wrote ")
@@ -852,7 +853,7 @@ impl App {
                             .next()
                             .map_or_else(|| body.to_owned(), |_| format!("{}\n…", head.join("\n")));
                         let card = tool_card::tool_block(name, &sum, ok, &short, badge.as_ref());
-                        self.push_tool(card, body.to_string(), badge, (ok, false));
+                        self.push_tool(card, tool_card::reader_words(body).to_owned(), badge, (ok, false));
                     }
                 }
                 _ => {}
@@ -2874,6 +2875,10 @@ impl App {
                 let diff = self.aux.pending_diffs.remove(&id);
                 let el = meta.started.map(|t| t.elapsed());
                 let card = tool_card::tool_block_timed(&meta.name, &meta.summary, ok, &output, diff.as_ref(), el);
+                let output = match tool_card::reader_words(&output) {
+                    said if said.len() == output.len() => output,
+                    said => said.to_owned(),
+                };
                 self.push_tool(card, output, diff, (ok, true));
                 let a = &mut self.aux;
                 a.running_tool = a.active_tools.last().and_then(|k| a.tool_meta.get(k)).map(|m| (m.name.clone(), m.summary.clone()));
@@ -4737,6 +4742,8 @@ mod tests {
             tc("c2", "bash", r#"{"command":"./deploy.sh"}"#),
             tc("c3", "bash", r#"{"command":"./probe.sh"}"#),
             tc("c4", "write_file", r#"{"path":"./notes.md","content":"x"}"#),
+            tc("c5", "bash", r#"{"command":"./refused.sh"}"#),
+            tc("c6", "bash", r#"{"command":"./stopped.sh"}"#),
         ];
         let msgs = [
             ChatMessage::user("go"),
@@ -4746,12 +4753,18 @@ mod tests {
             ChatMessage::tool("c2", &to),
             ChatMessage::tool("c3", format!("{to}\nprobe continues")),
             ChatMessage::tool("c4", "wrote notes.md (+3 −0)"),
+            ChatMessage::tool("c5", format!("Error: {}", open_max_core::agent::DECLINED_MESSAGE)),
+            ChatMessage::tool("c6", open_max_core::agent::USER_CANCELLED),
         ];
         sessions::save_messages(&a2.core, &meta.id, &msgs, &mut 0, false);
         a2.replay(&meta.id);
         let text = btxt(&render_app(&mut a2, 100, 40));
         assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
-        assert!(text.contains("timed out with no response") && !text.contains("probe continues"));
+        assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
+        // A declined call is saved after `Error: `: resumed, its row says the same word as when it was live.
+        assert!(text.contains("./refused.sh") && text.contains("  declined") && !text.contains("The user declined"), "{text}");
+        // A call cut short by a cancelled turn did not succeed: resumed, it is not drawn as done.
+        assert!(text.contains("✗ Shell ./stopped.sh") && text.contains("  cancelled") && !text.contains("The user cancelled"), "{text}");
         assert!(text.contains("+3"));
         a2.slash("export out.md").await;
         assert!(fs::read_to_string(a2.project.join("out.md"))
