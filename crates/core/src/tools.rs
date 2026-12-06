@@ -954,7 +954,7 @@ pub(crate) fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)
 pub(crate) type StampedReadHit = (Vec<(PathBuf, [u8; 32])>, ToolOutcome);
 fn make_mutation_snapshot(path: PathBuf, text: String, from_write: bool, prev_stamp: Option<[u8; 32]>) -> Option<ReadSnapshot> {
     let file_bytes = text.len();
-    if file_bytes as u64 > MAX_FILE_BYTES { return None; }
+    if file_bytes as u64 > MAX_FILE_BYTES || memchr(0, text.as_bytes()).is_some() { return None; }
     let stamp = sha256_bytes(text.as_bytes());
     let (lines, total_lines) = CachedLines::from_owned(text, true);
     Some(ReadSnapshot { path, stamp, lines, total_lines, file_bytes, reached_eof: true, from_write, prev_stamp, ..Default::default() })
@@ -1208,6 +1208,15 @@ impl ReadCache {
     }
     #[cfg(test)]
     pub(crate) fn outlines_summary(&self, max_bytes: usize) -> String { self.outline_snapshot().summarize(max_bytes) }
+    #[cfg(test)]
+    pub(crate) fn debug_all_archived_clean(&self) -> bool {
+        self.entries.values().all(|e| e.post_edit_bases.is_empty() && e.seen_requests.is_empty())
+    }
+    #[cfg(test)]
+    pub(crate) fn debug_entry_in_context(&self, path: &Path) -> bool {
+        let c = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.entries.get(&c).is_some_and(|e| e.in_context)
+    }
     fn resolve_read(&self, rel: &str) -> Result<PathBuf, String> {
         resolve_scoped_path_with_canon((&self.root, &self.root_canon), rel, (false, true, false)).map(|(_, p)| p)
     }
@@ -1566,7 +1575,14 @@ impl ReadCache {
                 }
             }
             "py" => { self.entries.clear(); self.ingest_snaps(outcome); }
-            "read_file" | "grep" | "edit_file" | "write_file" | "bash" => {}
+            "read_file" => for rel in read_target_paths(args) {
+                if let Ok(c) = self.resolve_read(&rel) {
+                    if self.entries.get(&c).is_some_and(|e| e.sha256.is_none_or(|s| !file_matches_stamp(&c, s))) {
+                        self.entries.remove(&c);
+                    }
+                }
+            }
+            "grep" | "edit_file" | "write_file" | "bash" => {}
             _ if is_mut => self.entries.clear(),
             _ => {}
         }
@@ -1817,16 +1833,16 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     };
     Some(size).filter(|&(w, h)| w > 0 && h > 0)
 }
-const IMAGE_BUDGET: u64 = 5 * 1024 * 1024;
+pub(crate) const IMAGE_BUDGET: u64 = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
-const MAX_IMAGE_DIM: u32 = 1024;
-const MAX_IMAGE_AREA: u64 = 786_432;
+pub(crate) const MAX_IMAGE_DIM: u32 = 1024;
+pub(crate) const MAX_IMAGE_AREA: u64 = 786_432;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 pub const IMAGE_DIR_ENV: &str = "OPENMAX_IMAGE_DIR";
 #[cold]
 #[inline(never)]
-fn downscale_image(mime: &str, bytes: &[u8], (w0, h0): (u32, u32), (budget, max_dim, max_area): (u64, u32, u64)) -> Option<(&'static str, Vec<u8>, [u32; 4])> {
+pub(crate) fn downscale_image(mime: &str, bytes: &[u8], (w0, h0): (u32, u32), (budget, max_dim, max_area): (u64, u32, u64)) -> Option<(&'static str, Vec<u8>, [u32; 4])> {
     let ok_dims = |w: u32, h: u32| {
         let area = u64::from(w) * u64::from(h);
         w > 0 && h > 0 && area <= MAX_IMAGE_PIXELS && (w.max(h) > max_dim || area > max_area || bytes.len() as u64 > budget)
@@ -1938,26 +1954,28 @@ fn downscale_image(mime: &str, bytes: &[u8], (w0, h0): (u32, u32), (budget, max_
 }
 #[cold]
 #[inline(never)]
-fn validate_image_payload(mime: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn validate_image_payload(mime: &str, bytes: &[u8]) -> Result<(), String> {
     let bad = |k, e: &dyn std::fmt::Display| format!("corrupt or truncated {k}: {e}");
-    let has_idat = || {
-        let mut i = 8;
-        while let Some(h) = bytes.get(i..i + 8) {
-            if !h[4..8].iter().all(u8::is_ascii_alphabetic) { break; }
-            if &h[4..8] == b"IDAT" { return true; }
-            let Some(next) = i.checked_add(12).and_then(|n| n.checked_add(u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize)) else { break };
-            i = next;
-        }
-        false
-    };
     match mime {
-        "image/png" if has_idat() => {
+        "image/png" => {
             let mut r = png::Decoder::new(io::Cursor::new(bytes)).read_info().map_err(|e| bad("PNG", &e))?;
             if u64::from(r.info().width) * u64::from(r.info().height) > MAX_IMAGE_PIXELS { return Ok(()); }
             while r.next_interlaced_row().map_err(|e| bad("PNG", &e))?.is_some() {}
             r.finish().map_err(|e| bad("PNG", &e))
         }
-        "image/jpeg" if jpeg_scan(bytes, |m, _| (m == 0xDA).then_some(true)) => {
+        "image/jpeg" => {
+            let has_sos_eoi = jpeg_scan(bytes, |m, body| (m == 0xDA).then(|| {
+                let mut i = body.get(..2).map_or(body.len(), |s| usize::from(u16::from_be_bytes([s[0], s[1]])));
+                while i + 1 < body.len() {
+                    if body[i] == 0xFF {
+                        while body.get(i + 1) == Some(&0xFF) { i += 1; }
+                        if body.get(i + 1) == Some(&0xD9) { return true; }
+                        i += 2;
+                    } else { i += 1; }
+                }
+                false
+            }));
+            if !has_sos_eoi { return Err(bad("JPEG", &"missing start of scan or EOI marker")); }
             let mut dec = jpeg_decoder::Decoder::new(bytes);
             dec.read_info().map_err(|e| bad("JPEG", &e))?;
             if dec.info().is_some_and(|i| u64::from(i.width) * u64::from(i.height) > MAX_IMAGE_PIXELS) { return Ok(()); }
@@ -1972,7 +1990,7 @@ fn img_omitted(name: &str, len: u64, why: impl std::fmt::Display) -> String {
 const IMG_TOO_BIG: &str = "over the 25 MiB source limit for an image";
 #[cold]
 #[inline(never)]
-fn prepare_single_image_bytes(name: &str, mut bytes: Vec<u8>, orig: &mut Option<(u32, u32)>, (left, max_dim, max_area): (u64, u32, u64)) -> Result<Image, String> {
+pub(crate) fn prepare_single_image_bytes(name: &str, mut bytes: Vec<u8>, orig: &mut Option<(u32, u32)>, (left, max_dim, max_area): (u64, u32, u64)) -> Result<Image, String> {
     use base64::Engine;
     let mut len = bytes.len() as u64;
     if len > MAX_IMAGE_FILE_BYTES { return Err(img_omitted(name, len, IMG_TOO_BIG)); }
@@ -2035,7 +2053,7 @@ pub(crate) fn take_tool_images(dir: &Path) -> (Vec<Image>, Vec<String>) {
     (images, omitted)
 }
 #[derive(Clone)]
-struct SymbolSpan { start: usize, end: usize, depth: usize, header: String }
+pub(crate) struct SymbolSpan { pub(crate) start: usize, pub(crate) end: usize, pub(crate) depth: usize, pub(crate) header: String }
 fn is_symbol_decl(t: &str, indent: usize) -> bool {
     const BLOCK: &str = "fn |pub |pub(|async fn |unsafe fn |const fn |extern |macro_rules!|struct |enum |trait |impl |impl<|mod |def |async def |class |export |function |async function |interface |type |func |namespace |public |private |protected |abstract ";
     if t.is_empty() || any_pfx(t, "//|#|/*") { return false; }
@@ -2081,24 +2099,35 @@ fn py_decorator_start(lines: &[&str], indents: &[usize], idx: usize) -> Option<u
     }
     best
 }
-fn line_brace_counts(line: &str) -> (usize, usize) {
+pub(crate) fn line_brace_counts(line: &str) -> (usize, usize) {
     let b = &line.as_bytes()[..line.len().min(512)];
     let hash_comment = b.iter().find(|&&c| !c.is_ascii_whitespace()) == Some(&b'#');
-    let (mut i, mut open, mut close) = (0, 0usize, 0usize);
+    let (mut i, mut open, mut close, mut after_lt) = (0, 0usize, 0usize, false);
     while i < b.len() {
         match b[i] {
             b'/' if b.get(i + 1) == Some(&b'/') => break,
             b'#' if hash_comment => break,
+            b'\'' if (after_lt || (i > 0 && matches!(b[i - 1], b'&' | b'<')))
+                && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') =>
+            {
+                let mut j = i + 2;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                if b.get(j) != Some(&b'\'') { (i, after_lt) = (j, true); continue; }
+                (i, after_lt) = (j + 1, false);
+            }
             b'"' | b'\'' | b'`' => {
                 let (q, mut j, mut closed) = (b[i], i + 1, false);
                 while j < b.len() {
                     if b[j] == b'\\' { j += 2; } else if b[j] == q { j += 1; closed = true; break; } else { j += 1; }
                 }
-                i = if q == b'\'' && !closed { i + 1 } else { j };
+                (i, after_lt) = (if q == b'\'' && !closed { i + 1 } else { j }, false);
             }
-            b'{' => { open += 1; i += 1; }
-            b'}' => { close += 1; i += 1; }
-            _ => i += 1,
+            b'{' => { open += 1; i += 1; after_lt = false; }
+            b'}' => { close += 1; i += 1; after_lt = false; }
+            c => {
+                if !matches!(c, b' ' | b'\t' | b',' | b':' | b'+') { after_lt = false; }
+                i += 1;
+            }
         }
     }
     (open, close)
@@ -2132,7 +2161,7 @@ fn py_sig_end(lines: &[&str], idx: usize) -> Option<usize> {
     }
     None
 }
-fn scan_structural_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
+pub(crate) fn scan_structural_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
     let n = lines.len();
     if n == 0 { return Vec::new(); }
     let indents: Vec<usize> = lines.iter()
@@ -2460,7 +2489,7 @@ fn finish_read_output(hdr: bool, (off, lim): Span, mut out: String, cut: Option<
     Out::ok(if out.is_empty() { "(empty file)".into() } else { out })
 }
 fn render_in_memory_read((path, rel, text, st): (PathBuf, &str, String, [u8; 32]), args: &Value, ranges: Option<&[Span]>, (caps, max_b): (OutputCaps, usize)) -> Out {
-    let fb = text.len();
+    let (fb, has_nul) = (text.len(), memchr(0, text.as_bytes()).is_some());
     let (ls, tot) = CachedLines::from_owned(text, false);
     if tot == 0 {
         let snap = if ranges.is_some() { ReadSnapshot::ranged((path, st), Default::default(), Vec::new(), (0, fb, false)) } else {
@@ -2525,7 +2554,7 @@ fn render_in_memory_read((path, rel, text, st): (PathBuf, &str, String, [u8; 32]
             }
         }
         if let Some(r) = eof_r { o.output = format!("{}{}", eof_clamp_header(r, tot, sp.first().copied()), o.output); }
-        o.read_snapshots.push(snap);
+        if !has_nul { o.read_snapshots.push(snap); }
     }
     o
 }
@@ -2817,7 +2846,7 @@ fn push_numbered_line(out: &mut String, n: usize, sep: &str, line: &str, len: us
         let _ = writeln!(out, "{n}{sep}{line}");
     }
 }
-const DIFF_BUDGET: Duration = Duration::from_millis(200);
+pub(crate) const DIFF_BUDGET: Duration = Duration::from_millis(200);
 fn compact_diag(text: &str, max_lines: usize) -> Option<String> {
     let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(max_lines).map(|l| truncate(l, 160)).collect();
     (!lines.is_empty()).then(|| truncate(&lines.join(" | "), 300))
@@ -3149,14 +3178,14 @@ fn edit_anchor(diff: &TextDiff<'_, '_, '_, str>, line_offset: usize) -> String {
     if ws { out.push_str(", trailing ws"); }
     out
 }
-fn create_mode_for(root: &Path, path: &Path, skip: bool) -> u32 {
+pub(crate) fn create_mode_for(root: &Path, path: &Path, skip: bool) -> u32 {
     if skip { return 0o666; }
     let rel = rel_display(&canon_or(root), path);
     let rel = rel.strip_prefix("./").unwrap_or(&rel);
     if (rel.starts_with(".openmax/tools/") || rel.starts_with(".openmax/hooks/")) && !ext_is_any(path, "toml|json|md|yaml|yml") { 0o777 } else { 0o666 }
 }
 #[cfg(test)]
-fn write_file(root: &Path, args: &Value) -> ToolOutcome { write_file_with_policy(root, args, false) }
+pub(crate) fn write_file(root: &Path, args: &Value) -> ToolOutcome { write_file_with_policy(root, args, false) }
 fn write_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool) -> ToolOutcome {
     let inner = || -> Result<ToolOutcome, String> {
         let rel = file_path_arg(args).ok_or("missing required argument: path")?;
@@ -3258,14 +3287,19 @@ fn scan_closest_line(content: &str, needle: &str, dl: Instant, cancel: &CancelTo
     }
     (bi, bs, cut)
 }
-const EDIT_MISS_MAX_BYTES: usize = 2_800;
+pub(crate) const EDIT_MISS_MAX_BYTES: usize = 2_800;
 const EDIT_MISS_CTX: usize = 6;
 fn show_ws(s: &str) -> String {
     let lead = leading_indent(s);
     let rest = &s[lead.len()..];
     let core = rest.trim_end_matches([' ', '\t', '\r']);
-    let mark = |w: &str| w.replace('\t', "→").replace(' ', "·").replace('\r', "↵");
-    format!("{}{core}{}", mark(lead), mark(&rest[core.len()..]))
+    let mark = |w: &str| {
+        let e = floor_char_boundary(w, 32);
+        let mut m = w[..e].replace('\t', "→").replace(' ', "·").replace('\r', "↵");
+        if e < w.len() { m.push('…'); }
+        m
+    };
+    format!("{}{}{}", mark(lead), truncate(core, 80), mark(&rest[core.len()..]))
 }
 fn ws_mismatch_note(a: &str, e: &str) -> String {
     if a == e || a.trim() != e.trim() { return String::new(); }
@@ -3275,7 +3309,7 @@ fn ws_mismatch_note(a: &str, e: &str) -> String {
         else { "Leading indentation differs." };
     format!(" {kind} [ws expected: \"{}\" vs actual: \"{}\"]", show_ws(e), show_ws(a))
 }
-fn format_miss_block(actual: &[&str], s: usize, old_l: usize, focus: usize, cap: usize) -> (String, Spans) {
+pub(crate) fn format_miss_block(actual: &[&str], s: usize, old_l: usize, focus: usize, cap: usize) -> (String, Spans) {
     if actual.is_empty() { return (String::new(), Vec::new()); }
     let end = (s + old_l + EDIT_MISS_CTX).min(actual.len());
     let mut best = (String::new(), Vec::new());
@@ -3296,7 +3330,7 @@ fn format_miss_block(actual: &[&str], s: usize, old_l: usize, focus: usize, cap:
     }
     best
 }
-fn closest_line_hint_until(content: &str, old: &str, dl: Instant, cancel: &CancelToken) -> (String, Spans) {
+pub(crate) fn closest_line_hint_until(content: &str, old: &str, dl: Instant, cancel: &CancelToken) -> (String, Spans) {
     let needle = old.lines().next().unwrap_or(old);
     let (mut bi, bs, cut) = scan_closest_line(content, needle, dl, cancel);
     if cut.is_none() && (hint_text(needle).len() < 8 || bs < 0.55) && !cancel.is_cancelled() && Instant::now() <= dl {
@@ -3319,7 +3353,7 @@ fn split_line_ending(s: &str) -> (&str, &str) {
     s.strip_suffix("\r\n").map(|b| (b, "\r\n")).or_else(|| s.strip_suffix('\n').map(|b| (b, "\n"))).unwrap_or((s, ""))
 }
 fn strip_line_ending(s: &str) -> &str { split_line_ending(s).0 }
-fn anchored_hint(content: &str, old: &str, until: Instant, cancel: &CancelToken) -> Option<(String, Spans)> {
+pub(crate) fn anchored_hint(content: &str, old: &str, until: Instant, cancel: &CancelToken) -> Option<(String, Spans)> {
     let exp: Vec<&str> = old.split_inclusive('\n').collect();
     if exp.len() < 2 || cancel.is_cancelled() || Instant::now() >= until { return None; }
     let stop = |i: usize| i & 1023 == 0 && (cancel.is_cancelled() || Instant::now() >= until);
@@ -3442,13 +3476,13 @@ fn exact_indent_levels<'a>(lines: impl Iterator<Item = &'a str>, base: &str) -> 
     }).collect::<Result<Vec<_>, _>>().ok()?;
     Some((unit, levels))
 }
-enum LenientHit<'a> {
+pub(crate) enum LenientHit<'a> {
     None,
     Norm(usize, usize),
     Indent { start: usize, end: usize, hay_base: &'a str, want_base: String, units: Option<(String, String)> },
     Ambiguous(Vec<usize>),
 }
-fn find_lenient_anchored<'a>(hay: &'a str, needle: &str, hint_line: Option<usize>) -> LenientHit<'a> {
+pub(crate) fn find_lenient_anchored<'a>(hay: &'a str, needle: &str, hint_line: Option<usize>) -> LenientHit<'a> {
     if needle.trim().is_empty() { return LenientHit::None; }
     let want = normalized_lines(needle);
     let m = want.len();
@@ -3945,7 +3979,7 @@ fn commit_prepared_edits(root: &Path, prep: Vec<PreparedEdit>, out: bool, skip: 
     Ok(Out { ok: true, output: lines.join("\n"), diff: Some(DiffInfo { path: format!("{nf} files"), diff: truncate(&dbuf, 40_000), added: add, removed: rem }), read_snapshots: snaps, ..Default::default() })
 }
 #[cfg(test)]
-fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> Out { edit_file_with_policy(root, args, false, cancel) }
+pub(crate) fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> Out { edit_file_with_policy(root, args, false, cancel) }
 fn edit_file_with_policy(root: &Path, args: &Value, out: bool, cancel: &CancelToken) -> Out {
     let (skip, mut msnaps) = (verify_command(args).is_some(), Vec::new());
     let res = (|| -> Res<Out> {
@@ -4436,7 +4470,7 @@ mod unix_walk {
         }
     }
 }
-fn glob_walk_root(root: &Path, pattern: &str) -> PathBuf {
+pub(crate) fn glob_walk_root(root: &Path, pattern: &str) -> PathBuf {
     let lit = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
     let Some(i) = pattern[..lit].rfind('/') else { return root.to_path_buf() };
     let p = Path::new(&pattern[..i]);
@@ -4466,7 +4500,7 @@ fn compile_glob<'a>(raw: &'a str, no_slash_ext: bool, empty_err: &str) -> Result
         .filter(|e| !e.is_empty() && !e.contains(['*', '?', '[', ']', '{', '}', '/', '\\', '.']));
     Ok((globset::Glob::new(g).map_err(|e| format!("invalid glob: {e}"))?.compile_matcher(), ext))
 }
-fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
+pub(crate) fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
     (|| -> Result<ToolOutcome, String> {
         let pat = args["pattern"].as_str().ok_or("missing required argument: pattern")?;
         let (matcher, fast_ext) = compile_glob(pat, false, "empty glob pattern; give a pattern like \"**/*.rs\"")?;
@@ -4527,7 +4561,10 @@ fn enclosing_symbol(syms: &[SymbolSpan], ln: usize) -> Option<&SymbolSpan> {
     syms.iter().filter(|s| s.start <= ln && ln <= s.end).min_by_key(|s| s.end - s.start)
 }
 fn cached_or_read_text<'a>(path: &Path, cached: &'a Option<String>) -> Option<Cow<'a, str>> {
-    match cached.as_deref() { Some(t) => Some(Cow::Borrowed(t)), None => read_small_utf8_text(path).map(|(t, _)| Cow::Owned(t)) }
+    match cached.as_deref() {
+        Some(t) => memchr(0, t.as_bytes()).is_none().then_some(Cow::Borrowed(t)),
+        None => read_small_utf8_text(path).map(|(t, _)| Cow::Owned(t)),
+    }
 }
 fn render_sparse_block_grep(root: &Path, map: &GrepByFile, context: usize) -> Option<(String, Vec<ReadSnapshot>)> {
     let (mut out, mut snaps) = (String::new(), Vec::with_capacity(map.len()));
@@ -4696,7 +4733,7 @@ impl GrepCtx {
             GrepMatcher::Lit(f, _) => match f.find(data) { Some(p) => Some(p), None => return },
             GrepMatcher::Re(..) => None,
         };
-        if data.len() > 8_192 && memchr(0, &data[..8_192]).is_some() { self.counts[3].fetch_add(1, Relaxed); return; }
+        if memchr(0, &data[..data.len().min(8_192)]).is_some() { self.counts[3].fetch_add(1, Relaxed); return; }
         let Ok(text) = std::str::from_utf8(data) else { self.counts[3].fetch_add(1, Relaxed); return; };
         let (ff, fh) = collect_grep_hits(text, &self.matcher, first_lit, (self.context, self.files_only));
         if ff == 0 { return; }
@@ -4758,7 +4795,7 @@ fn render_dense_grep(map: &GrepByFile, summary: &BTreeMap<String, usize>, (found
     }
     out
 }
-fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
+pub(crate) fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     (|| -> Result<ToolOutcome, String> {
         let pattern = args["pattern"].as_str().ok_or("missing required argument: pattern")?;
         let (ic, fixed) = (arg_bool(args, "ignore_case"), arg_bool(args, "fixed"));
@@ -4881,36 +4918,44 @@ fn printed_len(printed: &[u8], shown: usize) -> usize {
     }
     pl
 }
-fn strip_ansi(text: &str) -> Cow<'_, str> {
+pub(crate) fn strip_ansi(text: &str) -> Cow<'_, str> {
     if !text.contains('\x1b') { return Cow::Borrowed(text); }
-    let (b, mut out, mut start, mut i) = (text.as_bytes(), String::new(), 0, 0);
-    while i < b.len() {
-        let end = match (b[i], b.get(i + 1)) {
-            (0x1b, Some(&b'[')) => {
-                let mut j = i + 2;
-                while j < b.len() && (0x30..=0x3F).contains(&b[j]) { j += 1; }
-                while j < b.len() && (0x20..=0x2F).contains(&b[j]) { j += 1; }
-                (j < b.len() && (0x40..=0x7E).contains(&b[j])).then_some(j + 1)
-            }
-            (0x1b, Some(&b']')) => {
-                let (lim, mut j) = (i.saturating_add(1026).min(b.len()), i + 2);
-                while j < lim && !matches!(b[j], b'\n' | 0x07) && !b[j..].starts_with(b"\x1b\\") { j += 1; }
-                match b.get(j) { Some(&0x07) if j < lim => Some(j + 1), Some(&0x1b) if j < lim => Some(j + 2), _ => None }
-            }
-            _ => None,
-        };
-        if let Some(end) = end { out.push_str(&text[start..i]); (i, start) = (end, end); } else { i += 1; }
+    fn strip_once(text: &str) -> Option<String> {
+        let (b, mut out, mut start, mut i) = (text.as_bytes(), String::new(), 0, 0);
+        while i < b.len() {
+            let end = match (b[i], b.get(i + 1)) {
+                (0x1b, Some(&b'[')) => {
+                    let mut j = i + 2;
+                    while j < b.len() && (0x30..=0x3F).contains(&b[j]) { j += 1; }
+                    while j < b.len() && (0x20..=0x2F).contains(&b[j]) { j += 1; }
+                    (j < b.len() && (0x40..=0x7E).contains(&b[j])).then_some(j + 1)
+                }
+                (0x1b, Some(&b']')) => {
+                    let (lim, mut j) = (i.saturating_add(1026).min(b.len()), i + 2);
+                    while j < lim && !matches!(b[j], b'\n' | 0x07) && !b[j..].starts_with(b"\x1b\\") { j += 1; }
+                    match b.get(j) { Some(&0x07) if j < lim => Some(j + 1), Some(&0x1b) if j < lim => Some(j + 2), _ => None }
+                }
+                _ => None,
+            };
+            if let Some(end) = end { out.push_str(&text[start..i]); (i, start) = (end, end); } else { i += 1; }
+        }
+        if start == 0 { return None; }
+        out.push_str(&text[start..]);
+        Some(out)
     }
-    if start == 0 { return Cow::Borrowed(text); }
-    out.push_str(&text[start..]);
-    Cow::Owned(out)
+    let Some(mut cur) = strip_once(text) else { return Cow::Borrowed(text) };
+    while cur.contains('\x1b') {
+        let Some(next) = strip_once(&cur) else { break };
+        cur = next;
+    }
+    Cow::Owned(cur)
 }
 fn map_clean_to_raw(spans: &[[usize; 4]], off: usize) -> usize {
     if spans.is_empty() || off == 0 { return off; }
     let Some(&[c0, c1, r0, r1]) = spans.get(spans.partition_point(|s| s[1] < off)) else { return spans.last().map_or(off, |s| s[3]); };
     if off <= c0 { r0 } else if off >= c1 { r1 } else { r0 + ((off - c0) as u64 * (r1 - r0) as u64 / (c1 - c0) as u64) as usize }
 }
-fn collapse_cr_line(line: &str) -> Cow<'_, str> {
+pub(crate) fn collapse_cr_line(line: &str) -> Cow<'_, str> {
     let (body, eol) = split_line_ending(line);
     if !body.contains('\r') { return Cow::Borrowed(line); }
     let (mut out, mut cur) = (String::new(), "");
@@ -4972,11 +5017,14 @@ fn condense_passing_runs<'a>(text: Cow<'a, str>, prev: Vec<[usize; 4]>, map: boo
         if let Some(l) = item { if is_passing_or_progress_line(l) { run.push((pos, pos + l.len())); pos += l.len(); continue; } }
         if run.len() >= 5 {
             let ((_, fe), (ls, _)) = (run[0], run[run.len() - 1]);
-            flush(&mut out, &mut spans, copied, fe);
-            let c0 = out.len();
-            let _ = writeln!(out, "[... {} passing/progress lines collapsed ...]", run.len() - 2);
-            if map { spans.push([c0, out.len(), map_clean_to_raw(&prev, fe), map_clean_to_raw(&prev, ls)]); }
-            copied = ls;
+            let marker = format!("[... {} passing/progress lines collapsed ...]\n", run.len() - 2);
+            if marker.len() < ls - fe {
+                flush(&mut out, &mut spans, copied, fe);
+                let c0 = out.len();
+                out.push_str(&marker);
+                if map { spans.push([c0, out.len(), map_clean_to_raw(&prev, fe), map_clean_to_raw(&prev, ls)]); }
+                copied = ls;
+            }
         }
         run.clear();
         if let Some(l) = item { pos += l.len(); }
@@ -5024,7 +5072,7 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
     condense_passing_runs(mid, mid_spans, map)
 }
 #[cfg(test)]
-fn collapse_repeated_lines(text: &str) -> Cow<'_, str> { clean_runs(text, false, false).0 }
+pub(crate) fn collapse_repeated_lines(text: &str) -> Cow<'_, str> { clean_runs(text, false, false).0 }
 fn clean_output(text: &str) -> Cow<'_, str> { clean_runs(text, true, false).0 }
 fn captured_text(s: &execution::CapturedStream) -> String { clean_output(&String::from_utf8_lossy(&s.rendered_bytes())).into_owned() }
 fn stream_was_truncated(s: &execution::CapturedStream) -> bool { s.total_bytes > s.head.len().saturating_add(s.tail.len()) as u64 }
@@ -5935,7 +5983,7 @@ pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -6514,10 +6562,12 @@ mod tests {
         assert!(out4.images.iter().all(|i| (i.width, i.height) == (768, 576)));
 
         let mib = 1024 * 1024;
-        for name in ["big1.png", "big2.png", "big3.png"] {
-            std::fs::write(root.join(name), png(10, 10, 2 * mib)).unwrap();
+        let mut big_gif = [&b"GIF89a"[..], &10u16.to_le_bytes(), &10u16.to_le_bytes()].concat();
+        big_gif.resize(2 * mib, 7);
+        for name in ["big1.gif", "big2.gif", "big3.gif"] {
+            std::fs::write(root.join(name), &big_gif).unwrap();
         }
-        let out_b = super::read_file(&root, &json!({"files": [{"path": "big1.png"}, {"path": "big2.png"}, {"path": "big3.png"}]}), on, &CancelToken::default());
+        let out_b = super::read_file(&root, &json!({"files": [{"path": "big1.gif"}, {"path": "big2.gif"}, {"path": "big3.gif"}]}), on, &CancelToken::default());
         assert_eq!((out_b.images.len(), out_b.output.matches("[not shown: batch image limit]").count()), (2, 1));
         let _ = std::fs::remove_dir_all(ext);
         let _ = std::fs::remove_dir_all(root);
@@ -8269,7 +8319,7 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
     }
 
     #[cfg(unix)]
-    static TEST_UMASK_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static TEST_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
     #[tokio::test]
     async fn apex_v14a_h1_hardening_regressions() {

@@ -381,7 +381,7 @@ impl ToolRoundCtx<'_, '_> {
         let ch = prev != *self.mode && !matches!(pre, PreToolResult::Cancelled);
         (if ch { PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() } } else { pre }, ch)
     }
-    async fn validate_written_extensions(&self, tgts: &[(String, bool, bool)], o: &mut ToolOutcome) {
+    pub(crate) async fn validate_written_extensions(&self, tgts: &[(String, bool, bool)], o: &mut ToolOutcome) {
         let (data, root) = (&self.core.data_dir, self.root);
         let lm = self.core.approval_mode_canonical(self.canon);
         let raw: Vec<String> = tgts.iter().map(|(r, ..)| r.clone()).collect();

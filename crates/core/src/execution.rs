@@ -17,9 +17,9 @@ const GROUP_EXIT_POLL: Duration = Duration::from_millis(2);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 pub const CANCEL_SETTLE: Duration =
     TERMINATION_GRACE.saturating_mul(4).saturating_add(OUTPUT_DRAIN_GRACE);
-const SPAM_CHUNK_BYTES: usize = 1024;
+pub(crate) const SPAM_CHUNK_BYTES: usize = 1024;
 const SPAM_WINDOW_CHUNKS: usize = 32;
-const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
 const RECORD_CUT_BYTES: u64 = 4096;
 pub const LIFELINE_FLAG: &str = "--lifeline";
 pub(crate) fn timeout_secs(secs: u64) -> Duration {
@@ -223,9 +223,9 @@ impl StreamCapture {
 }
 type FinishedStream = (CapturedStream, Option<PathBuf>, bool);
 #[derive(Default)]
-struct Redraws { line: Vec<u8>, returned: bool, passing: bool }
+pub(crate) struct Redraws { line: Vec<u8>, returned: bool, passing: bool }
 impl Redraws {
-    fn push(&mut self, mut rest: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn push(&mut self, mut rest: &[u8], out: &mut Vec<u8>) {
         if !self.returned && memchr::memchr(b'\r', rest).is_none() {
             if let Some(end) = memchr::memrchr(b'\n', rest) {
                 out.append(&mut self.line);
@@ -265,7 +265,7 @@ impl Redraws {
             self.line.extend_from_slice(text);
         }
     }
-    fn finish(self) -> Vec<u8> { self.line }
+    pub(crate) fn finish(self) -> Vec<u8> { self.line }
 }
 pub(crate) struct Progress {
     pub(crate) events: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
@@ -274,7 +274,7 @@ pub(crate) struct Progress {
     pub(crate) seen: Mutex<(Option<Instant>, u64, String, bool)>,
 }
 impl Progress {
-    fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<Instant> {
+    pub(crate) fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<Instant> {
         let mut seen = lock(&self.seen);
         let (sent, lines, last, grew) = &mut *seen;
         *lines += memchr::memchr_iter(b'\n', chunk).count() as u64;
@@ -368,7 +368,7 @@ struct SpamWatchState {
     plain_win: (Duration, Duration, [(u64, u32); 2], u8),
     fired: Option<(Duration, u64, String)>,
 }
-struct SpamWatch {
+pub(crate) struct SpamWatch {
     started: Instant,
     cfg: (u64, Duration, Duration, Duration, bool),
     triggered: AtomicBool,
@@ -377,11 +377,11 @@ struct SpamWatch {
 }
 impl SpamWatch {
     #[cfg(test)]
-    fn new(started: Instant, min_b: u64, min_el: Duration, gap: Duration) -> Self {
+    pub(crate) fn new(started: Instant, min_b: u64, min_el: Duration, gap: Duration) -> Self {
         Self::with_disabled(started, min_b, min_el, gap, min_el.saturating_mul(3), false)
     }
     #[cfg(test)]
-    fn with_disabled(started: Instant, min_b: u64, min_el: Duration, gap: Duration, lbw: Duration, off: bool) -> Self {
+    pub(crate) fn with_disabled(started: Instant, min_b: u64, min_el: Duration, gap: Duration, lbw: Duration, off: bool) -> Self {
         Self { started, cfg: (min_b, min_el, gap, lbw, off), triggered: AtomicBool::new(false), state: Mutex::default(), notify: tokio::sync::Notify::new() }
     }
     fn fire(&self, s: &mut SpamWatchState, elapsed: Duration, bytes: u64, sample: &[u8]) {
@@ -456,12 +456,12 @@ impl SpamWatch {
         notified.as_mut().enable();
         if !self.triggered.load(Ordering::Acquire) { notified.await; }
     }
-    fn info(&self) -> Option<(Duration, u64, String)> { lock(&self.state).fired.clone() }
+    pub(crate) fn info(&self) -> Option<(Duration, u64, String)> { lock(&self.state).fired.clone() }
 }
-struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTES], len: usize, line: Vec<u8> }
+pub(crate) struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTES], len: usize, line: Vec<u8> }
 impl SpamChunker {
-    fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0, line: Vec::new() } }
-    fn push(&mut self, mut bytes: &[u8]) {
+    pub(crate) fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0, line: Vec::new() } }
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) {
         if self.watch.cfg.4 || self.watch.triggered.load(Ordering::Relaxed) || bytes.is_empty() { return; }
         let el = self.watch.started.elapsed();
         let mut s = lock(&self.watch.state);
@@ -1004,7 +1004,7 @@ fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u
         read_memory_kills(&path).map(|n| (path, n))
     })
 }
-fn read_proc_small<const N: usize, T>(p: &Path, f: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+pub(crate) fn read_proc_small<const N: usize, T>(p: &Path, f: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     use io::Read as _;
     let mut file = fs::File::open(p).ok()?;
     let (mut buf, mut pos) = ([0u8; N], 0);
@@ -1021,10 +1021,10 @@ fn read_proc_small<const N: usize, T>(p: &Path, f: impl Fn(&[u8]) -> Option<T>) 
     file.read_to_end(&mut rest).ok()?;
     f(&rest)
 }
-fn parse_oom_kill(text: &str) -> Option<u64> {
+pub(crate) fn parse_oom_kill(text: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
-fn read_memory_kills(path: &Path) -> Option<u64> {
+pub(crate) fn read_memory_kills(path: &Path) -> Option<u64> {
     read_proc_small::<512, _>(path, |b| parse_oom_kill(std::str::from_utf8(b).ok()?))
 }
 async fn watch_for_stuck((sid, after, cons): (u32, Duration, bool), (ob, rss): (&AtomicU64, &AtomicU64)) -> (Duration, Vec<String>) {
@@ -1043,7 +1043,7 @@ async fn watch_for_stuck((sid, after, cons): (u32, Duration, bool), (ob, rss): (
 }
 type Activity = Option<(Vec<(u32, u64, u64, u64)>, bool, Vec<String>, u64)>;
 #[cfg(target_os = "linux")]
-fn stat_comm(raw: &[u8]) -> String {
+pub(crate) fn stat_comm(raw: &[u8]) -> String {
     memchr::memchr(b'(', raw)
         .and_then(|s| memchr::memrchr(b')', raw).filter(|&e| e > s).map(|e| String::from_utf8_lossy(&raw[s + 1..e]).into_owned()))
         .unwrap_or_default()
@@ -1053,7 +1053,7 @@ fn single_task_zombie(pid: u32, z: bool) -> bool {
     z && fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| t.count() <= 1)
 }
 #[cfg(target_os = "linux")]
-fn stat_rss_bytes(tail: &str) -> u64 {
+pub(crate) fn stat_rss_bytes(tail: &str) -> u64 {
     static PAGE: OnceLock<u64> = OnceLock::new();
     let pg = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64);
     tail.rsplit_once(')').map_or(tail, |(_, t)| t).split_whitespace().nth(21).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(pg)
@@ -1105,7 +1105,7 @@ fn conservative_wait(wchan: &str, syscall_line: &str) -> bool {
     syscall_line.split_whitespace().next().and_then(|s| s.parse().ok()).is_some_and(|n| SOCK.contains(&n))
 }
 #[cfg(target_os = "linux")]
-fn timed_wait(line: &str) -> bool {
+pub(crate) fn timed_wait(line: &str) -> bool {
     let mut f = line.split_whitespace();
     let Some(Ok(num)) = f.next().map(str::parse::<u64>) else { return false };
     let (i, ptr) = match (cfg!(target_arch = "x86_64"), cfg!(target_arch = "aarch64"), num) {
