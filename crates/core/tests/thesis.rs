@@ -72,7 +72,7 @@ const REPOSITORY_TREE: [&str; 17] = [
     "scripts/release.sh",
 ];
 
-/// The frozen prefix stays under its ~800-token ceiling (calibrated over the
+/// The frozen prefix stays under its ~950-token ceiling (calibrated over the
 /// original 700-token baseline) in a project with this repository's top two
 /// levels as `REPOSITORY_TREE` records them, checked as a byte cap. The prefix
 /// is what every request of a session sends first:
@@ -83,11 +83,11 @@ const REPOSITORY_TREE: [&str; 17] = [
 /// whose tree is `REPOSITORY_TREE`, without an `AGENTS.md` (in a checkout that
 /// file is the user's own, and git ignores it here); the gate takes the text of
 /// messages[0] less the fixture's project path, adds the `tools` array's raw
-/// wire bytes and the note's text, and holds that path-free payload to 3,600
-/// bytes (3,660 on Responses with its `additional_tools` envelope): a ~800-token
-/// ceiling leaving headroom for the multi-op base rules and concise built-in
-/// tool descriptions, while keeping the frozen prefix far leaner than larger
-/// harnesses. The original 700-token baseline was 3,036 bytes (700 tokens less
+/// wire bytes and the note's text, and holds that path-free payload to 4,240
+/// bytes (4,320 on Responses with its `additional_tools` envelope): a ~950-token
+/// ceiling leaving headroom for the multi-op base rules, complete `items.properties`,
+/// `edit_file.patch`, and `py` Code-Mode descriptions, while keeping the frozen
+/// prefix far leaner than larger harnesses. The original 700-token baseline was 3,036 bytes (700 tokens less
 /// a 10-token allowance for the checkout path, at 4.4 bytes per token). The
 /// path is left out because the fixture's sits in a
 /// uuid-named temp dir, whose cost depends on the machine. A checkout of this
@@ -124,7 +124,7 @@ async fn frozen_prefix_is_under_700_tokens() {
 }
 
 /// The Responses prefix includes its additional_tools envelope. Calibrated to
-/// 3,660 path-free bytes (~800-token ceiling, vs the 700-token baseline's
+/// 4,320 path-free bytes (~950-token ceiling, vs the 700-token baseline's
 /// 3,046 bytes / 691 tokens, or 700 with the 9-token CI checkout path). No
 /// runtime tokenizer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -205,17 +205,17 @@ async fn frozen_prefix_case(gate: &str, responses: bool) {
     let system_path_free = system.len() - root.len();
     let bytes = system_path_free + tools.len() + note.len();
     const TARGET_TOKENS: usize = 700;
-    let cap = if responses { 3660 } else { 3600 };
+    let cap = if responses { 4320 } else { 4240 };
     println!(
         "MEASURE {gate} {bytes} path-free bytes = {system_path_free} messages[0] without the {}-byte project path + {} \
-         tools + {} execution policy note; cap {cap} bytes (~800-token ceiling; {TARGET_TOKENS}-token baseline target)",
+         tools + {} execution policy note; cap {cap} bytes (~950-token ceiling; {TARGET_TOKENS}-token baseline target)",
         root.len(),
         tools.len(),
         note.len(),
     );
     assert!(
         bytes <= cap,
-        "the path-free frozen prefix is {bytes} bytes, over its {cap}-byte ~800-token ceiling \
+        "the path-free frozen prefix is {bytes} bytes, over its {cap}-byte ~950-token ceiling \
          ({TARGET_TOKENS}-token baseline, responses={responses}): messages[0] {system_path_free} bytes \
          without the {}-byte path, plus tools {} bytes, plus the note {} bytes:\n{system}\n{tools}\n{note}",
         root.len(),
