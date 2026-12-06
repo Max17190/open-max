@@ -191,11 +191,28 @@ impl Composer {
 
     pub fn replace_token(&mut self, start: usize, len: usize, replacement: &str) {
         self.on_input();
-        let line = &mut self.lines[self.row];
-        let (from, to) = (char_to_byte(line, start), char_to_byte(line, start + len));
-        line.replace_range(from..to, replacement);
-        self.touch(self.row);
-        self.col = start + replacement.chars().count();
+        let replacement = normalize_line_breaks(replacement);
+        if !replacement.contains('\n') {
+            let line = &mut self.lines[self.row];
+            let (from, to) = (char_to_byte(line, start), char_to_byte(line, start + len));
+            let prefix_chars = line[..from].chars().count();
+            line.replace_range(from..to, &replacement);
+            self.touch(self.row);
+            self.col = prefix_chars + replacement.chars().count();
+            return;
+        }
+        let row_text = &self.lines[self.row];
+        let (from, to) = (char_to_byte(row_text, start), char_to_byte(row_text, start + len));
+        let (before, after) = (&row_text[..from], &row_text[to..]);
+        let mut rows: Vec<String> = replacement.split('\n').map(str::to_string).collect();
+        rows[0].insert_str(0, before);
+        let last_col = rows.last().map_or(0, |r| r.chars().count());
+        if let Some(last) = rows.last_mut() {
+            last.push_str(after);
+        }
+        let last_row = self.row + rows.len() - 1;
+        self.splice_lines(self.row..self.row + 1, rows);
+        (self.row, self.col) = (last_row, last_col);
     }
 
     pub fn load(&mut self, text: &str) {
@@ -243,23 +260,27 @@ impl Composer {
             self.insert_str(&text);
             return;
         }
-        let marker = paste_marker(self.pastes.len() + 1, &text);
+        let mut marker = paste_marker(self.pastes.len() + 1, &text);
+        while self.lines.iter().any(|l| l.contains(&marker)) {
+            self.pastes.push(None);
+            marker = paste_marker(self.pastes.len() + 1, &text);
+        }
         self.pastes.push(Some(text));
         self.insert_str(&marker);
     }
 
     fn expand_pastes(&self, text: &str) -> String {
         // Locate all markers in the original draft first so expanded bytes are never rescanned.
-        let mut sites: Vec<(usize, usize, &str)> = self
-            .pastes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, paste)| {
-                let paste = paste.as_deref()?;
-                let marker = paste_marker(i + 1, paste);
-                text.find(&marker).map(|pos| (pos, marker.len(), paste))
-            })
-            .collect();
+        let mut sites: Vec<(usize, usize, &str)> = Vec::new();
+        for (i, paste) in self.pastes.iter().enumerate() {
+            let Some(paste) = paste.as_deref() else {
+                continue;
+            };
+            let marker = paste_marker(i + 1, paste);
+            for (pos, _) in text.match_indices(&marker) {
+                sites.push((pos, marker.len(), paste));
+            }
+        }
         sites.sort_by_key(|s| s.0);
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
@@ -348,6 +369,7 @@ impl Composer {
         self.row = self.lines.len() - 1;
         self.col = self.cur_len();
         self.scroll = 0;
+        self.pastes.clear();
         self.on_input();
     }
 
@@ -671,7 +693,12 @@ impl Composer {
             let (sel_start, sel_end) = selection
                 .and_then(|(lo, hi)| {
                     let start = lo.max((row.line, row.start));
-                    let end = (hi.0, hi.1.saturating_add(1)).min((row.line, row.end));
+                    let hi_end = if hi.0 == row.line {
+                        next_grapheme_boundary(text, hi.1)
+                    } else {
+                        hi.1
+                    };
+                    let end = (hi.0, hi_end).min((row.line, row.end));
                     (start < end).then_some((start.1, end.1))
                 })
                 .unwrap_or((row.start, row.start));
@@ -737,12 +764,16 @@ impl Composer {
     ) -> bool {
         self.click_at(width, max_h, cell, row);
         let (line, col) = (self.row, self.col);
-        let (start, end) = bounds(&self.lines[line], col);
-        if start >= end {
+        let (raw_start, raw_end) = bounds(&self.lines[line], col);
+        if raw_start >= raw_end {
             return false;
         }
+        let text = &self.lines[line];
+        let start = floor_grapheme_boundary(text, raw_start);
+        let end = ceil_grapheme_boundary(text, raw_end);
+        let hi = previous_grapheme_boundary(text, end).max(start);
         self.col = end;
-        self.selection = Some(Selection::range((line, start), (line, end - 1)));
+        self.selection = Some(Selection::range((line, start), (line, hi)));
         true
     }
 
@@ -787,7 +818,7 @@ impl Composer {
         let end = if target.last {
             target.end
         } else {
-            target.end.saturating_sub(1).max(target.start)
+            previous_grapheme_boundary(text, target.end).max(target.start)
         };
         (target.line, col.min(end))
     }
@@ -820,9 +851,9 @@ impl Composer {
         {
             let chars = line.chars().count();
             let from = if i == lo.0 { lo.1.min(chars) } else { 0 };
-            // Inclusive of the release cell.
+            // Inclusive of the release grapheme cluster.
             let to = if i == hi.0 {
-                hi.1.saturating_add(1).min(chars)
+                next_grapheme_boundary(line, hi.1).min(chars)
             } else {
                 chars
             };
@@ -914,6 +945,12 @@ fn floor_grapheme_boundary(s: &str, col: usize) -> usize {
         .take_while(|&b| b <= col)
         .last()
         .unwrap_or(0)
+}
+
+fn ceil_grapheme_boundary(s: &str, col: usize) -> usize {
+    boundary_iter(s)
+        .find(|&b| b >= col)
+        .unwrap_or_else(|| s.chars().count())
 }
 
 #[cfg(test)]
@@ -1187,7 +1224,12 @@ mod tests {
             let (sel_start, sel_end) = selection
                 .and_then(|(lo, hi)| {
                     let start = lo.max((row.line, row.start));
-                    let end = (hi.0, hi.1.saturating_add(1)).min((row.line, row.end));
+                    let hi_end = if hi.0 == row.line {
+                        next_grapheme_boundary(text, hi.1)
+                    } else {
+                        hi.1
+                    };
+                    let end = (hi.0, hi_end).min((row.line, row.end));
                     (start < end).then_some((start.1, end.1))
                 })
                 .unwrap_or((row.start, row.start));
@@ -1230,7 +1272,7 @@ mod tests {
             used += cells;
             col += grapheme.chars().count();
         }
-        let end = if target.last { target.end } else { target.end.saturating_sub(1).max(target.start) };
+        let end = if target.last { target.end } else { previous_grapheme_boundary(text, target.end).max(target.start) };
         (target.line, col.min(end))
     }
 
@@ -1388,5 +1430,97 @@ mod tests {
         }
         println!("MEASURE random_edits_render_like_a_wrap_from_scratch {ops} operations, {frames} compared frames, {expanded} paste expansions");
         assert!(ops == 4800 && frames > 2400 && expanded > 20, "{ops} ops, {frames} frames, {expanded} expansions");
+    }
+
+    #[test]
+    fn grapheme_safe_point_at_selection_set_text_replace_token_and_repeated_paste_markers() {
+        // CE-INPUT-1a: clicking past the end of a non-last wrapped row ending in a multi-scalar grapheme snaps to its grapheme boundary.
+        let mut c = Composer::blank();
+        c.insert_str("aaaae\u{0301}bbbb");
+        // width = GUTTER(2) + 5 = 7 wraps row 0 as "aaaae\u{0301}" (chars 0..6), row 1 as "bbbb" (6..10).
+        let pt = c.point_at(7, 6, 30, 0);
+        assert_eq!(pt, (0, 4), "must snap to start of e\\u{{0301}}, never mid-grapheme col 5");
+        assert!(grapheme_boundaries(&c.lines[0]).contains(&pt.1));
+
+        let mut c = Composer::blank();
+        c.insert_str("aaa👩‍💻bbb");
+        // width = GUTTER(2) + 5 = 7 wraps row 0 as "aaa👩‍💻" (chars 0..6), row 1 as "bbb".
+        let pt = c.point_at(7, 6, 30, 0);
+        assert_eq!(pt, (0, 3), "must snap to start of ZWJ emoji, never mid-grapheme col 5");
+        assert!(grapheme_boundaries(&c.lines[0]).contains(&pt.1));
+
+        // CE-INPUT-1b: selection upper bound includes the full grapheme cluster in selected_text() and rendered highlight spans.
+        let hl = |l: &Line<'static>| {
+            l.spans
+                .iter()
+                .filter(|s| s.style.bg == Some(theme::SELECT))
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let mut c = Composer::blank();
+        c.insert_str("ae\u{0301}👩‍💻z");
+        // Drag from 'a' (cell 0) to 'e\u{0301}' (cell 1) -> must include the combining mark.
+        c.click_at(40, 6, GUTTER as u16, 0);
+        c.drag_to(40, 6, GUTTER as u16 + 1, 0);
+        c.finish_selection();
+        assert_eq!(c.selected_text().as_deref(), Some("ae\u{0301}"));
+        assert_eq!(hl(&c.render(40, 6).0[0]), "ae\u{0301}");
+
+        // Drag from 'a' (cell 0) to '👩‍💻' (cell 2) -> must include the entire ZWJ emoji.
+        c.click_at(40, 6, GUTTER as u16, 0);
+        c.drag_to(40, 6, GUTTER as u16 + 2, 0);
+        c.finish_selection();
+        assert_eq!(c.selected_text().as_deref(), Some("ae\u{0301}👩‍💻"));
+        assert_eq!(hl(&c.render(40, 6).0[0]), "ae\u{0301}👩‍💻");
+
+        // Double/triple click word & line selection must never split combining marks or ZWJ emoji.
+        let mut c = Composer::blank();
+        c.insert_str("cafe\u{0301} 👩‍💻");
+        assert!(c.select_word_at(40, 6, GUTTER as u16, 0));
+        assert_eq!(c.selected_text().as_deref(), Some("cafe\u{0301}"));
+        assert_eq!(hl(&c.render(40, 6).0[0]), "cafe\u{0301}");
+        assert!(c.select_word_at(40, 6, GUTTER as u16 + 5, 0));
+        assert_eq!(c.selected_text().as_deref(), Some("👩‍💻"));
+        assert_eq!(hl(&c.render(40, 6).0[0]), "👩‍💻");
+        assert!(c.select_line_at(40, 6, GUTTER as u16, 0));
+        assert_eq!(c.selected_text().as_deref(), Some("cafe\u{0301} 👩‍💻"));
+        assert_eq!(hl(&c.render(40, 6).0[0]), "cafe\u{0301} 👩‍💻");
+
+        // CE-INPUT-2: replace_token splits embedded newlines cleanly across logical lines.
+        let mut c = Composer::blank();
+        c.insert_str("before @tok after");
+        c.replace_token(7, 4, "first\nsecond\r\nthird");
+        assert_eq!(c.lines, ["before first", "second", "third after"]);
+        assert!(c.lines.iter().all(|l| !l.contains('\n') && !l.contains('\r')));
+        assert_eq!((c.row, c.col), (2, 5));
+        assert_eq!(c.text(), "before first\nsecond\nthird after");
+
+        // CE-INPUT-3a: set_text (used by load and step_history) clears stale pastes.
+        let b12: String = (1..=12).map(|i| format!("secret {i}")).collect::<Vec<_>>().join("\n");
+        let mut c = Composer::blank();
+        c.history.push("literal [pasted #1: 12 lines]".into());
+        c.insert_paste(&b12);
+        press(&mut c, KeyCode::Up);
+        assert!(c.pastes.is_empty());
+        assert_eq!(c.text(), "literal [pasted #1: 12 lines]");
+        press(&mut c, KeyCode::Down);
+        assert_eq!(c.text(), b12);
+
+        let mut c = Composer::blank();
+        c.insert_paste(&b12);
+        c.load("literal [pasted #1: 12 lines]");
+        assert!(c.pastes.is_empty());
+        assert_eq!(c.text(), "literal [pasted #1: 12 lines]");
+
+        // CE-INPUT-3b: pre-existing literal markers stay literal on insert_paste, and repeated active markers expand cleanly.
+        let mut c = Composer::blank();
+        c.insert_str("about [pasted #1: 12 lines]: ");
+        c.insert_paste(&b12);
+        assert_eq!(c.text(), format!("about [pasted #1: 12 lines]: {b12}"));
+
+        let mut c = Composer::blank();
+        c.insert_paste(&b12);
+        c.insert_str(" + [pasted #1: 12 lines]");
+        assert_eq!(c.text(), format!("{b12} + {b12}"));
     }
 }

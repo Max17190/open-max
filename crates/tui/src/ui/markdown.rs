@@ -77,13 +77,15 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
     out
 }
 
-// A text must extend the text of the update before it, or be shorter (which starts over).
+// Incrementally tracks appended text; any shorter or non-monotonic update resets and re-renders cleanly.
 #[derive(Default)]
 pub struct StreamingMarkdown {
     width: u16,
     text_len: usize,
     // Always at a `\n` boundary (or 0).
     committed_bytes: usize,
+    committed_hash: u64,
+    partial_hash: u64,
     state: LineState,
     complete_md: Vec<Line<'static>>,
     // The row count of complete_md[..=i] at `width`, for each line measured.
@@ -96,6 +98,47 @@ pub struct StreamingMarkdown {
     view: Vec<Line<'static>>,
     partial_wrapped: Vec<Line<'static>>,
     grow: Option<Grow>,
+}
+
+#[inline]
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h = (b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+    let (chunks, rem) = b.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c))
+            .rotate_left(27)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    if !rem.is_empty() {
+        let tail = rem.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+        h = (h ^ tail)
+            .rotate_left(27)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn partial_hash(b: &[u8]) -> u64 {
+    const EXACT_LIMIT: usize = 4_096;
+    if b.len() <= EXACT_LIMIT {
+        return hash_bytes(b);
+    }
+    // O(1) sampled fingerprint so streaming a very long unbroken line stays O(1) per token.
+    let mut h = hash_bytes(&b[..64]);
+    h = (h ^ (b.len() as u64))
+        .rotate_left(27)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let step = (b.len() / 16).max(8);
+    let mut i = 64;
+    while i + 8 <= b.len() - 64 {
+        let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        h = (h ^ w)
+            .rotate_left(27)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        i += step;
+    }
+    (h ^ hash_bytes(&b[b.len() - 64..])) ^ (h >> 31)
 }
 
 pub(crate) const KEEP_ROWS: usize = 1_024;
@@ -222,8 +265,27 @@ impl StreamingMarkdown {
         self.view_from = first;
     }
 
+    fn prefix_matches(&self, text: &str) -> bool {
+        if text.len() < self.text_len
+            || !text.is_char_boundary(self.committed_bytes)
+            || !text.is_char_boundary(self.text_len)
+        {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        if self.committed_bytes > 0
+            && (bytes[self.committed_bytes - 1] != b'\n'
+                || hash_bytes(&bytes[..self.committed_bytes]) != self.committed_hash)
+        {
+            return false;
+        }
+        let partial_len = self.text_len - self.committed_bytes;
+        partial_len == 0
+            || partial_hash(&bytes[self.committed_bytes..self.text_len]) == self.partial_hash
+    }
+
     pub fn update(&mut self, text: &str, width: u16) {
-        if text.len() < self.text_len {
+        if !self.prefix_matches(text) {
             self.clear();
         }
         let width_changed = width != self.width;
@@ -262,7 +324,19 @@ impl StreamingMarkdown {
                 self.grow = Grow::of(partial, &line, self.partial_wrapped.len(), width, self.state.in_fence);
             }
         }
+        if self.committed_bytes != committed {
+            self.committed_hash = if self.committed_bytes == 0 {
+                0
+            } else {
+                hash_bytes(&text.as_bytes()[..self.committed_bytes])
+            };
+        }
         self.text_len = text.len();
+        self.partial_hash = if self.text_len > self.committed_bytes {
+            partial_hash(&text.as_bytes()[self.committed_bytes..self.text_len])
+        } else {
+            0
+        };
     }
 
     // Appending printable ASCII to a partial line whose head is settled leaves every row but the last as it was, since
@@ -334,7 +408,7 @@ impl StreamingMarkdown {
     }
 
     pub fn finish(&mut self, text: &str) -> Vec<Line<'static>> {
-        if text.len() < self.text_len {
+        if !self.prefix_matches(text) {
             self.clear();
         }
         self.commit_complete_lines(text);
@@ -380,12 +454,25 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
 
     while let Some(rel) = text[i..].find(['`', '*']) {
         i += rel;
+        if bytes[i] == b'`' && bytes.get(i + 1) == Some(&b'`') {
+            while bytes.get(i) == Some(&b'`') {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"****") {
+            while bytes.get(i) == Some(&b'*') {
+                i += 1;
+            }
+            continue;
+        }
         let hit = if bytes[i] == b'`' {
             text[i + 1..]
                 .find('`')
+                .filter(|&e| e > 0)
                 .map(|e| (i, i + 2 + e, i + 2 + e, base.fg(theme::CODE)))
         } else if bytes.get(i + 1) == Some(&b'*') {
-            text[i + 2..].find("**").map(|e| {
+            text[i + 2..].find("**").filter(|&e| e > 0).map(|e| {
                 (
                     i + 2,
                     i + 2 + e,
@@ -579,5 +666,63 @@ mod tests {
             assert!(grown + 20 >= tokens, "{grown} of {tokens} updates grew the last row");
             assert!(updates > 0 && most <= 8, "an update of the line's second half allocated {most} times");
         }
+    }
+
+    #[test]
+    fn non_monotonic_updates_and_empty_inline_spans_never_panic_or_emit_zero_length_spans() {
+        // CE-MD-1a: non-monotonic updates landing mid-UTF-8-char or mutating committed/partial prefixes reset cleanly.
+        let mut sm = StreamingMarkdown::default();
+        let mut out = Vec::new();
+        sm.update("abcd\n", 40);
+        // Byte 5 is mid-char inside the second '漢' (bytes 3..6), and len 9 >= 5.
+        sm.update("漢漢字", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("漢漢字"), 40)));
+
+        // Non-monotonic finish with mid-char boundary.
+        sm.update("a\nb", 40);
+        assert_eq!(sig(&sm.finish("漢b")), sig(&render("漢b")));
+
+        // Same-or-larger length with valid char boundaries but mutated committed prefix.
+        sm.update("first\npart", 40);
+        sm.update("OTHER\npart2", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("OTHER\npart2"), 40)));
+        assert_eq!(sig(&sm.finish("DIFF!\npart2")), sig(&render("DIFF!\npart2")));
+
+        // Mutated partial line with committed_bytes == 0 (both newline injection and Grow active).
+        sm.update("aaaa", 40);
+        sm.update("a\nbbcc", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("a\nbbcc"), 40)));
+
+        sm.clear();
+        sm.update("1111111111 2222222222 333333", 12);
+        sm.update("9999999999 2222222222 3333334", 12);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("9999999999 2222222222 3333334"), 12)));
+
+        // CE-MD-1b: empty inline spans (`` and ****) never emit zero-length styled spans and preserve sibling spans.
+        for sample in ["``", "****", "a `` b", "a **** b", "******", "a ``` b", "a `` b `code`", "a **** b **bold**", "**a****b**", "`a``b`"] {
+            let spans = inline(sample, Style::default());
+            assert!(
+                spans.iter().all(|s| !s.content.is_empty()),
+                "zero-length span emitted for {sample:?}: {spans:?}"
+            );
+        }
+        let code_case = inline("a `` b `code`", Style::default());
+        assert_eq!(code_case.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["a `` b ", "`code`"]);
+        assert_eq!(code_case[0].style, Style::default());
+        assert_eq!(code_case[1].style, Style::default().fg(theme::CODE));
+
+        let bold_case = inline("a **** b **bold**", Style::default());
+        assert_eq!(bold_case.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["a **** b ", "bold"]);
+        assert_eq!(bold_case[0].style, Style::default());
+        assert_eq!(bold_case[1].style, Style::default().add_modifier(Modifier::BOLD));
+
+        let bare_empty = inline("****", Style::default());
+        assert_eq!(bare_empty, vec![Span::styled("****", Style::default())]);
+        let bare_ticks = inline("``", Style::default());
+        assert_eq!(bare_ticks, vec![Span::styled("``", Style::default())]);
     }
 }

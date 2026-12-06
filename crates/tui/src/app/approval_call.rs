@@ -222,7 +222,7 @@ fn wrap(row: &str, width: usize) -> Vec<String> {
     let (mut start, mut used, mut space, mut inked) = (0, 0, None::<usize>, false);
     for (at, c) in row.grapheme_indices(true) {
         let wide = cells(c);
-        if used + wide > width && at > start {
+        while used + wide > width && at > start {
             let cut = space.take().unwrap_or(at);
             used = cells(&row[cut..at]);
             rows.push(row[start..cut].to_owned());
@@ -241,13 +241,18 @@ fn wrap(row: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Whether `args` for a call of `name` produces the request's `summary` and `detail`.
+pub(super) fn matches_request(name: &str, summary: &str, detail: &str, args: &Value) -> bool {
+    registry::summarize_call(name, args) == summary && detail_of(args) == detail
+}
+
 impl Call {
     /// The call a request for `name` asks about. `started` is the arguments
     /// of the call that began last: they are this call's when they give the
     /// request's summary and its detail. `on_disk` says what a write to a
     /// path would replace.
     pub(crate) fn of(name: &str, summary: &str, detail: &str, started: Option<&Value>, on_disk: &dyn Fn(&str) -> Option<String>) -> Self {
-        let args = started.filter(|args| registry::summarize_call(name, args) == summary && detail_of(args) == detail);
+        let args = started.filter(|args| matches_request(name, summary, detail, args));
         let (mut rows, mut hold_all) = (Vec::new(), false);
         match (name, args) {
             ("bash", Some(args)) if args["command"].is_string() => {
@@ -528,5 +533,43 @@ mod tests {
         assert_eq!(call.lines(approval_keys::Step::Choose, "bash", granted(), 78, 11).len(), 11);
         call.drew();
         assert!(!call.read && call.page == 0 && !call.scroll(1));
+    }
+
+    #[test]
+    fn wrap_never_exceeds_card_width_and_avoids_approval_lockout() {
+        // CE-APP-3: zero-width combining mark + space + (width-1) ASCII + wide char previously emitted a 6-cell row on a 5-cell card.
+        let ce = "\u{0301} 1234寬";
+        let wrapped = wrap(ce, 5);
+        assert_eq!(wrapped.concat(), ce);
+        assert!(
+            wrapped.iter().all(|row| cells(row) <= 5),
+            "emitted row wider than card width 5: {wrapped:?}"
+        );
+
+        let args = json!({"command": ce});
+        let mut call = Call::of("bash", &registry::summarize_call("bash", &args), &detail_of(&args), Some(&args), &|_| None);
+        let lines = call.lines(approval_keys::Step::Choose, "bash", Vec::new(), 5, 10);
+        assert!(lines.len() <= 10);
+        call.drew();
+        assert!(call.read, "5-cell card must reach read=true without permanent lockout");
+
+        let cases = [
+            "\u{0301} a寬",
+            "\u{0301} 1234寬 5678寬",
+            "\u{0301}\u{0302} 123456789寬",
+            "e\u{0301} \u{0301} abcd👩‍💻 efgh❤️",
+            "  \u{0301}  1234漢字  👩‍💻  ",
+            "\u{0301} 12345 寬",
+        ];
+        for text in cases {
+            for width in 2..=12 {
+                let rows = wrap(text, width);
+                assert_eq!(rows.concat(), text, "width={width} text={text:?}");
+                assert!(
+                    rows.iter().all(|row| cells(row) <= width),
+                    "width={width} text={text:?} rows={rows:?}"
+                );
+            }
+        }
     }
 }

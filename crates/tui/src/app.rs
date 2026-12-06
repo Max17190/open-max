@@ -21,6 +21,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::clipboard;
 use crate::completion;
@@ -291,6 +292,7 @@ enum Mode {
 struct ToolMeta {
     name: String,
     summary: String,
+    args: serde_json::Value,
     /// When the call began to run: after its approval, if it waited for one. None for a call that was not allowed to run.
     started: Option<Instant>,
 }
@@ -340,8 +342,10 @@ struct TurnAux {
     pending_submit: Option<String>,
     reply_wait: Option<Instant>,
     last_tool_output: Option<String>,
-    /// The call that started last and has not ended, by its id, with its tool and arguments: an approval card may follow it.
-    last_started: Option<(String, String, serde_json::Value)>,
+    /// Active calls in start order; each id has an entry in `tool_meta`.
+    active_tools: Vec<String>,
+    /// The `call_id` matched to the current `pending_approval`, if any.
+    approval_call_id: Option<String>,
     /// The call the approval card asks about, and where the card was drawn.
     approval_call: approval_call::Call,
     approval_area: Rect,
@@ -1087,12 +1091,43 @@ impl App {
                 }
                 self.dirty.mark_chrome();
             }
+            TermEvent::Paste(text) if self.mode == Mode::ModelPicker => {
+                self.chrome.quit_armed = false;
+                if let Some(picker) = &mut self.model_picker {
+                    let clean = single_line_paste(&text);
+                    if let Some(last) = clean.chars().last() {
+                        picker.query.push_str(&clean[..clean.len() - last.len_utf8()]);
+                        picker.push(last);
+                    }
+                }
+                self.dirty.mark_chrome();
+            }
+            TermEvent::Paste(text) if self.mode == Mode::Sessions => {
+                self.chrome.quit_armed = false;
+                if let Some(panel) = &mut self.sessions_panel {
+                    panel.confirm_delete = None;
+                    let clean = single_line_paste(&text);
+                    if let Some(last) = clean.chars().last() {
+                        panel.query.push_str(&clean[..clean.len() - last.len_utf8()]);
+                        panel.push(last);
+                    }
+                }
+                self.dirty.mark_chrome();
+            }
             TermEvent::Paste(text) if self.history_search.is_some() => {
                 self.chrome.quit_armed = false;
                 if let Some((query, ..)) = &mut self.history_search {
-                    query.extend(text.chars().filter(|c| !c.is_control()));
+                    query.push_str(&single_line_paste(&text));
                 }
                 self.refilter_history_search();
+                self.dirty = Dirty::all();
+            }
+            TermEvent::Paste(text) if self.scroll_search.is_some() => {
+                self.chrome.quit_armed = false;
+                if let Some((query, ..)) = &mut self.scroll_search {
+                    query.push_str(&single_line_paste(&text));
+                }
+                self.refilter_scroll_search(false);
                 self.dirty = Dirty::all();
             }
             TermEvent::Paste(text) => {
@@ -1431,7 +1466,7 @@ impl App {
         }
         if key.code == KeyCode::Up
             && self.composer.is_empty()
-            && self.queued.len() > self.aux.steered
+            && self.queued.len() > self.committed_steers()
         {
             if let Some(text) = self.queued.pop() {
                 self.composer.load(&text);
@@ -2376,11 +2411,14 @@ impl App {
         self.dirty.mark_chat();
     }
 
+    fn committed_steers(&self) -> usize {
+        self.aux.steered + self.aux.starting.as_ref().map_or(0, |s| s.steers)
+    }
+
     /// Whether the next prompt entered steers the turn: every prompt
     /// waiting has, or will once the turn's start lands.
     fn steers_next(&self) -> bool {
-        let landing = self.aux.starting.as_ref().map_or(0, |s| s.steers);
-        self.aux.steered + landing == self.queued.len()
+        self.committed_steers() == self.queued.len()
     }
 
     fn on_start_report(&mut self, report: StartReport) {
@@ -2665,7 +2703,10 @@ impl App {
             "export" => {
                 let target = match raw_rest.trim() {
                     "" => {
-                        let stem = self.session_id.as_deref().map_or("session", |id| &id[..id.len().min(8)]);
+                        let stem = self
+                            .session_id
+                            .as_deref()
+                            .map_or("session", sessions_ui::short_id);
                         self.project.join(format!("openmax-{stem}.md"))
                     }
                     path => self.project.join(path),
@@ -3038,6 +3079,9 @@ impl App {
         let text = self.queued.join("\n");
         self.queued.clear();
         self.aux.steered = 0;
+        if let Some(start) = &mut self.aux.starting {
+            start.steers = 0;
+        }
         self.restore_to_composer(text);
         self.note("queued input returned to the composer");
     }
@@ -3052,10 +3096,8 @@ impl App {
     }
 
     fn unqueue_steer(&mut self, text: &str) {
-        if let Some(i) = self.queued[..self.aux.steered]
-            .iter()
-            .position(|q| q == text)
-        {
+        let limit = self.aux.steered.min(self.queued.len());
+        if let Some(i) = self.queued[..limit].iter().position(|q| q == text) {
             self.queued.remove(i);
             self.aux.steered -= 1;
         }
@@ -3166,10 +3208,12 @@ impl App {
                     ToolMeta {
                         name: name.clone(),
                         summary: summary.clone(),
+                        args,
                         started: Some(Instant::now()),
                     },
                 );
-                self.aux.last_started = Some((call_id, name.clone(), args));
+                self.aux.active_tools.retain(|id| id != &call_id);
+                self.aux.active_tools.push(call_id);
                 self.aux.running_tool = Some((name, summary));
                 (self.aux.tool_progress, self.aux.reply_wait) = (None, None);
                 self.dirty.mark_tail();
@@ -3207,8 +3251,9 @@ impl App {
                 output,
                 ..
             } => {
-                if self.aux.last_started.as_ref().is_some_and(|(started, ..)| *started == call_id) {
-                    self.aux.last_started = None;
+                self.aux.active_tools.retain(|id| id != &call_id);
+                if self.aux.approval_call_id.as_deref() == Some(call_id.as_str()) {
+                    self.aux.approval_call_id = None;
                 }
                 let meta = self
                     .aux
@@ -3217,6 +3262,7 @@ impl App {
                     .unwrap_or_else(|| ToolMeta {
                         name: "tool".into(),
                         summary: String::new(),
+                        args: serde_json::Value::Null,
                         started: None,
                     });
                 let diff = self.aux.pending_diffs.remove(&call_id);
@@ -3229,7 +3275,21 @@ impl App {
                     meta.started.map(|at| at.elapsed()),
                 );
                 self.push_tool_result(compact, output, ok, diff, true);
-                (self.aux.running_tool, self.aux.tool_progress) = (None, None);
+                self.aux.running_tool = self
+                    .aux
+                    .active_tools
+                    .last()
+                    .and_then(|id| self.aux.tool_meta.get(id))
+                    .map(|m| (m.name.clone(), m.summary.clone()));
+                if self.aux.running_tool.is_none()
+                    || self
+                        .aux
+                        .tool_progress
+                        .as_ref()
+                        .is_some_and(|(id, ..)| *id == call_id)
+                {
+                    self.aux.tool_progress = None;
+                }
                 self.refilter_scroll_search(true);
                 self.dirty.mark_chat();
             }
@@ -3243,10 +3303,23 @@ impl App {
             } => {
                 // Fail closed until draw proves the full credential grant fits.
                 self.approval_grant_fully_shown = env.is_empty();
-                // The card follows the start of the call it asks about. Its arguments are used only if they give this request's summary and detail.
-                let started = self.aux.last_started.as_ref().filter(|(_, started, _)| *started == name).map(|(_, _, args)| args);
+                // Match the active call whose tool and arguments give this request's summary and detail.
+                let matched = self.aux.active_tools.iter().rev().find_map(|id| {
+                    let meta = self.aux.tool_meta.get(id)?;
+                    (meta.name == name
+                        && approval_call::matches_request(&name, &summary, &detail, &meta.args))
+                    .then_some((id.clone(), &meta.args))
+                });
+                self.aux.approval_call_id = matched.as_ref().map(|(id, _)| id.clone());
+                let started = matched.map(|(_, args)| args);
                 let project = self.project.clone();
-                self.aux.approval_call = approval_call::Call::of(&name, &summary, &detail, started, &|path| replaced_by_a_write(&project, path));
+                self.aux.approval_call = approval_call::Call::of(
+                    &name,
+                    &summary,
+                    &detail,
+                    started,
+                    &|path| replaced_by_a_write(&project, path),
+                );
                 self.pending_approval = Some((approval_id, name, summary, detail, env));
                 self.approval_keys.show(approval_keys::Step::Choose);
                 self.set_presence(Presence::NeedsApproval);
@@ -3264,9 +3337,16 @@ impl App {
                 {
                     self.pending_approval = None;
                     self.aux.approval_call = approval_call::Call::default();
+                    self.aux.approval_area = Rect::default();
+                    self.approval_grant_fully_shown = true;
                     // The time a call took is the time it ran, not the time its card waited for an answer.
                     let ran = (outcome == "approved").then(Instant::now);
-                    if let Some(meta) = self.aux.last_started.as_ref().and_then(|(call_id, ..)| self.aux.tool_meta.get_mut(call_id)) {
+                    if let Some(meta) = self
+                        .aux
+                        .approval_call_id
+                        .take()
+                        .and_then(|call_id| self.aux.tool_meta.get_mut(&call_id))
+                    {
                         meta.started = ran;
                     }
                     self.set_presence(Presence::Working);
@@ -3395,6 +3475,27 @@ impl App {
                     self.aux.reply_wait,
                     self.pending_approval,
                 ) = (None, None, None, None);
+                self.aux.tool_meta.clear();
+                self.aux.active_tools.clear();
+                self.aux.pending_diffs.clear();
+                self.aux.approval_call_id = None;
+                self.aux.approval_call = approval_call::Call::default();
+                self.aux.approval_area = Rect::default();
+                self.approval_grant_fully_shown = true;
+                if !self.stream_text.is_empty()
+                    || self.tail.len() > 0
+                    || !self.thinking_tail.is_empty()
+                    || self.thinking_chars > 0
+                {
+                    let partial = std::mem::take(&mut self.stream_text);
+                    if !partial.trim().is_empty() {
+                        self.aux.last_assistant_response = Some(partial.clone());
+                        let rendered = self.tail.stream_md.finish(&partial);
+                        self.transcript.push_assistant(rendered);
+                        self.refilter_scroll_search(true);
+                    }
+                    self.clear_live_tail();
+                }
                 self.dirty.mark_chat();
                 let submitted = self.aux.pending_submit.take();
                 match stop_reason.as_str() {
@@ -3446,6 +3547,10 @@ impl App {
                     self.return_queue_to_composer();
                 }
                 self.pending_approval = None;
+                self.aux.approval_call_id = None;
+                self.aux.approval_call = approval_call::Call::default();
+                self.aux.approval_area = Rect::default();
+                self.approval_grant_fully_shown = true;
                 self.dirty.mark_chrome();
                 let provider_err = message.starts_with("backend returned ")
                     || message.starts_with("backend reported an error");
@@ -3700,7 +3805,7 @@ impl App {
             // Compact card cannot lay out a wrapped grant; refuse y/a if any env is granted.
             self.approval_grant_fully_shown = env_empty;
             // It shows a call that is one line its first row has room for, and no other whole.
-            let room = (area.width as usize).saturating_sub(tool_card::human_name(name).chars().count() + 2);
+            let room = (area.width as usize).saturating_sub(text::width(&tool_card::human_name(name)) + 2);
             if text::width(summary) <= room {
                 self.aux.approval_call.drew_line(summary);
             }
@@ -3713,8 +3818,20 @@ impl App {
             .title(Span::styled(" Approval ", theme::WARN_BOLD));
         let inner = block.inner(area);
         block.render(area, frame.buffer_mut());
-        let granted = approval_env_wrap(env, inner.width as usize).into_iter().map(|row| Line::from(Span::styled(row, theme::WARN_BOLD))).collect();
-        let lines = self.aux.approval_call.lines(step, name, granted, inner.width, inner.height);
+        let granted_rows = approval_env_wrap(env, inner.width as usize);
+        let grant_fits = env_empty
+            || (!granted_rows.is_empty()
+                && granted_rows
+                    .iter()
+                    .all(|row| text::width(row) <= inner.width as usize));
+        let granted = granted_rows
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, theme::WARN_BOLD)))
+            .collect();
+        let lines = self
+            .aux
+            .approval_call
+            .lines(step, name, granted, inner.width, inner.height);
         let row_count = lines.len() as u16;
         Paragraph::new(lines).render(inner, frame.buffer_mut());
 
@@ -3725,7 +3842,7 @@ impl App {
             [None; 3]
         };
         // Refuse affirmative approval when a clamped card hides part of an env grant, or part of the call.
-        self.approval_grant_fully_shown = env_empty || fully_shown;
+        self.approval_grant_fully_shown = env_empty || (fully_shown && grant_fits);
         if fully_shown {
             self.aux.approval_call.drew();
         }
@@ -3755,7 +3872,7 @@ impl App {
             area.width
         };
         let from_bottom = self.transcript.offset().saturating_sub(self.last_tail_len);
-        let resize_anchor = (content_w != self.last_content_w && from_bottom > 0)
+        let mut resize_anchor = (content_w != self.last_content_w && from_bottom > 0)
             .then(|| self.transcript.anchor_at(from_bottom))
             .flatten();
         self.transcript.set_width(content_w);
@@ -3776,6 +3893,10 @@ impl App {
         if let Some(reserve) = next_reserve {
             self.aux.scrollbar_reserved = reserve;
             content_w = if reserve { area.width - 1 } else { area.width };
+            let from_bottom = self.transcript.offset().saturating_sub(self.last_tail_len);
+            if resize_anchor.is_none() && content_w != self.last_content_w && from_bottom > 0 {
+                resize_anchor = self.transcript.anchor_at(from_bottom);
+            }
             self.transcript.set_width(content_w);
             tail_len = self.rebuild_tail(content_w);
         }
@@ -4104,6 +4225,12 @@ pub(crate) fn note_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Li
                 Span::styled(line.to_string(), theme::DIM_ITALIC),
             ])
         })
+        .collect()
+}
+
+fn single_line_paste(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
         .collect()
 }
 
@@ -4607,7 +4734,7 @@ fn approval_body_line(detail: &str, env: &[String], width: usize) -> Line<'stati
     let mut used = 0;
     if !env.is_empty() {
         let text = clip(&format!("receives env: {}", env.join(", ")), width);
-        used = text.chars().count();
+        used = text::width(&text);
         spans.push(Span::styled(text, theme::WARN_BOLD));
     }
     if !detail.is_empty() && used < width {
@@ -4647,12 +4774,11 @@ fn compact_approval_lines(
     if !env.is_empty() && height == 2 {
         lines.push(approval_body_line(body, env, width));
     } else {
+        let label = tool_card::human_name(name);
+        let room = width.saturating_sub(text::width(&label) + 2);
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("{}  ", tool_card::human_name(name)),
-                theme::WARN_BOLD,
-            ),
-            Span::raw(clip(summary, width.saturating_sub(name.len() + 2))),
+            Span::styled(format!("{label}  "), theme::WARN_BOLD),
+            Span::raw(clip(summary, room)),
         ]));
         if height >= 3 {
             lines.push(approval_body_line(body, env, width));
@@ -4678,8 +4804,8 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     }
     let (mut lines, mut cur, mut cur_len) = (Vec::new(), String::new(), 0usize);
     for word in s.split(' ') {
-        let wlen = word.chars().count();
-        let sep = usize::from(cur_len > 0);
+        let wlen = text::width(word);
+        let sep = usize::from(!cur.is_empty());
         if cur_len + sep + wlen <= width {
             if sep == 1 {
                 cur.push(' ');
@@ -4688,7 +4814,7 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
             cur_len += sep + wlen;
             continue;
         }
-        if cur_len > 0 {
+        if !cur.is_empty() {
             lines.push(std::mem::take(&mut cur));
             cur_len = 0;
         }
@@ -4696,13 +4822,14 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
             cur.push_str(word);
             cur_len = wlen;
         } else {
-            for ch in word.chars() {
-                if cur_len == width {
+            for g in word.graphemes(true) {
+                let gw = text::width(g);
+                if cur_len + gw > width && !cur.is_empty() {
                     lines.push(std::mem::take(&mut cur));
                     cur_len = 0;
                 }
-                cur.push(ch);
-                cur_len += 1;
+                cur.push_str(g);
+                cur_len += gw;
             }
         }
     }
@@ -5556,5 +5683,304 @@ mod tests {
         crate::ui::transcript::set_chunk_lines(Some(3));
         run_walk(400, 3, &[None, Some(60)]);
         crate::ui::transcript::set_chunk_lines(None);
+    }
+
+    #[tokio::test]
+    async fn up_does_not_pop_pending_starting_steers_and_preserves_steer_invariant() {
+        // CE-APP-1: Up must guard against `aux.steered + starting.steers`, never popping a pending steer.
+        let (mut app, dir) = app_fixture();
+        app.running = true;
+        app.aux.starting = Some(super::Starting {
+            seq: 1,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            text: "first".into(),
+            from_queue: false,
+            gate_verdict: None,
+            presence: Presence::Idle,
+            steers: 1,
+        });
+        app.queued = vec!["pending steer".into()];
+        te(&mut app, TermEvent::Key(key(KeyCode::Up))).await;
+        assert!(app.composer.is_empty(), "must not pop a steer waiting on starting");
+        assert_eq!(app.queued, ["pending steer"]);
+        assert!(app.committed_steers() <= app.queued.len());
+
+        // An unsteered queued entry after the pending steer can still be popped, leaving the invariant intact.
+        app.queued.push("unsteered tail".into());
+        te(&mut app, TermEvent::Key(key(KeyCode::Up))).await;
+        assert_eq!(app.composer.text(), "unsteered tail");
+        assert_eq!(app.queued, ["pending steer"]);
+        assert!(app.committed_steers() <= app.queued.len());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_tools_approval_call_matching_and_done_cleanup() {
+        // CE-APP-2: parallel tool batch tracks per-call metadata/args/started and cleans up on Done.
+        let (mut app, dir) = app_fixture();
+        app.running = true;
+        let args1 = json!({"command": "echo first-secret-step"});
+        let args2 = json!({"path": "Cargo.toml"});
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_1".into(),
+            name: "bash".into(),
+            args: args1.clone(),
+        });
+        app.on_agent_event(AgentEvent::ToolProgress {
+            call_id: "call_1".into(),
+            line: "still working".into(),
+            lines: 12,
+        });
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_2".into(),
+            name: "read_file".into(),
+            args: args2,
+        });
+
+        // Finishing call_2 must NOT wipe running_tool or call_1's progress while call_1 is still running.
+        app.on_agent_event(AgentEvent::ToolEnd {
+            call_id: "call_2".into(),
+            ok: true,
+            output: "ok".into(),
+            duration_ms: None,
+        });
+        assert_eq!(
+            app.aux.running_tool.as_ref().map(|(n, _)| n.as_str()),
+            Some("bash"),
+            "call_1 must remain the active running tool"
+        );
+        // ToolProgress was reset on call_2's ToolStart; emitting progress for call_1 now must be accepted.
+        app.on_agent_event(AgentEvent::ToolProgress {
+            call_id: "call_1".into(),
+            line: "running step 2".into(),
+            lines: 20,
+        });
+        assert!(app.aux.tool_progress.as_ref().is_some_and(|(id, ..)| id == "call_1"));
+
+        // Start another call alongside call_1, then send ApprovalRequest for call_1:
+        // must match call_1's args and settle call_1's `started` (not call_3's).
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_3".into(),
+            name: "read_file".into(),
+            args: json!({"path": "README.md"}),
+        });
+        let summary1 = open_max_core::registry::summarize_call("bash", &args1);
+        app.on_agent_event(AgentEvent::ApprovalRequest {
+            approval_id: "ap-call1".into(),
+            name: "bash".into(),
+            summary: summary1,
+            detail: "command=echo first-secret-step".into(),
+            reason: "gate".into(),
+            source_path: String::new(),
+            source_sha: String::new(),
+            env: vec![],
+        });
+        assert_eq!(app.aux.approval_call_id.as_deref(), Some("call_1"));
+        app.on_agent_event(AgentEvent::ApprovalSettled {
+            approval_id: "ap-call1".into(),
+            outcome: "declined".into(),
+        });
+        assert!(app.aux.tool_meta["call_1"].started.is_none(), "declined call_1 clears started");
+        assert!(app.aux.tool_meta["call_3"].started.is_some(), "unrelated call_3 keeps started");
+
+        // Add a pending diff, then end the turn via Done: all per-turn tool/approval maps must be cleared.
+        app.on_agent_event(AgentEvent::Diff {
+            call_id: "call_3".into(),
+            path: "README.md".into(),
+            diff: "+x\n".into(),
+            added: 1,
+            removed: 0,
+        });
+        app.on_agent_event(AgentEvent::Done {
+            stop_reason: "cancelled".into(),
+        });
+        assert!(app.aux.tool_meta.is_empty());
+        assert!(app.aux.active_tools.is_empty());
+        assert!(app.aux.pending_diffs.is_empty());
+        assert!(app.aux.approval_call_id.is_none());
+        assert!(!app.aux.approval_call.read);
+        assert!(app.aux.running_tool.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn approval_wide_cjk_emoji_env_wraps_by_display_width_and_fails_closed() {
+        // CE-APP-3: wrap_str_preserving & approval_body_line measure display width via text::width.
+        let wide_env = "秘密鍵_TOKEN_👩‍💻_漢字漢字";
+        let wrapped = wrap_str_preserving(wide_env, 10);
+        assert_eq!(wrapped.concat(), wide_env);
+        assert!(
+            wrapped.iter().all(|row| crate::ui::text::width(row) <= 10),
+            "wide env row overflowed width 10: {wrapped:?}"
+        );
+
+        let body = super::approval_body_line("command=deploy", &[wide_env.to_string()], 20);
+        let body_text = ltxt(&body);
+        assert!(
+            crate::ui::text::width(&body_text) <= 20,
+            "approval_body_line overflowed width 20: {body_text:?}"
+        );
+
+        let compact = super::compact_approval_lines(
+            approval_keys::Step::Choose,
+            "漢字ツール",
+            "echo hello world",
+            "",
+            &[],
+            16,
+            3,
+        );
+        assert!(
+            crate::ui::text::width(&ltxt(&compact[0])) <= 16,
+            "compact header overflowed width 16: {:?}",
+            ltxt(&compact[0])
+        );
+
+        let (mut app, dir) = app_fixture();
+        app.on_agent_event(ap_ev("aw", "deploy", "./deploy.sh", vec![wide_env.into()]));
+        let buf = render_app(&mut app, 22, 20);
+        let flat = btxt(&buf).replace(['\n', ' ', '│'], "");
+        assert!(flat.contains("秘密鍵_TOKEN_") && flat.contains("漢字漢字") && app.approval_grant_fully_shown);
+
+        // Width 3 -> inner.width == 1 cannot hold a 2-cell wide env character: must fail closed.
+        render_app(&mut app, 3, 20);
+        assert!(!app.approval_grant_fully_shown);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn paste_routes_to_scroll_search_model_picker_and_sessions_without_mutating_composer() {
+        // CE-APP-4: Paste while search/modals are open targets them (stripping newlines) and never mutates composer.
+        let (mut app, dir) = app_fixture();
+        app.composer.load("keep");
+        app.transcript.push_assistant(vec![Line::from("alpha target")]);
+        app.transcript.push_assistant(vec![Line::from("beta target")]);
+
+        // Ctrl+F scroll_search
+        press(&mut app, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)).await;
+        te(&mut app, TermEvent::Paste("beta\ntarget\r".into())).await;
+        assert_eq!(app.composer.text(), "keep");
+        assert_eq!(app.scroll_search.as_ref().unwrap().0, "betatarget");
+        press(&mut app, key(KeyCode::Esc)).await;
+
+        // ModelPicker
+        let pjson = json!({"providers":{"fx":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"alpha","context_tokens":16384},{"id":"zebra","context_tokens":16384}]}}});
+        fs::write(dir.join("providers.json"), pjson.to_string()).unwrap();
+        assert!(app.show_model_picker(None));
+        te(&mut app, TermEvent::Paste("zeb\r\nra".into())).await;
+        assert_eq!(app.composer.text(), "keep");
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "zebra");
+        assert_eq!(picker.selected_choice().map(|c| c.id.as_str()), Some("zebra"));
+        press(&mut app, key(KeyCode::Esc)).await;
+
+        // Sessions (/resume)
+        let proj = dir.display().to_string();
+        let s1 = sessions::create(&app.core, proj.clone()).unwrap().id;
+        let _s2 = sessions::create(&app.core, proj).unwrap().id;
+        let _ = sessions::save_messages(
+            &app.core,
+            &s1,
+            &[ChatMessage::user("needle title")],
+            &mut 0,
+            true,
+        );
+        sub(&mut app, "/resume").await;
+        assert!(app.mode == Mode::Sessions);
+        te(&mut app, TermEvent::Paste("nee\ndle".into())).await;
+        assert_eq!(app.composer.text(), "keep");
+        assert_eq!(app.sessions_panel.as_ref().unwrap().query, "needle");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scrollbar_reserve_flip_captures_resize_anchor_without_viewport_jump() {
+        // CE-APP-5: flipping scrollbar_reserved at the same area.width must anchor the scrolled-up viewport.
+        let (mut app, dir) = app_fixture();
+        // 40-char lines fit on 1 row at content_w=40 (no scrollbar) and wrap to 2 rows at content_w=39 (with scrollbar).
+        for i in 0..6 {
+            app.transcript.push(vec![Line::from(format!(
+                "L{i:02} {}",
+                "x".repeat(36)
+            ))]);
+        }
+        // First render at width=40, height=30: chat height 25 > 11 rows -> scrollbar_reserved stays false, content_w=40.
+        render_app(&mut app, 40, 30);
+        assert!(!app.aux.scrollbar_reserved && app.last_content_w == 40);
+
+        // Push more 40-char blocks so total > visible, then scroll up while content_w is still 40.
+        for i in 6..14 {
+            app.transcript.push(vec![Line::from(format!(
+                "L{i:02} {}",
+                "x".repeat(36)
+            ))]);
+        }
+        app.transcript.scroll_up(10);
+        let anchor_before = app.transcript.anchor_at(10).unwrap();
+
+        // Render at the SAME width=40 (height=20 -> visible=15 < total): scrollbar_reserved flips false -> true (content_w 40 -> 39).
+        render_app(&mut app, 40, 20);
+        assert!(app.aux.scrollbar_reserved && app.last_content_w == 39);
+        let expected_offset = app.transcript.resolve_anchor(anchor_before);
+        assert!(
+            expected_offset > 10,
+            "wrapping 40-char lines to width 39 must grow rows below anchor (got {expected_offset})"
+        );
+        assert_eq!(
+            app.transcript.offset(),
+            expected_offset,
+            "scrollbar flip must preserve the anchored transcript row instead of jumping"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn done_without_message_done_flushes_partial_stream_before_status_note() {
+        // CE-APP-6: cancelling or hitting budget mid-stream commits partial reply before the status note and clears live tail.
+        let (mut app, dir) = app_fixture();
+        app.running = true;
+        app.insert_user_block("explain this");
+        app.on_agent_event(AgentEvent::Thinking { text: "pondering".into() });
+        app.on_agent_event(AgentEvent::Token { text: "partial **answer** line 1\nline 2".into() });
+        render_app(&mut app, 80, 20);
+        assert!(app.tail.len() > 0);
+
+        app.on_agent_event(AgentEvent::Done { stop_reason: "cancelled".into() });
+        assert!(app.stream_text.is_empty());
+        assert!(app.thinking_tail.is_empty());
+        assert_eq!(app.tail.len(), 0);
+        assert_eq!(
+            app.aux.last_assistant_response.as_deref(),
+            Some("partial **answer** line 1\nline 2")
+        );
+        let exported = app.transcript.export_text();
+        let reply_pos = exported.find("## assistant\n\npartial answer line 1\nline 2").expect("partial reply committed");
+        let note_pos = exported.find("> • cancelled").expect("cancelled note pushed");
+        assert!(reply_pos < note_pos, "partial reply must appear before cancelled note:\n{exported}");
+
+        // Also check budget_exhausted without prior draw.
+        app.running = true;
+        app.on_agent_event(AgentEvent::Token { text: "budget partial".into() });
+        app.on_agent_event(AgentEvent::Done { stop_reason: "budget_exhausted".into() });
+        assert!(app.stream_text.is_empty() && app.tail.len() == 0);
+        let exported = app.transcript.export_text();
+        let p = exported.find("budget partial").unwrap();
+        let n = exported.find("reached the token budget").unwrap();
+        assert!(p < n, "budget partial must appear before budget note:\n{exported}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn export_with_multibyte_utf8_session_id_does_not_panic() {
+        // CE-APP-7: /export uses sessions_ui::short_id instead of byte-slicing at index 8.
+        let (mut app, dir) = app_fixture();
+        // Byte 8 falls inside the 3rd CJK char (bytes 6..9).
+        app.session_id = Some("漢字漢字漢字".into());
+        app.transcript.push_assistant(vec![Line::from("saved")]);
+        app.slash("export").await;
+        let expected = dir.join("openmax-漢字漢字漢字.md");
+        assert!(expected.exists(), "expected export file at {}", expected.display());
+        assert!(fs::read_to_string(&expected).unwrap().contains("saved"));
+        let _ = fs::remove_dir_all(dir);
     }
 }
