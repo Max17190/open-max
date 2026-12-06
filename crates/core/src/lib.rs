@@ -21,6 +21,7 @@ pub mod recall;
 mod refreeze;
 pub mod registry;
 pub mod sessions;
+pub mod shell;
 pub mod skills;
 pub mod spec;
 pub mod state;
@@ -31,6 +32,7 @@ pub mod tools;
 mod transcript;
 pub mod trust;
 pub mod types;
+pub mod util;
 pub(crate) mod worker;
 
 pub use compaction::{is_compaction_digest, is_obs_prune_stub, refused_for_length};
