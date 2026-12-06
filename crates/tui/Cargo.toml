@@ -35,6 +35,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1.13"
 ignore.workspace = true
 libc.workspace = true
+memchr.workspace = true
 
 [dev-dependencies]
 open-max-core = { workspace = true, features = ["test-hooks"] }

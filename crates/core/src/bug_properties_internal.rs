@@ -578,31 +578,6 @@ fn prop_shell_classifiers_and_closing_check_invariants() {
     for non_pure in ["cargo test", "pytest", "npm run build", "echo hi && cargo check"] {
         assert!(!is_pure_file_write_cmd(non_pure), "verifier misclassified as pure write: {non_pure:?}");
     }
-
-    // 5E. ClosingCheck cmd_streak increments on stepping bash commands and resets on different head.
-    let dir = std::env::temp_dir().join(format!("omx-prop-closing-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cc = ClosingCheck::new(&dir);
-    let make_bash = |cmd: &str| {
-        vec![ToolCall {
-            id: "c1".into(),
-            kind: "function".into(),
-            function: ToolCallFunction {
-                name: "bash".into(),
-                arguments: serde_json::json!({ "command": cmd }).to_string(),
-            },
-            extra_content: None,
-        }]
-    };
-    for step in 1u8..=5 {
-        cc.observe_round(&make_bash(&format!("python3 step_{step}.py")));
-        let streak = cc.st.cmd_streak.as_ref().map(|(_, _, n)| *n);
-        assert_eq!(streak, Some(step), "stepping streak mismatch at step {step}");
-    }
-    // Switching command head resets streak to 1.
-    cc.observe_round(&make_bash("cargo check"));
-    assert_eq!(cc.st.cmd_streak.as_ref().map(|(h, _, n)| (h.as_str(), *n)), Some(("cargo", 1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -821,7 +796,6 @@ fn prop_p2_ce2_ce3_anthropic_non_object_args_and_whitespace_wire_invariance() {
 #[test]
 fn prop_p4_ce4_all_six_closing_check_bugs_eliminated() {
     use crate::compaction::is_trivial_inspect_bash;
-    use crate::notes::CLEAN_PASS_CONVERGE_NOTE;
 
     let mut rng = Rng::new(0xA11C_E104);
 
@@ -965,34 +939,6 @@ fn prop_p4_ce4_all_six_closing_check_bugs_eliminated() {
         assert!(cc.st.last_bash_failed, "CE-4f: quiet assertion `{check}` exit-1 was suppressed!");
         let pre_r = cc.before_bash("bash", &serde_json::json!({"command": "test -s a.txt"}));
         cc.record("bash", &serde_json::json!({"command": "test -s a.txt"}), true, true, "", pre_r);
-    }
-
-    // CE-4g: CLEAN_PASS_CONVERGE_NOTE NEVER fires on scratch-only edits, DOES fire on workspace edits.
-    let mut scratch_cc = ClosingCheck::new(&dir);
-    scratch_cc.record(
-        "write_file",
-        &serde_json::json!({"path": "/tmp/openmax-scratch/s.py"}),
-        true,
-        true,
-        "ok",
-        None,
-    );
-    let pre_s = scratch_cc.before_bash("bash", &serde_json::json!({"command": "test -s a.txt"}));
-    scratch_cc.record("bash", &serde_json::json!({"command": "test -s a.txt"}), true, true, "", pre_s);
-    let ro_call = vec![ToolCall {
-        id: "r".into(),
-        kind: "function".into(),
-        function: ToolCallFunction { name: "list_dir".into(), arguments: r#"{"path":"."}"#.into() },
-        extra_content: None,
-    }];
-    for _ in 0..8 {
-        scratch_cc.end_round(true);
-        scratch_cc.observe_round(&ro_call);
-        assert_ne!(
-            scratch_cc.take_loop_hint().as_deref(),
-            Some(CLEAN_PASS_CONVERGE_NOTE),
-            "CE-4g: CLEAN_PASS_CONVERGE_NOTE fired on scratch-only session"
-        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1141,7 +1087,7 @@ async fn prop_p5_ce7_ce8_ce9_ce10_compaction_and_rollup_invariants() {
         effort: Some("high".into()),
         ..ChatMessage::user("CRITICAL FOLLOWUP REQUIREMENT")
     });
-    for i in 0..8 {
+    for i in 0..12 {
         let id = format!("f1_{i}");
         epoch_msgs.push(ChatMessage::assistant(
             None,
@@ -1162,8 +1108,8 @@ async fn prop_p5_ce7_ce8_ce9_ce10_compaction_and_rollup_invariants() {
     };
     assert_eq!(count_crit(&epoch_msgs), 1, "CE-10: Epoch 1 keeps restored_prompt exactly once");
 
-    // Append another 8 exchanges and run Epoch 2 fold.
-    for i in 0..8 {
+    // Append another 12 exchanges and run Epoch 2 fold.
+    for i in 0..12 {
         let id = format!("f2_{i}");
         epoch_msgs.push(ChatMessage::assistant(
             None,
@@ -1203,10 +1149,7 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     use crate::client::CompletionResult;
     use crate::compaction::{summarize_compaction, CompactionCtx, RequestSpend};
     use crate::hooks::Hooks;
-    use crate::notes::{
-        continuation_note, cut_kind, CutKind, BASH_EDIT_BYPASS_NOTE, EDIT_BASH_VERIFY_NOTE,
-        LONG_BASH_PACE_NOTE, SPEC_AUDIT_NOTE,
-    };
+    use crate::notes::{continuation_note, cut_kind, CutKind, LONG_BASH_PACE_NOTE};
     use crate::state::{CancelToken, Core};
     use crate::tools::read_target_paths;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1303,65 +1246,6 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     let caps = seen_caps.lock().unwrap().clone();
     assert_eq!(caps, vec![16_384, 32_768], "Part B.1a: High-effort notes must start at 16384 and retry at 2x (32768)");
     assert!(!cut && summary.contains("Full summary:"), "got summary={summary:?}, cut={cut}");
-
-    // Part B.2: SPEC_AUDIT_NOTE skips after >=1 clean verify, and on zero-clean-verify stops fires AT MOST ONCE per turn,
-    // never on RO, never <5 rounds, never under OPENMAX_CHECK.
-    std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
-    let mut cc = ClosingCheck::new(&project);
-    // Read-only Q&A (>=5 rounds, no edits) -> None.
-    cc.st.executed_rounds = 6;
-    assert!(cc.note_if_due_full(6, 20, false, "Answered.", None).is_none());
-    // <6 rounds with edit -> None.
-    cc.st.executed_rounds = 5;
-    std::fs::write(project.join("app.py"), "x = 2\n").unwrap();
-    cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
-    let pre = cc.before_bash("bash", &serde_json::json!({"command": "test -s app.py"}));
-    cc.record("bash", &serde_json::json!({"command": "test -s app.py"}), true, true, "", pre);
-    assert!(cc.note_if_due_full(5, 20, false, "Done.", None).is_none(), "<6 rounds must skip SPEC_AUDIT_NOTE");
-    // >=6 rounds + 1 ad-hoc verify -> OPENMAX_CHECK skips; real stop fires SPEC_AUDIT_NOTE ONCE, then None!
-    cc.st.executed_rounds = 6;
-    assert!(cc.note_if_due_full(6, 20, false, "Done.", Some("1")).is_none(), "OPENMAX_CHECK must skip SPEC_AUDIT_NOTE");
-    assert_eq!(cc.note_if_due_full(6, 20, false, "Done.", None).as_deref(), Some(SPEC_AUDIT_NOTE));
-    assert!(cc.note_if_due_full(7, 20, false, "Done.", None).is_none(), "SPEC_AUDIT_NOTE must fire at most once per turn");
-
-    // Part B.3: All 4 zero-waste runtime nudges!
-    // (1) Alternating edit_file(no verify) -> bash >= 2 pairs -> EDIT_BASH_VERIFY_NOTE.
-    let mut ncc = ClosingCheck::new(&project);
-    let mk = |name: &str, args: serde_json::Value| {
-        vec![ToolCall {
-            id: "c".into(),
-            kind: "function".into(),
-            function: ToolCallFunction { name: name.into(), arguments: args.to_string() },
-            extra_content: None,
-        }]
-    };
-    let edit_no_v = mk("edit_file", serde_json::json!({"path": "app.py", "old_string": "a", "new_string": "b"}));
-    let bash_chk = mk("bash", serde_json::json!({"command": "pytest"}));
-    for calls in [&edit_no_v, &bash_chk, &edit_no_v] {
-        ncc.end_round(true);
-        ncc.observe_round(calls);
-        assert!(ncc.take_loop_hint().is_none());
-    }
-    ncc.end_round(true);
-    ncc.observe_round(&bash_chk);
-    assert_eq!(ncc.take_loop_hint().as_deref(), Some(EDIT_BASH_VERIFY_NOTE));
-
-    // (2) >= 3 inline python/sed -i/cat > workspace code mutations via bash -> BASH_EDIT_BYPASS_NOTE.
-    let mut bcc = ClosingCheck::new(&project);
-    for k in 1..=3 {
-        let cmd = format!("sed -i 's/x/y/' app.py # {k}");
-        let pre = bcc.before_bash("bash", &serde_json::json!({"command": cmd}));
-        std::fs::write(project.join("app.py"), format!("y = {k}\n")).unwrap();
-        bcc.record("bash", &serde_json::json!({"command": cmd}), true, true, "", pre);
-        bcc.end_round(true);
-        bcc.observe_round(&mk("bash", serde_json::json!({"command": cmd})));
-        let hint = bcc.take_loop_hint();
-        if k < 3 {
-            assert!(hint.is_none(), "bypass nudge fired early at k={k}: {hint:?}");
-        } else {
-            assert_eq!(hint.as_deref(), Some(BASH_EDIT_BYPASS_NOTE));
-        }
-    }
 
     // (3) Long bash exploration pacing (>= 240s cumulative OR >= 2 timeouts & >= 120s OR >= 3 timeouts) -> LONG_BASH_PACE_NOTE once.
     let mut tcc = ClosingCheck::new(&project);

@@ -1,67 +1,36 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-
+use crate::registry::{WatchCache, WatchGuard};
+use crate::skills::{frontmatter_descriptions, split_frontmatter};
 pub const MAX_TEMPLATES: usize = 50;
 pub const MAX_TEMPLATE_DESC_CHARS: usize = 200;
-
 #[derive(Clone, Debug)]
-pub struct TemplateSpec {
-    pub name: String,
-    pub description: String,
-    pub path: PathBuf,
-}
-
-type TemplatesCacheMap = HashMap<(PathBuf, PathBuf), (crate::registry::WatchGuard, Vec<TemplateSpec>)>;
-static TEMPLATES_CACHE: LazyLock<Mutex<TemplatesCacheMap>> = LazyLock::new(Default::default);
-
+pub struct TemplateSpec { pub name: String, pub description: String, pub path: PathBuf }
+static TEMPLATES_CACHE: WatchCache<(PathBuf, PathBuf), Vec<TemplateSpec>> = WatchCache::new(8);
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<TemplateSpec> {
     let key = (project_root.to_path_buf(), data_dir.to_path_buf());
-    if let Ok(mut m) = TEMPLATES_CACHE.lock() {
-        if m.get(&key).is_some_and(|(g, _)| g.is_clean()) {
-            return m.get(&key).unwrap().1.clone();
-        }
-        m.remove(&key);
-    }
-    let mut guard = crate::registry::WatchGuard::new();
+    if let Some(hit) = TEMPLATES_CACHE.get(&key) { return hit; }
+    let mut guard = WatchGuard::new();
     let templates = discover_in_watched(&template_dirs(data_dir, project_root), Some(&mut guard));
-    if guard.is_cacheable() {
-        if let Ok(mut m) = TEMPLATES_CACHE.lock() {
-            if m.len() >= 8 && !m.contains_key(&key) { m.clear(); }
-            m.insert(key, (guard, templates.clone()));
-        }
-    }
+    TEMPLATES_CACHE.insert(key, guard, templates.clone());
     templates
 }
-
 pub(crate) fn template_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
-    [
-        data_dir.join("prompts"),
-        project_root.join(".agents").join("prompts"),
-    ]
+    [data_dir.join("prompts"), project_root.join(".agents").join("prompts")]
 }
-
 #[cfg(test)]
-fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> {
-    discover_in_watched(dirs, None)
-}
-
-fn discover_in_watched(dirs: &[PathBuf], mut guard: Option<&mut crate::registry::WatchGuard>) -> Vec<TemplateSpec> {
+fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> { discover_in_watched(dirs, None) }
+fn discover_in_watched(dirs: &[PathBuf], mut guard: Option<&mut WatchGuard>) -> Vec<TemplateSpec> {
     let mut by_name = HashMap::new();
     for dir in dirs {
         if let Some(g) = guard.as_deref_mut() { g.watch_dir(dir); }
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "md"))
-            .collect();
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")).collect();
         paths.sort();
         for path in paths {
             if let Some(g) = guard.as_deref_mut() { g.watch_file(&path); }
-            if !path.is_file() { continue; }
-            if let Ok(spec) = parse_template(&path) {
-                by_name.insert(spec.name.clone(), spec);
+            if path.is_file() {
+                if let Ok(spec) = parse_template(&path) { by_name.insert(spec.name.clone(), spec); }
             }
         }
     }
@@ -70,130 +39,71 @@ fn discover_in_watched(dirs: &[PathBuf], mut guard: Option<&mut crate::registry:
     templates.truncate(MAX_TEMPLATES);
     templates
 }
-
 pub fn expand_invocation(data_dir: &Path, project_root: &Path, input: &str) -> Option<String> {
     let input = input.trim_start();
-    let (head, args) = input
-        .find(char::is_whitespace)
-        .map_or((input, ""), |i| (&input[..i], input[i..].trim()));
-    if head.is_empty() {
-        return None;
-    }
-    let spec = resolve(data_dir, project_root, head)?;
+    let (head, args) = input.find(char::is_whitespace).map_or((input, ""), |i| (&input[..i], input[i..].trim()));
+    let spec = (!head.is_empty()).then(|| resolve(data_dir, project_root, head))??;
     let text = std::fs::read_to_string(&spec.path).ok()?;
-    let body = split_frontmatter(&text).ok().flatten().map_or(text.as_str(), |(_, b)| b);
+    let body = split_frontmatter(&text).map_or_else(|_| text.strip_prefix('\u{feff}').unwrap_or(&text), |(_, b)| b);
     Some(substitute(body, args))
 }
-
 pub fn expand_slash_line(data_dir: &Path, project_root: &Path, text: &str) -> Option<String> {
     expand_invocation(data_dir, project_root, text.strip_prefix('/')?)
 }
-
 pub fn expand_user_input(data_dir: &Path, project_root: &Path, text: &str) -> String {
     expand_slash_line(data_dir, project_root, text).unwrap_or_else(|| text.to_string())
 }
-
 fn resolve(data_dir: &Path, project_root: &Path, name: &str) -> Option<TemplateSpec> {
-    if !valid_name(name) {
-        return None;
-    }
-    template_dirs(data_dir, project_root)
-        .into_iter()
-        .rev()
-        .map(|dir| dir.join(format!("{name}.md")))
-        .filter(|path| path.is_file())
-        .find_map(|path| parse_template(&path).ok())
+    valid_name(name).then(|| {
+        template_dirs(data_dir, project_root).into_iter().rev()
+            .map(|dir| dir.join(format!("{name}.md"))).filter(|p| p.is_file()).find_map(|p| parse_template(&p).ok())
+    })?
 }
-
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
-
 pub(crate) fn parse_template(path: &Path) -> Result<TemplateSpec, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     parse_template_source(path, &text)
 }
-
 pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateSpec, String> {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_string)
-        .ok_or("file stem is not valid UTF-8")?;
+    let name = path.file_stem().and_then(|s| s.to_str()).ok_or("file stem is not valid UTF-8")?.to_string();
     if !valid_name(&name) {
         let shown = crate::text::one_line(&name);
-        return Err(format!(
-            "invalid template name '{shown}': 1-64 chars of [a-zA-Z0-9_-] required (the stem becomes /{shown})"
-        ));
+        return Err(format!("invalid template name '{shown}': 1-64 chars of [a-zA-Z0-9_-] required (the stem becomes /{shown})"));
     }
-    let (fm, body) = match split_frontmatter(text)? {
-        Some((fm, body)) => (Some(fm), body),
-        None => (None, text),
-    };
-    if body.trim().is_empty() {
-        return Err("template body is empty".into());
-    }
-    let mut description = fm
-        .and_then(|b| crate::skills::frontmatter_descriptions(b).into_iter().next())
-        .unwrap_or_default();
-    if description.chars().count() > MAX_TEMPLATE_DESC_CHARS {
-        description = description.chars().take(MAX_TEMPLATE_DESC_CHARS).collect::<String>() + "…";
-    }
+    let (fm, body) = split_frontmatter(text)?;
+    if body.trim().is_empty() { return Err("template body is empty".into()); }
+    let description = fm.and_then(|b| frontmatter_descriptions(b).into_iter().next())
+        .map_or_else(String::new, |d| crate::text::clip_chars(&d, MAX_TEMPLATE_DESC_CHARS));
     Ok(TemplateSpec { name, description, path: path.to_path_buf() })
 }
-
-fn split_frontmatter(text: &str) -> Result<Option<(&str, &str)>, String> {
-    let Some(rest) = text.strip_prefix("---") else { return Ok(None) };
-    let end = rest.find("\n---").ok_or("frontmatter never closes with `---`")?;
-    let after = &rest[end + 4..];
-    Ok(Some((&rest[..end], after.strip_prefix('\n').unwrap_or(after))))
-}
-
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    let (fm, _) = split_frontmatter(text).ok()??;
-    crate::skills::frontmatter_descriptions(fm).into_iter().next()
+    frontmatter_descriptions(split_frontmatter(text).ok()?.0?).into_iter().next()
 }
-
 fn substitute(body: &str, args: &str) -> String {
     let positional: Vec<&str> = args.split_whitespace().collect();
-    let mut out = String::with_capacity(body.len() + args.len());
-    let mut used = false;
-    let mut chars = body.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
-        }
-        let rest = &body[i + 1..];
-        if rest.starts_with('$') {
-            out.push('$');
-            chars.next();
-        } else if rest.starts_with("ARGUMENTS") {
-            out.push_str(args);
-            used = true;
-            for _ in 0.."ARGUMENTS".len() {
-                chars.next();
-            }
-        } else if let Some((_, d @ '1'..='9')) = chars
-            .peek()
-            .copied()
-            .filter(|(_, d)| matches!(d, '1'..='9') && !rest[1..].starts_with(|a: char| a.is_ascii_digit()))
-        {
-            out.push_str(positional.get((d as usize) - ('1' as usize)).copied().unwrap_or(""));
-            used = true;
-            chars.next();
-        } else {
-            out.push('$');
-        }
+    let (mut out, mut used, mut i) = (String::with_capacity(body.len() + args.len()), false, 0);
+    while let Some(rel) = memchr::memchr(b'$', &body.as_bytes()[i..]) {
+        let dollar = i + rel;
+        out.push_str(&body[i..dollar]);
+        let rest = &body[dollar + 1..];
+        let rb = rest.as_bytes();
+        if rest.starts_with('$') { out.push('$'); i = dollar + 2; }
+        else if rest.starts_with("ARGUMENTS") { out.push_str(args); (used, i) = (true, dollar + 10); }
+        else if matches!(rb.first(), Some(b'1'..=b'9')) && !rb.get(1).is_some_and(u8::is_ascii_digit) {
+            out.push_str(positional.get((rb[0] - b'1') as usize).copied().unwrap_or(""));
+            (used, i) = (true, dollar + 2);
+        } else { out.push('$'); i = dollar + 1; }
     }
-    if !used && !args.is_empty() {
-        out = format!("{}\n\n{args}", out.trim_end());
-    }
-    out
+    out.push_str(&body[i..]);
+    if !used && !args.is_empty() { format!("{}\n\n{args}", out.trim_end()) } else { out }
 }
 
+#[cfg(test)]
+pub(crate) fn substitute_for_test(body: &str, args: &str) -> String {
+    substitute(body, args)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +180,20 @@ mod tests {
     fn dollar_before_unicode_does_not_panic_and_stays_literal() {
         assert_eq!(substitute("price $é and $1", "foo"), "price $é and foo");
         assert_eq!(substitute("$€", "bar"), "$€\n\nbar");
+    }
+
+    #[test]
+    fn bom_prefixed_template_frontmatter_parses_and_expands() {
+        let root = temp_dir("bom");
+        let prompts = root.join(".agents/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        let raw = "\u{feff}---\ndescription: BOM template\n---\nFix $1\n";
+        write_tmpl(&prompts, "bom", raw);
+        let spec = parse_template(&prompts.join("bom.md")).unwrap();
+        assert_eq!(spec.name, "bom");
+        assert_eq!(spec.description, "BOM template");
+        assert_eq!(raw_description(raw).as_deref(), Some("BOM template"));
+        assert_eq!(expand_invocation(&root.join("data"), &root, "bom 42").unwrap(), "Fix 42\n");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

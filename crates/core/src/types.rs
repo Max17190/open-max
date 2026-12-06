@@ -42,20 +42,104 @@ pub struct TokCache {
 }
 impl Clone for TokCache { fn clone(&self) -> Self { Self::default() } }
 
+const HASH_P0: u64 = 0xbf58_476d_1ce4_e5b9;
+const HASH_P1: u64 = 0x94d0_49bb_1331_11eb;
+const HASH_P2: u64 = 0x9e37_79b9_7f4a_7c15;
+const HASH_P3: u64 = 0xd6e8_feb8_6659_fd93;
+
+#[inline(always)]
+fn mix(h: u64, v: u64) -> u64 { (h ^ v).rotate_left(27).wrapping_mul(HASH_P0) }
+
+#[inline(always)]
+fn fold_mul(a: u64, b: u64) -> u64 {
+    let p = u128::from(a).wrapping_mul(u128::from(b));
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
+#[inline(always)]
+fn stripe16(s: u64, v0: u64, v1: u64, p: u64) -> u64 {
+    fold_mul(s ^ v0, v1 ^ p) ^ v0 ^ v1
+}
+
+// 4-lane ILP-unrolled stripe mixer (64B/iter widening u128 multiply fold + 32B/8B/tail)
+// with 100% full-byte coverage (C5 invariant).
+#[inline]
+fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
+    h = mix(h, b.len() as u64);
+    let (stripes64, mut rem) = b.as_chunks::<64>();
+    if !stripes64.is_empty() {
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            h ^ HASH_P0,
+            h.wrapping_add(HASH_P1),
+            h ^ HASH_P2,
+            h.wrapping_add(HASH_P3),
+        );
+        for c in stripes64 {
+            let v0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let v1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let v2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+            let v3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+            let v4 = u64::from_le_bytes(c[32..40].try_into().unwrap());
+            let v5 = u64::from_le_bytes(c[40..48].try_into().unwrap());
+            let v6 = u64::from_le_bytes(c[48..56].try_into().unwrap());
+            let v7 = u64::from_le_bytes(c[56..64].try_into().unwrap());
+            s0 = stripe16(s0, v0, v1, HASH_P0);
+            s1 = stripe16(s1, v2, v3, HASH_P1);
+            s2 = stripe16(s2, v4, v5, HASH_P2);
+            s3 = stripe16(s3, v6, v7, HASH_P3);
+        }
+        h = fold_mul(s0 ^ s2.rotate_left(17), HASH_P0)
+            ^ fold_mul(s1 ^ s3.rotate_left(23), HASH_P1);
+    }
+    if rem.len() >= 32 {
+        let (head, rest) = rem.split_at(32);
+        let v0 = u64::from_le_bytes(head[0..8].try_into().unwrap());
+        let v1 = u64::from_le_bytes(head[8..16].try_into().unwrap());
+        let v2 = u64::from_le_bytes(head[16..24].try_into().unwrap());
+        let v3 = u64::from_le_bytes(head[24..32].try_into().unwrap());
+        let s0 = stripe16(h ^ HASH_P0, v0, v1, HASH_P0);
+        let s1 = stripe16(h.wrapping_add(HASH_P1), v2, v3, HASH_P1);
+        h = fold_mul(s0 ^ s1.rotate_left(19), HASH_P2);
+        rem = rest;
+    }
+    let (chunks, tail) = rem.as_chunks::<8>();
+    for c in chunks {
+        h = fold_mul(h ^ u64::from_le_bytes(*c), HASH_P0);
+    }
+    if !tail.is_empty() {
+        let n = tail.len();
+        let v = if n >= 4 {
+            u64::from(u32::from_le_bytes(tail[..4].try_into().unwrap()))
+                | (u64::from(u32::from_le_bytes(tail[n - 4..].try_into().unwrap())) << 32)
+        } else if n >= 2 {
+            u64::from(u16::from_le_bytes(tail[..2].try_into().unwrap()))
+                | (u64::from(tail[n - 1]) << 16)
+        } else {
+            u64::from(tail[0])
+        };
+        h = fold_mul(h ^ v, HASH_P1);
+    }
+    h
+}
+#[inline]
+fn hash_opt(h: u64, s: Option<&str>) -> u64 {
+    match s { Some(v) => hash_bytes(mix(h, 1), v.as_bytes()), None => mix(h, 0) }
+}
 fn sample_bytes_hash(b: &[u8]) -> u64 {
     let n = b.len();
-    let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
-    if n == 0 { return h; }
-    let step = (n / 16).max(1);
-    let mut i = 0usize;
-    while i < n {
-        let end = (i + 8).min(n);
-        let mut w = 0u64;
-        for &byte in &b[i..end] { w = (w << 8) | u64::from(byte); }
-        h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        i = if i < 64 && step > 8 { i + 8 } else { i + step };
+    let mut h = (n as u64).wrapping_mul(HASH_P2) ^ (b.as_ptr() as u64);
+    if n == 0 {
+        return h;
     }
-    h ^ u64::from(b[n - 1])
+    if n <= 256 {
+        return hash_bytes(h, b);
+    }
+    let (step, mut i) = ((n / 16).max(1), 0usize);
+    while i + 8 <= n {
+        h = (h ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).wrapping_mul(HASH_P0);
+        i += if i < 64 && step > 8 { 8 } else { step };
+    }
+    h ^ u64::from_le_bytes(b[n - 8..].try_into().unwrap())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -128,19 +212,13 @@ impl ChatMessage {
         estimate_tokens(chars) + 8 + self.image_tokens()
     }
     pub(crate) fn cached_details_repeat_plaintext(
-        &self,
-        raw: &RawValue,
-        plaintext: &str,
-        allow_other: bool,
-        compute: impl FnOnce(&RawValue, &str, bool) -> bool,
+        &self, raw: &RawValue, plaintext: &str, allow_other: bool, compute: impl FnOnce(&RawValue, &str, bool) -> bool,
     ) -> bool {
-        let hr = sample_bytes_hash(raw.get().as_bytes());
-        let hp = sample_bytes_hash(plaintext.as_bytes());
-        let mut h = hr ^ hp.rotate_left(29).wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(allow_other);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 31;
-        let tag = (1u64 << 63) | (h & 0x7fff_ffff_ffff_fffe);
+        let mut h = sample_bytes_hash(raw.get().as_bytes())
+            ^ sample_bytes_hash(plaintext.as_bytes()).rotate_left(29).wrapping_mul(HASH_P1)
+            ^ u64::from(allow_other);
+        h = (h ^ (h >> 30)).wrapping_mul(HASH_P0);
+        let tag = (1u64 << 63) | ((h ^ (h >> 31)) & 0x7fff_ffff_ffff_fffe);
         let c = self.tok_cache.repeat.load(Ordering::Relaxed);
         if (c & !1u64) == tag { return (c & 1) != 0; }
         let v = compute(raw, plaintext, allow_other);
@@ -148,138 +226,265 @@ impl ChatMessage {
         v
     }
     pub(crate) fn image_tokens(&self) -> usize { self.images.iter().flatten().map(Image::tokens).sum() }
+    pub(crate) fn wire_fp(&self) -> u64 {
+        let mut h = hash_bytes(0x517c_c1b7_2722_0a95, self.role.as_bytes());
+        for s in [
+            self.content.as_deref(), self.tool_call_id.as_deref(), self.reasoning_origin.as_deref(),
+            self.reasoning_content.as_deref(), self.reasoning.as_deref(), self.reasoning_details.as_deref().map(RawValue::get),
+        ] { h = hash_opt(h, s); }
+        if let Some(cs) = self.tool_calls.as_deref() {
+            h = mix(h, cs.len() as u64 + 1);
+            for c in cs {
+                for s in [&c.id, &c.kind, &c.function.name, &c.function.arguments] { h = hash_bytes(h, s.as_bytes()); }
+                h = hash_opt(h, c.extra_content.as_deref().map(RawValue::get));
+            }
+        } else { h = mix(h, 0); }
+        if let Some(imgs) = self.images.as_deref() {
+            h = mix(h, imgs.len() as u64 + 1);
+            for i in imgs {
+                h = mix(hash_bytes(hash_bytes(h, i.mime.as_bytes()), i.data.as_bytes()), (u64::from(i.width) << 32) | u64::from(i.height));
+                h = hash_opt(h, i.label.as_deref());
+            }
+        } else { h = mix(h, 0); }
+        h = (h ^ (h >> 30)).wrapping_mul(HASH_P0);
+        h = (h ^ (h >> 27)).wrapping_mul(HASH_P1);
+        (h ^ (h >> 31)) | 1
+    }
 }
 
-// Single-pass JSON byte scanner: detects embedded visible items and discounts base64 `encrypted_content` by 4/5.
+// Zero-copy JSON pass: detects embedded visible items and discounts base64 `encrypted_content` by 4/5.
 fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
-    const B64: [u8; 256] = {
-        let (mut t, mut i) = ([0; 256], 0);
-        while i < 256 {
-            t[i] = matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' | b'-' | b'_') as u8;
-            i += 1;
-        }
-        t
+    use std::borrow::Cow;
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow, rename = "type", default)] kind: Option<Cow<'a, str>>,
+        #[serde(borrow, default)] encrypted_content: Option<Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct Obj<'a> {
+        #[serde(borrow, default)] content: Option<Vec<Item<'a>>>,
+        #[serde(borrow, default)] encrypted_content: Option<Cow<'a, str>>,
+    }
+    let b64 = |s: &str| usize::from(!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))) * (s.len() * 4 / 5);
+    let is_vis = |k: Option<&str>| matches!(k, Some("message" | "function_call" | "text" | "tool_use"));
+    let scan = |xs: &[Item<'_>]| (xs.iter().any(|x| is_vis(x.kind.as_deref())), xs.iter().filter_map(|x| x.encrypted_content.as_deref()).map(b64).sum());
+    let s = raw.get();
+    let res = match s.trim_start().as_bytes().first() {
+        Some(b'[') => serde_json::from_str::<Vec<Item<'_>>>(s).ok().map(|xs| scan(&xs)),
+        Some(b'{') => serde_json::from_str::<Obj<'_>>(s).ok().map(|o| o.content.as_deref().map_or_else(|| (false, o.encrypted_content.as_deref().map_or(0, b64)), scan)),
+        _ => return (false, s.len()),
     };
-    fn b64_disc(s: &str) -> usize {
-        let (chunks, rem) = s.as_bytes().as_chunks::<8>();
-        let ok = !s.is_empty()
-            && chunks.iter().all(|c| c.iter().fold(1u8, |a, &b| a & B64[b as usize]) != 0)
-            && rem.iter().all(|&b| B64[b as usize] != 0);
-        usize::from(ok) * (s.len() * 4 / 5)
-    }
-    fn fallback(s: &str) -> (bool, usize) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, s.len()) };
+    let (vis, disc) = res.unwrap_or_else(|| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, 0) };
         let arr = v.as_array().or_else(|| v["content"].as_array());
-        let vis = arr.is_some_and(|a| a.iter().any(|x| matches!(x["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))));
-        let disc: usize = arr.map_or_else(
-            || v["encrypted_content"].as_str().map_or(0, b64_disc),
-            |a| a.iter().filter_map(|x| x["encrypted_content"].as_str()).map(b64_disc).sum(),
-        );
-        (vis, s.len().saturating_sub(disc))
-    }
-    let (s, b) = (raw.get(), raw.get().as_bytes());
-    let mut i = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
-    let Some(&first @ (b'{' | b'[')) = b.get(i) else { return (false, s.len()) };
-    let (root_obj, item_depth) = (first == b'{', 2 + usize::from(first == b'{'));
-    let (mut d, mut in_c, mut has_c, mut k, mut vis, mut rd, mut ad) = (0usize, false, false, 0u8, false, 0usize, 0usize);
-    while i < b.len() {
-        let c = b[i];
-        i += 1;
-        match c {
-            b'{' | b'[' => {
-                if d == 1 && k == 3 && c == b'[' { (in_c, has_c) = (true, true); }
-                (d, k) = (d + 1, 0);
-            }
-            b'}' | b']' => {
-                if d == 2 && in_c && c == b']' { in_c = false; }
-                (d, k) = (d.saturating_sub(1), 0);
-            }
-            b'"' => {
-                let (st, mut p) = (i, i);
-                let q = loop {
-                    let Some(rel) = s[p..].find('"') else { return (false, s.len()) };
-                    let (q, mut j) = (p + rel, p + rel);
-                    while j > st && b[j - 1] == b'\\' { j -= 1; }
-                    if (q - j) & 1 == 0 { break q; }
-                    p = q + 1;
-                };
-                let (val, mut after) = (&s[st..q], q + 1);
-                while after < b.len() && b[after].is_ascii_whitespace() { after += 1; }
-                if b.get(after) == Some(&b':') {
-                    if val.contains('\\') { return fallback(s); }
-                    let (r, it) = (d == 1 && root_obj, d == item_depth && (in_c || !root_obj));
-                    k = match val { "content" if r => 3, "encrypted_content" if r || it => 2, "type" if it => 1, _ => 0 };
-                    i = after + 1;
-                } else {
-                    if k == 1 {
-                        if val.contains('\\') { return fallback(s); }
-                        vis |= matches!(val, "message" | "function_call" | "text" | "tool_use");
-                    } else if k == 2 {
-                        let disc = b64_disc(val);
-                        if disc == 0 && val.contains('\\') { return fallback(s); }
-                        if d == 1 { rd = disc; } else { ad += disc; }
-                    }
-                    (k, i) = (0, after);
-                }
-            }
-            x if x.is_ascii_whitespace() => {}
-            _ => k = 0,
-        }
-    }
-    (vis, s.len().saturating_sub(if !root_obj || has_c { ad } else { rd }))
+        let vis = arr.is_some_and(|a| a.iter().any(|x| is_vis(x["type"].as_str())));
+        let disc = arr.map_or_else(|| v["encrypted_content"].as_str().map_or(0, b64), |a| a.iter().filter_map(|x| x["encrypted_content"].as_str()).map(b64).sum());
+        (vis, disc)
+    });
+    (vis, s.len().saturating_sub(disc))
 }
 
 pub fn estimate_tokens(chars: usize) -> usize { chars / 4 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentEvent {
-    Token { text: String },
-    Thinking { text: String },
-    MessageDone { text: String },
-    Budget { used_tokens: usize, context_tokens: usize },
-    Usage { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
-    ToolStart { call_id: String, name: String, args: serde_json::Value },
-    ToolEnd { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
-    ToolProgress { call_id: String, line: String, lines: u64 },
-    HarnessNote { call_id: String, text: String },
-    Retry { attempt: u32, max_attempts: u32, reason: String },
-    Diff { call_id: String, path: String, diff: String, added: usize, removed: usize },
-    ApprovalRequest {
-        approval_id: String,
-        name: String,
-        summary: String,
-        detail: String,
-        reason: String,
-        // Retained empty for openmax-stdio/14 wire compatibility.
-        source_path: String,
-        source_sha: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env: Vec<String>,
-    },
-    ApprovalSettled { approval_id: String, outcome: String },
-    Refrozen { tools: usize, skills: usize, changes: Vec<String>, #[serde(skip)] runs: Vec<(String, String)> },
-    Compacted { tokens_before: usize, tokens_after: usize, compacted_messages: usize },
-    CompactionSkipped { reason: String },
-    SchemasOverBudget { schema_tokens: usize, budget_tokens: usize },
-    HookFailed { hook: String, event: String, detail: String },
-    TurnRefused { hook: String, reason: String, continuation: usize, continuations_left: usize },
-    TurnVerified { hooks: Vec<String> },
-    SteerAccepted { text: String },
-    SteerBlocked { text: String, reason: String },
-    Done { stop_reason: String },
-    Error { message: String },
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct AgentEventEnvelope {
     pub session_id: String,
-    #[serde(flatten)]
     pub event: AgentEvent,
 }
-impl AgentEventEnvelope {
-    // Direct serialization preserves declaration key order for openmax-stdio wire compatibility.
-    pub fn to_json_line(&self) -> serde_json::Result<String> { serde_json::to_string(self) }
+
+#[inline]
+fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let (bytes, len, mut start, mut i) = (s.as_bytes(), s.len(), 0usize, 0usize);
+    let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    loop {
+        while i + 8 <= len {
+            let x = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            let hit = (!x & x.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080)
+                | has(x ^ 0x2222_2222_2222_2222)
+                | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
+            if hit == 0 { i += 8; continue; }
+            i += (hit.trailing_zeros() >> 3) as usize;
+            break;
+        }
+        while i < len && !(bytes[i] < 0x20 || bytes[i] == b'"' || bytes[i] == b'\\') { i += 1; }
+        if i >= len { break; }
+        if start < i { out.extend_from_slice(&bytes[start..i]); }
+        match bytes[i] {
+            b'"' => out.extend_from_slice(br#"\""#),
+            b'\\' => out.extend_from_slice(br#"\\"#),
+            0x08 => out.extend_from_slice(br#"\b"#),
+            0x09 => out.extend_from_slice(br#"\t"#),
+            0x0a => out.extend_from_slice(br#"\n"#),
+            0x0c => out.extend_from_slice(br#"\f"#),
+            0x0d => out.extend_from_slice(br#"\r"#),
+            c => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 0x0f) as usize]]);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < len { out.extend_from_slice(&bytes[start..]); }
+    out.push(b'"');
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, mut n: u64) {
+    const DIGITS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
+    let (mut buf, mut pos) = ([0u8; 20], 20usize);
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGITS[rem..rem + 2]);
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGITS[rem..rem + 2]);
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+trait JsonField {
+    fn est_len(&self) -> usize;
+    fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()>;
+}
+macro_rules! json_fields {
+    ($($t:ty => |$s:ident, $out:ident| ($est:expr) $body:block)+) => {
+        $(impl JsonField for $t {
+            #[inline(always)] fn est_len(&self) -> usize { let $s = self; let _ = $s; $est }
+            #[inline(always)] fn write_json(&self, $out: &mut Vec<u8>) -> serde_json::Result<()> { let $s = self; $body }
+        })+
+    };
+}
+json_fields! {
+    String => |s, out| (s.len() + 2) { write_json_str(out, s); Ok(()) }
+    u32 => |n, out| (20) { write_u64(out, u64::from(*n)); Ok(()) }
+    u64 => |n, out| (20) { write_u64(out, *n); Ok(()) }
+    usize => |n, out| (20) { write_u64(out, *n as u64); Ok(()) }
+    Option<u64> => |v, out| (20) { match *v { Some(n) => write_u64(out, n), None => out.extend_from_slice(b"null") } Ok(()) }
+    bool => |b, out| (5) { out.extend_from_slice(if *b { b"true" } else { b"false" }); Ok(()) }
+    Vec<String> => |xs, out| (xs.iter().map(|s| s.len() + 3).sum::<usize>() + 2) {
+        out.push(b'[');
+        for (i, s) in xs.iter().enumerate() { if i > 0 { out.push(b','); } write_json_str(out, s); }
+        out.push(b']');
+        Ok(())
+    }
+    serde_json::Value => |v, out| (96) { serde_json::to_writer(out, v) }
+}
+
+macro_rules! define_agent_events {
+    ($($var:ident => $tag:literal {
+        $(#[$a0:meta])* $f0:ident : $t0:ty
+        $(, $(#[$a:meta])* $f:ident : $t:ty)*
+        $(, ? $(#[$ao:meta])* $opt:ident : $to:ty)?
+        $(; $(#[$as:meta])* $skip:ident : $ts:ty)?
+    }),+ $(,)?) => {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum AgentEvent {
+            $($var {
+                $(#[$a0])* $f0: $t0,
+                $($(#[$a])* $f: $t,)*
+                $($(#[$ao])* $opt: $to,)?
+                $($(#[$as])* $skip: $ts,)?
+            },)+
+        }
+        impl Serialize for AgentEventEnvelope {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                match &self.event {
+                    $(AgentEvent::$var { $f0, $($f,)* $($opt,)? $($skip: _,)? } => {
+                        let len = 3usize $(+ { let _ = $f; 1 })* $(+ usize::from(!$opt.is_empty()))?;
+                        let mut m = serializer.serialize_map(Some(len))?;
+                        m.serialize_entry("session_id", &self.session_id)?;
+                        m.serialize_entry("type", $tag)?;
+                        m.serialize_entry(stringify!($f0), $f0)?;
+                        $(m.serialize_entry(stringify!($f), $f)?;)*
+                        $(if !$opt.is_empty() { m.serialize_entry(stringify!($opt), $opt)?; })?
+                        m.end()
+                    })+
+                }
+            }
+        }
+        impl AgentEventEnvelope {
+            // Direct JSON line writer bypassing #[serde(flatten)] FlatMapSerializer with zero String allocation
+            // and identical declaration key order for openmax-stdio wire compatibility.
+            pub fn write_json_line(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+                let start = out.len();
+                match &self.event {
+                    $(AgentEvent::$var { $f0, $($f,)* $($opt,)? $($skip: _,)? } => {
+                        let est = self.session_id.len() + 36 + $tag.len()
+                            + stringify!($f0).len() + 4 + JsonField::est_len($f0)
+                            $(+ stringify!($f).len() + 4 + JsonField::est_len($f))*
+                            $(+ if $opt.is_empty() { 0 } else { stringify!($opt).len() + 4 + JsonField::est_len($opt) })?;
+                        out.reserve(est);
+                        out.extend_from_slice(br#"{"session_id":"#);
+                        write_json_str(out, &self.session_id);
+                        out.extend_from_slice(concat!(r#","type":""#, $tag, r#"",""#, stringify!($f0), r#"":"#).as_bytes());
+                        if let Err(e) = JsonField::write_json($f0, out) { out.truncate(start); return Err(e); }
+                        $(
+                            out.extend_from_slice(concat!(r#",""#, stringify!($f), r#"":"#).as_bytes());
+                            if let Err(e) = JsonField::write_json($f, out) { out.truncate(start); return Err(e); }
+                        )*
+                        $(if !$opt.is_empty() {
+                            out.extend_from_slice(concat!(r#",""#, stringify!($opt), r#"":"#).as_bytes());
+                            let _ = JsonField::write_json($opt, out);
+                        })?
+                        out.push(b'}');
+                        Ok(())
+                    })+
+                }
+            }
+            // Direct serialization preserves declaration key order for openmax-stdio wire compatibility.
+            pub fn to_json_line(&self) -> serde_json::Result<String> {
+                let mut buf = Vec::new();
+                self.write_json_line(&mut buf)?;
+                Ok(String::from_utf8(buf).expect("write_json_line emits valid UTF-8"))
+            }
+        }
+    };
+}
+
+define_agent_events! {
+    Token => "token" { text: String },
+    Thinking => "thinking" { text: String },
+    MessageDone => "message_done" { text: String },
+    Budget => "budget" { used_tokens: usize, context_tokens: usize },
+    Usage => "usage" { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
+    ToolStart => "tool_start" { call_id: String, name: String, args: serde_json::Value },
+    ToolEnd => "tool_end" { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
+    ToolProgress => "tool_progress" { call_id: String, line: String, lines: u64 },
+    HarnessNote => "harness_note" { call_id: String, text: String },
+    Retry => "retry" { attempt: u32, max_attempts: u32, reason: String },
+    Diff => "diff" { call_id: String, path: String, diff: String, added: usize, removed: usize },
+    ApprovalRequest => "approval_request" {
+        approval_id: String, name: String, summary: String, detail: String, reason: String,
+        source_path: String, source_sha: String,
+        ? #[serde(default, skip_serializing_if = "Vec::is_empty")] env: Vec<String>
+    },
+    ApprovalSettled => "approval_settled" { approval_id: String, outcome: String },
+    Refrozen => "refrozen" { tools: usize, skills: usize, changes: Vec<String>; #[serde(skip)] runs: Vec<(String, String)> },
+    Compacted => "compacted" { tokens_before: usize, tokens_after: usize, compacted_messages: usize },
+    CompactionSkipped => "compaction_skipped" { reason: String },
+    SchemasOverBudget => "schemas_over_budget" { schema_tokens: usize, budget_tokens: usize },
+    HookFailed => "hook_failed" { hook: String, event: String, detail: String },
+    TurnRefused => "turn_refused" { hook: String, reason: String, continuation: usize, continuations_left: usize },
+    TurnVerified => "turn_verified" { hooks: Vec<String> },
+    SteerAccepted => "steer_accepted" { text: String },
+    SteerBlocked => "steer_blocked" { text: String, reason: String },
+    Done => "done" { stop_reason: String },
+    Error => "error" { message: String },
 }
 
 #[cfg(test)]
@@ -404,5 +609,111 @@ mod tests {
         r.reasoning_content = Some("step two".into());
         assert!(run(&r, true, &mut calls));
         assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn write_json_line_matches_serde_flatten_byte_for_byte_for_all_variants() {
+        #[derive(Serialize)]
+        struct RefEnvelope<'a> {
+            session_id: &'a str,
+            #[serde(flatten)]
+            event: &'a AgentEvent,
+        }
+        use AgentEvent as E;
+        let all_events: Vec<AgentEvent> = vec![
+            E::Token { text: "hello \"world\" \\ \n\t\r\x08\x0c\x00\x1f\x7f … ✓ ❯ café 🦀".into() },
+            E::Thinking { text: "step 1\u{2028}\u{2029}\u{0080}".into() },
+            E::MessageDone { text: String::new() },
+            E::Budget { used_tokens: 0, context_tokens: usize::MAX },
+            E::Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None },
+            E::Usage { prompt_tokens: u64::MAX, completion_tokens: 9, cached_tokens: Some(10) },
+            E::ToolStart { call_id: "c1".into(), name: "edit_file".into(), args: json!({"path": "a/b.rs", "n": [1, true, null, "x\"y"]}) },
+            E::ToolEnd { call_id: "c1".into(), ok: true, output: "ok\nline2".into(), duration_ms: Some(99) },
+            E::ToolEnd { call_id: "c2".into(), ok: false, output: "err".into(), duration_ms: None },
+            E::ToolProgress { call_id: "c1".into(), line: "compiling…".into(), lines: 100 },
+            E::HarnessNote { call_id: String::new(), text: "note".into() },
+            E::Retry { attempt: 1, max_attempts: 3, reason: "429".into() },
+            E::Diff { call_id: "c1".into(), path: "a.rs".into(), diff: "+a\n-b".into(), added: 1, removed: 1 },
+            E::ApprovalRequest {
+                approval_id: "a1".into(), name: "bash".into(), summary: "s".into(), detail: "d".into(),
+                reason: "r".into(), source_path: String::new(), source_sha: String::new(), env: vec![],
+            },
+            E::ApprovalRequest {
+                approval_id: "a2".into(), name: "bash".into(), summary: "s".into(), detail: "d".into(),
+                reason: "r".into(), source_path: "p".into(), source_sha: "sha".into(), env: vec!["K=1".into(), "V=\"2\"".into()],
+            },
+            E::ApprovalSettled { approval_id: "a1".into(), outcome: "approved".into() },
+            E::Refrozen { tools: 7, skills: 2, changes: vec!["a".into(), "b".into()], runs: vec![("skip".into(), "me".into())] },
+            E::Compacted { tokens_before: 1000, tokens_after: 200, compacted_messages: 15 },
+            E::CompactionSkipped { reason: "small".into() },
+            E::SchemasOverBudget { schema_tokens: 5000, budget_tokens: 4000 },
+            E::HookFailed { hook: "lint".into(), event: "stop".into(), detail: "exit 1".into() },
+            E::TurnRefused { hook: "check".into(), reason: "fail".into(), continuation: 1, continuations_left: 2 },
+            E::TurnVerified { hooks: vec!["h1".into(), "h2".into()] },
+            E::SteerAccepted { text: "go".into() },
+            E::SteerBlocked { text: "go".into(), reason: "busy".into() },
+            E::Done { stop_reason: "stop".into() },
+            E::Error { message: "boom".into() },
+        ];
+        let mut streamed = Vec::new();
+        let mut expected_stream = String::new();
+        for ev in all_events {
+            let envelope = AgentEventEnvelope { session_id: "s-\"1\"\\\n…".into(), event: ev };
+            let reference = serde_json::to_string(&RefEnvelope { session_id: &envelope.session_id, event: &envelope.event }).unwrap();
+            let manual_ser = serde_json::to_string(&envelope).unwrap();
+            let direct = envelope.to_json_line().unwrap();
+            let mut buf = Vec::new();
+            envelope.write_json_line(&mut buf).unwrap();
+            let written = String::from_utf8(buf).unwrap();
+            assert_eq!(written, reference, "write_json_line mismatch");
+            assert_eq!(direct, reference, "to_json_line mismatch");
+            assert_eq!(manual_ser, reference, "manual Serialize mismatch");
+            envelope.write_json_line(&mut streamed).unwrap();
+            streamed.push(b'\n');
+            expected_stream.push_str(&reference);
+            expected_stream.push('\n');
+        }
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected_stream);
+
+        // Exhaustive ASCII byte 0x00..=0x7F escaping parity with serde_json.
+        let all_ascii: String = (0u8..=0x7F).map(char::from).collect();
+        let mut esc_buf = Vec::new();
+        write_json_str(&mut esc_buf, &all_ascii);
+        assert_eq!(String::from_utf8(esc_buf).unwrap(), serde_json::to_string(&all_ascii).unwrap());
+    }
+
+    #[test]
+    fn hash_bytes_full_coverage_and_single_byte_avalanche() {
+        let seed = 0x517c_c1b7_2722_0a95u64;
+        // Every stripe/chunk/tail boundary length: flipping any single byte changes the hash.
+        for len in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 32, 33, 40, 63, 64, 65, 95, 96, 127, 128, 257] {
+            let base: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(73) ^ 0x5a) as u8).collect();
+            let h0 = hash_bytes(seed, &base);
+            let mut total_bits = 0u64;
+            for pos in 0..len {
+                for mask in [0x01u8, 0x80u8] {
+                    let mut flipped = base.clone();
+                    flipped[pos] ^= mask;
+                    let h1 = hash_bytes(seed, &flipped);
+                    assert_ne!(h1, h0, "collision on len={len} pos={pos} mask={mask:#x}");
+                    total_bits += u64::from((h0 ^ h1).count_ones());
+                }
+            }
+            if len == 257 {
+                let mean = total_bits as f64 / (len as f64 * 2.0);
+                assert!((24.0..=40.0).contains(&mean), "weak avalanche mean={mean:.2} bits");
+            }
+        }
+        // Swapping 8-byte words or 16-byte lanes inside a 64-byte stripe changes the hash.
+        let mut stripe = [0u8; 64];
+        for (i, b) in stripe.iter_mut().enumerate() { *b = i as u8 + 1; }
+        let mut swap8 = stripe;
+        swap8[0..8].copy_from_slice(&stripe[8..16]);
+        swap8[8..16].copy_from_slice(&stripe[0..8]);
+        assert_ne!(hash_bytes(seed, &stripe), hash_bytes(seed, &swap8));
+        let mut swap16 = stripe;
+        swap16[0..16].copy_from_slice(&stripe[16..32]);
+        swap16[16..32].copy_from_slice(&stripe[0..16]);
+        assert_ne!(hash_bytes(seed, &stripe), hash_bytes(seed, &swap16));
     }
 }

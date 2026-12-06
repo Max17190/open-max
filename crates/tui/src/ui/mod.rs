@@ -4,6 +4,8 @@ pub mod extensions;
 pub mod markdown;
 pub mod memory;
 pub mod model_picker;
+#[allow(dead_code)]
+pub(crate) mod picker;
 pub mod screen;
 #[cfg(test)]
 pub mod screen_model;

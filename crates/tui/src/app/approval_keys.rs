@@ -1,197 +1,155 @@
-//! Which keys answer the approval card.
-//!
-//! While a card waits, a sentence typed ahead of it must not answer it with
-//! its first matching letter. The rule: a letter answers the card only when
-//! a frame has shown the card for [`SETTLE`] and no letter arrived in the
-//! [`SETTLE`] before it, and is not the terminal repeating a held key. Every
-//! other letter goes to the draft, so nothing typed is lost. Widening the
-//! project to auto is a step of its own, held to the same rule and confirmed
-//! with another key than the one that opened it, so a held key cannot take
-//! both steps: `a`, then `y`. Keys that are not letters,
-//! such as Esc, answer at once; a click answers a card that has settled when
-//! it is not part of a double click.
+//! Approval-card key settle guard, two-step auto confirmation, and hit regions.
 
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::{
+    layout::Rect,
+    text::{Line, Span},
+};
 
-use crate::theme;
+use super::{sline, DIM};
+use crate::{theme, ui::text::clip};
 
-/// How long a card is on screen, and how long after the last letter, before
-/// a letter answers it.
-pub(super) const SETTLE: Duration = Duration::from_millis(300);
+pub(crate) const SETTLE: Duration = Duration::from_millis(300);
 
-/// What the card is asking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Step {
-    /// Allow once, auto for the project, or deny.
+pub(crate) enum Step {
     #[default]
     Choose,
-    /// Whether to save auto for the project.
     ConfirmAuto,
 }
 
-/// What a key or a click on the card does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Answer {
+pub(crate) enum Answer {
     AllowOnce,
-    /// Ask to confirm auto for the project.
     AskAuto,
-    /// Save auto for the project and allow this call.
     ConfirmAuto,
-    /// Leave the confirmation for the card's choices.
     Back,
     Deny,
 }
+use Answer::*;
 
 impl Answer {
-    /// Whether it allows the call, now or one step on.
-    pub(super) fn affirmative(self) -> bool {
-        matches!(self, Answer::AllowOnce | Answer::AskAuto | Answer::ConfirmAuto)
+    pub(crate) fn affirmative(self) -> bool {
+        matches!(self, AllowOnce | AskAuto | ConfirmAuto)
     }
 }
 
-/// When the card was shown and when the latest letter arrived.
+type Spec = (
+    &'static [(&'static str, Answer)],
+    &'static str,
+    &'static str,
+);
+const STEPS: [Spec; 2] = [
+    (
+        &[
+            ("[y] Allow once", AllowOnce),
+            (" [a] Auto for project…", AskAuto),
+            (" [n] Deny", Deny),
+        ],
+        "typing goes to the draft; pause before a key answers",
+        "y allow once · a then y: auto for project · n deny",
+    ),
+    (
+        &[
+            ("[y] Yes, auto for project", ConfirmAuto),
+            (" [esc] Back", Back),
+        ],
+        "auto is saved for this project: no call asks again",
+        "y confirm auto for project · esc back",
+    ),
+];
+
 #[derive(Debug, Default)]
-pub(super) struct ApprovalKeys {
+pub(crate) struct ApprovalKeys {
     shown: Option<Instant>,
     last_letter: Option<Instant>,
     step: Step,
 }
-
 impl ApprovalKeys {
-    pub(super) fn step(&self) -> Step {
+    pub(crate) fn step(&self) -> Step {
         self.step
     }
-
-    /// Put `step` up. No key answers it until a frame has shown it.
-    pub(super) fn show(&mut self, step: Step) {
-        self.step = step;
-        self.shown = None;
+    pub(crate) fn show(&mut self, step: Step) {
+        (self.step, self.shown) = (step, None);
     }
-
-    /// A frame showed the card at `now`; the first one counts.
-    pub(super) fn drawn(&mut self, now: Instant) {
+    pub(crate) fn drawn(&mut self, now: Instant) {
         self.shown.get_or_insert(now);
     }
-
-    /// Whether the card has been on screen for [`SETTLE`].
-    pub(super) fn settled(&self, now: Instant) -> bool {
-        self.shown.is_some_and(|at| now.saturating_duration_since(at) >= SETTLE)
+    pub(crate) fn settled(&self, now: Instant) -> bool {
+        self.shown
+            .is_some_and(|t| now.saturating_duration_since(t) >= SETTLE)
     }
-
-    /// Record a letter arriving at `now`, wherever it goes, and say whether
-    /// it may answer the card: only after a pause, on a settled card.
-    pub(super) fn letter(&mut self, now: Instant) -> bool {
-        let paused = self.last_letter.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE);
+    pub(crate) fn letter(&mut self, now: Instant) -> bool {
+        let ok = self
+            .last_letter
+            .is_none_or(|t| now.saturating_duration_since(t) >= SETTLE);
         self.last_letter = Some(now);
-        paused && self.settled(now)
+        ok && self.settled(now)
     }
-
-    /// Put the card on screen for the settle time already, with no letter
-    /// since, as a person looking at it before they answer.
     #[cfg(test)]
-    pub(super) fn settle(&mut self) {
-        self.shown = Some(Instant::now() - 2 * SETTLE);
-        self.last_letter = None;
+    pub(crate) fn settle(&mut self) {
+        (self.shown, self.last_letter) = (Some(Instant::now() - 2 * SETTLE), None);
     }
 }
 
-/// Whether the key types a character into the draft.
-pub(super) fn is_letter(key: &KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char(_)) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+fn plain(k: &KeyEvent) -> bool {
+    !k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
-
-/// Whether the key edits the draft within its line, as a correction to text
-/// typed ahead of the card does: those go to the draft too.
-pub(super) fn edits_draft(key: &KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End)
-        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+pub(crate) fn is_letter(k: &KeyEvent) -> bool {
+    matches!(k.code, KeyCode::Char(_)) && plain(k)
 }
-
-/// The answer `key` gives at `step`, if any.
-pub(super) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
-    let KeyCode::Char(c) = key.code else {
-        return match (step, key.code) {
-            (Step::Choose, KeyCode::Esc) => Some(Answer::Deny),
-            (Step::ConfirmAuto, KeyCode::Esc) => Some(Answer::Back),
-            _ => None,
-        };
+pub(crate) fn edits_draft(k: &KeyEvent) -> bool {
+    use KeyCode::*;
+    matches!(k.code, Backspace | Delete | Left | Right | Home | End) && plain(k)
+}
+pub(crate) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
+    let ch = match key.code {
+        KeyCode::Esc => '\x1b',
+        KeyCode::Char(c) if is_letter(key) => c.to_ascii_lowercase(),
+        _ => return None,
     };
-    if !is_letter(key) {
-        return None;
-    }
-    match (step, c.to_ascii_lowercase()) {
-        (Step::Choose, 'y') => Some(Answer::AllowOnce),
-        (Step::Choose, 'a') => Some(Answer::AskAuto),
-        (Step::Choose, 'n') => Some(Answer::Deny),
-        (Step::ConfirmAuto, 'y') => Some(Answer::ConfirmAuto),
+    match (step, ch) {
+        (Step::Choose, 'y') => Some(AllowOnce),
+        (Step::Choose, 'a') => Some(AskAuto),
+        (Step::Choose, 'n' | '\x1b') => Some(Deny),
+        (Step::ConfirmAuto, 'y') => Some(ConfirmAuto),
+        (Step::ConfirmAuto, '\x1b') => Some(Back),
         _ => None,
     }
 }
-
-/// The choice line's labels at `step`, in the order of its click targets.
-fn labels(step: Step) -> &'static [&'static str] {
-    match step {
-        Step::Choose => &["[y] Allow once", " [a] Auto for project…", " [n] Deny"],
-        Step::ConfirmAuto => &["[y] Yes, auto for project", " [esc] Back"],
-    }
+pub(super) fn click_answer(step: Step, i: usize) -> Option<Answer> {
+    STEPS[step as usize].0.get(i).map(|&(_, a)| a)
 }
-
-/// The answer a click on the `index`th label gives at `step`.
-pub(super) fn click_answer(step: Step, index: usize) -> Option<Answer> {
-    match (step, index) {
-        (Step::Choose, 0) => Some(Answer::AllowOnce),
-        (Step::Choose, 1) => Some(Answer::AskAuto),
-        (Step::Choose, 2) => Some(Answer::Deny),
-        (Step::ConfirmAuto, 0) => Some(Answer::ConfirmAuto),
-        (Step::ConfirmAuto, 1) => Some(Answer::Back),
-        _ => None,
-    }
+pub(super) fn hint_line(step: Step, w: usize) -> Line<'static> {
+    sline(clip(STEPS[step as usize].1, w), DIM)
 }
-
-/// The line above the choices: what typing does, or what auto means.
-pub(super) fn hint_line(step: Step, width: usize) -> Line<'static> {
-    let text = match step {
-        Step::Choose => "typing goes to the draft; pause before a key answers",
-        Step::ConfirmAuto => "auto is saved for this project: no call asks again",
-    };
-    Line::from(Span::styled(crate::ui::text::clip(text, width), Style::default().fg(theme::DIM)))
-}
-
-/// The status line's hint while the card is up.
 pub(super) fn status_hint(step: Step) -> &'static str {
-    match step {
-        Step::Choose => "y allow once · a then y: auto for project · n deny",
-        Step::ConfirmAuto => "y confirm auto for project · esc back",
-    }
+    STEPS[step as usize].2
 }
-
-/// The card's last line: the choices, the first one bold.
 pub(super) fn choice_line(step: Step) -> Line<'static> {
-    let spans = labels(step).iter().enumerate().map(|(index, label)| {
-        let style = if index == 0 { theme::WARN_BOLD } else { Style::default().fg(theme::DIM) };
-        Span::styled(*label, style)
-    });
-    Line::from(spans.collect::<Vec<_>>())
+    let st = [theme::WARN_BOLD, DIM];
+    let it = STEPS[step as usize].0.iter().enumerate();
+    Line::from(
+        it.map(|(i, &(l, _))| Span::styled(l, st[usize::from(i > 0)]))
+            .collect::<Vec<_>>(),
+    )
 }
-
-/// Where each label of the choice line drawn on `row` sits, clipped to it.
 pub(super) fn hit_regions(step: Step, row: Rect) -> [Option<Rect>; 3] {
     let mut hits = [None; 3];
     if row.height == 0 {
         return hits;
     }
     let mut x = row.x;
-    for (index, label) in labels(step).iter().enumerate() {
-        let width = label.chars().count().min(row.right().saturating_sub(x) as usize);
-        if width > 0 {
-            hits[index] = Some(Rect { x, y: row.y, width: width as u16, height: 1 });
+    for (i, &(label, _)) in STEPS[step as usize].0.iter().enumerate() {
+        let rem = row.right().saturating_sub(x) as usize;
+        let w = label.chars().count().min(rem);
+        if w > 0 {
+            hits[i] = Some(Rect::new(x, row.y, w as u16, 1));
         }
-        x = x.saturating_add(width as u16);
+        x = x.saturating_add(w as u16);
     }
     hits
 }

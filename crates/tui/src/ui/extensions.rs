@@ -13,12 +13,20 @@ fn split_base_url(base_url: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = match s.split_once("://") {
         Some((raw, rest)) if raw.eq_ignore_ascii_case("https") => ("https://", rest),
         Some((raw, rest)) if raw.eq_ignore_ascii_case("http") => ("http://", rest),
+        Some((raw, rest))
+            if !raw.is_empty()
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            (&s[..raw.len() + 3], rest)
+        }
         _ => ("", s),
     };
     if rest.is_empty() {
         return None;
     }
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };

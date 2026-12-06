@@ -2,11 +2,14 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::theme;
-use crate::ui::text::TAB_WIDTH;
+use crate::ui::text::{
+    ascii_wrap_cut, indent_cells, indent_span, is_printable_ascii, push_indent_spans,
+};
 use crate::ui::transcript::{hanging_indent, wrap_lines};
 
-// Marks fence language headers so transcript copy paths strip them without touching code spans.
 pub const FENCE_LABEL: Style = Style::new().fg(theme::DIM);
+const RULE_LINE: &str = "────────────────────────";
+pub(crate) const KEEP_ROWS: usize = 1_024;
 
 #[derive(Default)]
 pub struct LineState {
@@ -14,82 +17,75 @@ pub struct LineState {
 }
 
 pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
-    let trimmed = raw.trim_start();
+    let (trimmed, dim) = (raw.trim_start(), Style::new().fg(theme::DIM));
+    let rail = |s: String, style| {
+        Some(Line::from(vec![
+            Span::styled("│ ", dim),
+            Span::styled(s, style),
+        ]))
+    };
     if let Some(info) = trimmed.strip_prefix("```") {
         st.in_fence = !st.in_fence;
-        let language = info.split_whitespace().next().filter(|_| st.in_fence)?;
-        return Some(Line::from(vec![
-            Span::styled("│ ", Style::new().fg(theme::DIM)),
-            Span::styled(language.to_string(), FENCE_LABEL),
-        ]));
+        return rail(
+            info.split_whitespace()
+                .next()
+                .filter(|_| st.in_fence)?
+                .to_owned(),
+            FENCE_LABEL,
+        );
     }
-
     if st.in_fence {
-        return Some(Line::from(vec![
-            Span::styled("│ ", Style::new().fg(theme::DIM)),
-            Span::styled(raw.to_string(), Style::new().fg(theme::CODE)),
-        ]));
+        return rail(raw.to_owned(), Style::new().fg(theme::CODE));
     }
-
-    if let Some(rest) = strip_heading(trimmed) {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
         return Some(Line::from(Span::styled(
-            rest.to_string(),
+            trimmed[hashes + 1..].to_owned(),
             theme::ACCENT_BOLD,
         )));
     }
-    if trimmed == "---" || trimmed == "***" {
-        return Some(Line::from(Span::styled(
-            "─".repeat(24),
-            Style::new().fg(theme::DIM),
-        )));
+    if matches!(trimmed, "---" | "***") {
+        return Some(Line::from(Span::styled(RULE_LINE, dim)));
     }
     if let Some(rest) = trimmed.strip_prefix("> ") {
-        let mut spans = vec![Span::styled("▎", Style::new().fg(theme::DIM))];
+        let mut spans = vec![Span::styled("▎", dim)];
         spans.extend(inline(rest, theme::DIM_ITALIC));
         return Some(Line::from(spans));
     }
-
     let indent = indent_cells(&raw[..raw.len() - trimmed.len()]);
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-        let mut spans = vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled("• ", Style::new().fg(theme::ACCENT)),
-        ];
-        spans.extend(inline(&trimmed[2..], Style::new()));
-        return Some(Line::from(spans));
+    let (bullet, body) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .map_or((false, trimmed), |r| (true, r));
+    if !bullet && indent == 0 {
+        return Some(Line::from(inline(body, Style::new())));
     }
-    if indent == 0 {
-        return Some(Line::from(inline(trimmed, Style::new())));
+    let mut spans = Vec::with_capacity(2 + usize::from(bullet));
+    spans.push(indent_span(indent));
+    if bullet {
+        spans.push(Span::styled("• ", Style::new().fg(theme::ACCENT)));
     }
-    let mut spans = vec![Span::raw(" ".repeat(indent))];
-    spans.extend(inline(trimmed, Style::new()));
+    spans.extend(inline(body, Style::new()));
     Some(Line::from(spans))
 }
 
 pub fn render(text: &str) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
     let mut st = LineState::default();
-    for raw in text.lines() {
-        if let Some(line) = render_line(raw, &mut st) {
-            out.push(line);
-        }
-    }
-    out
+    text.lines()
+        .filter_map(|raw| render_line(raw, &mut st))
+        .collect()
 }
 
-// A text must extend the text of the update before it, or be shorter (which starts over).
 #[derive(Default)]
 pub struct StreamingMarkdown {
     width: u16,
     text_len: usize,
-    // Always at a `\n` boundary (or 0).
     committed_bytes: usize,
+    committed_hash: u64,
+    partial_hash: u64,
     state: LineState,
     complete_md: Vec<Line<'static>>,
-    // The row count of complete_md[..=i] at `width`, for each line measured.
     ends: Vec<usize>,
-    // complete_wrapped holds the rows of complete_md[kept..], about the last KEEP_ROWS; the lines above are counted,
-    // and a frame that paints some of them wraps those lines alone into `view`, from line `view_from`.
     kept: usize,
     complete_wrapped: Vec<Line<'static>>,
     view_from: usize,
@@ -98,35 +94,52 @@ pub struct StreamingMarkdown {
     grow: Option<Grow>,
 }
 
-pub(crate) const KEEP_ROWS: usize = 1_024;
+#[inline]
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mix = |h: u64, v: u64| (h ^ v).rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut h = (b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+    let (chunks, rem) = b.as_chunks::<8>();
+    for c in chunks {
+        h = mix(h, u64::from_le_bytes(*c));
+    }
+    if !rem.is_empty() {
+        h = mix(h, rem.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x)));
+    }
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn partial_hash(b: &[u8]) -> u64 {
+    if b.len() <= 4_096 {
+        return hash_bytes(b);
+    }
+    let mut h = (hash_bytes(&b[..64]) ^ b.len() as u64)
+        .rotate_left(27)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    for i in (64..=b.len() - 72).step_by((b.len() / 16).max(8)) {
+        let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        h = (h ^ w).rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    (h ^ hash_bytes(&b[b.len() - 64..])) ^ (h >> 31)
+}
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static KEEP_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static GROWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn keep_rows() -> usize {
-    #[cfg(test)]
-    if let Some(rows) = KEEP_OVERRIDE.with(std::cell::Cell::get) {
-        return rows;
-    }
-    KEEP_ROWS
-}
-
-// How the partial line's rows grow while appended text only lengthens its last span.
 #[derive(Clone, Copy)]
-struct Grow {
-    content_at: usize,
-    style: Style,
-    indent: usize,
-    rail: Option<Style>,
-    fence: bool,
-}
+struct Grow(usize, Style, usize, Option<Style>, bool);
 
 impl Grow {
-    // Only a head that no appended text can turn into another kind of line (a fence, heading, rule, quote or item)
-    // or give another hanging indent, wrapped to more than one row and ending in ASCII so no grapheme spans the join.
-    fn of(partial: &str, line: &Line<'static>, rows: usize, width: u16, fence: bool) -> Option<Grow> {
+    fn of(
+        partial: &str,
+        line: &Line<'static>,
+        rows: usize,
+        width: u16,
+        fence: bool,
+    ) -> Option<Self> {
         if rows < 2 || !partial.ends_with(|c: char| c.is_ascii()) {
             return None;
         }
@@ -134,180 +147,207 @@ impl Grow {
         let settled = if fence {
             t.bytes().take(3).any(|b| b != b'`')
         } else {
-            !partial.contains(['`', '*']) && !t.bytes().all(|b| b == b'#') && !matches!(t, "-" | "--" | "---" | ">")
+            !partial.contains(['`', '*'])
+                && !t.bytes().all(|b| b == b'#')
+                && !matches!(t, "-" | "--" | "---" | ">")
         };
         let (content, head) = line.spans.split_last()?;
-        let content_at = partial.len().checked_sub(content.content.len())?;
-        if !settled || partial.get(content_at..)? != content.content {
+        let at = partial.len().checked_sub(content.content.len())?;
+        if !settled || partial.get(at..)? != content.content {
             return None;
         }
         let mut probe: String = head.iter().map(|s| s.content.as_ref()).collect();
         probe.push_str(content.content.get(..64).unwrap_or(&content.content));
         let rest = probe.trim_start_matches([' ', '\t']);
-        let mut chars = rest.chars();
-        let indent_settled = match (chars.next(), chars.next()) {
-            (Some('│'), Some(' ')) => chars.as_str().bytes().any(|b| !matches!(b, b' ' | b'\t')),
-            (Some(d), Some(_)) if d.is_ascii_digit() => rest.len() >= rest.bytes().take_while(u8::is_ascii_digit).count() + 2,
+        let mut cs = rest.chars();
+        let ok = match (cs.next(), cs.next()) {
+            (Some('│'), Some(' ')) => cs.as_str().bytes().any(|b| !matches!(b, b' ' | b'\t')),
+            (Some(d), Some(_)) if d.is_ascii_digit() => {
+                rest.len() >= rest.bytes().take_while(u8::is_ascii_digit).count() + 2
+            }
             (_, second) => second.is_some(),
         };
-        indent_settled.then(|| Grow {
-            content_at,
-            style: content.style,
-            indent: hanging_indent(&probe, width.max(8) as usize),
-            rail: (line.spans.len() >= 2 && line.spans[0].content == "│ ").then_some(line.spans[0].style),
-            fence,
+        let rail =
+            (line.spans.len() >= 2 && line.spans[0].content == "│ ").then_some(line.spans[0].style);
+        ok.then(|| {
+            Self(
+                at,
+                content.style,
+                hanging_indent(&probe, width.max(8) as usize),
+                rail,
+                fence,
+            )
         })
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static GROWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl StreamingMarkdown {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-
     pub fn text_len(&self) -> usize {
         self.text_len
     }
-
     fn row_of(&self, line: usize) -> usize {
         line.checked_sub(1).map_or(0, |i| self.ends[i])
     }
-
-    // The complete lines' row count and the partial line's rows.
     pub fn rows(&self) -> (usize, &[Line<'static>]) {
         (self.row_of(self.ends.len()), &self.partial_wrapped)
     }
-
     #[cfg(test)]
     pub fn held_rows(&self) -> usize {
         self.complete_wrapped.len() + self.view.len()
     }
 
-    // The reply's rows from..to, complete then partial; those above the rows kept for the end are wrapped first.
     pub fn rows_in(&mut self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
         let (complete, partial) = (self.rows().0, self.partial_wrapped.len());
         let (lo, hi) = (from.min(complete), to.max(from).min(complete));
-        self.reach(lo, hi);
-        let at = |row: usize| row.saturating_sub(complete).min(partial);
-        self.complete_rows(lo, hi).chain(&self.partial_wrapped[at(from)..at(to).max(at(from))])
-    }
-
-    fn complete_rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
-        let (view_at, kept_at) = (self.row_of(self.view_from), self.row_of(self.kept));
-        let view_to = to.min(kept_at).min(view_at + self.view.len());
-        debug_assert!(from >= to.min(kept_at) || (from >= view_at && view_to >= to.min(kept_at)), "complete rows {from}..{to} not held");
-        let in_view = self.view.get(from.saturating_sub(view_at)..view_to.saturating_sub(view_at)).unwrap_or_default();
-        let held = from.max(kept_at) - kept_at..to.max(kept_at) - kept_at;
-        in_view.iter().chain(self.complete_wrapped.get(held).unwrap_or_default())
-    }
-
-    // Holds the complete rows from..to for a frame that paints them: those above the rows kept for the end are wrapped
-    // into the view, a screen to either side, unless it holds them already.
-    fn reach(&mut self, from: usize, to: usize) {
-        let kept_at = self.row_of(self.kept);
-        let to = to.min(kept_at);
-        let view_at = self.row_of(self.view_from);
-        if from >= to || (from >= view_at && to <= view_at + self.view.len()) {
-            return;
+        let (kept_at, view_at) = (self.row_of(self.kept), self.row_of(self.view_from));
+        let need_to = hi.min(kept_at);
+        if lo < need_to && !(lo >= view_at && need_to <= view_at + self.view.len()) {
+            let m = need_to - lo;
+            let first = self.ends.partition_point(|&e| e <= lo.saturating_sub(m));
+            let last = (self.ends.partition_point(|&e| e < need_to + m) + 1).min(self.kept);
+            self.view = wrap_lines(&self.complete_md[first..last.max(first)], self.width);
+            self.view_from = first;
         }
-        let margin = to - from;
-        let first = self.ends.partition_point(|&end| end <= from.saturating_sub(margin));
-        let last = (self.ends.partition_point(|&end| end < to + margin) + 1).min(self.kept);
-        self.view = wrap_lines(&self.complete_md[first..last.max(first)], self.width);
-        self.view_from = first;
+        let vat = self.row_of(self.view_from);
+        let in_view = self
+            .view
+            .get(lo.saturating_sub(vat)..need_to.min(vat + self.view.len()).saturating_sub(vat))
+            .unwrap_or_default();
+        let held = lo.max(kept_at) - kept_at..hi.max(kept_at) - kept_at;
+        let at = |r: usize| r.saturating_sub(complete).min(partial);
+        in_view
+            .iter()
+            .chain(self.complete_wrapped.get(held).unwrap_or_default())
+            .chain(&self.partial_wrapped[at(from)..at(to).max(at(from))])
+    }
+
+    fn sync_committed(&mut self, text: &str, width: Option<u16>) -> (bool, usize) {
+        let (cb, tl, b) = (self.committed_bytes, self.text_len, text.as_bytes());
+        let same = text.len() >= tl
+            && text.is_char_boundary(cb)
+            && text.is_char_boundary(tl)
+            && (cb == 0 || (b[cb - 1] == b'\n' && hash_bytes(&b[..cb]) == self.committed_hash))
+            && (tl == cb || partial_hash(&b[cb..tl]) == self.partial_hash);
+        if !same {
+            self.clear();
+        }
+        let width_changed = width.is_some_and(|w| w != self.width);
+        if let Some(w) = width {
+            self.width = w;
+        }
+        let (committed, scanned) = (
+            self.committed_bytes,
+            self.text_len.max(self.committed_bytes),
+        );
+        if let Some(nl) = text[scanned..].rfind('\n') {
+            let end = scanned + nl + 1;
+            for raw in text[committed..end].split_inclusive('\n') {
+                let line = raw
+                    .strip_suffix('\n')
+                    .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+                if let Some(r) = render_line(line, &mut self.state) {
+                    self.complete_md.push(r);
+                }
+            }
+            self.committed_bytes = end;
+        }
+        (width_changed, committed)
     }
 
     pub fn update(&mut self, text: &str, width: u16) {
-        if text.len() < self.text_len {
-            self.clear();
-        }
-        let width_changed = width != self.width;
-        self.width = width;
-        let committed = self.committed_bytes;
-        self.commit_complete_lines(text);
-
+        let (width_changed, committed) = self.sync_committed(text, Some(width));
         if width_changed {
-            (self.kept, self.complete_wrapped, self.view_from, self.view) = (0, Vec::new(), 0, Vec::new());
+            (self.kept, self.view_from) = (0, 0);
+            self.complete_wrapped.clear();
+            self.view.clear();
             self.ends.clear();
         }
-        // Each line is wrapped alone for its exact height; only about the last KEEP_ROWS rows are held.
-        let keep = keep_rows();
+        let keep = KEEP_ROWS;
+        #[cfg(test)]
+        let keep = KEEP_OVERRIDE.with(std::cell::Cell::get).unwrap_or(keep);
         while let Some(line) = self.complete_md.get(self.ends.len()) {
             let rows = wrap_lines(std::slice::from_ref(line), width);
             self.ends.push(self.row_of(self.ends.len()) + rows.len());
             self.complete_wrapped.extend(rows);
             if self.complete_wrapped.len() > 2 * keep {
-                let first = self.row_of(self.kept);
-                let held = self.complete_wrapped.len();
-                self.kept += self.ends[self.kept..].partition_point(|&end| end - first <= held - keep);
-                self.complete_wrapped.drain(..self.row_of(self.kept) - first);
+                let (first, held) = (self.row_of(self.kept), self.complete_wrapped.len());
+                self.kept += self.ends[self.kept..].partition_point(|&e| e - first <= held - keep);
+                self.complete_wrapped
+                    .drain(..self.row_of(self.kept) - first);
             }
         }
-
-        let grown = !width_changed && committed == self.committed_bytes && self.grow_partial(text);
-        if !grown {
+        if width_changed || committed != self.committed_bytes || !self.grow_partial(text) {
             self.partial_wrapped.clear();
             self.grow = None;
             let partial = &text[self.committed_bytes..];
             let mut tmp = LineState {
                 in_fence: self.state.in_fence,
             };
-            if let Some(line) = Some(partial).filter(|p| !p.is_empty()).and_then(|p| render_line(p, &mut tmp)) {
-                self.partial_wrapped = wrap_lines(std::slice::from_ref(&line), width);
-                self.grow = Grow::of(partial, &line, self.partial_wrapped.len(), width, self.state.in_fence);
+            if !partial.is_empty() {
+                if let Some(line) = render_line(partial, &mut tmp) {
+                    self.partial_wrapped = wrap_lines(std::slice::from_ref(&line), width);
+                    self.grow = Grow::of(
+                        partial,
+                        &line,
+                        self.partial_wrapped.len(),
+                        width,
+                        self.state.in_fence,
+                    );
+                }
             }
         }
+        let (b, cb) = (text.as_bytes(), self.committed_bytes);
+        if cb != committed {
+            self.committed_hash = if cb == 0 { 0 } else { hash_bytes(&b[..cb]) };
+        }
         self.text_len = text.len();
+        self.partial_hash = if self.text_len > cb {
+            partial_hash(&b[cb..self.text_len])
+        } else {
+            0
+        };
     }
 
-    // Appending printable ASCII to a partial line whose head is settled leaves every row but the last as it was, since
-    // greedy wrapping decides each earlier row from text before the old end; so only the last row is wrapped again.
     fn grow_partial(&mut self, text: &str) -> bool {
-        let Some(g) = self.grow else { return false };
-        let partial = &text[self.committed_bytes..];
-        let old_end = self.text_len - self.committed_bytes;
+        let Some(Grow(at, style, indent, rail, fence)) = self.grow else {
+            return false;
+        };
+        let (partial, old_end) = (
+            &text[self.committed_bytes..],
+            self.text_len - self.committed_bytes,
+        );
         let added = &partial.as_bytes()[old_end..];
-        let markers = |b: &u8| !g.fence && matches!(b, b'`' | b'*');
-        if added.iter().any(|b| !(0x20..0x7f).contains(b) || markers(b)) {
+        if !is_printable_ascii(added) || (!fence && memchr::memchr2(b'`', b'*', added).is_some()) {
             return false;
         }
-        let inserted = match (g.indent, g.rail) {
-            (0, _) => 0,
-            (2.., Some(_)) => 2,
-            _ => 1,
+        let ins = usize::from(indent > 0) + usize::from(indent >= 2 && rail.is_some());
+        let Some(last) = self.partial_wrapped.last() else {
+            return false;
         };
-        let Some(last) = self.partial_wrapped.last() else { return false };
-        let [row] = &last.spans[inserted.min(last.spans.len())..] else { return false };
-        let len = row.content.len();
-        let Some(start) = old_end.checked_sub(len).filter(|&s| s >= g.content_at) else { return false };
+        let [row] = &last.spans[ins.min(last.spans.len())..] else {
+            return false;
+        };
+        let Some(start) = old_end.checked_sub(row.content.len()).filter(|&s| s >= at) else {
+            return false;
+        };
         let region = &partial.as_bytes()[start..old_end];
-        if row.style != g.style || region != row.content.as_bytes() || !region.iter().all(|b| (0x20..0x7f).contains(b)) {
+        if row.style != style || region != row.content.as_bytes() || !is_printable_ascii(region) {
             return false;
         }
         self.partial_wrapped.pop();
-        let bytes = partial.as_bytes();
-        let avail = self.width.max(8) as usize - g.indent;
-        let mut from = start;
+        let (bytes, avail, mut from) = (
+            partial.as_bytes(),
+            self.width.max(8) as usize - indent,
+            start,
+        );
         while from < bytes.len() {
-            let end = (from + avail).min(bytes.len());
-            let cut = if end == bytes.len() {
-                end
-            } else {
-                bytes[from + 1..end].iter().rposition(|&b| b == b' ').map_or(end, |s| from + s + 2)
-            };
-            let mut spans = Vec::with_capacity(inserted + 1);
-            if let (2.., Some(rail)) = (g.indent, g.rail) {
-                spans.push(Span::styled("│ ", rail));
-                spans.push(Span::raw(" ".repeat(g.indent - 2)));
-            } else if g.indent > 0 {
-                spans.push(Span::raw(" ".repeat(g.indent)));
-            }
-            spans.push(Span::styled(partial[from..cut].to_owned(), g.style));
+            let cut = ascii_wrap_cut(bytes, from, avail);
+            let mut spans = Vec::with_capacity(ins + 1);
+            push_indent_spans(&mut spans, indent, rail);
+            spans.push(Span::styled(partial[from..cut].to_owned(), style));
             self.partial_wrapped.push(Line::from(spans));
             from = cut;
         }
@@ -316,28 +356,8 @@ impl StreamingMarkdown {
         true
     }
 
-    fn commit_complete_lines(&mut self, text: &str) {
-        let scanned = self.text_len.max(self.committed_bytes);
-        let Some(last_nl) = text[scanned..].rfind('\n') else {
-            return;
-        };
-        let commit_end = scanned + last_nl + 1;
-        for raw in text[self.committed_bytes..commit_end].split_inclusive('\n') {
-            let line = raw
-                .strip_suffix('\n')
-                .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
-            if let Some(rendered) = render_line(line, &mut self.state) {
-                self.complete_md.push(rendered);
-            }
-        }
-        self.committed_bytes = commit_end;
-    }
-
     pub fn finish(&mut self, text: &str) -> Vec<Line<'static>> {
-        if text.len() < self.text_len {
-            self.clear();
-        }
-        self.commit_complete_lines(text);
+        self.sync_committed(text, None);
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
             if let Some(line) = render_line(partial, &mut self.state) {
@@ -356,69 +376,46 @@ impl StreamingMarkdown {
     }
 }
 
-fn indent_cells(lead: &str) -> usize {
-    lead.chars()
-        .map(|ch| if ch == '\t' { TAB_WIDTH } else { 1 })
-        .sum()
-}
-
-fn strip_heading(line: &str) -> Option<&str> {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    (1..=6)
-        .contains(&hashes)
-        .then(|| line[hashes..].strip_prefix(' '))
-        .flatten()
-}
-
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let bytes = text.as_bytes();
     let Some(mut i) = text.find(['`', '*']) else {
         return vec![Span::styled(text.to_owned(), base)];
     };
-    let mut spans = Vec::new();
-    let mut plain_start = 0usize;
-
-    while let Some(rel) = text[i..].find(['`', '*']) {
-        i += rel;
-        let hit = if bytes[i] == b'`' {
-            text[i + 1..]
-                .find('`')
-                .map(|e| (i, i + 2 + e, i + 2 + e, base.fg(theme::CODE)))
-        } else if bytes.get(i + 1) == Some(&b'*') {
-            text[i + 2..].find("**").map(|e| {
-                (
-                    i + 2,
-                    i + 2 + e,
-                    i + 4 + e,
-                    base.add_modifier(Modifier::BOLD),
-                )
-            })
-        } else {
-            text[i + 1..].find('*').filter(|&e| e > 0).map(|e| {
-                (
-                    i + 1,
-                    i + 1 + e,
-                    i + 2 + e,
-                    base.add_modifier(Modifier::ITALIC),
-                )
-            })
-        };
-        if let Some((start, end, next, style)) = hit {
-            if plain_start < i {
-                spans.push(Span::styled(text[plain_start..i].to_owned(), base));
+    let (mut spans, mut plain_start) = (Vec::new(), 0);
+    loop {
+        if bytes[i..].starts_with(b"``") || bytes[i..].starts_with(b"****") {
+            let ch = bytes[i];
+            while bytes.get(i) == Some(&ch) {
+                i += 1;
             }
-            spans.push(Span::styled(text[start..end].to_owned(), style));
-            i = next;
-            plain_start = i;
         } else {
-            i += 1;
+            let (delim, strip, style) = match (bytes[i], bytes.get(i + 1)) {
+                (b'`', _) => ("`", 0, base.fg(theme::CODE)),
+                (_, Some(b'*')) => ("**", 2, base.add_modifier(Modifier::BOLD)),
+                _ => ("*", 1, base.add_modifier(Modifier::ITALIC)),
+            };
+            let d = delim.len();
+            if let Some(e) = text[i + d..].find(delim).filter(|&e| e > 0) {
+                if plain_start < i {
+                    spans.push(Span::styled(text[plain_start..i].to_owned(), base));
+                }
+                let next = i + 2 * d + e;
+                spans.push(Span::styled(
+                    text[i + strip..next - strip].to_owned(),
+                    style,
+                ));
+                (i, plain_start) = (next, next);
+            } else {
+                i += 1;
+            }
         }
+        let Some(rel) = text[i..].find(['`', '*']) else {
+            break;
+        };
+        i += rel;
     }
     if plain_start < text.len() {
         spans.push(Span::styled(text[plain_start..].to_owned(), base));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
     }
     spans
 }
@@ -429,6 +426,7 @@ pub(crate) mod stream_reference;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::text::TAB_WIDTH;
 
     fn plain(ls: &[Line]) -> Vec<String> { ls.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect() }
     fn sig(ls: &[Line]) -> Vec<Vec<(String, Style)>> { ls.iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style)).collect()).collect() }
@@ -579,5 +577,63 @@ mod tests {
             assert!(grown + 20 >= tokens, "{grown} of {tokens} updates grew the last row");
             assert!(updates > 0 && most <= 8, "an update of the line's second half allocated {most} times");
         }
+    }
+
+    #[test]
+    fn non_monotonic_updates_and_empty_inline_spans_never_panic_or_emit_zero_length_spans() {
+        // CE-MD-1a: non-monotonic updates landing mid-UTF-8-char or mutating committed/partial prefixes reset cleanly.
+        let mut sm = StreamingMarkdown::default();
+        let mut out = Vec::new();
+        sm.update("abcd\n", 40);
+        // Byte 5 is mid-char inside the second '漢' (bytes 3..6), and len 9 >= 5.
+        sm.update("漢漢字", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("漢漢字"), 40)));
+
+        // Non-monotonic finish with mid-char boundary.
+        sm.update("a\nb", 40);
+        assert_eq!(sig(&sm.finish("漢b")), sig(&render("漢b")));
+
+        // Same-or-larger length with valid char boundaries but mutated committed prefix.
+        sm.update("first\npart", 40);
+        sm.update("OTHER\npart2", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("OTHER\npart2"), 40)));
+        assert_eq!(sig(&sm.finish("DIFF!\npart2")), sig(&render("DIFF!\npart2")));
+
+        // Mutated partial line with committed_bytes == 0 (both newline injection and Grow active).
+        sm.update("aaaa", 40);
+        sm.update("a\nbbcc", 40);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("a\nbbcc"), 40)));
+
+        sm.clear();
+        sm.update("1111111111 2222222222 333333", 12);
+        sm.update("9999999999 2222222222 3333334", 12);
+        sm.copy_into(&mut out);
+        assert_eq!(sig(&out), sig(&wrap_lines(&render("9999999999 2222222222 3333334"), 12)));
+
+        // CE-MD-1b: empty inline spans (`` and ****) never emit zero-length styled spans and preserve sibling spans.
+        for sample in ["``", "****", "a `` b", "a **** b", "******", "a ``` b", "a `` b `code`", "a **** b **bold**", "**a****b**", "`a``b`"] {
+            let spans = inline(sample, Style::default());
+            assert!(
+                spans.iter().all(|s| !s.content.is_empty()),
+                "zero-length span emitted for {sample:?}: {spans:?}"
+            );
+        }
+        let code_case = inline("a `` b `code`", Style::default());
+        assert_eq!(code_case.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["a `` b ", "`code`"]);
+        assert_eq!(code_case[0].style, Style::default());
+        assert_eq!(code_case[1].style, Style::default().fg(theme::CODE));
+
+        let bold_case = inline("a **** b **bold**", Style::default());
+        assert_eq!(bold_case.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["a **** b ", "bold"]);
+        assert_eq!(bold_case[0].style, Style::default());
+        assert_eq!(bold_case[1].style, Style::default().add_modifier(Modifier::BOLD));
+
+        let bare_empty = inline("****", Style::default());
+        assert_eq!(bare_empty, vec![Span::styled("****", Style::default())]);
+        let bare_ticks = inline("``", Style::default());
+        assert_eq!(bare_ticks, vec![Span::styled("``", Style::default())]);
     }
 }

@@ -336,7 +336,7 @@ mod gate_repair {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_file_failing_closed_ends_the_turn_unverified_without_refusals() {
         let ws = TempWorkspace::new("gate-failing-closed");
-        ws.write_project(".openmax/hooks/broken.toml", "event = \"turn_end\"\nblocking = true\ncommand = \"true\"\ntimeout = 5\n");
+        ws.write_project(".openmax/hooks/broken.toml", "event = \"turn_end\"\nblocking = true\ncommand = \"true\"\nunknown_field = 5\n");
         write_exec(&ws.project.join("scripts/once.sh"), "#!/bin/sh\n[ -f refused ] && exit 0\ntouch refused\necho 'run the tests'\nexit 1\n");
         ws.write_project(".openmax/hooks/once.toml", "event = \"turn_end\"\nblocking = true\ncommand = \"./scripts/once.sh\"\n");
         let (url, bodies) = recording_endpoint(vec![chat_text("4"); 12]).await;
@@ -361,7 +361,7 @@ mod gate_repair {
         let ws = TempWorkspace::new("gate-repaired");
         ws.write_project("scripts/gate.sh", "#!/bin/sh\ntouch judged\nexit 0\n");
         let manifest = "event = \"turn_end\"\nblocking = true\ncommand = \"sh\"\nargs = [\"./scripts/gate.sh\"]\n";
-        ws.write_project(".openmax/hooks/gate.toml", format!("{manifest}timeout = 5\n"));
+        ws.write_project(".openmax/hooks/gate.toml", format!("{manifest}unknown_field = 5\n"));
         let (url, _) = recording_endpoint(vec![
             chat_call("fix", "write_file", json!({ "path": ".openmax/hooks/gate.toml", "content": manifest })),
             chat_text("repaired"),

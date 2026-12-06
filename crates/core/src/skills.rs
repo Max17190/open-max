@@ -1,43 +1,24 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
-
 pub const MAX_SKILLS: usize = 50;
 pub const MAX_SKILL_DESC_CHARS: usize = 200;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SkillSpec {
-    pub name: String,
-    pub description: String,
-    pub path: PathBuf,
-}
-
+pub struct SkillSpec { pub name: String, pub description: String, pub path: PathBuf }
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<SkillSpec> {
     discover_in(&skill_dirs(data_dir, project_root))
 }
-
 pub(crate) fn skill_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
-    [
-        data_dir.join("skills"),
-        project_root.join(".agents").join("skills"),
-    ]
+    [data_dir.join("skills"), project_root.join(".agents").join("skills")]
 }
-
 pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<SkillSpec> {
     let mut by_name = HashMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        let mut skill_files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path().join("SKILL.md"))
-            .filter(|p| p.is_file())
-            .collect();
-        skill_files.sort();
-        for path in skill_files {
-            if let Ok(spec) = parse_skill_md(&path) {
-                by_name.insert(spec.name.clone(), spec);
-            }
+        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
+        files.sort();
+        for path in files {
+            if let Ok(spec) = parse_skill_md(&path) { by_name.insert(spec.name.clone(), spec); }
         }
     }
     let mut skills: Vec<SkillSpec> = by_name.into_values().collect();
@@ -45,72 +26,50 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<SkillSpec> {
     skills.truncate(MAX_SKILLS);
     skills
 }
-
-pub(crate) fn parse_skill_md(path: &Path) -> Result<SkillSpec, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
-    parse_skill_source(path, &text)
+pub(crate) fn split_frontmatter(text: &str) -> Result<(Option<&str>, &str), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = text.strip_prefix("---") else { return Ok((None, text)) };
+    let end = rest.find("\n---").ok_or("frontmatter never closes with `---`")?;
+    let after = &rest[end + 4..];
+    Ok((Some(&rest[..end]), after.strip_prefix('\n').unwrap_or(after)))
 }
-
+pub(crate) fn parse_skill_md(path: &Path) -> Result<SkillSpec, String> {
+    parse_skill_source(path, &std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?)
+}
 pub(crate) fn parse_skill_source(path: &Path, text: &str) -> Result<SkillSpec, String> {
-    let body = text
-        .strip_prefix("---")
-        .ok_or("missing `---` frontmatter block at the top")?;
-    let end = body.find("\n---").ok_or("frontmatter never closes with `---`")?;
-    let block = &body[..end];
-    let name = block
-        .lines()
-        .filter(|line| line.trim_start().len() == line.len())
-        .filter_map(|line| line.strip_prefix("name:"))
-        .map(|v| crate::text::one_line(&unquote(v.trim())))
-        .next_back()
-        .filter(|n| !n.is_empty())
-        .ok_or("frontmatter has no non-empty `name:`")?;
-    let mut description = frontmatter_descriptions(block).pop().unwrap_or_default();
-    if description.chars().count() > MAX_SKILL_DESC_CHARS {
-        description = description.chars().take(MAX_SKILL_DESC_CHARS).collect::<String>() + "…";
-    }
+    let block = split_frontmatter(text)?.0.ok_or("missing `---` frontmatter block at the top")?;
+    let name = block.lines().filter(|l| l.trim_start().len() == l.len())
+        .filter_map(|l| l.strip_prefix("name:")).map(|v| crate::text::one_line(&unquote(v.trim())))
+        .next_back().filter(|n| !n.is_empty()).ok_or("frontmatter has no non-empty `name:`")?;
+    let description = frontmatter_descriptions(block).pop()
+        .map_or_else(String::new, |d| crate::text::clip_chars(&d, MAX_SKILL_DESC_CHARS));
     Ok(SkillSpec { name, description, path: path.to_path_buf() })
 }
-
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    let body = text.strip_prefix("---")?;
-    let end = body.find("\n---")?;
-    frontmatter_descriptions(&body[..end]).pop()
+    frontmatter_descriptions(split_frontmatter(text).ok()?.0?).pop()
 }
-
 pub(crate) fn frontmatter_descriptions(block: &str) -> Vec<String> {
     let lines: Vec<&str> = block.lines().collect();
-    let mut descriptions = Vec::new();
-    let mut i = 0;
+    let (mut descriptions, mut i) = (Vec::new(), 0);
     while i < lines.len() {
         let line = lines[i];
         i += 1;
-        if line.len() != line.trim_start().len() {
-            continue;
-        }
-        let Some(value) = line.strip_prefix("description:").map(str::trim) else {
-            continue;
-        };
+        let Some(value) = (line.len() == line.trim_start().len())
+            .then(|| line.strip_prefix("description:").map(str::trim)).flatten()
+        else { continue };
         let raw;
         let (mut parts, mut continuations) = if let Some(explicit) = block_scalar_indent(value) {
             (Vec::new(), Some(explicit))
         } else {
             raw = unquote(value);
-            let literal = value.starts_with(['"', '\'', '>', '|']);
-            (vec![raw.as_str()], (!literal).then_some(Some(1)))
+            (vec![raw.as_str()], (!value.starts_with(['"', '\'', '>', '|'])).then_some(Some(1)))
         };
         if let Some(ref mut min_indent) = continuations {
-            while i < lines.len() {
-                let next = lines[i];
-                if next.trim().is_empty() {
-                    i += 1;
-                    continue;
-                }
-                let next_indent = next.len() - next.trim_start().len();
-                let floor = *min_indent.get_or_insert(next_indent);
-                if next_indent == 0 || next_indent < floor {
-                    break;
-                }
+            while let Some(&next) = lines.get(i) {
+                if next.trim().is_empty() { i += 1; continue; }
+                let indent = next.len() - next.trim_start().len();
+                let floor = *min_indent.get_or_insert(indent);
+                if indent == 0 || indent < floor { break; }
                 parts.push(next.trim());
                 i += 1;
             }
@@ -119,16 +78,12 @@ pub(crate) fn frontmatter_descriptions(block: &str) -> Vec<String> {
     }
     descriptions
 }
-
 fn unquote(value: &str) -> String {
-    match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-        Some(inner) => inner.replace("''", "'"),
-        None => value.trim_matches('"').to_string(),
-    }
+    value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))
+        .map_or_else(|| value.trim_matches('"').to_string(), |s| s.replace("''", "'"))
 }
-
 fn block_scalar_indent(value: &str) -> Option<Option<usize>> {
-    let rest = value.strip_prefix('>').or_else(|| value.strip_prefix('|'))?;
+    let rest = value.strip_prefix(['>', '|'])?;
     let (mut chomp, mut digit) = (false, None);
     for c in rest.chars() {
         match c {
@@ -216,5 +171,14 @@ mod tests {
         for d in [global, project, cap_root] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn bom_prefixed_skill_frontmatter_parses_cleanly() {
+        let raw = "\u{feff}---\nname: bom-skill\ndescription: Handles UTF-8 BOM\n---\nBody.\n";
+        let spec = parse_skill_source(Path::new("SKILL.md"), raw).unwrap();
+        assert_eq!(spec.name, "bom-skill");
+        assert_eq!(spec.description, "Handles UTF-8 BOM");
+        assert_eq!(raw_description(raw).as_deref(), Some("Handles UTF-8 BOM"));
     }
 }
