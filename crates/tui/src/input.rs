@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme;
-use crate::ui::text::{self, Selection};
+use crate::ui::text::{
+    self, char_to_byte, col_to_pos, grapheme_boundary, greedy_cut, str_chars, Selection,
+};
 
 const MAX_HISTORY: usize = 200;
 const GUTTER: usize = 2;
@@ -24,11 +26,9 @@ fn normalize_line_breaks(text: &str) -> Cow<'_, str> {
 }
 
 fn paste_marker(index: usize, text: &str) -> String {
-    let lines = text.lines().count();
-    if lines > 1 {
-        format!("[pasted #{index}: {lines} lines]")
-    } else {
-        format!("[pasted #{index}: {} chars]", text.chars().count())
+    match text.lines().count() {
+        n if n > 1 => format!("[pasted #{index}: {n} lines]"),
+        _ => format!("[pasted #{index}: {} chars]", str_chars(text)),
     }
 }
 
@@ -47,8 +47,6 @@ struct Row {
     last: bool,
 }
 
-// Row spans of each logical line at `width`, in chars. An empty entry is a line that needs
-// wrapping, since a wrapped line has at least one row; every line below `stale_from` is wrapped.
 #[derive(Default)]
 struct Wrap {
     width: usize,
@@ -92,7 +90,7 @@ impl Composer {
             "{}.json",
             open_max_core::text::project_key(project_root)
         ));
-        let history: Vec<String> = std::fs::read_to_string(&history_path)
+        let history = std::fs::read_to_string(&history_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -133,21 +131,58 @@ impl Composer {
     pub fn text(&self) -> String {
         self.expand_pastes(&self.lines.join("\n"))
     }
-
     pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }
-
     pub fn history_entries(&self) -> Vec<String> {
         self.history.clone()
     }
-
     pub fn cursor_context(&self) -> (usize, usize, &str) {
         (self.row, self.col, &self.lines[self.row])
     }
-
     fn cur_len(&self) -> usize {
-        self.lines[self.row].chars().count()
+        str_chars(&self.lines[self.row])
+    }
+    fn on_input(&mut self) {
+        (self.selection, self.dragging, self.follow) = (None, false, true);
+    }
+    pub fn clear(&mut self) {
+        self.load("");
+    }
+    pub fn load(&mut self, text: &str) {
+        self.set_text(text);
+        self.hist_idx = None;
+    }
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+    pub fn has_selection(&self) -> bool {
+        self.selection_bounds().is_some()
+    }
+    pub(crate) fn selection_bounds(&self) -> Option<(Point, Point)> {
+        self.selection?.bounds()
+    }
+    pub fn clear_selection(&mut self) -> bool {
+        self.dragging = false;
+        self.selection.take().is_some()
+    }
+    pub fn finish_selection(&mut self) {
+        self.dragging = false;
+        self.selection = self.selection.filter(|s| !s.is_empty());
+    }
+    pub fn select_word_at(&mut self, w: u16, h: u16, cell: u16, row: u16) -> bool {
+        self.select_range_at(w, h, cell, row, text::word_bounds)
+    }
+    pub fn select_line_at(&mut self, w: u16, h: u16, cell: u16, row: u16) -> bool {
+        self.select_range_at(w, h, cell, row, text::line_bounds)
+    }
+    fn visible(rows: usize, max_h: u16) -> usize {
+        rows.min(max_h.max(1) as usize).clamp(1, MAX_VISIBLE_ROWS)
+    }
+    fn max_scroll(&self, max_h: u16) -> usize {
+        self.wrap
+            .rows
+            .saturating_sub(Self::visible(self.wrap.rows, max_h))
     }
 
     fn delete_char_range(&mut self, start: usize, end: usize) {
@@ -157,23 +192,36 @@ impl Composer {
         self.touch(self.row);
     }
 
-    fn touch(&mut self, line: usize) {
-        let wrap = &mut self.wrap;
-        if let Some(spans) = wrap.lines.get_mut(line) {
-            wrap.rows -= spans.len();
-            spans.clear();
-        }
-        wrap.stale_from = wrap.stale_from.min(line);
+    fn join_next(&mut self) {
+        let next = self.take_line(self.row + 1);
+        self.lines[self.row].push_str(&next);
+        self.touch(self.row);
     }
 
-    fn splice_lines(&mut self, range: std::ops::Range<usize>, with: impl IntoIterator<Item = String>) {
+    fn touch(&mut self, line: usize) {
+        if let Some(spans) = self.wrap.lines.get_mut(line) {
+            self.wrap.rows -= spans.len();
+            spans.clear();
+        }
+        self.wrap.stale_from = self.wrap.stale_from.min(line);
+    }
+
+    fn splice_lines(
+        &mut self,
+        range: std::ops::Range<usize>,
+        with: impl IntoIterator<Item = String>,
+    ) {
         let before = self.lines.len();
         self.lines.splice(range.clone(), with);
         let added = self.lines.len() + range.len() - before;
-        let wrap = &mut self.wrap;
         let fresh = std::iter::repeat_with(Vec::new).take(added);
-        wrap.rows -= wrap.lines.splice(range.clone(), fresh).map(|s| s.len()).sum::<usize>();
-        wrap.stale_from = wrap.stale_from.min(range.start);
+        self.wrap.rows -= self
+            .wrap
+            .lines
+            .splice(range.clone(), fresh)
+            .map(|s| s.len())
+            .sum::<usize>();
+        self.wrap.stale_from = self.wrap.stale_from.min(range.start);
     }
 
     fn take_line(&mut self, line: usize) -> String {
@@ -182,31 +230,20 @@ impl Composer {
         text
     }
 
-    fn rewrap_all(&mut self) {
-        self.wrap = Wrap {
-            lines: std::iter::repeat_with(Vec::new).take(self.lines.len()).collect(),
-            ..Wrap::default()
-        };
-    }
-
-    pub fn replace_token(&mut self, start: usize, len: usize, replacement: &str) {
-        self.on_input();
-        let replacement = normalize_line_breaks(replacement);
-        if !replacement.contains('\n') {
+    fn replace_bytes_in_row(&mut self, from: usize, to: usize, text: &str) {
+        if !text.contains('\n') {
             let line = &mut self.lines[self.row];
-            let (from, to) = (char_to_byte(line, start), char_to_byte(line, start + len));
-            let prefix_chars = line[..from].chars().count();
-            line.replace_range(from..to, &replacement);
+            let prefix = str_chars(&line[..from]);
+            line.replace_range(from..to, text);
             self.touch(self.row);
-            self.col = prefix_chars + replacement.chars().count();
+            self.col = prefix + str_chars(text);
             return;
         }
         let row_text = &self.lines[self.row];
-        let (from, to) = (char_to_byte(row_text, start), char_to_byte(row_text, start + len));
         let (before, after) = (&row_text[..from], &row_text[to..]);
-        let mut rows: Vec<String> = replacement.split('\n').map(str::to_string).collect();
+        let mut rows: Vec<String> = text.split('\n').map(str::to_owned).collect();
         rows[0].insert_str(0, before);
-        let last_col = rows.last().map_or(0, |r| r.chars().count());
+        let last_col = rows.last().map_or(0, |r| str_chars(r));
         if let Some(last) = rows.last_mut() {
             last.push_str(after);
         }
@@ -215,13 +252,18 @@ impl Composer {
         (self.row, self.col) = (last_row, last_col);
     }
 
-    pub fn load(&mut self, text: &str) {
-        self.set_text(text);
-        self.hist_idx = None;
+    pub fn replace_token(&mut self, start: usize, len: usize, replacement: &str) {
+        self.on_input();
+        let row_text = &self.lines[self.row];
+        let (from, to) = (
+            char_to_byte(row_text, start),
+            char_to_byte(row_text, start + len),
+        );
+        self.replace_bytes_in_row(from, to, &normalize_line_breaks(replacement));
     }
 
     pub fn take(&mut self) -> String {
-        let text = self.text().trim().to_string();
+        let text = self.text().trim().to_owned();
         if !text.is_empty() {
             self.remember(&text);
         }
@@ -236,27 +278,16 @@ impl Composer {
 
     pub fn insert_str(&mut self, s: &str) {
         self.on_input();
-        // Splice whole segments per logical line to stay O(n) on large single-line pastes.
-        for (i, seg) in normalize_line_breaks(s).split('\n').enumerate() {
-            if i > 0 {
-                self.newline();
-            }
-            if seg.is_empty() {
-                continue;
-            }
-            let line = &mut self.lines[self.row];
-            let byte = char_to_byte(line, self.col);
-            line.insert_str(byte, seg);
-            self.touch(self.row);
-            self.col += seg.chars().count();
+        if s.is_empty() {
+            return;
         }
+        let byte = char_to_byte(&self.lines[self.row], self.col);
+        self.replace_bytes_in_row(byte, byte, &normalize_line_breaks(s));
     }
 
     pub fn insert_paste(&mut self, text: &str) {
         let text = normalize_line_breaks(text).into_owned();
-        if text.lines().count() < PASTE_COLLAPSE_LINES
-            && text.chars().count() < PASTE_COLLAPSE_CHARS
-        {
+        if text.lines().count() < PASTE_COLLAPSE_LINES && str_chars(&text) < PASTE_COLLAPSE_CHARS {
             self.insert_str(&text);
             return;
         }
@@ -270,35 +301,28 @@ impl Composer {
     }
 
     fn expand_pastes(&self, text: &str) -> String {
-        // Locate all markers in the original draft first so expanded bytes are never rescanned.
-        let mut sites: Vec<(usize, usize, &str)> = Vec::new();
+        let mut sites = Vec::new();
         for (i, paste) in self.pastes.iter().enumerate() {
-            let Some(paste) = paste.as_deref() else {
-                continue;
-            };
-            let marker = paste_marker(i + 1, paste);
-            for (pos, _) in text.match_indices(&marker) {
-                sites.push((pos, marker.len(), paste));
+            if let Some(p) = paste.as_deref() {
+                let m = paste_marker(i + 1, p);
+                sites.extend(text.match_indices(&m).map(|(pos, _)| (pos, m.len(), p)));
             }
         }
         sites.sort_by_key(|s| s.0);
-        let mut out = String::with_capacity(text.len());
-        let mut cursor = 0;
+        let (mut out, mut cursor) = (String::with_capacity(text.len()), 0);
         for (pos, len, paste) in sites {
-            if pos < cursor {
-                continue;
+            if pos >= cursor {
+                out.push_str(&text[cursor..pos]);
+                out.push_str(paste);
+                cursor = pos + len;
             }
-            out.push_str(&text[cursor..pos]);
-            out.push_str(paste);
-            cursor = pos + len;
         }
         out.push_str(&text[cursor..]);
         out
     }
 
     pub fn append_block(&mut self, text: &str) {
-        self.row = self.lines.len() - 1;
-        self.col = self.cur_len();
+        (self.row, self.col) = (self.lines.len() - 1, str_chars(self.lines.last().unwrap()));
         if !self.is_empty() {
             self.insert_str("\n");
         }
@@ -310,65 +334,28 @@ impl Composer {
         let found = self.pastes.iter().enumerate().find_map(|(i, slot)| {
             let marker = paste_marker(i + 1, slot.as_deref()?);
             let pos = row_text.match_indices(&marker).map(|(p, _)| p).find(|&p| {
-                let start = row_text[..p].chars().count();
-                self.col >= start && self.col <= start + marker.chars().count()
+                let start = str_chars(&row_text[..p]);
+                (start..=start + str_chars(&marker)).contains(&self.col)
             })?;
             Some((i, pos, marker.len()))
         });
-        let Some((i, pos, marker_len)) = found else {
+        let Some((i, pos, len)) = found else {
             return false;
         };
         let paste = self.pastes[i].take().unwrap();
         self.on_input();
-        let row_text = self.lines[self.row].clone();
-        let (before, after) = (&row_text[..pos], &row_text[pos + marker_len..]);
-        let rows: Vec<String> = format!("{before}{paste}{after}")
-            .split('\n')
-            .map(str::to_string)
-            .collect();
-        let last_row = self.row + rows.len() - 1;
-        let last_col = rows
-            .last()
-            .map_or(0, |r| r.chars().count() - after.chars().count());
-        self.splice_lines(self.row..self.row + 1, rows);
-        (self.row, self.col) = (last_row, last_col);
+        self.replace_bytes_in_row(pos, pos + len, &paste);
         true
     }
 
-    fn on_input(&mut self) {
-        self.selection = None;
-        self.dragging = false;
-        self.follow = true;
-    }
-
-    fn newline(&mut self) {
-        let line = &mut self.lines[self.row];
-        let byte = char_to_byte(line, self.col);
-        let rest = line.split_off(byte);
-        self.touch(self.row);
-        self.splice_lines(self.row + 1..self.row + 1, [rest]);
-        self.row += 1;
-        self.col = 0;
-    }
-
-    pub fn clear(&mut self) {
-        self.lines = vec![String::new()];
-        self.rewrap_all();
-        (self.row, self.col, self.scroll) = (0, 0, 0);
-        self.hist_idx = None;
-        self.pastes.clear();
-        self.on_input();
-    }
-
     fn set_text(&mut self, text: &str) {
-        self.lines = text.split('\n').map(str::to_string).collect();
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.rewrap_all();
+        self.lines = text.split('\n').map(str::to_owned).collect();
+        self.wrap = Wrap {
+            lines: vec![Vec::new(); self.lines.len()],
+            ..Wrap::default()
+        };
         self.row = self.lines.len() - 1;
-        self.col = self.cur_len();
-        self.scroll = 0;
+        (self.col, self.scroll) = (self.cur_len(), 0);
         self.pastes.clear();
         self.on_input();
     }
@@ -376,30 +363,26 @@ impl Composer {
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.on_input();
-        let newline_mod = key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-
         match (key.code, ctrl) {
-            (KeyCode::Enter, _) if newline_mod => self.newline(),
-            (KeyCode::Enter, _) => {
-                let text = self.text().trim().to_string();
-                if text.is_empty() {
-                    return ComposerAction::None;
-                }
-                self.remember(&text);
-                self.clear();
-                return ComposerAction::Submit(text);
+            (KeyCode::Enter, _)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.insert_str("\n");
+            }
+            (KeyCode::Enter, _) if !self.text().trim().is_empty() => {
+                return ComposerAction::Submit(self.take())
+            }
+            (KeyCode::Char('u'), true) if self.lines.len() > 1 => {
+                self.take_line(self.row);
+                self.row = self.row.min(self.lines.len() - 1);
+                self.col = self.cur_len();
             }
             (KeyCode::Char('u'), true) => {
-                self.lines[self.row].clear();
-                self.touch(self.row);
+                self.lines[0].clear();
+                self.touch(0);
                 self.col = 0;
-                if self.lines.len() > 1 {
-                    self.take_line(self.row);
-                    self.row = self.row.min(self.lines.len() - 1);
-                    self.col = self.cur_len();
-                }
             }
             (KeyCode::Char('w'), true) => self.delete_word(),
             (KeyCode::Home, _) | (KeyCode::Char('a'), true) => self.col = 0,
@@ -415,61 +398,49 @@ impl Composer {
                 {
                     self.char_inserts += 1;
                 }
-                let line = &mut self.lines[self.row];
-                let byte = char_to_byte(line, self.col);
-                line.insert(byte, c);
+                let byte = char_to_byte(&self.lines[self.row], self.col);
+                self.lines[self.row].insert(byte, c);
                 self.touch(self.row);
                 self.col += 1;
             }
-            (KeyCode::Backspace, _) => {
-                if self.col > 0 {
-                    let start = previous_grapheme_boundary(&self.lines[self.row], self.col);
+            (KeyCode::Left | KeyCode::Backspace, _) if self.col > 0 => {
+                let start = grapheme_boundary(&self.lines[self.row], self.col, true, false);
+                if key.code == KeyCode::Backspace {
                     self.delete_char_range(start, self.col);
-                    self.col = start;
-                } else if self.row > 0 {
-                    let removed = self.take_line(self.row);
-                    self.row -= 1;
-                    self.col = self.cur_len();
-                    self.lines[self.row].push_str(&removed);
-                    self.touch(self.row);
                 }
+                self.col = start;
             }
-            (KeyCode::Delete, _) => {
-                if self.col < self.cur_len() {
-                    let end = next_grapheme_boundary(&self.lines[self.row], self.col);
-                    self.delete_char_range(self.col, end);
-                } else if self.row + 1 < self.lines.len() {
-                    let next = self.take_line(self.row + 1);
-                    self.lines[self.row].push_str(&next);
-                    self.touch(self.row);
-                }
-            }
-            (KeyCode::Left, _) => {
-                if self.col > 0 {
-                    self.col = previous_grapheme_boundary(&self.lines[self.row], self.col);
-                } else if self.row > 0 {
-                    self.row -= 1;
-                    self.col = self.cur_len();
-                }
-            }
-            (KeyCode::Right, _) => {
-                if self.col < self.cur_len() {
-                    self.col = next_grapheme_boundary(&self.lines[self.row], self.col);
-                } else if self.row + 1 < self.lines.len() {
-                    self.row += 1;
-                    self.col = 0;
-                }
-            }
-            (KeyCode::Up, _) if self.row > 0 => {
+            (KeyCode::Left | KeyCode::Backspace, _) if self.row > 0 => {
                 self.row -= 1;
-                self.col = floor_grapheme_boundary(&self.lines[self.row], self.col);
+                self.col = self.cur_len();
+                if key.code == KeyCode::Backspace {
+                    self.join_next();
+                }
             }
-            (KeyCode::Up, _) => self.step_history(true),
-            (KeyCode::Down, _) if self.row + 1 < self.lines.len() => {
-                self.row += 1;
-                self.col = floor_grapheme_boundary(&self.lines[self.row], self.col);
+            (KeyCode::Right | KeyCode::Delete, _) if self.col < self.cur_len() => {
+                let end = grapheme_boundary(&self.lines[self.row], self.col, false, false);
+                if key.code == KeyCode::Delete {
+                    self.delete_char_range(self.col, end);
+                } else {
+                    self.col = end;
+                }
             }
-            (KeyCode::Down, _) => self.step_history(false),
+            (KeyCode::Right | KeyCode::Delete, _) if self.row + 1 < self.lines.len() => {
+                if key.code == KeyCode::Delete {
+                    self.join_next();
+                } else {
+                    (self.row, self.col) = (self.row + 1, 0);
+                }
+            }
+            (KeyCode::Up | KeyCode::Down, _) => {
+                let up = key.code == KeyCode::Up;
+                if (up && self.row > 0) || (!up && self.row + 1 < self.lines.len()) {
+                    self.row = if up { self.row - 1 } else { self.row + 1 };
+                    self.col = grapheme_boundary(&self.lines[self.row], self.col, true, true);
+                } else {
+                    self.step_history(up);
+                }
+            }
             _ => {}
         }
         ComposerAction::None
@@ -477,20 +448,20 @@ impl Composer {
 
     fn delete_word(&mut self) {
         let line = &self.lines[self.row];
-        let graphemes: Vec<&str> = line.graphemes(true).collect();
-        let boundaries: Vec<usize> = boundary_iter(line).collect();
-        let mut i = boundaries
-            .partition_point(|&b| b <= self.col)
-            .saturating_sub(1);
-        while i > 0 && graphemes[i - 1].chars().all(char::is_whitespace) {
-            i -= 1;
+        let floor = grapheme_boundary(line, self.col, true, true);
+        let mut rev = line[..char_to_byte(line, floor)]
+            .graphemes(true)
+            .rev()
+            .peekable();
+        let mut cut = 0;
+        for want in [true, false] {
+            while let Some(g) = rev.next_if(|g| g.chars().all(char::is_whitespace) == want) {
+                cut += str_chars(g);
+            }
         }
-        while i > 0 && !graphemes[i - 1].chars().all(char::is_whitespace) {
-            i -= 1;
-        }
-        let start_col = boundaries[i];
-        self.delete_char_range(start_col, self.col);
-        self.col = start_col;
+        let start = floor - cut;
+        self.delete_char_range(start, self.col);
+        self.col = start;
     }
 
     fn step_history(&mut self, prev: bool) {
@@ -519,7 +490,7 @@ impl Composer {
         if self.history.last().is_some_and(|l| l == text) {
             return;
         }
-        self.history.push(text.to_string());
+        self.history.push(text.to_owned());
         if self.history.len() > MAX_HISTORY {
             self.history.drain(..self.history.len() - MAX_HISTORY);
         }
@@ -558,25 +529,34 @@ impl Composer {
         {
             let steps = self.steps.get();
             let rows = self.wrap_from_scratch(text_width);
-            assert!(self.rows_from(0).eq(rows.iter().copied()), "composer wrap cache went stale");
+            assert!(
+                self.rows_from(0).eq(rows.iter().copied()),
+                "composer wrap cache went stale"
+            );
             let (row, start, near) = self.cursor_row();
-            assert_eq!((self.wrap.rows, row), (rows.len(), self.scan_cursor_row(&rows)));
+            assert_eq!(
+                (self.wrap.rows, row),
+                (rows.len(), self.scan_cursor_row(&rows))
+            );
             assert_eq!(start, rows.get(row).map_or(0, |r| r.start));
-            assert!(self.rows_near(self.scroll, near).eq(rows.iter().skip(self.scroll).copied()));
+            assert!(self
+                .rows_near(self.scroll, near)
+                .eq(rows.iter().skip(self.scroll).copied()));
             self.steps.set(steps);
         }
     }
 
+    #[cfg(test)]
     fn rows_from(&self, row: usize) -> impl Iterator<Item = Row> + '_ {
         self.rows_near(row, (0, 0))
     }
 
-    // Rows from index `row` on, found by walking per-line row counts from whichever is nearest of
-    // the two ends and `near`, a line paired with the index of its first row.
     fn rows_near(&self, row: usize, near: (usize, usize)) -> impl Iterator<Item = Row> + '_ {
         let spans = &self.wrap.lines;
-        let starts = [(0, 0), (spans.len(), self.wrap.rows), near];
-        let (mut line, mut first) = starts.into_iter().min_by_key(|s| s.1.abs_diff(row)).unwrap_or_default();
+        let (mut line, mut first) = [(0, 0), (spans.len(), self.wrap.rows), near]
+            .into_iter()
+            .min_by_key(|s| s.1.abs_diff(row))
+            .unwrap_or_default();
         while line > 0 && first > row {
             line -= 1;
             first -= spans[line].len();
@@ -603,20 +583,24 @@ impl Composer {
             .skip(row - first)
     }
 
-    // The cursor's row, the first column of that row, and its line paired with the line's first row.
     fn cursor_row(&self) -> (usize, usize, (usize, usize)) {
         let spans = &self.wrap.lines;
         let found = spans.get(self.row).and_then(|cols| {
-            cols.iter().enumerate().position(|(k, &(start, end))| {
-                self.col >= start && (self.col < end || (k + 1 == cols.len() && self.col <= end))
+            cols.iter().enumerate().position(|(k, &(s, e))| {
+                self.col >= s && (self.col < e || (k + 1 == cols.len() && self.col <= e))
             })
         });
         let Some(k) = found else {
-            let start = spans.last().and_then(|cols| cols.last()).map_or(0, |s| s.0);
-            return (self.wrap.rows.saturating_sub(1), start, (spans.len(), self.wrap.rows));
+            let start = spans.last().and_then(|c| c.last()).map_or(0, |s| s.0);
+            return (
+                self.wrap.rows.saturating_sub(1),
+                start,
+                (spans.len(), self.wrap.rows),
+            );
         };
         #[cfg(test)]
-        self.steps.set(self.steps.get() + self.row.min(spans.len() - self.row));
+        self.steps
+            .set(self.steps.get() + self.row.min(spans.len() - self.row));
         let first = if self.row > spans.len() / 2 {
             self.wrap.rows - spans[self.row..].iter().map(Vec::len).sum::<usize>()
         } else {
@@ -638,39 +622,43 @@ impl Composer {
 
     #[cfg(test)]
     fn wrap_from_scratch(&self, text_width: usize) -> Vec<Row> {
-        let mut out = Vec::new();
-        for (line, text) in self.lines.iter().enumerate() {
-            let cols = wrap_cols(text, text_width);
-            let last = cols.len() - 1;
-            out.extend(cols.into_iter().enumerate().map(|(i, (start, end))| Row {
-                line,
-                start,
-                end,
-                last: i == last,
-            }));
-        }
-        out
-    }
-
-    fn visible(rows: usize, max_h: u16) -> usize {
-        rows.min(max_h.max(1) as usize).clamp(1, MAX_VISIBLE_ROWS)
+        self.lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                let cols = wrap_cols(text, text_width);
+                let last = cols.len() - 1;
+                cols.into_iter()
+                    .enumerate()
+                    .map(move |(i, (start, end))| Row {
+                        line,
+                        start,
+                        end,
+                        last: i == last,
+                    })
+            })
+            .collect()
     }
 
     pub fn render(&mut self, width: u16, max_h: u16) -> (Vec<Line<'static>>, u16, u16) {
         self.ensure_rows(text_width(width));
-        let total = self.wrap.rows;
-        let visible = Self::visible(total, max_h);
-        let (cursor_row, anchor, near) = self.cursor_row();
-
-        if self.follow {
-            if cursor_row < self.scroll {
-                self.scroll = cursor_row;
-            } else if cursor_row >= self.scroll + visible {
-                self.scroll = cursor_row + 1 - visible;
-            }
+        if self.is_empty() {
+            self.scroll = 0;
+            let line = Line::from(vec![
+                Span::styled("❯ ", theme::ACCENT_BOLD),
+                Span::styled("Describe a task", theme::DIM_ITALIC),
+            ]);
+            return (vec![line], (GUTTER as u16).min(width.saturating_sub(1)), 0);
         }
-        self.scroll = self.scroll.min(total.saturating_sub(visible));
-
+        let visible = Self::visible(self.wrap.rows, max_h);
+        let (cursor_row, anchor, near) = self.cursor_row();
+        if self.follow {
+            self.scroll = self
+                .scroll
+                .min(cursor_row)
+                .max(cursor_row.saturating_add(1).saturating_sub(visible));
+        }
+        self.scroll = self.scroll.min(self.max_scroll(max_h));
         let selection = self.selection_bounds();
         let mut out = Vec::with_capacity(visible);
         for (seen, row) in self.rows_near(self.scroll, near).take(visible).enumerate() {
@@ -681,20 +669,12 @@ impl Composer {
             } else {
                 Span::raw("  ")
             };
-            if self.is_empty() {
-                out.push(Line::from(vec![
-                    prefix,
-                    Span::styled("Describe a task", theme::DIM_ITALIC),
-                ]));
-                continue;
-            }
-            let mut spans = vec![prefix];
-            let text = &self.lines[row.line];
-            let (sel_start, sel_end) = selection
+            let (mut spans, text) = (vec![prefix], &self.lines[row.line]);
+            let (ss, se) = selection
                 .and_then(|(lo, hi)| {
                     let start = lo.max((row.line, row.start));
                     let hi_end = if hi.0 == row.line {
-                        next_grapheme_boundary(text, hi.1)
+                        grapheme_boundary(text, hi.1, false, false)
                     } else {
                         hi.1
                     };
@@ -703,137 +683,94 @@ impl Composer {
                 })
                 .unwrap_or((row.start, row.start));
             for (from, to, style) in [
-                (row.start, sel_start, Style::default()),
-                (sel_start, sel_end, Style::default().bg(theme::SELECT)),
-                (sel_end, row.end, Style::default()),
+                (row.start, ss, Style::default()),
+                (ss, se, Style::default().bg(theme::SELECT)),
+                (se, row.end, Style::default()),
             ] {
                 if from < to {
                     spans.push(Span::styled(
-                        text[char_to_byte(text, from)..char_to_byte(text, to)].to_string(),
+                        text[char_to_byte(text, from)..char_to_byte(text, to)].to_owned(),
                         style,
                     ));
                 }
             }
             out.push(Line::from(spans));
         }
-
-        let cursor_y = cursor_row.saturating_sub(self.scroll).min(visible - 1) as u16;
         let line = &self.lines[self.row];
+        let cursor_y = cursor_row.saturating_sub(self.scroll).min(visible - 1) as u16;
         let to = char_to_byte(line, self.col);
-        let from = char_to_byte(line, anchor).min(to);
-        let cursor_x = (GUTTER + text::width(&line[from..to])) as u16;
+        let cursor_x = (GUTTER + text::width(&line[char_to_byte(line, anchor).min(to)..to])) as u16;
         (out, cursor_x.min(width.saturating_sub(1)), cursor_y)
     }
 
     pub fn click_at(&mut self, width: u16, max_h: u16, cell: u16, row: u16) {
-        let point = self.point_at(width, max_h, cell, row);
-        (self.row, self.col) = point;
-        self.follow = true;
-        self.hist_idx = None;
-        self.selection = Some(Selection::press(point));
-        self.dragging = true;
+        let p = self.point_at(width, max_h, cell, row);
+        (
+            self.row,
+            self.col,
+            self.follow,
+            self.hist_idx,
+            self.dragging,
+        ) = (p.0, p.1, true, None, true);
+        self.selection = Some(Selection::press(p));
     }
 
     pub fn drag_to(&mut self, width: u16, max_h: u16, cell: u16, row: u16) {
         if !self.dragging || self.selection.is_none() {
             return;
         }
-        let point = self.point_at(width, max_h, cell, row);
-        if let Some(selection) = &mut self.selection {
-            selection.drag_to(point);
-            (self.row, self.col) = selection.head;
-            self.follow = true;
+        let p = self.point_at(width, max_h, cell, row);
+        if let Some(sel) = &mut self.selection {
+            sel.drag_to(p);
+            (self.row, self.col, self.follow) = (sel.head.0, sel.head.1, true);
         }
-    }
-
-    pub fn select_word_at(&mut self, width: u16, max_h: u16, cell: u16, row: u16) -> bool {
-        self.select_range_at(width, max_h, cell, row, text::word_bounds)
-    }
-
-    pub fn select_line_at(&mut self, width: u16, max_h: u16, cell: u16, row: u16) -> bool {
-        self.select_range_at(width, max_h, cell, row, text::line_bounds)
     }
 
     fn select_range_at(
         &mut self,
-        width: u16,
-        max_h: u16,
+        w: u16,
+        h: u16,
         cell: u16,
         row: u16,
         bounds: fn(&str, usize) -> (usize, usize),
     ) -> bool {
-        self.click_at(width, max_h, cell, row);
-        let (line, col) = (self.row, self.col);
-        let (raw_start, raw_end) = bounds(&self.lines[line], col);
+        self.click_at(w, h, cell, row);
+        let text = &self.lines[self.row];
+        let (raw_start, raw_end) = bounds(text, self.col);
         if raw_start >= raw_end {
             return false;
         }
-        let text = &self.lines[line];
-        let start = floor_grapheme_boundary(text, raw_start);
-        let end = ceil_grapheme_boundary(text, raw_end);
-        let hi = previous_grapheme_boundary(text, end).max(start);
+        let start = grapheme_boundary(text, raw_start, true, true);
+        let end = grapheme_boundary(text, raw_end, false, true);
+        let hi = grapheme_boundary(text, end, true, false).max(start);
         self.col = end;
-        self.selection = Some(Selection::range((line, start), (line, hi)));
+        self.selection = Some(Selection::range((self.row, start), (self.row, hi)));
         true
-    }
-
-    pub fn finish_selection(&mut self) {
-        self.dragging = false;
-        self.selection = self.selection.filter(|s| !s.is_empty());
-    }
-
-    pub fn is_dragging(&self) -> bool {
-        self.dragging
     }
 
     pub fn scroll_by(&mut self, width: u16, max_h: u16, delta: i32) {
         self.ensure_rows(text_width(width));
-        let rows = self.wrap.rows;
-        let max_scroll = rows.saturating_sub(Self::visible(rows, max_h)) as i32;
-        self.scroll = (self.scroll as i32 + delta).clamp(0, max_scroll) as usize;
+        self.scroll = (self.scroll as i32 + delta).clamp(0, self.max_scroll(max_h) as i32) as usize;
         self.follow = false;
     }
 
     fn point_at(&mut self, width: u16, max_h: u16, cell: u16, row: u16) -> Point {
         self.ensure_rows(text_width(width));
-        let total = self.wrap.rows;
-        let visible = Self::visible(total, max_h);
-        let scroll = self.scroll.min(total.saturating_sub(visible));
-        let Some(target) = self.rows_from((scroll + row as usize).min(total.saturating_sub(1))).next()
-        else {
+        let scroll = self.scroll.min(self.max_scroll(max_h));
+        let target = (scroll + row as usize).min(self.wrap.rows.saturating_sub(1));
+        let Some(t) = self.rows_near(target, (0, 0)).next() else {
             return (0, 0);
         };
-        let text = &self.lines[target.line];
-        let cell = (cell as usize).saturating_sub(GUTTER);
-        let (mut col, mut used) = (target.start, 0usize);
-        let slice = &text[char_to_byte(text, target.start)..char_to_byte(text, target.end)];
-        for grapheme in slice.graphemes(true) {
-            let cells = text::width(grapheme);
-            if used + cells > cell {
-                break;
-            }
-            used += cells;
-            col += grapheme.chars().count();
-        }
-        let end = if target.last {
-            target.end
+        let text = &self.lines[t.line];
+        let slice = &text[char_to_byte(text, t.start)..char_to_byte(text, t.end)];
+        let col =
+            t.start + col_to_pos(slice, (cell as usize).saturating_sub(GUTTER), text::width).0;
+        let end = if t.last {
+            t.end
         } else {
-            previous_grapheme_boundary(text, target.end).max(target.start)
+            grapheme_boundary(text, t.end, true, false).max(t.start)
         };
-        (target.line, col.min(end))
-    }
-
-    pub fn has_selection(&self) -> bool {
-        self.selection_bounds().is_some()
-    }
-
-    pub fn clear_selection(&mut self) -> bool {
-        self.dragging = false;
-        self.selection.take().is_some()
-    }
-
-    pub(crate) fn selection_bounds(&self) -> Option<(Point, Point)> {
-        self.selection?.bounds()
+        (t.line, col.min(end))
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -842,22 +779,18 @@ impl Composer {
             return None;
         }
         let mut out = String::new();
-        for (i, line) in self
-            .lines
+        for (off, line) in self.lines[lo.0..=hi.0.min(self.lines.len() - 1)]
             .iter()
             .enumerate()
-            .take(hi.0.min(self.lines.len() - 1) + 1)
-            .skip(lo.0)
         {
-            let chars = line.chars().count();
+            let (i, chars) = (lo.0 + off, str_chars(line));
             let from = if i == lo.0 { lo.1.min(chars) } else { 0 };
-            // Inclusive of the release grapheme cluster.
             let to = if i == hi.0 {
-                next_grapheme_boundary(line, hi.1).min(chars)
+                grapheme_boundary(line, hi.1, false, false).min(chars)
             } else {
                 chars
             };
-            if i > lo.0 {
+            if off > 0 {
                 out.push('\n');
             }
             out.push_str(&line[char_to_byte(line, from)..char_to_byte(line, to)]);
@@ -878,79 +811,43 @@ fn wrap_cols(line: &str, width: usize) -> Vec<(usize, usize)> {
 }
 
 fn wrap_cols_into(line: &str, width: usize, out: &mut Vec<(usize, usize)>) {
-    let width = width.max(1);
-    let mut marks: Vec<(usize, usize, bool)> = Vec::new();
-    let mut chars = 0usize;
+    let (width, mut marks, mut chars) = (width.max(1), Vec::new(), 0);
     for g in line.graphemes(true) {
         marks.push((chars, text::width(g), g.chars().all(char::is_whitespace)));
-        chars += g.chars().count();
+        chars += str_chars(g);
     }
     if marks.is_empty() {
         out.push((0, 0));
         return;
     }
-    let mut i = 0usize;
+    let mut i = 0;
     while i < marks.len() {
-        let (mut used, mut j, mut last_break) = (0usize, i, None);
-        while j < marks.len() && used + marks[j].1 <= width {
-            used += marks[j].1;
-            j += 1;
-            if marks[j - 1].2 {
-                last_break = Some(j);
-            }
-        }
-        let cut = if j == marks.len() {
-            j
-        } else {
-            last_break
-                .filter(|&b| b > i)
-                .unwrap_or_else(|| j.max(i + 1))
-        };
+        let cut = greedy_cut(i, marks.len(), width, true, |j| (marks[j].1, marks[j].2));
         out.push((marks[i].0, marks.get(cut).map_or(chars, |m| m.0)));
         i = cut;
     }
 }
 
-fn char_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
-}
-
 #[cfg(test)]
 fn grapheme_boundaries(s: &str) -> Vec<usize> {
-    boundary_iter(s).collect()
+    std::iter::once(0)
+        .chain(s.graphemes(true).scan(0, |c, g| {
+            *c += str_chars(g);
+            Some(*c)
+        }))
+        .collect()
 }
-
-fn boundary_iter(s: &str) -> impl Iterator<Item = usize> + '_ {
-    std::iter::once(0).chain(s.graphemes(true).scan(0usize, |chars, g| {
-        *chars += g.chars().count();
-        Some(*chars)
-    }))
-}
-
+#[cfg(test)]
 fn previous_grapheme_boundary(s: &str, col: usize) -> usize {
-    boundary_iter(s)
-        .take_while(|&b| b < col)
-        .last()
-        .unwrap_or(0)
+    grapheme_boundary(s, col, true, false)
 }
-
+#[cfg(test)]
 fn next_grapheme_boundary(s: &str, col: usize) -> usize {
-    boundary_iter(s)
-        .find(|&b| b > col)
-        .unwrap_or_else(|| s.chars().count())
+    grapheme_boundary(s, col, false, false)
 }
-
+#[cfg(test)]
 fn floor_grapheme_boundary(s: &str, col: usize) -> usize {
-    boundary_iter(s)
-        .take_while(|&b| b <= col)
-        .last()
-        .unwrap_or(0)
-}
-
-fn ceil_grapheme_boundary(s: &str, col: usize) -> usize {
-    boundary_iter(s)
-        .find(|&b| b >= col)
-        .unwrap_or_else(|| s.chars().count())
+    grapheme_boundary(s, col, true, true)
 }
 
 #[cfg(test)]

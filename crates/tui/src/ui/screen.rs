@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -6,9 +7,7 @@ use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Color, Modifier};
 
 pub const NO_SCROLL_REGION: &str = "OPENMAX_NO_SCROLL_REGION";
-
 const MIN_CHANGED_ROWS: usize = 2;
-// Overhead of SGR reset + DECSTBM + SU/SD + DECSTBM reset, in equivalent cell bytes.
 const SCROLL_COST_CELLS: usize = 18;
 const SAMPLES: usize = 24;
 
@@ -21,19 +20,7 @@ struct Shift {
 }
 
 #[derive(Clone, Copy)]
-struct Bucket {
-    key: u64,
-    head: u32,
-    epoch: u32,
-}
-
-impl Bucket {
-    const EMPTY: Self = Self {
-        key: 0,
-        head: u32::MAX,
-        epoch: 0,
-    };
-}
+struct Bucket(u64, u32, u32);
 
 pub struct ShadowBackend<W: Write> {
     inner: CrosstermBackend<W>,
@@ -44,7 +31,6 @@ pub struct ShadowBackend<W: Write> {
     emit: Vec<(u16, u16)>,
     changed: Vec<u16>,
     verified: Vec<bool>,
-    // Rows with multi-codepoint wide graphemes stay unshifted (terminal width ambiguity).
     uncertain: Vec<bool>,
     shown_print: Vec<Option<u64>>,
     next_print: Vec<Option<u64>>,
@@ -90,8 +76,8 @@ impl<W: Write> ShadowBackend<W> {
     fn bare(writer: W, fixed: Option<Size>, scrolls: bool) -> Self {
         Self {
             inner: CrosstermBackend::new(writer),
-            shown: Buffer::empty(Rect::default()),
-            next: Buffer::empty(Rect::default()),
+            shown: Buffer::default(),
+            next: Buffer::default(),
             updated: Vec::new(),
             held: Vec::new(),
             emit: Vec::new(),
@@ -119,7 +105,6 @@ impl<W: Write> ShadowBackend<W> {
     pub fn set_size(&mut self, size: Size) {
         self.fixed = Some(size);
     }
-
     #[cfg(test)]
     pub fn scrolled(&self) -> u64 {
         self.scrolled
@@ -130,9 +115,9 @@ impl<W: Write> ShadowBackend<W> {
             return;
         }
         let area = Rect::new(0, 0, size.width, size.height);
-        for buffer in [&mut self.shown, &mut self.next] {
-            buffer.resize(area);
-            buffer.reset();
+        for buf in [&mut self.shown, &mut self.next] {
+            buf.resize(area);
+            buf.reset();
         }
         let rows = usize::from(size.height);
         refill(&mut self.changed, rows, 0);
@@ -141,48 +126,27 @@ impl<W: Write> ShadowBackend<W> {
         refill(&mut self.shown_print, rows, None);
         refill(&mut self.next_print, rows, None);
         refill(&mut self.votes, 2 * rows, 0);
-        let cap = (rows * 2).next_power_of_two().max(8);
-        refill(&mut self.buckets, cap, Bucket::EMPTY);
+        refill(
+            &mut self.buckets,
+            (rows * 2).next_power_of_two().max(8),
+            Bucket(0, u32::MAX, 0),
+        );
         refill(&mut self.chain, rows, u32::MAX);
         self.plan_epoch = 0;
-        let blank = vec![Cell::EMPTY; usize::from(size.width)];
-        self.blank_print = fingerprint(&blank);
+        self.blank_print = if rows > 0 {
+            fingerprint(row(&self.shown, 0))
+        } else {
+            0
+        };
         self.trusted = true;
     }
 
-    #[cfg(unix)]
-    fn terminal_size(&self) -> io::Result<Size> {
-        use std::os::fd::AsRawFd;
-        let fd = self
-            .tty
-            .as_ref()
-            .map_or(libc::STDOUT_FILENO, |tty| tty.as_raw_fd());
-        let mut size = libc::winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCGWINSZ writes one `winsize` through the pointer.
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } != -1 {
-            return Ok(Size {
-                width: size.ws_col,
-                height: size.ws_row,
-            });
-        }
-        let (width, height) = crossterm::terminal::size()?;
-        Ok(Size { width, height })
-    }
-
-    #[cfg(not(unix))]
-    fn terminal_size(&self) -> io::Result<Size> {
-        let (width, height) = crossterm::terminal::size()?;
-        Ok(Size { width, height })
-    }
-
     fn write(&mut self, shifted: bool) -> io::Result<()> {
-        let (next, width) = (&self.next, usize::from(self.next.area.width));
-        let mut held = self.held.iter();
+        let (next, width, mut held) = (
+            &self.next,
+            usize::from(self.next.area.width),
+            self.held.iter(),
+        );
         let cell = |x: u16, y: u16| &next.content[usize::from(y) * width + usize::from(x)];
         if shifted {
             return self
@@ -192,7 +156,7 @@ impl<W: Write> ShadowBackend<W> {
         self.inner
             .draw(self.updated.iter().filter_map(|&(x, y, _, kept)| {
                 if kept {
-                    held.next().map(|kept| (x, y, kept))
+                    held.next().map(|k| (x, y, k))
                 } else {
                     Some((x, y, cell(x, y)))
                 }
@@ -208,135 +172,90 @@ impl<W: Write> ShadowBackend<W> {
             if self.changed[r] > 0 {
                 self.next_print[r] = Some(fingerprint(row(&self.next, r)));
             }
-            if self.shown_print[r].is_none() {
-                self.shown_print[r] = Some(fingerprint(row(&self.shown, r)));
-            }
+            self.shown_print[r].get_or_insert_with(|| fingerprint(row(&self.shown, r)));
         }
-        // Index non-blank `shown` rows by fingerprint in an epoch-stamped open-addressed table so
-        // voting runs in O(rows) instead of O(rows^2), preserving exact counts for duplicate rows.
+        // Index non-blank `shown` rows in an epoch-stamped open-addressed table for O(rows) voting.
         self.plan_epoch = self.plan_epoch.wrapping_add(1);
         if self.plan_epoch == 0 {
             self.plan_epoch = 1;
-            for bucket in &mut self.buckets {
-                bucket.epoch = 0;
-            }
+            self.buckets.iter_mut().for_each(|b| b.2 = 0);
         }
-        let epoch = self.plan_epoch;
-        let mask = self.buckets.len() - 1;
-        let hash = |p: u64| ((p ^ (p >> 32)) as usize) & mask;
-        for s in 0..rows {
-            let Some(p) = self.shown_print[s] else {
-                continue;
-            };
-            if p == self.blank_print {
-                continue;
-            }
-            let mut slot = hash(p);
-            loop {
-                let bucket = &mut self.buckets[slot];
-                if bucket.epoch != epoch {
-                    bucket.epoch = epoch;
-                    bucket.key = p;
-                    bucket.head = s as u32;
-                    self.chain[s] = u32::MAX;
-                    break;
-                }
-                if bucket.key == p {
-                    self.chain[s] = bucket.head;
-                    bucket.head = s as u32;
-                    break;
-                }
+        let (epoch, mask, blank) = (self.plan_epoch, self.buckets.len() - 1, self.blank_print);
+        let probe = |buckets: &[Bucket], p: u64| {
+            let mut slot = ((p ^ (p >> 32)) as usize) & mask;
+            while buckets[slot].2 == epoch && buckets[slot].0 != p {
                 slot = (slot + 1) & mask;
             }
+            slot
+        };
+        for s in 0..rows {
+            let Some(p) = self.shown_print[s].filter(|&p| p != blank) else {
+                continue;
+            };
+            let slot = probe(&self.buckets, p);
+            let b = &mut self.buckets[slot];
+            self.chain[s] = if b.2 == epoch { b.1 } else { u32::MAX };
+            *b = Bucket(p, s as u32, epoch);
         }
-        // votes[rows + d] counts changed non-blank rows where shown[r + d] matches next[r].
         self.votes.fill(0);
         for r in 0..rows {
-            if self.changed[r] == 0 {
-                continue;
-            }
-            let Some(p) = self.next_print[r] else {
+            let Some(p) = self.next_print[r].filter(|&p| p != blank) else {
                 continue;
             };
-            if p == self.blank_print {
-                continue;
-            }
-            let mut slot = hash(p);
-            loop {
-                let bucket = &self.buckets[slot];
-                if bucket.epoch != epoch {
-                    break;
+            let b = self.buckets[probe(&self.buckets, p)];
+            let mut cur = if b.2 == epoch { b.1 } else { u32::MAX };
+            while cur != u32::MAX {
+                let s = cur as usize;
+                if s != r {
+                    self.votes[rows + s - r] += 1;
                 }
-                if bucket.key == p {
-                    let mut cur = bucket.head;
-                    while cur != u32::MAX {
-                        let s = cur as usize;
-                        if s != r {
-                            self.votes[rows + s - r] += 1;
-                        }
-                        cur = self.chain[s];
-                    }
-                    break;
-                }
-                slot = (slot + 1) & mask;
+                cur = self.chain[s];
             }
         }
-        // Match max_by_key((votes, Reverse(|d|))) where later -d wins ties against +d.
-        let mut best_votes = 1u16;
-        let mut distance = 0isize;
+        let (mut best_votes, mut dist) = (1u16, 0isize);
         for d in 1..rows {
-            let pos = self.votes[rows + d];
-            let neg = self.votes[rows - d];
-            if neg >= pos {
-                if neg > best_votes {
-                    best_votes = neg;
-                    distance = -(d as isize);
-                }
-            } else if pos > best_votes {
-                best_votes = pos;
-                distance = d as isize;
+            let (pos, neg) = (self.votes[rows + d], self.votes[rows - d]);
+            let (v, cand) = if neg >= pos {
+                (neg, -(d as isize))
+            } else {
+                (pos, d as isize)
+            };
+            if v > best_votes {
+                (best_votes, dist) = (v, cand);
             }
         }
-        if distance == 0 {
+        if dist == 0 {
             return None;
         }
-
-        let print_of = |r: usize| {
-            if self.changed[r] > 0 {
-                self.next_print[r]
-            } else {
-                self.shown_print[r]
-            }
-        };
-        let targets = if distance > 0 {
-            0..rows - distance as usize
+        let moved = dist.unsigned_abs();
+        let targets = if dist > 0 {
+            0..rows - moved
         } else {
-            distance.unsigned_abs()..rows
+            moved..rows
         };
         let (mut best, mut run, mut run_from, mut band) = (0i32, 0i32, targets.start, None);
         for r in targets {
-            let source = (r as isize + distance) as usize;
-            if self.uncertain[source] {
+            let src = (r as isize + dist) as usize;
+            if self.uncertain[src] {
                 run = 0;
                 continue;
             }
-            let matched = print_of(r) == self.shown_print[source];
-            let score = match (matched, self.changed[r] > 0) {
-                (true, true) => 1,
-                (false, false) => -1,
-                _ => 0,
-            };
+            let changed = self.next_print[r].is_some();
+            let cur_p = self.next_print[r].or(self.shown_print[r]);
             if run <= 0 {
                 (run, run_from) = (0, r);
             }
-            run += score;
+            run += if cur_p == self.shown_print[src] {
+                i32::from(changed)
+            } else {
+                -i32::from(!changed)
+            };
             if run > best {
                 (best, band) = (run, Some((run_from, r)));
             }
         }
         let (first, last) = band?;
-        let moved = distance.unsigned_abs();
-        let (top, bottom) = if distance > 0 {
+        let (top, bottom) = if dist > 0 {
             (first, last + moved)
         } else {
             (first - moved, last)
@@ -348,55 +267,51 @@ impl<W: Write> ShadowBackend<W> {
         if without <= SCROLL_COST_CELLS {
             return None;
         }
-
-        let blank = Cell::EMPTY;
         let mut with = 0;
         for r in top..=bottom {
-            let target = row(&self.next, r);
-            let source = r as isize + distance;
-            let differing = if (top as isize..=bottom as isize).contains(&source) {
+            let (target, src) = (row(&self.next, r), r as isize + dist);
+            let diff = if (top as isize..=bottom as isize).contains(&src) {
                 target
                     .iter()
-                    .zip(row(&self.shown, source as usize))
+                    .zip(row(&self.shown, src as usize))
                     .filter(|(a, b)| !same(a, b))
                     .count()
             } else {
-                target.iter().filter(|cell| !same(cell, &blank)).count()
+                target.iter().filter(|c| !same(c, &Cell::EMPTY)).count()
             };
-            self.verified[r] = differing == 0;
-            if differing > 0 && target.iter().any(ambiguous) {
+            self.verified[r] = diff == 0;
+            if diff > 0 && target.iter().any(ambiguous) {
                 return None;
             }
-            with += differing;
+            with += diff;
         }
         (with + SCROLL_COST_CELLS < without).then_some(Shift {
             top: top as u16,
             bottom: bottom as u16,
             rows: moved as u16,
-            up: distance > 0,
+            up: dist > 0,
         })
     }
 
-    fn scroll(&mut self, shift: Shift) -> io::Result<()> {
-        let Shift {
+    fn scroll(
+        &mut self,
+        Shift {
             top,
             bottom,
             rows,
             up,
-        } = shift;
-        // Reset SGR before scroll so cleared rows inherit default bg; reset margins after.
+        }: Shift,
+    ) -> io::Result<()> {
+        let dir = if up { 'S' } else { 'T' };
         write!(
             self.inner,
-            "\x1b[0m\x1b[{};{}r\x1b[{}{}\x1b[r",
+            "\x1b[0m\x1b[{};{}r\x1b[{rows}{dir}\x1b[r",
             top + 1,
-            bottom + 1,
-            rows,
-            if up { 'S' } else { 'T' }
+            bottom + 1
         )?;
-        let width = usize::from(self.shown.area.width);
-        let band =
-            &mut self.shown.content[usize::from(top) * width..(usize::from(bottom) + 1) * width];
-        let moved = usize::from(rows) * width;
+        let w = usize::from(self.shown.area.width);
+        let moved = usize::from(rows) * w;
+        let band = &mut self.shown.content[usize::from(top) * w..(usize::from(bottom) + 1) * w];
         let cleared = if up {
             band.rotate_left(moved);
             band.len() - moved..band.len()
@@ -407,10 +322,10 @@ impl<W: Write> ShadowBackend<W> {
         band[cleared].fill(Cell::EMPTY);
         self.scrolled += 1;
         self.emit.clear();
-        let split = |y: u16| self.updated.partition_point(|&(_, at, _, _)| at < y);
-        let (above, below) = (split(top), split(bottom + 1));
+        let above = self.updated.partition_point(|u| u.1 < top);
+        let below = self.updated.partition_point(|u| u.1 <= bottom);
         self.emit
-            .extend(self.updated[..above].iter().map(|&(x, y, _, _)| (x, y)));
+            .extend(self.updated[..above].iter().map(|u| (u.0, u.1)));
         for r in usize::from(top)..=usize::from(bottom) {
             if !self.verified[r] {
                 diff_row(
@@ -422,47 +337,40 @@ impl<W: Write> ShadowBackend<W> {
             }
         }
         self.emit
-            .extend(self.updated[below..].iter().map(|&(x, y, _, _)| (x, y)));
+            .extend(self.updated[below..].iter().map(|u| (u.0, u.1)));
         Ok(())
     }
 
     fn settle(&mut self, shift: Option<Shift>) {
-        let width = usize::from(self.next.area.width);
-        let banded = |r: usize| {
-            shift.is_some_and(|s| (usize::from(s.top)..=usize::from(s.bottom)).contains(&r))
-        };
+        let w = usize::from(self.next.area.width);
+        let banded =
+            |r| shift.is_some_and(|s| (usize::from(s.top)..=usize::from(s.bottom)).contains(&r));
         if !self.special {
-            let (mut pending_start, mut pending_end) = (0usize, 0usize);
+            let (shown, next, mut ps, mut pe) = (&mut self.shown.content, &self.next.content, 0, 0);
             for &(x, y, cells, _) in &self.updated {
                 let (x, r) = (usize::from(x), usize::from(y));
                 if banded(r) {
                     continue;
                 }
-                let at = r * width;
-                let cells = usize::from(cells).max(1);
-                let start = at + x.saturating_sub(1);
-                let end = at + (x + cells + 1).min(width);
-                if pending_start < pending_end && start <= pending_end && end >= pending_start {
-                    pending_start = pending_start.min(start);
-                    pending_end = pending_end.max(end);
+                let s = r * w + x.saturating_sub(1);
+                let e = r * w + (x + usize::from(cells).max(1) + 1).min(w);
+                if ps < pe && s <= pe && e >= ps {
+                    (ps, pe) = (ps.min(s), pe.max(e));
                 } else {
-                    if pending_start < pending_end {
-                        self.shown.content[pending_start..pending_end]
-                            .clone_from_slice(&self.next.content[pending_start..pending_end]);
+                    if ps < pe {
+                        shown[ps..pe].clone_from_slice(&next[ps..pe]);
                     }
-                    pending_start = start;
-                    pending_end = end;
+                    (ps, pe) = (s, e);
                 }
             }
-            if pending_start < pending_end {
-                self.shown.content[pending_start..pending_end]
-                    .clone_from_slice(&self.next.content[pending_start..pending_end]);
+            if ps < pe {
+                shown[ps..pe].clone_from_slice(&next[ps..pe]);
             }
         }
         for r in 0..self.changed.len() {
             if (banded(r) && !self.verified[r]) || (self.special && self.changed[r] > 0) {
-                let row = r * width..(r + 1) * width;
-                self.shown.content[row.clone()].clone_from_slice(&self.next.content[row]);
+                self.shown.content[r * w..(r + 1) * w]
+                    .clone_from_slice(&self.next.content[r * w..(r + 1) * w]);
             }
             if banded(r) {
                 self.uncertain[r] = false;
@@ -486,22 +394,14 @@ fn same(a: &Cell, b: &Cell) -> bool {
         && a.modifier == b.modifier
         && a.underline_color == b.underline_color
         && flags
-        && same_symbol(a.symbol().as_bytes(), b.symbol().as_bytes())
+        && a.symbol().as_bytes() == b.symbol().as_bytes()
 }
-
-#[inline(always)]
-fn same_symbol(a: &[u8], b: &[u8]) -> bool {
-    match (a, b) {
-        ([a], [b]) => a == b,
-        _ => a == b,
-    }
-}
-
+#[inline]
 fn ambiguous(cell: &Cell) -> bool {
-    let symbol = cell.symbol();
-    symbol.len() > 4 && symbol.chars().nth(1).is_some() && cell_width(cell) > 1
+    let s = cell.symbol();
+    s.len() > 4 && s.chars().nth(1).is_some() && cell_width(cell) > 1
 }
-
+#[inline]
 fn cell_width(cell: &Cell) -> u16 {
     if cell.symbol().len() > 1 {
         cell.cell_width()
@@ -509,23 +409,9 @@ fn cell_width(cell: &Cell) -> u16 {
         1
     }
 }
-
-fn write_cell(row: &mut [Cell], x: usize, cells: usize, cell: &Cell) {
-    for at in x..x + cells {
-        if at > 0 && cell_width(&row[at - 1]) > 1 {
-            row[at - 1] = Cell::EMPTY;
-        }
-        if at + 1 < row.len() && cell_width(&row[at]) > 1 {
-            row[at + 1] = Cell::EMPTY;
-        }
-    }
-    row[x].clone_from(cell);
-    row[x + 1..x + cells].fill(Cell::EMPTY);
-}
-
 fn row(buffer: &Buffer, r: usize) -> &[Cell] {
-    let width = usize::from(buffer.area.width);
-    &buffer.content[r * width..(r + 1) * width]
+    let w = usize::from(buffer.area.width);
+    &buffer.content[r * w..(r + 1) * w]
 }
 
 const VISIBLE_ON_BLANK: Modifier = Modifier::REVERSED
@@ -536,32 +422,29 @@ const VISIBLE_ON_BLANK: Modifier = Modifier::REVERSED
 
 // Matches ratatui BufferDiff trailing-cell rules for variation selectors and erased wide chars.
 fn diff_row(prev: &[Cell], next: &[Cell], y: u16, out: &mut Vec<(u16, u16)>) {
-    let len = next.len();
-    let mut pos = 0;
+    let (len, mut pos) = (next.len(), 0);
     while pos < len {
         let i = pos;
         pos += 1;
-        let (current, previous) = (&next[i], &prev[i]);
-        if same(current, previous) {
-            pos += usize::from(cell_width(current)).saturating_sub(1);
+        let (cur, old) = (&next[i], &prev[i]);
+        if same(cur, old) {
+            pos += usize::from(cell_width(cur)).saturating_sub(1);
             continue;
         }
         out.push((i as u16, y));
-        let width = usize::from(cell_width(current));
-        let previous_width = usize::from(cell_width(previous));
-        let (end, force) = if width > 1 && current.symbol().contains('\u{FE0F}') {
-            ((i + width).min(len), false)
-        } else if width > 1 {
-            pos += width - 1;
+        let (w, old_w) = (usize::from(cell_width(cur)), usize::from(cell_width(old)));
+        let (mut end, force) = if w > 1 && cur.symbol().contains('\u{FE0F}') {
+            ((i + w).min(len), false)
+        } else if w > 1 {
+            pos += w - 1;
             continue;
-        } else if previous_width > width
-            && (previous.bg != Color::Reset || previous.modifier.intersects(VISIBLE_ON_BLANK))
+        } else if old_w > w && (old.bg != Color::Reset || old.modifier.intersects(VISIBLE_ON_BLANK))
         {
-            ((i + previous_width).min(len), true)
+            ((i + old_w).min(len), true)
         } else {
             continue;
         };
-        let (mut j, mut end) = (i + 1, end);
+        let mut j = i + 1;
         while j < end {
             let at = j;
             j += usize::from(cell_width(&next[at]).max(1));
@@ -576,20 +459,31 @@ fn diff_row(prev: &[Cell], next: &[Cell], y: u16, out: &mut Vec<(u16, u16)>) {
 
 fn fingerprint(row: &[Cell]) -> u64 {
     let mut print = row.len() as u64;
-    let step = row.len().div_ceil(SAMPLES).max(1);
-    for cell in row.iter().step_by(step) {
-        let symbol = cell.symbol().as_bytes();
-        let mut head = symbol.len() as u64;
-        for &byte in symbol.iter().take(7) {
-            head = head << 8 | u64::from(byte);
-        }
-        print = print.rotate_left(23) ^ head;
+    for cell in row.iter().step_by(row.len().div_ceil(SAMPLES).max(1)) {
+        let sym = cell.symbol().as_bytes();
+        let head = sym
+            .iter()
+            .take(7)
+            .fold(sym.len() as u64, |h, &b| h << 8 | u64::from(b));
         let style = color_bits(cell.fg)
             ^ color_bits(cell.bg).rotate_left(26)
             ^ color_bits(cell.underline_color).rotate_left(52);
-        print = print.rotate_left(23) ^ (style ^ u64::from(cell.modifier.bits()) << 40);
+        print = (print.rotate_left(23) ^ head).rotate_left(23)
+            ^ (style ^ u64::from(cell.modifier.bits()) << 40);
     }
     print.wrapping_mul(0x51_7c_c1_b7_27_22_0a_95)
+}
+
+struct Bits(u64);
+impl Hasher for Bits {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = bytes
+            .iter()
+            .fold(self.0, |a, &b| a.wrapping_mul(31) ^ u64::from(b));
+    }
 }
 
 #[inline(always)]
@@ -598,27 +492,9 @@ fn color_bits(color: Color) -> u64 {
         Color::Rgb(r, g, b) => 1 << 25 | u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b),
         Color::Indexed(n) => 1 << 24 | u64::from(n),
         named => {
-            let code = match named {
-                Color::Reset => 0,
-                Color::Black => 1,
-                Color::Red => 2,
-                Color::Green => 3,
-                Color::Yellow => 4,
-                Color::Blue => 5,
-                Color::Magenta => 6,
-                Color::Cyan => 7,
-                Color::Gray => 8,
-                Color::DarkGray => 9,
-                Color::LightRed => 10,
-                Color::LightGreen => 11,
-                Color::LightYellow => 12,
-                Color::LightBlue => 13,
-                Color::LightMagenta => 14,
-                Color::LightCyan => 15,
-                Color::White => 16,
-                Color::Rgb(..) | Color::Indexed(_) => unreachable!(),
-            };
-            1 << 23 | code
+            let mut h = Bits(0);
+            named.hash(&mut h);
+            1 << 23 | (h.0 & 0x7f_ffff)
         }
     }
 }
@@ -627,7 +503,6 @@ impl<W: Write> Write for ShadowBackend<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
     }
-
     fn flush(&mut self) -> io::Result<()> {
         Write::flush(&mut self.inner)
     }
@@ -646,9 +521,7 @@ impl<W: Write> Backend for ShadowBackend<W> {
         let (width, height) = (self.next.area.width, self.next.area.height);
         self.updated.clear();
         self.held.clear();
-        // Track crossterm's implicit cursor advance across adjacent wide cells.
-        let mut cursor: Option<(u16, u16, u16)> = None;
-        let (mut lost, mut drifted) = (false, false);
+        let (mut cursor, mut lost, mut drifted) = (None::<(u16, u16, u16)>, false, false);
         for (x, y, cell) in content {
             if x >= width || y >= height {
                 self.updated.push((x, y, 1, true));
@@ -658,20 +531,15 @@ impl<W: Write> Backend for ShadowBackend<W> {
             }
             #[allow(deprecated)]
             let special = cell.skip || cell.diff_option != CellDiffOption::None;
-            let column = match cursor {
-                Some((last_x, last_y, at)) if x == last_x + 1 && y == last_y => at,
+            let col = match cursor {
+                Some((lx, ly, at)) if x == lx + 1 && y == ly => at,
                 _ => x,
             };
-            let symbol = cell.symbol();
-            let cells = if symbol.len() > 1 {
-                cell.cell_width().max(1)
-            } else {
-                1
-            };
-            cursor = Some((x, y, column.saturating_add(cells)));
-            drifted |= column != x;
+            let cells = cell_width(cell).max(1);
+            cursor = Some((x, y, col.saturating_add(cells)));
+            drifted |= col != x;
             self.special |= special || drifted;
-            if drifted || (symbol.len() > 4 && cells > 1 && ambiguous(cell)) {
+            if drifted || ambiguous(cell) {
                 self.uncertain[usize::from(y)] = true;
             }
             self.updated
@@ -679,17 +547,22 @@ impl<W: Write> Backend for ShadowBackend<W> {
             if drifted {
                 self.held.push(cell.clone());
             }
-            if column + cells > width {
+            if col + cells > width {
                 lost = true;
                 continue;
             }
-            let row = usize::from(y) * usize::from(width);
-            write_cell(
-                &mut self.next.content[row..row + usize::from(width)],
-                usize::from(column),
-                usize::from(cells),
-                cell,
-            );
+            let (w, c, n) = (usize::from(width), usize::from(col), usize::from(cells));
+            let r = &mut self.next.content[usize::from(y) * w..(usize::from(y) + 1) * w];
+            for at in c..c + n {
+                if at > 0 && cell_width(&r[at - 1]) > 1 {
+                    r[at - 1] = Cell::EMPTY;
+                }
+                if at + 1 < w && cell_width(&r[at]) > 1 {
+                    r[at + 1] = Cell::EMPTY;
+                }
+            }
+            r[c].clone_from(cell);
+            r[c + 1..c + n].fill(Cell::EMPTY);
             self.changed[usize::from(y)] += 1;
         }
         if lost {
@@ -709,50 +582,59 @@ impl<W: Write> Backend for ShadowBackend<W> {
         self.trusted = false;
         self.inner.append_lines(n)
     }
-
     fn hide_cursor(&mut self) -> io::Result<()> {
         self.inner.hide_cursor()
     }
-
     fn show_cursor(&mut self) -> io::Result<()> {
         self.inner.show_cursor()
     }
-
     fn get_cursor_position(&mut self) -> io::Result<Position> {
         self.inner.get_cursor_position()
     }
-
-    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        self.inner.set_cursor_position(position)
+    fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> io::Result<()> {
+        self.inner.set_cursor_position(p)
     }
-
     fn clear(&mut self) -> io::Result<()> {
         self.clear_region(ClearType::All)
     }
-
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
         self.inner.clear_region(clear_type)?;
-        match clear_type {
-            ClearType::All => match self.size() {
-                Ok(size) => self.reset(size),
-                Err(_) => self.trusted = false,
-            },
-            _ => self.trusted = false,
+        self.trusted = false;
+        if clear_type == ClearType::All {
+            if let Ok(size) = self.size() {
+                self.reset(size);
+            }
         }
         Ok(())
     }
-
     fn size(&self) -> io::Result<Size> {
-        match self.fixed {
-            Some(size) => Ok(size),
-            None => self.terminal_size(),
+        if let Some(size) = self.fixed {
+            return Ok(size);
         }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self
+                .tty
+                .as_ref()
+                .map_or(libc::STDOUT_FILENO, AsRawFd::as_raw_fd);
+            let mut ws = libc::winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCGWINSZ writes one `winsize` through the pointer.
+            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } != -1 {
+                return Ok(Size::new(ws.ws_col, ws.ws_row));
+            }
+        }
+        let (w, h) = crossterm::terminal::size()?;
+        Ok(Size::new(w, h))
     }
-
     fn window_size(&mut self) -> io::Result<WindowSize> {
         self.inner.window_size()
     }
-
     fn flush(&mut self) -> io::Result<()> {
         Backend::flush(&mut self.inner)
     }
