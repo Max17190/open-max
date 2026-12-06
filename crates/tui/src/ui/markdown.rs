@@ -772,20 +772,39 @@ mod tests {
         // Rows that are no longer held are wrapped again when a later row widens the table.
         KEEP_OVERRIDE.with(|k| k.set(Some(2)));
         let long: String = std::iter::once("| n | v |\n|---|---|\n".to_owned()).chain((0..40).map(|n| format!("| {n} | {} |\n", "x".repeat(n % 7)))).chain(["| the widest row of all | y |\n".to_owned()]).collect();
-        for ch in [1usize, 7, 64, long.len()] {
-            let (mut sm, mut old, mut end) = (StreamingMarkdown::default(), stream_reference::OldStreamingMarkdown::default(), 0);
-            while end < long.len() {
-                end = (end + ch).min(long.len());
-                sm.update(&long[..end], 30);
-                old.update(&long[..end], 30);
-                let (mut got, mut want) = (Vec::new(), Vec::new());
-                sm.copy_into(&mut got);
-                old.sync_into(&mut want, 0);
-                assert_eq!(sig(&got), sig(&want), "{ch} at {end}");
+        let streams = |text: &str, chunks: &[usize]| {
+            for &ch in chunks {
+                let (mut sm, mut old, mut end) = (StreamingMarkdown::default(), stream_reference::OldStreamingMarkdown::default(), 0);
+                while end < text.len() {
+                    end = (end + ch).min(text.len());
+                    sm.update(&text[..end], 30);
+                    old.update(&text[..end], 30);
+                    let (mut got, mut want) = (Vec::new(), Vec::new());
+                    sm.copy_into(&mut got);
+                    old.sync_into(&mut want, 0);
+                    assert_eq!(sig(&got), sig(&want), "{ch} at {end}");
+                }
+                let mut out = Vec::new();
+                sm.copy_into(&mut out);
+                assert_eq!(sig(&out), sig(&wrap_lines(&render(text), 30)));
+                assert_eq!(sig(&sm.finish(text)), sig(&render(text)));
             }
-            sm.copy_into(&mut out);
-            assert_eq!(sig(&out), sig(&wrap_lines(&render(&long), 30)));
-            assert_eq!(sig(&sm.finish(&long)), sig(&render(&long)));
+        };
+        streams(&long, &[1, 7, 64, long.len()]);
+        // The same holds, piece by piece, at each bound and where a table ends at another block:
+        // a row with more cells than the head while it is still arriving, a heading and a code
+        // block with a pipe right under a table, a row that grows past the longest a row can be,
+        // and a row past the ones kept that has more cells than any before it.
+        let more = "| a | b |\n|---|---|\n| 1 | 2 | 3 | 4 |\n| 5 |\n\nafter | this\n";
+        let blocks = "| a | b |\n|---|---|\n| 1 | 2 |\n# Compare a | b\n| c | d |\n|---|---|\n| 3 | 4 |\n```sh | x\necho 1 | wc\n```\n| e | f |\n";
+        let grown = format!("| a | b |\n|---|---|\n| 1 | 2 |\n| {} | 3 |\n| 4 | 5 |\n", "w ".repeat(MAX_ROW_BYTES / 2));
+        let past: String = std::iter::once("| a | b |\n|---|---|\n".to_owned()).chain((0..ALIGNED_ROWS + 2).map(|n| format!("| {n} | y |\n"))).chain(["| a much wider cell | y | and | more | cells |\n".to_owned(), "| z | y |\n".to_owned()]).collect();
+        for keep in [Some(2), None] {
+            KEEP_OVERRIDE.with(|k| k.set(keep));
+            streams(more, &[1, 5]);
+            streams(blocks, &[1, 5]);
+            streams(&grown, &[11, 997]);
+            streams(&past, &[13, 509]);
         }
         KEEP_OVERRIDE.with(|k| k.set(None));
     }
