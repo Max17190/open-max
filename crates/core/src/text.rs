@@ -3,58 +3,49 @@ pub fn one_line(s: &str) -> String {
         return s.to_owned();
     }
     s.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
         .collect()
 }
 
 pub(crate) fn floor_char_boundary(s: &str, at: usize) -> usize {
-    let mut end = at.min(s.len());
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) { i -= 1; }
+    i
+}
+pub(crate) fn ceil_char_boundary(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) { i += 1; }
+    i
 }
 
-pub(crate) fn ceil_char_boundary(s: &str, at: usize) -> usize {
-    let mut start = at.min(s.len());
-    while !s.is_char_boundary(start) {
-        start += 1;
+pub(crate) fn clip_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
     }
-    start
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 * bytes.len());
-    for b in bytes {
+    for &b in bytes {
         out.push(DIGITS[usize::from(b >> 4)] as char);
         out.push(DIGITS[usize::from(b & 15)] as char);
     }
     out
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
-}
+pub fn sha256_hex(bytes: &[u8]) -> String { hex(&crate::util::sha256_bytes(bytes)) }
 
 pub fn project_key(project_root: &std::path::Path) -> String {
-    let canonical = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
     #[cfg(unix)]
-    let bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        canonical.as_os_str().as_bytes().to_vec()
-    };
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(canonical.as_os_str());
     #[cfg(not(unix))]
-    let bytes = canonical.to_string_lossy().into_owned().into_bytes();
-    sha256_hex(&bytes)[..16].to_string()
+    let owned = canonical.to_string_lossy().into_owned().into_bytes();
+    #[cfg(not(unix))]
+    let bytes = owned.as_slice();
+    sha256_hex(bytes)[..16].to_string()
 }
 
 #[cfg(test)]

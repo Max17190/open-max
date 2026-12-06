@@ -1,13 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
-
 use crate::config::ApprovalMode;
-
 const TRUST_VERSION: u32 = 1;
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustFile {
     version: u32,
@@ -16,26 +12,16 @@ struct TrustFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     approval_modes: BTreeMap<PathBuf, ApprovalMode>,
 }
-
 impl Default for TrustFile {
-    fn default() -> Self {
-        Self {
-            version: TRUST_VERSION,
-            projects: Vec::new(),
-            approval_modes: BTreeMap::new(),
-        }
-    }
+    fn default() -> Self { Self { version: TRUST_VERSION, projects: Vec::new(), approval_modes: BTreeMap::new() } }
 }
-
-pub(crate) fn trust_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("trust.json")
+impl TrustFile {
+    fn covers(&self, path: &Path) -> bool { self.projects.iter().any(|p| path.starts_with(p)) }
 }
-
+pub(crate) fn trust_path(data_dir: &Path) -> PathBuf { data_dir.join("trust.json") }
 fn canonical_project(project_root: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(project_root)
-        .map_err(|e| format!("cannot resolve project root {} for trust: {e}", project_root.display()))
+    std::fs::canonicalize(project_root).map_err(|e| format!("cannot resolve project root {} for trust: {e}", project_root.display()))
 }
-
 fn load(data_dir: &Path) -> Result<TrustFile, String> {
     let path = trust_path(data_dir);
     let text = match std::fs::read_to_string(&path) {
@@ -43,43 +29,27 @@ fn load(data_dir: &Path) -> Result<TrustFile, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TrustFile::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let file: TrustFile =
-        serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let file: TrustFile = serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     if file.version != TRUST_VERSION {
         return Err(format!("unsupported trust file version {} in {}", file.version, path.display()));
     }
     Ok(file)
 }
-
 pub fn is_trusted(data_dir: &Path, project_root: &Path) -> Result<bool, String> {
-    let canonical = canonical_project(project_root)?;
-    Ok(load(data_dir)?.projects.iter().any(|p| canonical.starts_with(p)))
+    Ok(load(data_dir)?.covers(&canonical_project(project_root)?))
 }
-
 pub fn trust_project(data_dir: &Path, project_root: &Path) -> Result<PathBuf, String> {
     Ok(grant(data_dir, project_root, None)?.0)
 }
-
-pub fn grant_trust(
-    data_dir: &Path,
-    project_root: &Path,
-    mode: ApprovalMode,
-) -> Result<(PathBuf, Option<ApprovalMode>), String> {
+pub fn grant_trust(data_dir: &Path, project_root: &Path, mode: ApprovalMode) -> Result<(PathBuf, Option<ApprovalMode>), String> {
     grant(data_dir, project_root, Some(mode))
 }
-
-fn grant(
-    data_dir: &Path,
-    project_root: &Path,
-    mode: Option<ApprovalMode>,
-) -> Result<(PathBuf, Option<ApprovalMode>), String> {
-    let canonical = canonical_project(project_root)?;
-    let mut recorded = None;
+fn grant(data_dir: &Path, project_root: &Path, mode: Option<ApprovalMode>) -> Result<(PathBuf, Option<ApprovalMode>), String> {
+    let (canonical, mut recorded) = (canonical_project(project_root)?, None);
     update(data_dir, |file| {
-        let covered = file.projects.iter().any(|root| canonical.starts_with(root));
-        if let Some(mode) = mode.filter(|_| !covered) {
-            file.approval_modes.insert(canonical.clone(), mode);
-            recorded = Some(mode);
+        if let Some(m) = mode.filter(|_| !file.covers(&canonical)) {
+            file.approval_modes.insert(canonical.clone(), m);
+            recorded = Some(m);
         }
         file.projects.push(canonical.clone());
         file.projects.sort();
@@ -88,78 +58,40 @@ fn grant(
     })?;
     Ok((canonical, recorded))
 }
-
 pub(crate) fn approval_modes(data_dir: &Path) -> Result<BTreeMap<PathBuf, ApprovalMode>, String> {
     let file = load(data_dir)?;
-    Ok(file
-        .approval_modes
-        .into_iter()
-        .filter(|(root, _)| file.projects.iter().any(|trusted| root.starts_with(trusted)))
-        .collect())
+    Ok(file.approval_modes.into_iter().filter(|(r, _)| file.projects.iter().any(|t| r.starts_with(t))).collect())
 }
-
-pub(crate) fn nearest_approval_mode(
-    modes: &BTreeMap<PathBuf, ApprovalMode>,
-    canonical: &Path,
-) -> Option<ApprovalMode> {
+pub(crate) fn nearest_approval_mode(modes: &BTreeMap<PathBuf, ApprovalMode>, canonical: &Path) -> Option<ApprovalMode> {
     canonical.ancestors().find_map(|root| modes.get(root).copied())
 }
-
-pub(crate) fn approval_mode(
-    data_dir: &Path,
-    project_root: &Path,
-    default: ApprovalMode,
-) -> Result<ApprovalMode, String> {
-    let canonical = canonical_project(project_root)?;
-    Ok(nearest_approval_mode(&approval_modes(data_dir)?, &canonical).unwrap_or(default))
+pub(crate) fn approval_mode(data_dir: &Path, project_root: &Path, default: ApprovalMode) -> Result<ApprovalMode, String> {
+    Ok(nearest_approval_mode(&approval_modes(data_dir)?, &canonical_project(project_root)?).unwrap_or(default))
 }
-
-pub fn set_approval_mode(
-    data_dir: &Path,
-    project_root: &Path,
-    mode: ApprovalMode,
-) -> Result<(PathBuf, bool), String> {
+pub fn set_approval_mode(data_dir: &Path, project_root: &Path, mode: ApprovalMode) -> Result<(PathBuf, bool), String> {
     if std::env::var_os("OPENMAX_SESSION").is_some() {
-        return Err(
-            "approval mode changes require a human-controlled frontend; this process was started by an agent"
-                .into(),
-        );
+        return Err("approval mode changes require a human-controlled frontend; this process was started by an agent".into());
     }
-    let canonical = canonical_project(project_root)?;
-    let mut saved = false;
+    let (canonical, mut saved) = (canonical_project(project_root)?, false);
     update(data_dir, |file| {
-        if !file.projects.iter().any(|root| canonical.starts_with(root)) {
-            return Err(format!("project {} is not trusted", canonical.display()));
-        }
+        if !file.covers(&canonical) { return Err(format!("project {} is not trusted", canonical.display())); }
         saved = file.approval_modes.insert(canonical.clone(), mode) != Some(mode);
         Ok(())
     })?;
     Ok((canonical, saved))
 }
-
-fn update(
-    data_dir: &Path,
-    change: impl FnOnce(&mut TrustFile) -> Result<(), String>,
-) -> Result<(), String> {
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+fn update(data_dir: &Path, change: impl FnOnce(&mut TrustFile) -> Result<(), String>) -> Result<(), String> {
+    let err = |op, p: &Path, e| format!("cannot {op} {}: {e}", p.display());
+    std::fs::create_dir_all(data_dir).map_err(|e| err("create", data_dir, e))?;
     let lock_path = data_dir.join("trust.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    let _lock = crate::sessions::FileLock::wait(lock)
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
-
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)
+        .map_err(|e| err("open", &lock_path, e))?;
+    let _lock = crate::sessions::FileLock::wait(lock).map_err(|e| err("lock", &lock_path, e))?;
     let mut file = load(data_dir)?;
-    let before = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    let before = file.clone();
     change(&mut file)?;
-    let json = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
-    if json != before {
-        crate::sessions::write_atomic(&trust_path(data_dir), json)?;
+    if file != before {
+        crate::sessions::write_atomic(&trust_path(data_dir), serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?)?;
     }
     Ok(())
 }

@@ -1,9 +1,12 @@
-pub const SURFACES: [&str; 13] = ["tools", "skills", "prompts", "hooks", "permissions", "providers", "settings", "memory", "recall", "stdio", "mcp", "subagent", "usage"];
+pub const SURFACES: [&str; 13] = [
+    "tools", "skills", "prompts", "hooks", "permissions", "providers", "settings", "memory", "recall", "stdio", "mcp",
+    "subagent", "usage",
+];
 pub fn render(surface: &str) -> Option<&'static str> {
     Some(match surface {
-        "tools" => TOOLS, "skills" => SKILLS, "prompts" => PROMPTS, "hooks" => HOOKS,
-        "permissions" => PERMISSIONS, "providers" => PROVIDERS, "settings" => SETTINGS,
-        "memory" => MEMORY, "recall" => RECALL, "stdio" => STDIO, "mcp" => MCP, "subagent" => SUBAGENT,
+        "tools" => TOOLS, "skills" => SKILLS, "prompts" => PROMPTS, "hooks" => HOOKS, "permissions" => PERMISSIONS,
+        "providers" => PROVIDERS, "settings" => SETTINGS, "memory" => MEMORY, "recall" => RECALL, "stdio" => STDIO,
+        "mcp" => MCP, "subagent" => SUBAGENT,
         _ => return None,
     })
 }
@@ -25,8 +28,8 @@ fn manifest_parse_error(msg: &str, fallback: &str, surface: &str) -> String {
     };
     if let Some((bad, after)) = msg.strip_prefix("unknown field `").and_then(|r| r.split_once('`')) {
         let exp: Vec<&str> = after.split('`').skip(1).step_by(2).collect();
-        let alias = [("parameters", "params"), ("timeout", "timeout_secs"), ("matcher", "match"), ("desc", "description"), ("cmd", "command"), ("rule", "rules")]
-            .into_iter().find_map(|(k, v)| (k == bad && exp.contains(&v)).then_some(v));
+        let alias = "parameters:params timeout:timeout_secs matcher:match desc:description cmd:command rule:rules"
+            .split(' ').filter_map(|p| p.split_once(':')).find_map(|(k, v)| (k == bad && exp.contains(&v)).then_some(v));
         if let Some(hit) = alias.or_else(|| exp.into_iter().find(|c| crate::doctor::near(bad, c))) {
             reason.push_str(&format!("; did you mean '{hit}'?"));
         }
