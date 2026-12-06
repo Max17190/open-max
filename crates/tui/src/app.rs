@@ -806,7 +806,7 @@ impl App {
                 "user" => {
                     if let Some(t) = &m.content {
                         if m.harness_note {
-                            self.note(note_body(t));
+                            self.note(reader_note(t));
                         } else {
                             self.insert_user_block(t);
                         }
@@ -2392,8 +2392,9 @@ impl App {
                 let lvls = self.effort_levels();
                 let sel = lvls.iter().position(|l| *l == cur).unwrap_or(0);
                 let rows = lvls.iter().map(|l| {
-                    let d = ["requested level; model validates support", "omit the request setting"][usize::from(*l == "default")];
-                    (format!("/effort {l}"), format!("effort {l}"), d)
+                    // One row says what the list is; the rest are the levels alone.
+                    let d = ["", "send no level: the model uses its own"][usize::from(*l == "default")];
+                    (format!("/effort {l}"), (*l).to_string(), d)
                 });
                 self.open_slash_popup(rows, sel);
             }
@@ -2922,7 +2923,7 @@ impl App {
                 self.note(&format!("toolbox changed: re-frozen with {}, {}{detail}", plural(tools, "tool"), plural(skills, "skill")));
                 self.note_tool_runs(runs);
             }
-            HarnessNote { text, .. } => self.note(note_body(&text)),
+            HarnessNote { text, .. } => self.note(reader_note(&text)),
             Compacted { tokens_before: b, tokens_after: a, compacted_messages: n } => {
                 if self.compacting {
                     (self.compacting, self.running) = (false, false);
@@ -3583,6 +3584,19 @@ fn model_selection(
         model,
         ..c.clone()
     }
+}
+/// What a note says to the person reading it. The note on the execution policy is written for
+/// the model, in its shorthand; the person is told the same things in words: the mode, what it
+/// lets run, and where scratch files go. Every other note is shown as it is.
+fn reader_note(text: &str) -> &str {
+    use config::ApprovalMode::{Ask, Auto, Readonly};
+    const WORDS: [(config::ApprovalMode, &str); 3] = [
+        (Auto, "auto mode · tools run without asking · deny rules and checks still apply · scratch files in /tmp/openmax-scratch"),
+        (Ask, "ask mode · a call that changes something waits for your approval unless a rule allows it · scratch files in /tmp/openmax-scratch"),
+        (Readonly, "read-only mode · calls that change something or need approval are off"),
+    ];
+    let said = WORDS.iter().find(|(mode, _)| agent::execution_policy_note(*mode) == text.trim());
+    said.map_or_else(|| note_body(text), |(_, words)| words)
 }
 fn note_body(text: &str) -> &str {
     let t = text.trim();
@@ -4727,6 +4741,17 @@ mod tests {
 
         assert_eq!(parse_change_counts("wrote notes.md (+3 −0)"), Some((3, 0)));
         assert_eq!(parse_change_counts("odd (+x −1)"), None);
+        // Each mode's note is said in words; any other note is shown as written, without its brackets.
+        for (mode, said) in [
+            (config::ApprovalMode::Auto, "auto mode · "),
+            (config::ApprovalMode::Ask, "ask mode · "),
+            (config::ApprovalMode::Readonly, "read-only mode · "),
+        ] {
+            let note = open_max_core::agent::execution_policy_note(mode);
+            let shown = super::reader_note(&note);
+            assert!(shown.starts_with(said) && !shown.contains("execution policy"), "{shown}");
+        }
+        assert_eq!(super::reader_note("[toolbox changed]"), "toolbox changed");
         let (mut a2, d2) = app_fixture();
         let meta = sessions::create(&a2.core, a2.project.display().to_string()).unwrap();
         let to = open_max_core::agent::APPROVAL_TIMEOUT_MESSAGE.to_string();
