@@ -103,6 +103,7 @@ async fn finish_session_work(core: &Core, id: &str, events: Vec<AgentEvent>) {
     core.cancel_flags.lock().unwrap().remove(id);
     core.steers.lock().unwrap().remove(id);
     core.tool_starts.lock().unwrap().retain(|(s, _), _| s != id);
+    core.clear_sent_len(id);
     running.remove(id);
     let receipts = sessions::record_receipts(core, id, events);
     sessions::finish_detach(core, id, &mut state);
@@ -119,7 +120,10 @@ async fn accept_steers(
         report_hook_failures(core, sid, unchecked);
         match submitted {
             PreToolResult::Allow => accepted.push(text),
-            PreToolResult::Block { reason } => core.send_agent(sid, AgentEvent::SteerBlocked { text, reason }),
+            PreToolResult::Block { reason } => {
+                let reason = core.redactor().redact(&reason).into_owned();
+                core.send_agent(sid, AgentEvent::SteerBlocked { text, reason });
+            }
             PreToolResult::Cancelled => {}
         }
     }
@@ -204,7 +208,9 @@ pub(crate) async fn refresh_approval_policy_canonical(
     core: &Arc<Core>, sid: &str, root: &Path, canon: &Path, mode: &mut ApprovalMode, hooks: &mut Hooks, permissions: &mut TurnPermissions, messages: &mut Vec<ChatMessage>,
 ) {
     reload_approval_policy(core, sid, root, canon, mode, hooks, permissions);
-    narrate_approval_policy(core, sid, *mode, messages, 0).await;
+    // CE-1A: pass the real sent_len so mid-turn mode switches never mutate the already-sent KV prefix.
+    let sent_len = core.sent_len(sid);
+    narrate_approval_policy(core, sid, *mode, messages, sent_len).await;
 }
 async fn run_loop(
     core: &Arc<Core>, sid: &str, root: &Path, user_text: String, settings: Settings, cancelled: Arc<CancelToken>,
@@ -212,6 +218,7 @@ async fn run_loop(
     let send = |ev| core.send_agent(sid, ev);
     let send_err = |message: String| send(AgentEvent::Error { message });
     let canon = crate::state::canonical_root(root);
+    core.refresh_redactor();
     core.refresh_saved_approval_modes();
     let mut mode = core.approval_mode_canonical(&canon);
     let mut hooks = Hooks::discover_for_mode(root, &core.data_dir, mode);
@@ -219,7 +226,11 @@ async fn run_loop(
     let (submitted, unchecked) = hooks.user_prompt_submit(sid, &user_text, root, &cancelled).await;
     report_hook_failures(core, sid, unchecked.clone());
     match submitted {
-        PreToolResult::Block { reason } => { send_err(format!("input blocked: {reason}")); return "blocked".into(); }
+        PreToolResult::Block { reason } => {
+            let reason = core.redactor().redact(&reason).into_owned();
+            send_err(format!("input blocked: {reason}"));
+            return "blocked".into();
+        }
         PreToolResult::Cancelled => return "cancelled".into(),
         PreToolResult::Allow => {}
     }
@@ -278,28 +289,48 @@ async fn run_loop(
     if let Some(b) = req_budget { insert_startup_note(core, sid, guard.messages(), notes::request_budget_start_note(b, 0, &mut budget_noted)); }
     let (mut closing, mut read_cache, mut text_calls) = (ClosingCheck::new(root), tools::ReadCache::with_caps(root, caps), 0);
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
-    let (mut room, mut spent, mut cut_gc_start, mut sent_len) = (None::<usize>, false, None::<usize>, 0usize);
+    let (mut room, mut spent, mut cut_gc_start, mut sent_len, mut clean_prefix_len) =
+        (None::<usize>, false, None::<usize>, 0usize, 0usize);
+    core.set_sent_len(sid, 0);
     let mut epoch = EpochController::default();
     epoch.semantic_handoff = true;
     let mut rs = RetryState::default();
     'turns: for iter in 0..max_iterations {
         reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
         accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await;
+        let before_n = guard.messages().len();
         narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
+        if sent_len < before_n {
+            clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
+        }
+        let (before_n, prev_budget_noted) = (guard.messages().len(), budget_noted);
         notes::say_owed_budget_mark(core, sid, guard.messages(), req_budget, iter, &mut budget_noted, settings.request_budget.is_none()).await;
+        if budget_noted != prev_budget_noted {
+            clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
+        }
         let msgs = guard.messages();
-        if msgs.iter().any(|m| m.images.as_deref().is_some_and(|v| !v.is_empty())) {
-            crate::compaction::bound_session_images(core, sid, msgs, settings.image_bytes).await;
+        if msgs.iter().any(|m| m.images.as_deref().is_some_and(|v| !v.is_empty()))
+            && crate::compaction::bound_session_images(core, sid, msgs, settings.image_bytes).await
+        {
+            clean_prefix_len = 0;
         }
         let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
         let window_budget = context_tokens.saturating_sub(ep.reply_reserve + 1024);
         let budget = to_estimate(window_budget, factor);
-        if schemas_outgrow_budget(budget, st) { report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await; }
+        if schemas_outgrow_budget(budget, st) {
+            let before_n = msgs.len();
+            report_schemas_over_budget(core, sid, msgs, to_real(st, factor), window_budget).await;
+            clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
+        }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
         let step = epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, rs.size_steps.cut.take(), msgs, &mut spend, &mut read_cache).await;
         let (dropped, used) = match step { Ok(pair) => pair, Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; } };
-        if dropped > 0 { cut_gc_start = None; }
+        if dropped > 0 {
+            cut_gc_start = None;
+            clean_prefix_len = 0;
+            core.set_sent_len(sid, 0);
+        }
         let used_real = to_real(used, factor);
         if !spend.admits(used_real) { stop_reason = "budget_exhausted".into(); break 'turns; }
         send(AgentEvent::Budget { used_tokens: used_real, context_tokens });
@@ -313,12 +344,13 @@ async fn run_loop(
         let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), sid.to_string())));
         let msgs = guard.messages().as_slice();
         sent_len = msgs.len();
-        let stream = |lim| {
+        core.set_sent_len(sid, sent_len);
+        let stream = |lim, clean_pfx| {
             let b = batcher.clone();
-            client.stream_chat(msgs, lim, &schemas_wire, cancelled.clone(), move |d| crate::lock(&b).push(d))
+            client.stream_chat_with_clean_prefix(msgs, lim, &schemas_wire, clean_pfx, cancelled.clone(), move |d| crate::lock(&b).push(d))
         };
         let flusher = spawn_stale_flusher(&batcher);
-        let mut result = stream(limit).await;
+        let mut result = stream(limit, clean_prefix_len).await;
         touch.join().await;
         let retry = result.as_ref().err().filter(|_| limit == ep.reply_reserve)
             .and_then(|m| crate::compaction::counted_reply_room(m, limit, ep.chatgpt.is_none()));
@@ -329,7 +361,7 @@ async fn run_loop(
         let admitted = retry.is_none_or(|(input, _)| spend.admits(input));
         if let Some((_, smaller)) = retry.filter(|_| admitted) {
             limit = spend.cap_reply(smaller);
-            result = stream(limit).await;
+            result = stream(limit, msgs.len()).await;
             charge_resends(&mut spend);
         }
         flusher.abort();
@@ -345,12 +377,21 @@ async fn run_loop(
         }
         if !admitted { stop_reason = "budget_exhausted".into(); break 'turns; }
         let result = match result {
-            Ok(r) => { rs.on_ok(limit, ep.reply_reserve); r }
+            Ok(r) => {
+                clean_prefix_len = sent_len;
+                rs.on_ok(limit, ep.reply_reserve);
+                r
+            }
             Err(message) => {
                 let flags = (crate::lock(&batcher).thought_refused, iter + 1 < max_iterations, roomy.is_some());
                 let nums = [limit, used, used_real, to_real(st, factor), budget, window_budget];
                 match recover_request_error((core, sid, guard.messages(), &mut ep, &mut client, &mut cs, &mut rs), message, &origin, flags, nums).await {
-                    None => continue 'turns,
+                    None => {
+                        clean_prefix_len = 0;
+                        sent_len = 0;
+                        core.set_sent_len(sid, 0);
+                        continue 'turns;
+                    }
                     Some(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; }
                 }
             }
@@ -371,6 +412,11 @@ async fn run_loop(
                 let sig = ep.wire_api == crate::providers::WireApi::Anthropic
                     && (result.reasoning_details.is_some() || m[start..end].iter().any(|x| x.reasoning_details.is_some()));
                 if !sig { gc_rewrote = notes::gc_recovered_cut_turns(m, start, end); }
+                if gc_rewrote {
+                    clean_prefix_len = clean_prefix_len.min(start);
+                    sent_len = sent_len.min(start);
+                    core.set_sent_len(sid, sent_len);
+                }
             }
         } else if finished_ok && capped {
             cut_gc_start = (!result.calls_complete && !tool_calls.is_empty()).then(|| cut_gc_start.unwrap_or(m.len()));
@@ -425,10 +471,17 @@ async fn run_loop(
                 .then(|| notes::written_call_recovery(&content, registry.tool_schemas_json())).flatten();
             text_calls = written_call.as_ref().map_or(0, |_| text_calls + 1);
             if let Some(n) = written_call.take_if(|_| text_calls <= 2 && iter + 1 < max_iterations) {
+                let before_n = m.len();
                 save_note(core, sid, m, n).await;
+                clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
                 continue 'turns;
             }
-            if thought_loop && notes::drop_trailing_cut_thoughts(m) { save_messages(core, sid, m, true).await; }
+            if thought_loop && notes::drop_trailing_cut_thoughts(m) {
+                clean_prefix_len = 0;
+                sent_len = 0;
+                core.set_sent_len(sid, 0);
+                save_messages(core, sid, m, true).await;
+            }
             let next = to_real(st + m.iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, rs.no_room, cut_thought);
@@ -439,14 +492,18 @@ async fn run_loop(
                 let ask = room.into_iter().chain(up.map(|_| ep.raised_limit(next, cs.raise))).max();
                 let rep_th = capped && kind == CutKind::Thought && closing.note_thought_cut(iter) && closing.st.executed_rounds > 0;
                 let n = notes::continuation_note(capped, &mut asked, limit, kind, ask, kept, thought_loop, rep_th);
+                let before_n = m.len();
                 save_note(core, sid, m, n).await;
+                clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
                 continue 'turns;
             }
             if silent && !capped { send_err(result.empty_reply_error()); stop_reason = "empty".into(); break 'turns; }
             if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, m).await { continue 'turns; }
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             if !capped && !silent && spend.admits_output() && written_call.is_none() {
+                let before_n = m.len();
                 if maybe_closing_check(&mut closing, core, sid, m, (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await {
+                    clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
                     continue 'turns;
                 }
                 if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
@@ -456,7 +513,8 @@ async fn run_loop(
             if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
             report_hook_failures(core, sid, outcome.failures);
             let refused = outcome.refusal.is_some();
-            if let Some(refusal) = outcome.refusal.filter(|r| r.continuations_left > 0) {
+            if let Some(mut refusal) = outcome.refusal.filter(|r| r.continuations_left > 0) {
+                refusal.reason = core.redactor().redact(&refusal.reason).into_owned();
                 m.push(ChatMessage::note(refusal.reason.clone()));
                 if save_messages(core, sid, m, false).await {
                     send(AgentEvent::TurnRefused { hook: refusal.hook.clone(), reason: refusal.reason, continuation: honored.len(), continuations_left: refusal.continuations_left });
@@ -464,7 +522,7 @@ async fn run_loop(
                     continue 'turns;
                 }
                 m.pop();
-                let tail = hooks.fail_closed_reason().map(|r| format!("; this end is not verified: {r}")).unwrap_or_default();
+                let tail = hooks.fail_closed_reason().map(|r| format!("; this end is not verified: {}", core.redactor().redact(&r))).unwrap_or_default();
                 send(AgentEvent::HookFailed {
                     hook: refusal.hook, event: "turn_end".into(),
                     detail: format!("refusal not honored: the transcript could not be persisted, so the continuation was withheld ({}){tail}", refusal.reason),
@@ -478,7 +536,7 @@ async fn run_loop(
         }
         text_calls = 0;
         let mem_seen = turn_usage.memory.len();
-        let mut creds = crate::providers::credentials(core.settings.lock().unwrap().api_key.as_deref(), &core.data_dir);
+        let mut creds = core.redactor().credentials_vec();
         let Some((ed, rn, ext_touched)) = ToolRoundCtx {
             core, sid, reg: &registry, root, canon: &canon, caps, cancel: &cancelled,
             hooks: &mut hooks, perms: &mut perms, mode: &mut mode, par: settings.max_parallel_tools,
@@ -490,20 +548,39 @@ async fn run_loop(
             break 'turns;
         };
         (edited, ran) = (ed, rn);
+        if ext_touched || tool_calls.iter().any(|c| !matches!(c.function.name.as_str(), "read_file" | "grep" | "glob")) {
+            core.refresh_redactor();
+        }
         if closing.end_round(false) {
-            if let Some(hint) = closing.take_loop_hint() { append_and_emit_note(core, sid, guard.messages(), &hint); }
+            if let Some(hint) = closing.take_loop_hint() {
+                let before_n = guard.messages().len();
+                append_and_emit_note(core, sid, guard.messages(), &hint);
+                clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
+            }
             epoch.observe_round(guard.messages(), factor, &estimate);
         }
         let paced = settings.request_budget_cycles.filter(|&c| c > 0.0 && settings.request_budget.is_none() && ran);
         if let Some(text) = notes::round_budget_note(&mut req_budget, paced, iter + 1, max_iterations, &mut budget_noted) {
+            let before_n = guard.messages().len();
             append_and_emit_note(core, sid, guard.messages(), &text);
+            clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
         }
+        let before_refreeze = guard.messages().len();
         let refrozen = ext_touched && refreeze_between_iterations(core, sid, root, &mut registry, &mut note, guard.messages()).await;
+        if refrozen {
+            clean_prefix_len = clean_prefix_len.min(before_refreeze.saturating_sub(1));
+        }
         if !refrozen && turn_usage.memory[mem_seen..].iter().any(|(_, k)| k == "write") {
             refresh_note_after_memory_write(core, sid, root, &registry, &mut note).await;
         }
+        let before_n = guard.messages().len();
         narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
+        if sent_len < before_n {
+            clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
+        }
+        let before_n = guard.messages().len();
         store_note(guard.messages(), note.as_deref());
+        clean_prefix_len = clean_prefix_len.min(before_n.saturating_sub(1));
         save_messages(core, sid, guard.messages(), false).await;
         if capped && spent && !result.calls_complete && cs.stalled >= MAX_CUT_CONTINUATIONS {
             stop_reason = "length".into();
@@ -1647,6 +1724,107 @@ mod tests {
         assert_eq!(count, 1);
         let roles: Vec<&str> = mid.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ce1a_and_ce2f_approval_policy_sent_len_and_hook_reason_redaction() {
+        // CE-1A: mid-turn mode switch with persisted_count == 0 (failed save_messages) MUST NOT mutate sent prefix!
+        let dir = tmp_dir("ce1a-ce2f");
+        let (core, mut rx, project) = setup_trusted(&dir);
+        let sid = "ce1a";
+        let sdata = SessionData {
+            reported_approval_mode: Some(ApprovalMode::Ask),
+            persisted_count: 0, // simulates save_messages failure
+            ..SessionData::default()
+        };
+        core.sessions.lock().await.insert(sid.into(), sdata);
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant(None, Some(vec![tc("c1", "read_file", r#"{"path":"a.rs"}"#)])),
+            ChatMessage::tool("c1", "contents"),
+        ];
+        let sent_snap = msgs.clone();
+        core.set_sent_len(sid, msgs.len());
+        core.set_project_approval_mode(&project, ApprovalMode::Auto).unwrap();
+        let mut mode = ApprovalMode::Ask;
+        let mut hooks = Hooks::default();
+        let mut perms = TurnPermissions::new(Permissions::discover_for_mode(&project, &core.data_dir, mode));
+        refresh_approval_policy(&core, sid, &project, &mut mode, &mut hooks, &mut perms, &mut msgs).await;
+        assert_eq!(mode, ApprovalMode::Auto);
+        assert_eq!(msgs.len(), sent_snap.len() + 1, "CE-1A: policy note must be appended after sent_len");
+        for i in 0..sent_snap.len() {
+            assert_eq!(msgs[i].content, sent_snap[i].content, "CE-1A: sent prefix index {i} was mutated!");
+        }
+        assert!(msgs[sent_snap.len()].content.as_deref().unwrap_or("").contains("execution policy: auto"));
+
+        // CE-2F: user_prompt_submit block, steer block, and turn_end refusal reasons MUST redact secrets!
+        let secret = format!("ce2f-hook-tok-{}", uuid::Uuid::new_v4());
+        core.settings.lock().unwrap().api_key = Some(secret.clone());
+        core.refresh_redactor();
+        let hdir = project.join(".openmax/hooks");
+        std::fs::create_dir_all(&hdir).unwrap();
+        let gate_sh = project.join("ce2f_gate.sh");
+        write_exec(&gate_sh, &format!("#!/bin/sh\necho 'blocked secret={secret}'\nexit 1\n"));
+        std::fs::write(
+            hdir.join("ce2f_gate.toml"),
+            format!("event = \"user_prompt_submit\"\ncommand = \"{}\"\n", gate_sh.display()),
+        ).unwrap();
+        core.set_project_approval_mode(&project, ApprovalMode::Auto).unwrap();
+        let sid2 = sessions::create(&core, project.display().to_string()).unwrap().id;
+        core.sessions.lock().await.insert(sid2.clone(), build_session_data(&core, &sid2, &project).unwrap());
+        start_turn(core.clone(), sid2.clone(), project.clone(), "hello".into()).unwrap();
+        let (stop, evs) = drive_events(&mut rx).await;
+        assert_eq!(stop, "blocked");
+        let err_msg = evs.iter().find_map(|e| match e { AgentEvent::Error { message } => Some(message.as_str()), _ => None }).unwrap();
+        assert!(!err_msg.contains(&secret) && err_msg.contains("[redacted settings api_key]"), "CE-2F user_prompt_submit leaked secret: {err_msg}");
+
+        // SteerBlocked redaction:
+        core.steers.lock().unwrap().insert("st".into(), vec!["steer me".into()]);
+        let hooks_loaded = Hooks::discover_for_mode(&project, &core.data_dir, ApprovalMode::Auto);
+        let mut st_msgs = vec![ChatMessage::user("hi")];
+        let accepted = accept_steers(&core, "st", &project, &hooks_loaded, &Arc::new(CancelToken::default()), &mut st_msgs).await;
+        assert!(!accepted);
+        let mut saw_steer_blocked = false;
+        while let Ok(env) = rx.try_recv() {
+            if let AgentEvent::SteerBlocked { reason, .. } = env.event {
+                saw_steer_blocked = true;
+                assert!(!reason.contains(&secret) && reason.contains("[redacted settings api_key]"), "CE-2F SteerBlocked leaked secret: {reason}");
+            }
+        }
+        assert!(saw_steer_blocked);
+
+        // TurnRefused redaction:
+        let _ = std::fs::remove_file(hdir.join("ce2f_gate.toml"));
+        let ref_sh = project.join("ce2f_refuse.sh");
+        let ref_log = project.join("ce2f_refuse.log");
+        write_exec(
+            &ref_sh,
+            &format!(
+                "#!/bin/sh\necho x >> {}\n[ $(wc -l < {}) -ge 2 ] && exit 0\necho 'fix leak={secret}'\nexit 1\n",
+                ref_log.display(),
+                ref_log.display(),
+            ),
+        );
+        std::fs::write(
+            hdir.join("ce2f_refuse.toml"),
+            format!("event = \"turn_end\"\nblocking = true\ncommand = \"{}\"\nmax_refusals = 2\n", ref_sh.display()),
+        ).unwrap();
+        let (url, _) = mock_endpoint(&[STOP_SSE, STOP_SSE], |_, _| None).await;
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens) = (url, "m".into(), Some(32_768));
+        }
+        let sid3 = sessions::create(&core, project.display().to_string()).unwrap().id;
+        start_turn(core.clone(), sid3.clone(), project.clone(), "do work".into()).unwrap();
+        let (stop3, evs3) = drive_events(&mut rx).await;
+        assert_eq!(stop3, "stop");
+        let ref_reason = evs3.iter().find_map(|e| match e { AgentEvent::TurnRefused { reason, .. } => Some(reason.as_str()), _ => None }).expect("TurnRefused must fire");
+        assert!(!ref_reason.contains(&secret) && ref_reason.contains("[redacted settings api_key]"), "CE-2F TurnRefused leaked secret: {ref_reason}");
+        let saved3 = sessions::load_messages(&core, &sid3).unwrap().unwrap();
+        assert!(saved3.iter().all(|m| !m.content.as_deref().unwrap_or("").contains(&secret)), "CE-2F: transcript leaked secret");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

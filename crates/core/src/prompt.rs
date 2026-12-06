@@ -83,8 +83,8 @@ fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, 
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "Open Max at {root}.\n\
-        Parallel read_file/grep/glob; edit_file/write_file; chain bash. \
-        Match exact spec; script over long CoT; concise without repeating file contents. Silent tool turns."
+        Parallel read_file/grep/glob; edit_file/write_file; chain bash or stateful py for multi-op inspect/compute/verify. \
+        Exact spec; script>CoT; concise without repeating file contents. Silent tool turns."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
@@ -312,6 +312,77 @@ impl RootScan {
 }
 const MAX_BIN_HINT_BYTES: usize = 64;
 type ManifestInfo = (Option<String>, Option<&'static str>);
+const PY_ENV_UV: u8 = 1 << 0;
+const PY_ENV_POETRY: u8 = 1 << 1;
+const PY_ENV_CONDA: u8 = 1 << 2;
+const PY_ENV_PYENV: u8 = 1 << 3;
+const ENV_NINJA: u8 = 1 << 4;
+
+fn parse_cgroup_memory_max_mib(raw: &str) -> Option<u64> {
+    let bytes: u64 = raw.trim().parse().ok()?;
+    (bytes > 0 && bytes < (1u64 << 60)).then_some((bytes / (1024 * 1024)).max(1))
+}
+fn parse_cgroup_cpu_max(raw: &str) -> Option<usize> {
+    let mut it = raw.split_whitespace();
+    let quota: u64 = it.next()?.parse().ok()?;
+    let period: u64 = it.next()?.parse().ok()?;
+    (quota > 0 && period > 0).then_some(quota.div_ceil(period).max(1) as usize)
+}
+fn parse_proc_memtotal_mib(raw: &str) -> Option<u64> {
+    let line = raw.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    (kib > 0).then_some((kib / 1024).max(1))
+}
+fn format_resource_hint(cpus: Option<usize>, ram_mib: Option<u64>) -> Option<String> {
+    let mut s = String::new();
+    if let Some(n) = cpus.filter(|&n| n > 0) {
+        s.push_str(&format!("cpu:{n}"));
+    }
+    if let Some(mib) = ram_mib.filter(|&m| m > 0) {
+        if !s.is_empty() { s.push(' '); }
+        if mib >= 1024 {
+            let gib = (mib + 512) / 1024;
+            s.push_str(&format!("ram:{gib}GiB"));
+        } else {
+            s.push_str(&format!("ram:{mib}MiB"));
+        }
+    }
+    (!s.is_empty()).then_some(s)
+}
+fn host_resource_hint() -> Option<String> {
+    static HINT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HINT.get_or_init(|| {
+        let host_cpus = std::thread::available_parallelism().ok().map(|n| n.get());
+        let cg_cpus = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+            .ok()
+            .as_deref()
+            .and_then(parse_cgroup_cpu_max);
+        let cpus = match (host_cpus, cg_cpus) {
+            (Some(h), Some(c)) => Some(h.min(c)),
+            (h, c) => h.or(c),
+        };
+        let cg_mem = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .as_deref()
+            .and_then(parse_cgroup_memory_max_mib)
+            .or_else(|| {
+                std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_cgroup_memory_max_mib)
+            });
+        let proc_mem = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .as_deref()
+            .and_then(parse_proc_memtotal_mib);
+        let ram_mib = match (cg_mem, proc_mem) {
+            (Some(c), Some(p)) => Some(c.min(p)),
+            (c, p) => c.or(p),
+        };
+        format_resource_hint(cpus, ram_mib)
+    })
+    .clone()
+}
 #[cfg(test)]
 fn project_grounding(project_root: &Path) -> Option<String> { project_grounding_in(project_root, None).0 }
 fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> (Option<String>, ManifestInfo) {
@@ -323,24 +394,46 @@ fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> (Option
         Some((k, v)) if *k == key => v.clone(),
         _ => g.insert((key.clone(), path_bin_hint(key.as_deref()))).1.clone(),
     };
-    project_grounding_with_bin(project_root, bin, scan)
+    project_grounding_with_bin(project_root, bin, scan, host_resource_hint())
 }
 #[cfg(test)]
 fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
-    project_grounding_with_bin(project_root, path_bin_hint(path_env), None).0
+    project_grounding_with_bin(project_root, path_bin_hint(path_env), None, None).0
 }
-fn project_grounding_with_bin(project_root: &Path, bin_hint: String, scan: Option<&RootScan>) -> (Option<String>, ManifestInfo) {
-    const MANIFESTS: &str = "Cargo.toml:cargo go.mod:go pyproject.toml:python setup.py:python pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun package.json:npm CMakeLists.txt:cmake Makefile:make pom.xml:maven build.gradle:gradle build.gradle.kts:gradle";
+fn project_grounding_with_bin(
+    project_root: &Path,
+    bin_hint: String,
+    scan: Option<&RootScan>,
+    resource_hint: Option<String>,
+) -> (Option<String>, ManifestInfo) {
+    const MANIFESTS: &str = "Cargo.toml:cargo go.mod:go pyproject.toml:python setup.py:python pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun package.json:npm CMakeLists.txt:cmake build.ninja:ninja Makefile:make pom.xml:maven build.gradle:gradle build.gradle.kts:gradle";
     let has_f = |f: &str| scan.map_or_else(|| project_root.join(f).is_file(), |s| s.has_file(project_root, f));
     let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| has_f(f).then_some(t));
-    let has_venv = scan.is_none_or(|s| s.has_entry(".venv")) && project_root.join(".venv/bin/python").is_file();
-    let (test, info) = inspect_manifests(project_root, scan, has_venv);
+    let venv_dir: Option<&'static str> = if scan.is_none_or(|s| s.has_entry(".venv")) && project_root.join(".venv/bin/python").is_file() {
+        Some(".venv")
+    } else if scan.is_none_or(|s| s.has_entry("venv")) && project_root.join("venv/bin/python").is_file() {
+        Some("venv")
+    } else {
+        None
+    };
+    let (test, info, extra_envs) = inspect_manifests_ext(project_root, scan, venv_dir, manifest == Some("python"));
     let test_head = test.and_then(|c| c.split_whitespace().next());
-    let mut parts = Vec::with_capacity(5);
+    let mut parts = Vec::with_capacity(8);
     parts.extend(git_head_hint_in(project_root, scan));
     if let Some(m) = manifest.filter(|&m| test_head != Some(m)) { parts.push(m.into()); }
+    for (flag, name) in [
+        (PY_ENV_UV, "uv"),
+        (PY_ENV_POETRY, "poetry"),
+        (PY_ENV_CONDA, "conda"),
+        (PY_ENV_PYENV, "pyenv"),
+        (ENV_NINJA, "ninja"),
+    ] {
+        if extra_envs & flag != 0 && manifest != Some(name) && test_head != Some(name) {
+            parts.push(name.into());
+        }
+    }
     if let Some(c) = test { parts.push(format!("test:{c}")); }
-    if has_venv { parts.push("venv:.venv/bin/python".into()); }
+    if let Some(vd) = venv_dir { parts.push(format!("venv:{vd}/bin/python")); }
     let bin = if let Some(rest) = bin_hint.strip_prefix("bin:") {
         let mut items = rest.split(',');
         let mut out = String::from("bin:");
@@ -351,6 +444,7 @@ fn project_grounding_with_bin(project_root: &Path, bin_hint: String, scan: Optio
         out
     } else { bin_hint };
     parts.push(bin);
+    if let Some(res) = resource_hint { parts.push(res); }
     (Some(parts.join(", ")), info)
 }
 fn cap_inline(s: &str, max: usize) -> String {
@@ -371,12 +465,90 @@ fn build_ws<'a>(name: Option<&str>, ms: impl IntoIterator<Item = &'a str>, cap: 
     }
     out
 }
+fn has_py_test_files(root: &Path, scan: Option<&RootScan>) -> bool {
+    let is_py_test_name = |name: &str| {
+        name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+    };
+    for dir_name in ["tests", "test"] {
+        if scan.is_some_and(|s| !s.has_entry(dir_name)) { continue; }
+        let Ok(dir) = crate::tools::resolve(root, dir_name) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten().take(64) {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if is_py_test_name(name) {
+                let rel = format!("{dir_name}/{name}");
+                if crate::tools::resolve(root, &rel).is_ok_and(|p| p.is_file()) {
+                    return true;
+                }
+            } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let sub_rel = format!("{dir_name}/{name}");
+                let Ok(sub_dir) = crate::tools::resolve(root, &sub_rel) else { continue };
+                if let Ok(sub_rd) = std::fs::read_dir(&sub_dir) {
+                    for sub_entry in sub_rd.flatten().take(32) {
+                        let sname = sub_entry.file_name();
+                        if let Some(sn) = sname.to_str().filter(|s| is_py_test_name(s)) {
+                            let rel = format!("{sub_rel}/{sn}");
+                            if crate::tools::resolve(root, &rel).is_ok_and(|p| p.is_file()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+fn parse_cmake_project_name(cmake: &str) -> Option<String> {
+    for line in cmake.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(pos) = lower.find("project(") else { continue };
+        let after = &trimmed[pos + 8..];
+        let name = after
+            .split(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\''))
+            .find(|s| !s.is_empty());
+        if let Some(n) = name {
+            let c = cap_inline(n, 64);
+            if !c.is_empty() { return Some(c); }
+        }
+    }
+    None
+}
+fn cmake_uses_ctest(cmake: &str) -> bool {
+    for line in cmake.lines() {
+        let code = line.split('#').next().unwrap_or("").to_ascii_lowercase();
+        if code.contains("enable_testing(")
+            || code.contains("add_test(")
+            || code.contains("include(ctest")
+        {
+            return true;
+        }
+    }
+    false
+}
 #[cfg(test)]
 fn test_runner_hint(root: &Path) -> Option<&'static str> { inspect_manifests(root, None, false).0 }
+#[cfg(test)]
 fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Option<&'static str>, ManifestInfo) {
+    let (r, info, _) = inspect_manifests_ext(root, scan, venv.then_some(".venv"), false);
+    (r, info)
+}
+fn inspect_manifests_ext(
+    root: &Path,
+    scan: Option<&RootScan>,
+    venv_dir: Option<&'static str>,
+    manifest_is_py: bool,
+) -> (Option<&'static str>, ManifestInfo, u8) {
     use std::io::Read;
     let f = |n: &str| scan.map_or_else(|| root.join(n).is_file(), |s| s.has_file(root, n));
     let safe = |n: &str| f(n).then(|| crate::tools::resolve(root, n).ok()).flatten().filter(|p| p.is_file());
+    let safe_nested = |rel: &str| {
+        let first = rel.split('/').next().unwrap_or(rel);
+        if scan.is_some_and(|s| !s.has_entry(first)) { return None; }
+        crate::tools::resolve(root, rel).ok().filter(|p| p.is_file())
+    };
     let read_head = |path: &Path| {
         let mut buf = Vec::new();
         std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
@@ -396,24 +568,57 @@ fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Optio
     let cap = MAX_WS_BYTES - 3;
     if let Some(p) = safe("Cargo.toml") {
         let Some(v) = read_head(&p).and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else {
-            return (Some("cargo test"), (None, None));
+            return (Some("cargo test"), (None, None), 0);
         };
         let name = tget(&v, &["package", "name"]).and_then(|x| x.as_str());
         let ms = tarr(tget(&v, &["workspace", "members"]));
         let ws = build_ws(name, ms.iter().copied(), cap);
         let cmd = if ms.is_empty() { "cargo test <name>" } else { "cargo test -p <crate> <name>" };
         let run = (name.is_some() || !ms.is_empty()).then_some(cmd);
-        return (Some("cargo test"), ((!ws.is_empty()).then_some(ws), run));
+        return (Some("cargo test"), ((!ws.is_empty()).then_some(ws), run), 0);
     }
     if let Some(p) = safe("go.mod") {
         let ws = read_head(&p)
             .and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| cap_inline(m.trim(), cap))))
             .filter(|m| !m.is_empty());
-        return (Some("go test"), (ws.clone(), ws.map(|_| "go test ./<pkg> -run <Name>")));
+        return (Some("go test"), (ws.clone(), ws.map(|_| "go test ./<pkg> -run <Name>")), 0);
     }
     let (pyproj, setup) = (head("pyproject.toml"), head("setup.cfg"));
+    let mut extra_envs = 0u8;
+    if f("uv.lock") || pyproj.as_deref().is_some_and(|t| t.contains("[tool.uv")) {
+        extra_envs |= PY_ENV_UV;
+    }
+    if f("poetry.lock") || pyproj.as_deref().is_some_and(|t| t.contains("[tool.poetry")) {
+        extra_envs |= PY_ENV_POETRY;
+    }
+    if f("environment.yml") || f("environment.yaml") {
+        extra_envs |= PY_ENV_CONDA;
+    }
+    if f(".python-version") {
+        extra_envs |= PY_ENV_PYENV;
+    }
     let ini = |t: Option<&str>| t.is_some_and(|s| s.contains("[pytest]") || s.contains("[tool:pytest]"));
-    let pytest = safe("pytest.ini").is_some() || safe("conftest.py").is_some() || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest")) || ini(setup.as_deref()) || ini(head("tox.ini").as_deref());
+    let explicit_pytest = safe("pytest.ini").is_some()
+        || safe("conftest.py").is_some()
+        || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest"))
+        || ini(setup.as_deref())
+        || ini(head("tox.ini").as_deref());
+    let is_py_repo = manifest_is_py
+        || venv_dir.is_some()
+        || pyproj.is_some()
+        || setup.is_some()
+        || f("requirements.txt")
+        || extra_envs != 0
+        || explicit_pytest;
+    let pytest = explicit_pytest || ((!f("package.json") || is_py_repo) && has_py_test_files(root, scan));
+    if is_py_repo || pytest {
+        if std::env::var_os("CONDA_DEFAULT_ENV").is_some_and(|v| !v.is_empty()) {
+            extra_envs |= PY_ENV_CONDA;
+        }
+        if std::env::var_os("PYENV_VERSION").is_some_and(|v| !v.is_empty()) {
+            extra_envs |= PY_ENV_PYENV;
+        }
+    }
     let mut py_ws = pyproj.as_deref().and_then(|s| toml::from_str::<toml::Value>(s).ok()).and_then(|v| {
         let n = tget(&v, &["project", "name"]).or_else(|| tget(&v, &["tool", "poetry", "name"])).and_then(|x| x.as_str());
         let w = build_ws(n, tarr(tget(&v, &["tool", "uv", "workspace", "members"])), cap);
@@ -426,8 +631,12 @@ fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Optio
         }));
     }
     if pytest {
-        let r = if venv { ".venv/bin/pytest -q <file>::<test>" } else { "pytest -q <file>::<test>" };
-        return (Some("pytest"), (py_ws, Some(r)));
+        let r = match venv_dir {
+            Some(".venv") => ".venv/bin/pytest -q <file>::<test>",
+            Some("venv") => "venv/bin/pytest -q <file>::<test>",
+            _ => "pytest -q <file>::<test>",
+        };
+        return (Some("pytest"), (py_ws, Some(r)), extra_envs);
     }
     if let Some(v) = head("package.json").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
         let pm = if f("pnpm-lock.yaml") { "pnpm" } else if f("yarn.lock") { "yarn" } else if f("bun.lockb") || f("bun.lock") { "bun" } else { "npm" };
@@ -470,12 +679,33 @@ fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Optio
             else if r == "vitest" { if pm == "pnpm" { "pnpm vitest run <file> -t <name>" } else { "npx vitest run <file> -t <name>" } }
             else { pick(JS_RUN, r).unwrap_or(r) }
         });
-        return (runner, ((!ws.is_empty()).then_some(ws), run));
+        return (runner, ((!ws.is_empty()).then_some(ws), run), extra_envs);
+    }
+    if let Some(cmake) = head("CMakeLists.txt") {
+        let ws = parse_cmake_project_name(&cmake);
+        let root_ninja = safe("build.ninja").is_some();
+        let build_ninja = safe_nested("build/build.ninja").is_some();
+        if root_ninja || build_ninja { extra_envs |= ENV_NINJA; }
+        let build_ctest = safe_nested("build/CTestTestfile.cmake").is_some();
+        let has_ctest = build_ctest || safe("CTestTestfile.cmake").is_some() || cmake_uses_ctest(&cmake);
+        if has_ctest {
+            let run = if build_ctest { "ctest --test-dir build --output-on-failure" } else { "ctest --output-on-failure" };
+            return (Some("ctest"), (ws, Some(run)), extra_envs);
+        }
+        let run = if root_ninja { "ninja" } else if build_ninja { "ninja -C build" } else { "cmake --build build" };
+        return (None, (ws, Some(run)), extra_envs);
+    }
+    if safe("build.ninja").is_some() {
+        extra_envs |= ENV_NINJA;
+        if safe("CTestTestfile.cmake").is_some() {
+            return (Some("ctest"), (py_ws, Some("ctest --output-on-failure")), extra_envs);
+        }
+        return (None, (py_ws, Some("ninja")), extra_envs);
     }
     if head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))) {
-        return (Some("make test"), (py_ws, Some("make test")));
+        return (Some("make test"), (py_ws, Some("make test")), extra_envs);
     }
-    (None, (py_ws, None))
+    (None, (py_ws, None), extra_envs)
 }
 fn format_repo_orientation(info: &ManifestInfo, test_dirs: &[(String, usize)]) -> Option<String> {
     let (budget, mut out) = (MAX_REPO_BYTES - 6, String::new());
@@ -516,27 +746,40 @@ fn parse_git_head(head_path: &Path) -> Option<String> {
         Some(format!("git:@{}", &line[..7]))
     } else { None }
 }
+fn git_tracked_dirty(project_root: &Path, git_dir: &Path) -> bool {
+    if !git_dir.join("index").is_file() { return false; }
+    let Ok(out) = crate::compaction::git_cmd(project_root, &["status", "--porcelain=v1", "--untracked-files=no"]).output() else {
+        return false;
+    };
+    out.status.success() && !out.stdout.is_empty()
+}
+fn finish_git_hint(project_root: &Path, git_dir: &Path, mut hint: String) -> String {
+    if git_tracked_dirty(project_root, git_dir) { hint.push('*'); }
+    hint
+}
 fn git_head_hint_in(project_root: &Path, scan: Option<&RootScan>) -> Option<String> {
     let dot_git = project_root.join(".git");
     if let Some(s) = scan.filter(|s| s.entries.is_some()) {
         match s.find(".git")? {
-            Some(ft) if ft.is_dir() => return parse_git_head(&dot_git.join("HEAD")),
+            Some(ft) if ft.is_dir() => return parse_git_head(&dot_git.join("HEAD")).map(|h| finish_git_hint(project_root, &dot_git, h)),
             _ => {}
         }
     }
-    if dot_git.is_dir() { return parse_git_head(&dot_git.join("HEAD")); }
+    if dot_git.is_dir() {
+        return parse_git_head(&dot_git.join("HEAD")).map(|h| finish_git_hint(project_root, &dot_git, h));
+    }
     let raw = std::fs::read_to_string(&dot_git).ok()?;
     let rel = Path::new(raw.trim().strip_prefix("gitdir:")?.trim());
     let dir = if rel.is_absolute() { rel.to_path_buf() } else { project_root.join(rel) };
-    let hint = parse_git_head(&dir.join("HEAD"))?;
+    let mut hint = parse_git_head(&dir.join("HEAD"))?;
     if hint.starts_with("git:subagent/") {
         if let Ok(common) = std::fs::read_to_string(dir.join("commondir")) {
             let p = Path::new(common.trim());
             let cdir = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
-            if let Some(ph) = parse_git_head(&cdir.join("HEAD")) { return Some(ph); }
+            if let Some(ph) = parse_git_head(&cdir.join("HEAD")) { hint = ph; }
         }
     }
-    Some(hint)
+    Some(finish_git_hint(project_root, &dir, hint))
 }
 type Gi = std::sync::Arc<ignore::gitignore::Gitignore>;
 type GlobalGi<'a> = Option<(&'a Path, &'a ignore::gitignore::Gitignore)>;
@@ -1165,5 +1408,87 @@ pub(crate) mod tests {
         let bad = TempProj::bare("bad-utf8");
         std::fs::write(bad.join("go.mod"), b"module bad/\xff/mod\n").unwrap();
         assert_eq!(inspect_manifests(bad.path(), None, false), (Some("go test"), (None, None)));
+    }
+
+    #[test]
+    fn v15_resource_hint_venv_py_envs_pytest_fallback_cmake_and_dirty_git() {
+        // 1. Resource hint formatting & cgroup/proc parsers + live host emission in Env:
+        assert_eq!(parse_cgroup_memory_max_mib("4294967296\n"), Some(4096));
+        assert_eq!(parse_cgroup_memory_max_mib("max\n"), None);
+        assert_eq!(parse_cgroup_cpu_max("400000 100000\n"), Some(4));
+        assert_eq!(parse_cgroup_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_proc_memtotal_mib("MemTotal:       16777216 kB\n"), Some(16384));
+        assert_eq!(format_resource_hint(Some(8), Some(16384)).as_deref(), Some("cpu:8 ram:16GiB"));
+        assert_eq!(format_resource_hint(Some(2), Some(512)).as_deref(), Some("cpu:2 ram:512MiB"));
+        let p_res = TempProj::bare("res");
+        let live_env = project_grounding(p_res.path()).unwrap();
+        assert!(live_env.contains("cpu:") && live_env.contains("ram:"), "Env must include cpu/ram: {live_env}");
+
+        // 2. venv/ detection (alongside .venv/) + uv/poetry/conda/pyenv env managers (0 B on non-Python repos).
+        let py = TempProj::bare("venv-uv");
+        std::fs::create_dir_all(py.join("venv/bin")).unwrap();
+        std::fs::write(py.join("venv/bin/python"), "#!/bin/sh\n").unwrap();
+        std::fs::write(py.join("pyproject.toml"), "[project]\nname = \"svc\"\n[tool.uv]\ndev-dependencies = []\n").unwrap();
+        std::fs::write(py.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(py.join(".python-version"), "3.12\n").unwrap();
+        std::fs::create_dir_all(py.join("tests")).unwrap();
+        std::fs::write(py.join("tests/test_core.py"), "def test_ok(): assert True\n").unwrap();
+        let (env_s, info) = project_grounding_with_bin(py.path(), "bin:python3".into(), None, None);
+        let env_s = env_s.unwrap();
+        assert!(env_s.contains("venv:venv/bin/python") && env_s.contains("uv") && env_s.contains("pyenv") && env_s.contains("test:pytest"), "{env_s}");
+        assert_eq!(info.1, Some("venv/bin/pytest -q <file>::<test>"));
+
+        let poetry_conda = TempProj::bare("poetry-conda");
+        std::fs::write(poetry_conda.join("poetry.lock"), "").unwrap();
+        std::fs::write(poetry_conda.join("environment.yml"), "name: dev\n").unwrap();
+        let env_pc = project_grounding_with_path(poetry_conda.path(), None).unwrap();
+        assert!(env_pc.contains("poetry") && env_pc.contains("conda"), "{env_pc}");
+
+        // 3. Fallback to pytest when tests/test_*.py exists with NO pytest.ini / conftest.py / pyproject.toml.
+        let bare_py = TempProj::bare("bare-pytest");
+        std::fs::create_dir_all(bare_py.join("tests")).unwrap();
+        std::fs::write(bare_py.join("tests/test_math.py"), "def test_add(): assert 1+1==2\n").unwrap();
+        assert_eq!(test_runner_hint(bare_py.path()), Some("pytest"));
+
+        // 4. C/C++ CMakeLists.txt + ctest + ninja detection (and build/CTestTestfile.cmake).
+        let cpp = TempProj::bare("cpp-cmake");
+        std::fs::write(cpp.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\nproject(FastLib VERSION 1.0)\nenable_testing()\nadd_test(NAME smoke COMMAND echo ok)\n").unwrap();
+        std::fs::create_dir_all(cpp.join("build")).unwrap();
+        std::fs::write(cpp.join("build/build.ninja"), "# ninja\n").unwrap();
+        std::fs::write(cpp.join("build/CTestTestfile.cmake"), "# ctest\n").unwrap();
+        let (cpp_env, cpp_info) = project_grounding_with_bin(cpp.path(), "bin:no-python3".into(), None, None);
+        let cpp_env = cpp_env.unwrap();
+        assert!(cpp_env.contains("cmake") && cpp_env.contains("ninja") && cpp_env.contains("test:ctest"), "{cpp_env}");
+        assert_eq!((cpp_info.0.as_deref(), cpp_info.1), (Some("FastLib"), Some("ctest --test-dir build --output-on-failure")));
+
+        // Standalone ninja without CMakeLists.txt:
+        let nj = TempProj::bare("solo-ninja");
+        std::fs::write(nj.join("build.ninja"), "# ninja\n").unwrap();
+        let (nj_env, nj_info) = project_grounding_with_bin(nj.path(), "bin:no-python3".into(), None, None);
+        assert!(nj_env.unwrap().contains("ninja"));
+        assert_eq!(nj_info.1, Some("ninja"));
+
+        // 5. Dirty tracked git repo appends `*` on `git:branch*`; untracked-only stays clean.
+        let git_p = TempProj::bare("git-dirty");
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C").arg(git_p.path())
+                .args(["-c", "user.email=t@e.com", "-c", "user.name=T"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(git_p.join("a.txt"), "v1\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        assert_eq!(git_head_hint_in(git_p.path(), None).as_deref(), Some("git:main"));
+        // Untracked file must NOT mark git:main as dirty!
+        std::fs::write(git_p.join("untracked.txt"), "u\n").unwrap();
+        assert_eq!(git_head_hint_in(git_p.path(), None).as_deref(), Some("git:main"));
+        // Modifying tracked file MUST append `*` -> `git:main*`!
+        std::fs::write(git_p.join("a.txt"), "v2\n").unwrap();
+        assert_eq!(git_head_hint_in(git_p.path(), None).as_deref(), Some("git:main*"));
     }
 }

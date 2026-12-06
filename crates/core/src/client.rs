@@ -20,10 +20,26 @@ pub(super) struct WirePrefix {
     pub bytes: Vec<u8>,
 }
 impl WirePrefix {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare(&mut self, origin: &str, flags: u8, msgs: &[ChatMessage], ch: &[(usize, ReasoningEffort)]) -> usize {
+        self.prepare_with_clean_prefix(origin, flags, msgs, ch, 0)
+    }
+    pub(super) fn prepare_with_clean_prefix(
+        &mut self,
+        origin: &str,
+        flags: u8,
+        msgs: &[ChatMessage],
+        ch: &[(usize, ReasoningEffort)],
+        clean_prefix_len: usize,
+    ) -> usize {
         let n = self.fps.len();
         let ok = self.key.0 == origin && self.key.1 == flags && ch.iter().take_while(|(a, _)| *a < n).eq(&self.changes);
-        if ok && prefix_hit(&self.fps, msgs) { return n; }
+        if ok && msgs.len() >= n {
+            let trusted = clean_prefix_len.min(n);
+            if prefix_hit(&self.fps[trusted..], &msgs[trusted..n]) {
+                return n;
+            }
+        }
         (self.key, self.fps, self.head, self.bytes) = ((origin.to_owned(), flags), Vec::new(), Vec::new(), Vec::new());
         0
     }
@@ -73,11 +89,10 @@ pub(crate) fn details_repeat_plaintext(raw: &RawValue, mut rem: &str, allow_othe
     }
     rem.is_empty()
 }
-fn chat_replay(m: &ChatMessage, origin: &str, prefer_details: bool) -> (bool, bool) {
+fn chat_replay(m: &ChatMessage, origin: &str, _prefer_details: bool) -> (bool, bool) {
     let replay = m.reasoning_origin.as_deref() == Some(origin);
     let mut pt = [m.reasoning_content.as_deref(), m.reasoning.as_deref()].into_iter().flatten();
     let repeated = replay
-        && prefer_details
         && pt.next().is_some_and(|t| {
             pt.all(|o| o == t)
                 && m.reasoning_details.as_deref().is_some_and(|r| {
@@ -182,17 +197,64 @@ fn is_openrouter_host(url: &str) -> bool {
     url.as_bytes().windows(13).any(|w| w.eq_ignore_ascii_case(b"openrouter.ai"))
         && providers::url_host(url).is_some_and(|h| { let h = h.to_ascii_lowercase(); h == "openrouter.ai" || h.ends_with(".openrouter.ai") })
 }
+#[derive(Serialize)]
+struct OpenRouterReasoning {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<ReasoningEffort>,
+}
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+#[derive(Serialize)]
+struct ChatRequestHead<'a> {
+    model: &'a str,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<OpenRouterReasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+}
+fn validate_chat_tools(tools_wire: &str) -> Result<Option<Arc<Box<RawValue>>>, String> {
+    if tools_wire.is_empty() || tools_wire == "[]" { return Ok(None); }
+    static CACHE: ToolCache<Box<RawValue>> = std::sync::OnceLock::new();
+    cached_tools(&CACHE, tools_wire, |raw| {
+        serde_json::from_str::<Box<RawValue>>(raw).map_err(|e| format!("invalid tools wire JSON: {e}"))
+    })
+    .map(Some)
+}
+#[cfg(test)]
 fn serialize_chat_request_body(
     client: &ChatClient,
     messages: &[ChatMessage],
     limit: usize,
     tools_wire: &str,
 ) -> Result<Vec<u8>, String> {
-    let include_tools = !tools_wire.is_empty() && tools_wire != "[]";
-    let tools: Option<&RawValue> = include_tools
-        .then(|| serde_json::from_str(tools_wire))
-        .transpose()
-        .map_err(|e| format!("invalid tools wire JSON: {e}"))?;
+    serialize_chat_request_body_clean(client, messages, limit, tools_wire, 0)
+}
+fn serialize_chat_request_body_clean(
+    client: &ChatClient,
+    messages: &[ChatMessage],
+    limit: usize,
+    tools_wire: &str,
+    clean_prefix_len: usize,
+) -> Result<Vec<u8>, String> {
+    let tools = validate_chat_tools(tools_wire)?;
+    let include_tools = tools.is_some();
     let err = |e| format!("failed to serialize chat request: {e}");
     let (origin, comp, i) = (client.origin_arc(), client.use_max_completion_tokens, client.images);
     let (m, p) = (client.cache_marks(), client.prefers_reasoning_details());
@@ -201,31 +263,39 @@ fn serialize_chat_request_body(
     let mut freeze = messages.iter().rposition(|x| !is_blank(x)).unwrap_or(0);
     while freeze > 0 && (messages[freeze - 1].role == "tool" || is_blank(&messages[freeze - 1])) { freeze -= 1; }
     let mut cache = client.chat_prefix.lock().unwrap_or_else(|e| e.into_inner());
-    let start = cache.prepare(&origin, flags, &messages[..freeze], &[]);
+    let start = cache.prepare_with_clean_prefix(&origin, flags, &messages[..freeze], &[], clean_prefix_len);
     if freeze > start {
         let part = serde_json::to_vec(&WireMessages(&messages[start..freeze], &origin, m, p, i, true)).map_err(err)?;
         push_json_elem(&mut cache.bytes, &part[1..part.len() - 1]);
         cache.fps.extend(messages[start..freeze].iter().map(ChatMessage::wire_fp));
     }
     let tail = serde_json::to_vec(&WireMessages(&messages[freeze..], &origin, m, p, i, false)).map_err(err)?;
-    let mut body = json!({"model": client.model, "stream": true});
-    body[if comp { "max_completion_tokens" } else { "max_tokens" }] = json!(limit);
-    if let Some(t) = client.temperature { body["temperature"] = json!(t); }
-    if let Some(e) = client.wire_reasoning_effort() {
-        if is_openrouter_host(&client.base_url) {
-            body["reasoning"] = if e == ReasoningEffort::None { json!({"enabled": false}) } else { json!({"effort": e}) };
-        } else {
-            body["reasoning_effort"] = json!(e);
-        }
-    }
-    if client.send_stream_options { body["stream_options"] = json!({"include_usage": true}); }
-    if include_tools {
-        body["tool_choice"] = json!("auto");
-        if client.parallel_tool_calls.load(std::sync::atomic::Ordering::Relaxed) { body["parallel_tool_calls"] = json!(true); }
-    }
-    let mut out = serde_json::to_vec(&body).map_err(err)?;
+    let (reasoning, reasoning_effort) = match client.wire_reasoning_effort() {
+        Some(e) if is_openrouter_host(&client.base_url) => (
+            Some(if e == ReasoningEffort::None {
+                OpenRouterReasoning { enabled: Some(false), effort: None }
+            } else {
+                OpenRouterReasoning { enabled: None, effort: Some(e) }
+            }),
+            None,
+        ),
+        e => (None, e),
+    };
+    let head = ChatRequestHead {
+        model: &client.model,
+        stream: true,
+        max_tokens: (!comp).then_some(limit),
+        max_completion_tokens: comp.then_some(limit),
+        temperature: client.temperature,
+        reasoning,
+        reasoning_effort,
+        stream_options: client.send_stream_options.then_some(StreamOptions { include_usage: true }),
+        tool_choice: include_tools.then_some("auto"),
+        parallel_tool_calls: (include_tools && client.parallel_tool_calls.load(std::sync::atomic::Ordering::Relaxed)).then_some(true),
+    };
+    let mut out = serde_json::to_vec(&head).map_err(err)?;
     let t = &tail[1..tail.len() - 1];
-    splice_array(&mut out, b",\"messages\":[", &[&cache.bytes, t], tools.map(|r| r.get().as_bytes()));
+    splice_array(&mut out, b",\"messages\":[", &[&cache.bytes, t], tools.as_deref().map(|r| r.get().as_bytes()));
     Ok(out)
 }
 pub enum StreamDelta {
@@ -234,6 +304,7 @@ pub enum StreamDelta {
     Retry { attempt: u32, max_attempts: u32, reason: String },
     Usage(Usage),
     ThoughtRepresentationRefused,
+    ToolCallReady(ToolCall),
 }
 pub const TRUNCATED: &str = "truncated";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -285,6 +356,10 @@ impl CompletionResult {
         format!("the model's reply had no text and no tool call (finish_reason {}{out}), so the turn ended without an answer", self.finish_reason)
     }
     fn normalize_empty_tool_arguments(mut self, limit: usize) -> Self {
+        // CE-9A: on a length-cut reply, never fabricate "{}" for empty tool-call arguments.
+        if self.finish_reason == "length" {
+            return self;
+        }
         let complete = self.tool_calls.len().saturating_sub(usize::from(self.hit_output_cap(limit)));
         for c in self.tool_calls.iter_mut().take(complete) {
             if c.function.arguments.trim().is_empty() {
@@ -303,8 +378,37 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct OriginKey {
+    wire_api: WireApi,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    chatgpt_id: Option<String>,
+    headers: Vec<(String, String)>,
+}
+impl OriginKey {
+    fn matches(&self, c: &ChatClient) -> bool {
+        self.wire_api == c.wire_api
+            && self.base_url == c.base_url
+            && self.model == c.model
+            && self.api_key == c.api_key
+            && self.chatgpt_id.as_deref() == c.chatgpt.as_ref().map(|a| a.identity.as_str())
+            && self.headers == c.headers
+    }
+    fn from_client(c: &ChatClient) -> Self {
+        Self {
+            wire_api: c.wire_api,
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            api_key: c.api_key.clone(),
+            chatgpt_id: c.chatgpt.as_ref().map(|a| a.identity.clone()),
+            headers: c.headers.clone(),
+        }
+    }
+}
 #[derive(Default)]
-struct OriginSlot(std::sync::Mutex<Option<([u8; 32], Arc<str>)>>);
+struct OriginSlot(std::sync::Mutex<Option<(OriginKey, Arc<str>)>>);
 impl Clone for OriginSlot {
     fn clone(&self) -> Self { Self(std::sync::Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone())) }
 }
@@ -355,6 +459,7 @@ struct PartialToolCall {
     name_repeats: usize,
     arguments: String,
     extra_content: Option<Box<RawValue>>,
+    ready_emitted: bool,
 }
 #[derive(Deserialize)]
 struct StreamChunk<'a> { #[serde(default, borrow)] choices: Option<Vec<StreamChoice<'a>>>, usage: Option<Value>, error: Option<Value> }
@@ -552,16 +657,30 @@ impl ChatClient {
         (lp.0 == orig.0 && lp.1.iter().filter(|(i, _)| *i < n).eq(orig.1.iter().filter(|(i, _)| *i < n))).then_some((low, notes))
     }
     pub(crate) fn origin_arc(&self) -> Arc<str> {
+        {
+            let slot = self.origin_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, o)) = slot.as_ref().filter(|(k, _)| k.matches(self)) {
+                return Arc::clone(o);
+            }
+        }
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         let tag = match self.wire_api { WireApi::Responses => "\nresponses", WireApi::Anthropic => "\nanthropic", WireApi::ChatCompletions => "" };
         for s in [self.base_url.trim_end_matches('/'), "\n", &self.model, "\n", self.api_key.as_deref().unwrap_or(""), tag] { ctx.update(s.as_bytes()); }
         if let Some(a) = &self.chatgpt { ctx.update(b"\n"); ctx.update(a.identity.as_bytes()); }
-        for (n, v) in &self.headers { ctx.update(b"\n"); ctx.update(n.to_ascii_lowercase().as_bytes()); ctx.update(b":"); ctx.update(v.as_bytes()); }
-        let digest: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
+        for (n, v) in &self.headers {
+            ctx.update(b"\n");
+            let mut lb = [0u8; 64];
+            for chunk in n.as_bytes().chunks(lb.len()) {
+                for (dst, &b) in lb.iter_mut().zip(chunk) { *dst = b.to_ascii_lowercase(); }
+                ctx.update(&lb[..chunk.len()]);
+            }
+            ctx.update(b":");
+            ctx.update(v.as_bytes());
+        }
+        let digest = ctx.finish();
+        let arc: Arc<str> = Arc::from(crate::text::hex(&digest.as_ref()[..8]));
         let mut slot = self.origin_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, o)) = slot.as_ref().filter(|(d, _)| *d == digest) { return Arc::clone(o); }
-        let arc: Arc<str> = Arc::from(crate::text::hex(&digest[..8]));
-        *slot = Some((digest, Arc::clone(&arc)));
+        *slot = Some((OriginKey::from_client(self), Arc::clone(&arc)));
         arc
     }
     pub fn origin(&self) -> String { self.origin_arc().to_string() }
@@ -570,6 +689,17 @@ impl ChatClient {
         messages: &[ChatMessage],
         limit: usize,
         tools_wire: &str,
+        cancelled: Arc<CancelToken>,
+        on_delta: impl FnMut(StreamDelta),
+    ) -> Result<CompletionResult, String> {
+        self.stream_chat_with_clean_prefix(messages, limit, tools_wire, 0, cancelled, on_delta).await
+    }
+    pub(crate) async fn stream_chat_with_clean_prefix(
+        &self,
+        messages: &[ChatMessage],
+        limit: usize,
+        tools_wire: &str,
+        clean_prefix_len: usize,
         cancelled: Arc<CancelToken>,
         mut on_delta: impl FnMut(StreamDelta),
     ) -> Result<CompletionResult, String> {
@@ -588,11 +718,11 @@ impl ChatClient {
         if let Some(refusal) = base.as_ref().ok().filter(|u| self.sends_credential_with(Some(u))).and_then(plain_http_refusal_url) { return Err(refusal); }
         let (body, anthropic_prefix, beta, suffix) = match self.wire_api {
             WireApi::Anthropic => {
-                let (b, p, has_changes) = anthropic::serialize_with_prefix(self, messages, limit, tools_wire)?;
+                let (b, p, has_changes) = anthropic::serialize_with_prefix_clean(self, messages, limit, tools_wire, clean_prefix_len)?;
                 (b, Some(p), has_changes.then_some(providers::EFFORT_BETA), "messages")
             }
-            WireApi::Responses => (responses::serialize(self, messages, limit, tools_wire)?, None, None, "responses"),
-            WireApi::ChatCompletions => (serialize_chat_request_body(self, messages, limit, tools_wire)?, None, None, "chat/completions"),
+            WireApi::Responses => (responses::serialize_clean(self, messages, limit, tools_wire, clean_prefix_len)?, None, None, "responses"),
+            WireApi::ChatCompletions => (serialize_chat_request_body_clean(self, messages, limit, tools_wire, clean_prefix_len)?, None, None, "chat/completions"),
         };
         let mut url = base.map_err(|e| format!("request failed: {e}"))?;
         if !url.cannot_be_a_base() && url.query().is_none() && url.fragment().is_none() { url.set_path(&format!("{}/{suffix}", url.path().trim_end_matches('/'))); }
@@ -653,7 +783,7 @@ impl ChatClient {
                         || text.to_ascii_lowercase().contains("parallel_tool_calls"))
                     && self.parallel_tool_calls.swap(false, std::sync::atomic::Ordering::Relaxed)
                 {
-                    base_req = shared_http().post(url.clone()).body(serialize_chat_request_body(self, messages, limit, tools_wire)?);
+                    base_req = shared_http().post(url.clone()).body(serialize_chat_request_body_clean(self, messages, limit, tools_wire, clean_prefix_len)?);
                     attempt -= 1;
                     continue;
                 }
@@ -738,7 +868,6 @@ pub(super) fn cached_tools<T>(c: &ToolCache<T>, tools: &str, f: impl FnOnce(&str
 pub(super) fn make_tool_call(id: String, name: String, arguments: String, extra_content: Option<Box<RawValue>>) -> ToolCall {
     ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments }, extra_content }
 }
-#[cfg(test)]
 pub(crate) fn try_ready_tool_call(id: &str, name: &str, arguments: &str) -> Option<ToolCall> {
     if id.is_empty() || name.is_empty() { return None; }
     let trimmed = arguments.trim();
@@ -806,7 +935,62 @@ fn fast_uint(b: &[u8]) -> Option<&[u8]> {
     }
 }
 #[inline]
-fn fast_content_delta(data: &[u8]) -> Option<&str> {
+fn fast_json_str_into<'a>(b: &'a [u8], scratch: &mut [u8; 2048]) -> Option<(Result<&'a str, usize>, &'a [u8])> {
+    let first = memchr::memchr2(b'"', b'\\', b)?;
+    if b[first] == b'"' {
+        if b[..first].iter().any(|&c| c < 0x20) { return None; }
+        return Some((Ok(std::str::from_utf8(&b[..first]).ok()?), &b[first + 1..]));
+    }
+    let (mut i, mut out_len) = (0usize, 0usize);
+    while let Some(rel) = memchr::memchr2(b'"', b'\\', &b[i..]) {
+        let pos = i + rel;
+        let seg = &b[i..pos];
+        if seg.iter().any(|&c| c < 0x20) || out_len + seg.len() > scratch.len() { return None; }
+        scratch[out_len..out_len + seg.len()].copy_from_slice(seg);
+        out_len += seg.len();
+        if b[pos] == b'"' {
+            let _ = std::str::from_utf8(&scratch[..out_len]).ok()?;
+            return Some((Err(out_len), &b[pos + 1..]));
+        }
+        let esc = match *b.get(pos + 1)? {
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'"' => b'"',
+            b'\\' => b'\\',
+            b'/' => b'/',
+            _ => return None,
+        };
+        if out_len >= scratch.len() { return None; }
+        scratch[out_len] = esc;
+        out_len += 1;
+        i = pos + 2;
+    }
+    None
+}
+#[inline]
+fn parse_fast_u64(b: &[u8]) -> Option<(u64, &[u8])> {
+    let rest = fast_uint(b)?;
+    let digits = &b[..b.len() - rest.len()];
+    let mut n = 0u64;
+    for &d in digits { n = n * 10 + u64::from(d - b'0'); }
+    Some((n, rest))
+}
+#[derive(Debug, PartialEq, Eq)]
+enum FastChatDelta<'a> {
+    Content(&'a str),
+    ReasoningContent(&'a str),
+    Reasoning(&'a str),
+    ToolArgs { index: u64, args: &'a str },
+}
+enum FastChatPending<'a> {
+    Content(Result<&'a str, usize>),
+    ReasoningContent(Result<&'a str, usize>),
+    Reasoning(Result<&'a str, usize>),
+    ToolArgs { index: u64, args: Result<&'a str, usize> },
+}
+#[inline]
+fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<FastChatDelta<'a>> {
     let mut s = data.strip_prefix(b"{")?;
     while s.strip_prefix(b"\"choices\":[{").is_none() {
         let (k, r) = fast_plain_str(s.strip_prefix(b"\"")?)?;
@@ -816,14 +1000,230 @@ fn fast_content_delta(data: &[u8]) -> Option<&str> {
     }
     s = s.strip_prefix(b"\"choices\":[{")?;
     if let Some(r) = s.strip_prefix(b"\"index\":") { s = fast_uint(r)?.strip_prefix(b",")?; }
-    let (t, tail) = fast_plain_str(s.strip_prefix(b"\"delta\":{\"content\":\"")?)?;
-    let (mut tail, mut fin) = (tail.strip_prefix(b"}")?, false);
+    s = s.strip_prefix(b"\"delta\":{")?;
+    let mut out: Option<FastChatPending<'a>> = None;
+    let mut first = true;
+    while !s.starts_with(b"}") {
+        if !first { s = s.strip_prefix(b",")?; }
+        first = false;
+        let (k, r) = fast_plain_str(s.strip_prefix(b"\"")?)?;
+        let r = r.strip_prefix(b":")?;
+        match k {
+            "role" => { s = fast_plain_str(r.strip_prefix(b"\"")?)?.1; }
+            "content" => {
+                if let Some(rest) = r.strip_prefix(b"null") { s = rest; }
+                else if let Some(rest) = r.strip_prefix(b"\"\"") { s = rest; }
+                else {
+                    if out.is_some() { return None; }
+                    let (t, rest) = fast_json_str_into(r.strip_prefix(b"\"")?, scratch)?;
+                    out = Some(FastChatPending::Content(t));
+                    s = rest;
+                }
+            }
+            "reasoning_content" => {
+                if let Some(rest) = r.strip_prefix(b"null") { s = rest; }
+                else {
+                    if out.is_some() { return None; }
+                    let (t, rest) = fast_json_str_into(r.strip_prefix(b"\"")?, scratch)?;
+                    out = Some(FastChatPending::ReasoningContent(t));
+                    s = rest;
+                }
+            }
+            "reasoning" => {
+                if let Some(rest) = r.strip_prefix(b"null") { s = rest; }
+                else {
+                    if out.is_some() { return None; }
+                    let (t, rest) = fast_json_str_into(r.strip_prefix(b"\"")?, scratch)?;
+                    out = Some(FastChatPending::Reasoning(t));
+                    s = rest;
+                }
+            }
+            "tool_calls" => {
+                if let Some(rest) = r.strip_prefix(b"null") { s = rest; continue; }
+                if out.is_some() { return None; }
+                let mut tc = r.strip_prefix(b"[{")?;
+                let (mut idx, mut args, mut tc_first) = (None::<u64>, None::<Result<&'a str, usize>>, true);
+                while !tc.starts_with(b"}") {
+                    if !tc_first { tc = tc.strip_prefix(b",")?; }
+                    tc_first = false;
+                    let (tk, tr) = fast_plain_str(tc.strip_prefix(b"\"")?)?;
+                    let tr = tr.strip_prefix(b":")?;
+                    match tk {
+                        "index" if idx.is_none() => {
+                            let (n, rest) = parse_fast_u64(tr)?;
+                            idx = Some(n);
+                            tc = rest;
+                        }
+                        "id" => { tc = tr.strip_prefix(b"null")?; }
+                        "type" => { tc = tr.strip_prefix(b"\"function\"").or_else(|| tr.strip_prefix(b"null"))?; }
+                        "function" if args.is_none() => {
+                            let fr = tr.strip_prefix(b"{\"arguments\":\"")?;
+                            let (a, frest) = fast_json_str_into(fr, scratch)?;
+                            tc = frest.strip_prefix(b"}")?;
+                            args = Some(a);
+                        }
+                        _ => return None,
+                    }
+                }
+                s = tc.strip_prefix(b"}]")?;
+                out = Some(FastChatPending::ToolArgs { index: idx?, args: args? });
+            }
+            _ => return None,
+        }
+    }
+    let mut tail = s.strip_prefix(b"}")?;
+    let mut fin = false;
     while let Some(r) = tail.strip_prefix(b",") {
         tail = if let Some(x) = r.strip_prefix(b"\"logprobs\":null") { x }
             else if let Some(x) = r.strip_prefix(b"\"finish_reason\":null") { if fin { return None; } fin = true; x }
             else { fast_uint(r.strip_prefix(b"\"index\":")?)? };
     }
-    matches!(tail.strip_prefix(b"}]")?, b"}" | b",\"usage\":null}").then_some(t)
+    if !matches!(tail.strip_prefix(b"}]")?, b"}" | b",\"usage\":null}") {
+        return None;
+    }
+    let resolve = |v: Result<&'a str, usize>| -> Option<&'a str> {
+        match v {
+            Ok(s) => Some(s),
+            Err(n) => std::str::from_utf8(&scratch[..n]).ok(),
+        }
+    };
+    Some(match out {
+        None => FastChatDelta::Content(""),
+        Some(FastChatPending::Content(v)) => FastChatDelta::Content(resolve(v)?),
+        Some(FastChatPending::ReasoningContent(v)) => FastChatDelta::ReasoningContent(resolve(v)?),
+        Some(FastChatPending::Reasoning(v)) => FastChatDelta::Reasoning(resolve(v)?),
+        Some(FastChatPending::ToolArgs { index, args }) => FastChatDelta::ToolArgs { index, args: resolve(args)? },
+    })
+}
+fn maybe_emit_ready_tool(c: &mut PartialToolCall, on_delta: &mut impl FnMut(StreamDelta)) {
+    if c.ready_emitted || c.id.is_empty() || c.name.is_empty() { return; }
+    if !c.arguments.as_bytes().iter().rev().find(|b| !b.is_ascii_whitespace()).is_some_and(|&b| b == b'}') {
+        return;
+    }
+    if let Some(tc) = try_ready_tool_call(&c.id, &c.name, &c.arguments) {
+        c.ready_emitted = true;
+        on_delta(StreamDelta::ToolCallReady(tc));
+    }
+}
+enum SseLineFlow { Continue, Break, Return }
+#[allow(clippy::too_many_arguments)]
+fn process_sse_data(
+    data: &[u8],
+    chunk_hint: usize,
+    idle: Duration,
+    res: &mut CompletionResult,
+    refusal: &mut String,
+    details: &mut Vec<Value>,
+    open_details: &mut OpenDetails,
+    partials: &mut Vec<PartialToolCall>,
+    saw_term: &mut bool,
+    deadline: &mut Option<tokio::time::Instant>,
+    unfinished: &mut Option<Unfinished>,
+    drain_it: &mut bool,
+    on_delta: &mut impl FnMut(StreamDelta),
+) -> SseLineFlow {
+    if data == b"[DONE]" {
+        (*saw_term, *drain_it) = (true, true);
+        return SseLineFlow::Break;
+    }
+    let mut scratch = [0u8; 2048];
+    if let Some(fast) = fast_chat_delta(data, &mut scratch) {
+        match fast {
+            FastChatDelta::Content(t) => {
+                if !t.is_empty() {
+                    if res.content.is_empty() { res.content.reserve((chunk_hint / 4).clamp(1024, 16384)); }
+                    res.content.push_str(t);
+                    on_delta(StreamDelta::Content(t.to_owned()));
+                }
+                return SseLineFlow::Continue;
+            }
+            FastChatDelta::ReasoningContent(t) => {
+                res.reasoning_content.get_or_insert_with(String::new).push_str(t);
+                if !t.is_empty() { on_delta(StreamDelta::Reasoning(t.to_owned())); }
+                return SseLineFlow::Continue;
+            }
+            FastChatDelta::Reasoning(t) => {
+                res.reasoning.get_or_insert_with(String::new).push_str(t);
+                if !t.is_empty() { on_delta(StreamDelta::Reasoning(t.to_owned())); }
+                return SseLineFlow::Continue;
+            }
+            FastChatDelta::ToolArgs { index, args } => {
+                if let Some(at) = partials.iter().rposition(|c| c.index.unwrap_or(0) == index) {
+                    let c = &mut partials[at];
+                    c.arguments.push_str(args);
+                    maybe_emit_ready_tool(c, on_delta);
+                    return SseLineFlow::Continue;
+                }
+            }
+        }
+    }
+    let parsed = match serde_json::from_slice::<StreamChunk>(data) {
+        Ok(c) => c,
+        Err(_) if *saw_term => return SseLineFlow::Break,
+        Err(e) => {
+            (res.finish_reason, *unfinished) = (TRUNCATED.into(), Some(Unfinished::Interrupted(format!("the stream carried a line this client cannot read: {e}"))));
+            return SseLineFlow::Break;
+        }
+    };
+    let has_usage = parsed.usage.as_ref().is_some_and(Value::is_object);
+    if let Some(u) = parsed.usage.as_ref().and_then(parse_usage) {
+        res.usage = Some(u);
+        if *saw_term {
+            let s = tokio::time::Instant::now() + idle.min(FINISHED_USAGE_GRACE);
+            *deadline = Some(deadline.map_or(s, |d| d.min(s)));
+        }
+    }
+    let mut choice = parsed.choices.and_then(|c| c.into_iter().next());
+    let error = parsed.error.or_else(|| choice.as_mut()?.error.take());
+    if error.is_some() || choice.as_ref().is_some_and(|c| c.finish_reason.as_deref() == Some("error")) {
+        *unfinished = Some(error.map_or_else(|| Unfinished::Interrupted("the server ended the stream with finish_reason error and no error".into()), |e| Unfinished::Failed(server_failure(&e, &String::from_utf8_lossy(data)))));
+        return SseLineFlow::Break;
+    }
+    let Some(choice) = choice else {
+        if *saw_term && has_usage { *drain_it = true; return SseLineFlow::Break; }
+        return SseLineFlow::Continue;
+    };
+    if choice.delta.is_none() && choice.message.is_some() && res.content.is_empty() && partials.is_empty() {
+        return match serde_json::from_slice::<Value>(data).map_err(|e| format!("bad JSON response: {e}")).and_then(|v| parse_complete_response(&v, on_delta)) {
+            Ok(reply) => { *res = reply; SseLineFlow::Return }
+            Err(msg) => { *unfinished = fatal(msg); SseLineFlow::Break }
+        };
+    }
+    if let Some(reason) = choice.finish_reason {
+        *saw_term = true;
+        let t = tokio::time::Instant::now() + idle.min(if has_usage { FINISHED_USAGE_GRACE } else { FINISHED_GRACE });
+        (*deadline, res.finish_reason) = (Some(deadline.map_or(t, |d| d.min(t))), reason);
+    }
+    let d = choice.delta.unwrap_or_default();
+    if let Some(t) = d.content.filter(|t| !t.is_empty()) {
+        if res.content.is_empty() { res.content.reserve((chunk_hint / 4).clamp(1024, 16384)); }
+        res.content.push_str(&t);
+        on_delta(StreamDelta::Content(t.into_owned()));
+    }
+    refusal.push_str(d.refusal.as_deref().unwrap_or_default());
+    if let Some(t) = d.reasoning_content.as_deref() { res.reasoning_content.get_or_insert_with(String::new).push_str(t); }
+    if let Some(t) = d.reasoning.as_deref() { res.reasoning.get_or_insert_with(String::new).push_str(t); }
+    if let Some(t) = d.reasoning_content.or(d.reasoning).filter(|t| !t.is_empty()) { on_delta(StreamDelta::Reasoning(t.into_owned())); }
+    if let Some(Value::Array(parts)) = d.reasoning_details { for p in parts { merge_reasoning_detail(details, open_details, p); } }
+    for tc in d.tool_calls.into_iter().flatten() {
+        let (name, args) = tc.function.map_or((None, None), |f| (f.name, f.arguments));
+        let (id, name) = (tc.id.filter(|s| !s.is_empty()), name.filter(|s| !s.is_empty()));
+        let Some(at) = tool_slot(partials, tc.index, id.as_deref(), name.as_deref(), args.as_ref()) else {
+            (*saw_term, res.finish_reason) = (false, TRUNCATED.into());
+            return SseLineFlow::Break;
+        };
+        let c = &mut partials[at];
+        if let Some(id) = id.filter(|_| c.id.is_empty()) { c.id = id; }
+        match name {
+            Some(n) if n == c.name => c.name_repeats += 1,
+            Some(n) => { c.name.push_str(&c.name.repeat(std::mem::take(&mut c.name_repeats))); c.name.push_str(&n); }
+            None => {}
+        }
+        match args { Some(Value::String(a)) => c.arguments.push_str(&a), Some(a) => c.arguments = a.to_string(), None => {} }
+        if let Some(extra) = tc.extra_content { c.extra_content = Some(extra); }
+        maybe_emit_ready_tool(c, on_delta);
+    }
+    SseLineFlow::Continue
 }
 async fn read_sse(
     resp: reqwest::Response, cancelled: &CancelToken, idle: Duration, on_delta: &mut impl FnMut(StreamDelta),
@@ -833,11 +1233,6 @@ async fn read_sse(
     let (mut refusal, mut details, mut open_details, mut partials) = (String::new(), Vec::new(), OpenDetails::new(), Vec::new());
     let (mut saw_term, mut deadline, mut unfinished, mut drain_it) = (false, None::<tokio::time::Instant>, None, false);
     let (mut buf, mut stream, mut received) = (Vec::new(), resp.bytes_stream(), 0usize);
-    let push_txt = |res: &mut CompletionResult, t: &str, clen: usize, on: &mut dyn FnMut(StreamDelta)| {
-        if res.content.is_empty() { res.content.reserve((clen / 4).clamp(1024, 16384)); }
-        res.content.push_str(t);
-        on(StreamDelta::Content(t.to_owned()));
-    };
     'outer: loop {
         let now = tokio::time::Instant::now();
         if deadline.is_some_and(|d| d <= now) { drain_it = saw_term; break; }
@@ -849,7 +1244,25 @@ async fn read_sse(
                 break;
             }
             PollItem::Item(None) => {
-                if !saw_term { unfinished = Some(Unfinished::Interrupted("the stream ended before the reply finished".into())); }
+                // CE-9B: flush any trailing line buffered without a final newline at EOF.
+                if !buf.is_empty() {
+                    let rem = std::mem::take(&mut buf);
+                    let line = rem.trim_ascii();
+                    if !line.is_empty() && line.first() != Some(&b':') {
+                        if let Some(data) = data_line(line) {
+                            if matches!(
+                                process_sse_data(
+                                    data, rem.len(), idle, &mut res, &mut refusal, &mut details, &mut open_details,
+                                    &mut partials, &mut saw_term, &mut deadline, &mut unfinished, &mut drain_it, on_delta,
+                                ),
+                                SseLineFlow::Return
+                            ) {
+                                return (res, None);
+                            }
+                        }
+                    }
+                }
+                if !saw_term && unfinished.is_none() { unfinished = Some(Unfinished::Interrupted("the stream ended before the reply finished".into())); }
                 break;
             }
             PollItem::Item(Some(Ok(c))) if c.len() <= MAX_RESPONSE_BYTES - received => c,
@@ -868,56 +1281,13 @@ async fn read_sse(
             let line = raw_line.trim_ascii();
             if line.is_empty() || line.first() == Some(&b':') { continue; }
             let Some(data) = data_line(line) else { continue };
-            if data == b"[DONE]" { (saw_term, drain_it) = (true, true); break 'outer; }
-            if let Some(t) = fast_content_delta(data) { if !t.is_empty() { push_txt(&mut res, t, chunk.len(), on_delta); } continue; }
-            let parsed = match serde_json::from_slice::<StreamChunk>(data) {
-                Ok(c) => c,
-                Err(_) if saw_term => break 'outer,
-                Err(e) => { (res.finish_reason, unfinished) = (TRUNCATED.into(), Some(Unfinished::Interrupted(format!("the stream carried a line this client cannot read: {e}")))); break 'outer; }
-            };
-            let has_usage = parsed.usage.as_ref().is_some_and(Value::is_object);
-            if let Some(u) = parsed.usage.as_ref().and_then(parse_usage) {
-                res.usage = Some(u);
-                if saw_term { let s = tokio::time::Instant::now() + idle.min(FINISHED_USAGE_GRACE); deadline = Some(deadline.map_or(s, |d| d.min(s))); }
-            }
-            let mut choice = parsed.choices.and_then(|c| c.into_iter().next());
-            let error = parsed.error.or_else(|| choice.as_mut()?.error.take());
-            if error.is_some() || choice.as_ref().is_some_and(|c| c.finish_reason.as_deref() == Some("error")) {
-                unfinished = Some(error.map_or_else(|| Unfinished::Interrupted("the server ended the stream with finish_reason error and no error".into()), |e| Unfinished::Failed(server_failure(&e, &String::from_utf8_lossy(data)))));
-                break 'outer;
-            }
-            let Some(choice) = choice else { if saw_term && has_usage { drain_it = true; break 'outer; } continue; };
-            if choice.delta.is_none() && choice.message.is_some() && res.content.is_empty() && partials.is_empty() {
-                match serde_json::from_slice::<Value>(data).map_err(|e| format!("bad JSON response: {e}")).and_then(|v| parse_complete_response(&v, on_delta)) {
-                    Ok(reply) => return (reply, None),
-                    Err(msg) => { unfinished = fatal(msg); break 'outer; }
-                }
-            }
-            if let Some(reason) = choice.finish_reason {
-                saw_term = true;
-                let t = tokio::time::Instant::now() + idle.min(if has_usage { FINISHED_USAGE_GRACE } else { FINISHED_GRACE });
-                (deadline, res.finish_reason) = (Some(deadline.map_or(t, |d| d.min(t))), reason);
-            }
-            let d = choice.delta.unwrap_or_default();
-            if let Some(t) = d.content.filter(|t| !t.is_empty()) { push_txt(&mut res, &t, chunk.len(), on_delta); }
-            refusal.push_str(d.refusal.as_deref().unwrap_or_default());
-            if let Some(t) = d.reasoning_content.as_deref() { res.reasoning_content.get_or_insert_with(String::new).push_str(t); }
-            if let Some(t) = d.reasoning.as_deref() { res.reasoning.get_or_insert_with(String::new).push_str(t); }
-            if let Some(t) = d.reasoning_content.or(d.reasoning).filter(|t| !t.is_empty()) { on_delta(StreamDelta::Reasoning(t.into_owned())); }
-            if let Some(Value::Array(parts)) = d.reasoning_details { for p in parts { merge_reasoning_detail(&mut details, &mut open_details, p); } }
-            for tc in d.tool_calls.into_iter().flatten() {
-                let (name, args) = tc.function.map_or((None, None), |f| (f.name, f.arguments));
-                let (id, name) = (tc.id.filter(|s| !s.is_empty()), name.filter(|s| !s.is_empty()));
-                let Some(at) = tool_slot(&mut partials, tc.index, id.as_deref(), name.as_deref(), args.as_ref()) else { (saw_term, res.finish_reason) = (false, TRUNCATED.into()); break 'outer; };
-                let c = &mut partials[at];
-                if let Some(id) = id.filter(|_| c.id.is_empty()) { c.id = id; }
-                match name {
-                    Some(n) if n == c.name => c.name_repeats += 1,
-                    Some(n) => { c.name.push_str(&c.name.repeat(std::mem::take(&mut c.name_repeats))); c.name.push_str(&n); }
-                    None => {}
-                }
-                match args { Some(Value::String(a)) => c.arguments.push_str(&a), Some(a) => c.arguments = a.to_string(), None => {} }
-                if let Some(extra) = tc.extra_content { c.extra_content = Some(extra); }
+            match process_sse_data(
+                data, chunk.len(), idle, &mut res, &mut refusal, &mut details, &mut open_details,
+                &mut partials, &mut saw_term, &mut deadline, &mut unfinished, &mut drain_it, on_delta,
+            ) {
+                SseLineFlow::Continue => {}
+                SseLineFlow::Break => break 'outer,
+                SseLineFlow::Return => return (res, None),
             }
         }
         if used_buf { buf.clear(); }
@@ -954,7 +1324,7 @@ type OpenDetails = HashMap<(u64, &'static str), usize>;
 fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part: Value) {
     if !part.is_object() { return; }
     let tk = match part["type"].as_str() { Some("reasoning.text") => "text", Some("reasoning.summary") => "summary", _ => { details.push(part); return; } };
-    let Some(idx) = part["index"].as_u64() else { details.push(part); return; };
+    let idx = part["index"].as_u64().unwrap_or(0);
     let cont = open.get(&(idx, tk)).map(|&at| &mut details[at]).filter(|e| e["id"].is_null() || part["id"].is_null() || e["id"] == part["id"]);
     let Some(Value::Object(entry)) = cont else { open.insert((idx, tk), details.len()); details.push(part); return; };
     let Value::Object(part) = part else { return };
@@ -1350,6 +1720,7 @@ pub(crate) mod tests {
                 StreamDelta::Retry { attempt, max_attempts, reason } => format!("retry:{attempt}/{max_attempts}:{reason}"),
                 StreamDelta::Usage(u) => format!("u:{}", u.completion_tokens),
                 StreamDelta::ThoughtRepresentationRefused => "refused".into(),
+                StreamDelta::ToolCallReady(c) => format!("tc:{}", c.id),
             });
         }).await;
         let n = *served.lock().unwrap();
@@ -1465,10 +1836,18 @@ pub(crate) mod tests {
         assert_eq!(strip_leading_think("<think>a</think>\nok").as_deref(), Some("ok"));
         assert_eq!(strip_leading_think("<think>open").as_deref(), Some(""));
         assert_eq!(strip_leading_think("hi <think>x</think>"), None);
-        assert_eq!(fast_content_delta(r#"{"choices":[{"delta":{"content":"hi 🦀"}}]}"#.as_bytes()), Some("hi 🦀"));
-        assert_eq!(fast_content_delta(br#"{"id":"c1","object":"chat.completion.chunk","created":1700,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"logprobs":null,"finish_reason":null}],"usage":null}"#), Some("ok"));
-        for rej in [br#"{"choices":[{"delta":{"content":"a\nb"}}]}"#.as_slice(), br#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}"#, br#"{"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":1}}"#, br#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#, br#"{"choices":[{"delta":{"content":"a"}}]}x"#, br#"{"choices":[{"delta":{"content":"a"},"finish_reason":null,"finish_reason":null}]}"#, b"{\"choices\":[{\"delta\":{\"content\":\"\x01\"}}]}"] {
-            assert_eq!(fast_content_delta(rej), None, "{}", String::from_utf8_lossy(rej));
+        let mut scratch = [0u8; 2048];
+        assert_eq!(fast_chat_delta(r#"{"choices":[{"delta":{"content":"hi 🦀"}}]}"#.as_bytes(), &mut scratch), Some(FastChatDelta::Content("hi 🦀")));
+        assert_eq!(fast_chat_delta(br#"{"id":"c1","object":"chat.completion.chunk","created":1700,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"logprobs":null,"finish_reason":null}],"usage":null}"#, &mut scratch), Some(FastChatDelta::Content("ok")));
+        assert_eq!(fast_chat_delta(br#"{"choices":[{"delta":{"content":"a\nb\t\"c\"\\d\/e"}}]}"#, &mut scratch), Some(FastChatDelta::Content("a\nb\t\"c\"\\d/e")));
+        assert_eq!(fast_chat_delta(br#"{"choices":[{"delta":{"reasoning_content":"step 1\nstep 2"}}]}"#, &mut scratch), Some(FastChatDelta::ReasoningContent("step 1\nstep 2")));
+        assert_eq!(fast_chat_delta(br#"{"choices":[{"delta":{"reasoning":"plan"}}]}"#, &mut scratch), Some(FastChatDelta::Reasoning("plan")));
+        assert_eq!(
+            fast_chat_delta(br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#, &mut scratch),
+            Some(FastChatDelta::ToolArgs { index: 0, args: r#"{"path":"a.rs"}"# }),
+        );
+        for rej in [br#"{"choices":[{"delta":{"content":"\u0041"}}]}"#.as_slice(), br#"{"choices":[{"delta":{"content":"a","reasoning":"b"}}]}"#, br#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}"#, br#"{"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":1}}"#, br#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#, br#"{"choices":[{"delta":{"content":"a"}}]}x"#, br#"{"choices":[{"delta":{"content":"a"},"finish_reason":null,"finish_reason":null}]}"#, b"{\"choices\":[{\"delta\":{\"content\":\"\x01\"}}]}"] {
+            assert_eq!(fast_chat_delta(rej, &mut scratch), None, "{}", String::from_utf8_lossy(rej));
         }
         assert_eq!(serde_json::from_slice::<StreamChunk>(br#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#).unwrap().choices.unwrap().into_iter().next().unwrap().delta.unwrap().content.as_deref(), Some("a"));
 
@@ -2029,5 +2408,126 @@ pub(crate) mod tests {
         assert_eq!(reqs.len(), 1);
         let next_with_tools: Value = serde_json::from_slice(&serialize_chat_request_body(&no_tool_client, &msgs, 64, &tools_json).unwrap()).unwrap();
         assert_eq!(next_with_tools["parallel_tool_calls"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn v15_wire_reasoning_dedup_indexless_details_ce9_clean_prefix_and_tool_ready() {
+        // 1. merge_reasoning_detail defaults missing `index` to 0 so 100 chunks merge into 1 object instead of 100.
+        let (mut details, mut open) = (Vec::new(), OpenDetails::new());
+        for i in 0..100 {
+            merge_reasoning_detail(&mut details, &mut open, json!({"type": "reasoning.text", "text": format!("tok{i} ")}));
+        }
+        assert_eq!(details.len(), 1, "indexless reasoning_details must coalesce into index 0");
+        assert!(details[0]["text"].as_str().unwrap().starts_with("tok0 tok1 ") && details[0]["text"].as_str().unwrap().contains("tok99 "));
+
+        // 2. Verbatim-matching plaintext reasoning/reasoning_content is deduplicated whenever reasoning_details is replayed (even behind metering proxies!).
+        let proxy = ChatClient::new("https://proxy.example.com/v1".into(), None, "m".into(), None, 64);
+        assert!(!proxy.prefers_reasoning_details());
+        let mut am = ChatMessage::assistant(Some("ok".into()), None);
+        am.reasoning_origin = Some(proxy.origin());
+        am.reasoning_content = Some("step 1 step 2".into());
+        am.reasoning = Some("step 1 step 2".into());
+        am.reasoning_details = Some(RawValue::from_string(r#"[{"type":"reasoning.text","text":"step 1 "},{"type":"reasoning.text","text":"step 2"}]"#.into()).unwrap());
+        let body: Value = serde_json::from_slice(&serialize_chat_request_body(&proxy, &[ChatMessage::user("hi"), am], 64, "[]").unwrap()).unwrap();
+        assert!(body["messages"][1].get("reasoning_details").is_some());
+        assert!(body["messages"][1].get("reasoning_content").is_none(), "must dedup verbatim reasoning_content behind proxy: {}", body["messages"][1]);
+        assert!(body["messages"][1].get("reasoning").is_none(), "must dedup verbatim reasoning behind proxy: {}", body["messages"][1]);
+
+        // 3. CE-9A: length-cut reply MUST NOT fabricate "{}" for empty tool call arguments (not even for earlier calls!).
+        let cut_res = CompletionResult {
+            finish_reason: "length".into(),
+            tool_calls: vec![
+                make_tool_call("c1".into(), "read_file".into(), "".into(), None),
+                make_tool_call("c2".into(), "edit_file".into(), "{\"path\":\"a".into(), None),
+            ],
+            ..Default::default()
+        }.normalize_empty_tool_arguments(4096);
+        assert_eq!(cut_res.tool_calls[0].function.arguments, "", "CE-9A: length-cut must leave earlier empty args empty");
+        assert_eq!(cut_res.tool_calls[1].function.arguments, "{\"path\":\"a");
+        let ok_res = CompletionResult {
+            finish_reason: "tool_calls".into(),
+            tool_calls: vec![make_tool_call("c1".into(), "glob".into(), "".into(), None)],
+            ..Default::default()
+        }.normalize_empty_tool_arguments(4096);
+        assert_eq!(ok_res.tool_calls[0].function.arguments, "{}");
+
+        // 4. CE-9B: read_sse flushes trailing buffered data line at EOF even without trailing '\n'.
+        let eof_body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"eof\"},\"finish_reason\":\"stop\"}]}";
+        let url = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{eof_body}", eof_body.len()), None, None);
+        let c_eof = ChatClient::new(url, None, "m".into(), None, 64);
+        let res = c_eof.stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(CancelToken::default()), |_| {}).await.unwrap();
+        assert_eq!((res.content.as_str(), res.finish_reason.as_str()), ("hi eof", "stop"), "CE-9B: EOF trailing line must flush");
+
+        // 5. StreamDelta::ToolCallReady emitted across Chat Completions, Responses, and Anthropic Messages!
+        let chat_tc_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ct1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let url_tc = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_tc_body}", chat_tc_body.len()), None, None);
+        let mut ready_chat = Vec::new();
+        let _ = ChatClient::new(url_tc, None, "m".into(), None, 64)
+            .stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(CancelToken::default()), |d| {
+                if let StreamDelta::ToolCallReady(tc) = d { ready_chat.push(tc); }
+            }).await.unwrap();
+        assert_eq!(ready_chat.len(), 1);
+        assert_eq!((ready_chat[0].id.as_str(), ready_chat[0].function.name.as_str(), ready_chat[0].function.arguments.as_str()), ("ct1", "read_file", r#"{"path":"a.rs"}"#));
+
+        let resp_tc_body = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","status":"completed","call_id":"rt1","name":"grep","arguments":"{\"pattern\":\"foo\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        );
+        let url_r = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_tc_body}", resp_tc_body.len()), None, None);
+        let mut c_r = ChatClient::new(url_r, None, "m".into(), None, 64);
+        c_r.wire_api = WireApi::Responses;
+        let mut ready_resp = Vec::new();
+        let _ = c_r.stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(CancelToken::default()), |d| {
+            if let StreamDelta::ToolCallReady(tc) = d { ready_resp.push(tc); }
+        }).await.unwrap();
+        assert_eq!(ready_resp.len(), 1);
+        assert_eq!((ready_resp[0].id.as_str(), ready_resp[0].function.name.as_str()), ("rt1", "grep"));
+
+        let anth_tc_body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"at1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let url_a = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{anth_tc_body}", anth_tc_body.len()), None, None);
+        let mut c_a = ChatClient::new(url_a, None, "claude-opus-5-5".into(), None, 64);
+        c_a.wire_api = WireApi::Anthropic;
+        let mut ready_anth = Vec::new();
+        let _ = c_a.stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(CancelToken::default()), |d| {
+            if let StreamDelta::ToolCallReady(tc) = d { ready_anth.push(tc); }
+        }).await.unwrap();
+        assert_eq!(ready_anth.len(), 1);
+        assert_eq!((ready_anth[0].id.as_str(), ready_anth[0].function.name.as_str()), ("at1", "read_file"));
+
+        // 6. Fast origin_arc caching + O(1) clean_prefix_len soundness across Chat, Responses, and Anthropic!
+        let mut c_orig = ChatClient::new("https://api.openai.com/v1".into(), Some("k".into()), "gpt-6".into(), None, 64);
+        let o1 = c_orig.origin_arc();
+        let o2 = c_orig.origin_arc();
+        assert!(Arc::ptr_eq(&o1, &o2), "origin_arc must return cached Arc<str> without recomputing SHA-256");
+        c_orig.model = "gpt-6.1".into();
+        let o3 = c_orig.origin_arc();
+        assert!(!Arc::ptr_eq(&o1, &o3) && o1.as_ref() != o3.as_ref());
+
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("turn 0")];
+        let b0 = serialize_chat_request_body_clean(&c_orig, &msgs, 64, "[]", 0).unwrap();
+        msgs.push(ChatMessage::assistant(Some("ans 0".into()), None));
+        msgs.push(ChatMessage::user("turn 1"));
+        let b1_clean = serialize_chat_request_body_clean(&c_orig, &msgs, 64, "[]", 2).unwrap();
+        let fresh = ChatClient::new("https://api.openai.com/v1".into(), Some("k".into()), "gpt-6.1".into(), None, 64);
+        let b1_cold = serialize_chat_request_body_clean(&fresh, &msgs, 64, "[]", 0).unwrap();
+        assert_eq!(b1_clean, b1_cold, "clean_prefix_len serialization must be byte-identical to cold build");
+        assert_ne!(b0, b1_clean);
+        // C5 soundness: mutating msgs[1] with clean_prefix_len=0 MUST invalidate and reflect the edit!
+        msgs[1].content = Some("mutated turn 0".into());
+        let b2_mut = serialize_chat_request_body_clean(&c_orig, &msgs, 64, "[]", 0).unwrap();
+        assert!(String::from_utf8_lossy(&b2_mut).contains("mutated turn 0"));
     }
 }

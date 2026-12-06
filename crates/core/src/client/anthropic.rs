@@ -2,8 +2,184 @@ use super::*;
 use ring::digest::{Context, SHA256};
 use std::borrow::Cow;
 
+#[derive(Clone, Copy, Serialize)]
+struct EphemeralCache {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+const EPHEMERAL: EphemeralCache = EphemeralCache { kind: "ephemeral" };
+#[derive(Serialize)]
+struct SysBlock<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<EphemeralCache>,
+    text: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+#[derive(Clone, Copy, Serialize)]
+struct AnthOutputConfig {
+    effort: ReasoningEffort,
+}
+#[derive(Serialize)]
+struct AnthToolChoice {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+#[derive(Serialize)]
+struct AnthEnv<'a> {
+    max_tokens: usize,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthOutputConfig>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<AnthToolChoice>,
+}
+enum ToolResultContent {
+    Text(String),
+    Parts(Value),
+}
+impl Serialize for ToolResultContent {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(t) => s.serialize_str(t),
+            Self::Parts(v) => v.serialize(s),
+        }
+    }
+}
+enum WireBlock {
+    Text(String),
+    ToolResult { tool_use_id: String, content: ToolResultContent },
+    ToolUse { id: String, name: String, input: Value },
+    Raw(Value),
+}
+impl WireBlock {
+    fn is_cacheable(&self) -> bool {
+        match self {
+            Self::Text(_) | Self::ToolResult { .. } | Self::ToolUse { .. } => true,
+            Self::Raw(v) => matches!(v["type"].as_str(), Some("text" | "tool_use" | "tool_result")),
+        }
+    }
+    fn is_milestone_text(&self) -> bool {
+        match self {
+            Self::Text(t) => t.starts_with(crate::compaction::MILESTONE_PREFIX),
+            Self::Raw(v) => v["type"] == "text" && v["text"].as_str().is_some_and(|t| t.starts_with(crate::compaction::MILESTONE_PREFIX)),
+            _ => false,
+        }
+    }
+}
+struct MarkedRaw<'a>(&'a Value);
+impl Serialize for MarkedRaw<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(map) = self.0.as_object() else { return self.0.serialize(s); };
+        let len = map.len() + usize::from(!map.contains_key("cache_control"));
+        let mut out = s.serialize_map(Some(len))?;
+        let mut emitted = false;
+        for (k, v) in map {
+            if k == "cache_control" { continue; }
+            if !emitted && k.as_str() > "cache_control" {
+                out.serialize_entry("cache_control", &EPHEMERAL)?;
+                emitted = true;
+            }
+            out.serialize_entry(k, v)?;
+        }
+        if !emitted {
+            out.serialize_entry("cache_control", &EPHEMERAL)?;
+        }
+        out.end()
+    }
+}
+struct MarkedBlock<'a> {
+    block: &'a WireBlock,
+    cache: bool,
+}
+impl Serialize for MarkedBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let cc = self.cache.then_some(EPHEMERAL);
+        match self.block {
+            WireBlock::Text(text) => {
+                #[derive(Serialize)]
+                struct B<'a> {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cache_control: Option<EphemeralCache>,
+                    text: &'a str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                B { cache_control: cc, text, kind: "text" }.serialize(s)
+            }
+            WireBlock::ToolResult { tool_use_id, content } => {
+                #[derive(Serialize)]
+                struct B<'a> {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cache_control: Option<EphemeralCache>,
+                    content: &'a ToolResultContent,
+                    tool_use_id: &'a str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                B { cache_control: cc, content, tool_use_id, kind: "tool_result" }.serialize(s)
+            }
+            WireBlock::ToolUse { id, name, input } => {
+                #[derive(Serialize)]
+                struct B<'a> {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cache_control: Option<EphemeralCache>,
+                    id: &'a str,
+                    input: &'a Value,
+                    name: &'a str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                B { cache_control: cc, id, input, name, kind: "tool_use" }.serialize(s)
+            }
+            WireBlock::Raw(v) => if self.cache { MarkedRaw(v).serialize(s) } else { v.serialize(s) },
+        }
+    }
+}
+struct PendingMsg {
+    role: &'static str,
+    content: Vec<WireBlock>,
+    output_config: Option<AnthOutputConfig>,
+}
+struct MarkedBlocks<'a> {
+    blocks: &'a [WireBlock],
+    mark_a: Option<usize>,
+    mark_b: Option<usize>,
+}
+impl Serialize for MarkedBlocks<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.blocks.len()))?;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let cache = self.mark_a == Some(i) || self.mark_b == Some(i);
+            seq.serialize_element(&MarkedBlock { block, cache })?;
+        }
+        seq.end()
+    }
+}
+#[derive(Serialize)]
+struct MarkedMsg<'a> {
+    content: MarkedBlocks<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthOutputConfig>,
+    role: &'static str,
+}
+impl PendingMsg {
+    fn marked(&self, mark_a: Option<usize>, mark_b: Option<usize>) -> MarkedMsg<'_> {
+        MarkedMsg {
+            content: MarkedBlocks { blocks: &self.content, mark_a, mark_b },
+            output_config: self.output_config,
+            role: self.role,
+        }
+    }
+}
+
 struct PrefixState {
-    prefix: Context, wire_bytes: Vec<u8>, last: Option<Value>,
+    prefix: Context, wire_bytes: Vec<u8>, last: Option<PendingMsg>,
     ms_range: Option<(usize, usize)>, ms_marked: Vec<u8>, ms_in_last: Option<usize>,
     last_marked: Vec<u8>, final_digest: Option<ring::digest::Digest>, dirty: bool,
 }
@@ -35,36 +211,55 @@ fn parse_tools(tools: &str) -> Result<Arc<ParsedTools>, String> {
 pub(crate) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
     Ok(serialize_with_prefix(client, messages, limit, tools)?.0)
 }
+#[cfg(test)]
 pub(super) fn serialize_with_prefix(
     client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str,
+) -> Result<(Vec<u8>, ring::digest::Digest, bool), String> {
+    serialize_with_prefix_clean(client, messages, limit, tools, 0)
+}
+pub(super) fn serialize_with_prefix_clean(
+    client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str, clean_prefix_len: usize,
 ) -> Result<(Vec<u8>, ring::digest::Digest, bool), String> {
     let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
     let parsed_tools = parse_tools(tools)?;
     let (fn_bytes, fn_raw) = (&parsed_tools.0, parsed_tools.1.as_deref());
-    let sys_fp = messages.iter().filter(|m| m.role == "system" && m.content.as_deref().is_some_and(|t| !t.is_empty()))
-        .fold(0x517c_c1b7_2722_0a95u64, |h, m| (h ^ m.wire_fp()).rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9));
     let mut cache = client.anthropic_prefix.lock().unwrap_or_else(|e| e.into_inner());
     let n = cache.fps.len();
     let ch_ok = changes.iter().take_while(|(at, _)| *at < n).eq(&cache.changes);
-    let key_hit = cache.key.0 == origin.as_ref() && cache.key.1 == client.images
-        && cache.tools_arc.as_ref().is_some_and(|t| Arc::ptr_eq(t, &parsed_tools))
-        && cache.sys_fp == sys_fp;
-    let start = if cache.state.is_some() && key_hit && ch_ok && prefix_hit(&cache.fps, messages) { n } else {
-        let mut sys_vals: Vec<Value> = messages.iter()
+    let key_base = cache.state.is_some()
+        && cache.key.0 == origin.as_ref()
+        && cache.key.1 == client.images
+        && cache.tools_arc.as_ref().is_some_and(|t| Arc::ptr_eq(t, &parsed_tools));
+    let trusted = if key_base && ch_ok && messages.len() >= n { clean_prefix_len.min(n) } else { 0 };
+    let sys_unchanged = trusted > 0
+        && !messages[trusted..].iter().any(|m| m.role == "system" && m.content.as_deref().is_some_and(|t| !t.is_empty()));
+    let sys_fp = if sys_unchanged {
+        cache.sys_fp
+    } else {
+        messages.iter().filter(|m| m.role == "system" && m.content.as_deref().is_some_and(|t| !t.is_empty()))
+            .fold(0x517c_c1b7_2722_0a95u64, |h, m| (h ^ m.wire_fp()).rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+    };
+    let hit = key_base
+        && ch_ok
+        && cache.sys_fp == sys_fp
+        && messages.len() >= n
+        && prefix_hit(&cache.fps[trusted..], &messages[trusted..n]);
+    let start = if hit { n } else {
+        let mut sys_blocks: Vec<SysBlock<'_>> = messages.iter()
             .filter(|m| m.role == "system")
             .filter_map(|m| m.content.as_deref().filter(|t| !t.is_empty()))
-            .map(|text| json!({"type":"text","text":text}))
+            .map(|text| SysBlock { cache_control: None, text, kind: "text" })
             .collect();
         let mut p = Context::new(&SHA256);
         p.update(b"native-prefix-v1\n");
-        let _ = serde_json::to_writer(HashWriter(&mut p), &sys_vals);
+        let _ = serde_json::to_writer(HashWriter(&mut p), &sys_blocks);
         p.update(b"\n");
         p.update(fn_bytes);
         let mut sys_marked = Vec::new();
-        if let Some(last) = sys_vals.last_mut() {
-            set_cache(last, true);
+        if let Some(last) = sys_blocks.last_mut() {
+            last.cache_control = Some(EPHEMERAL);
             sys_marked.extend_from_slice(b",\"system\":");
-            let _ = serde_json::to_writer(&mut sys_marked, &sys_vals);
+            let _ = serde_json::to_writer(&mut sys_marked, &sys_blocks);
         }
         (cache.key, cache.tools_arc, cache.sys_fp, cache.sys_marked, cache.fps) = ((origin.to_string(), client.images), Some(Arc::clone(&parsed_tools)), sys_fp, sys_marked, Vec::new());
         cache.state = Some(PrefixState { prefix: p, wire_bytes: Vec::new(), last: None, ms_range: None, ms_marked: Vec::new(), ms_in_last: None, last_marked: Vec::new(), final_digest: None, dirty: true });
@@ -78,17 +273,24 @@ pub(super) fn serialize_with_prefix(
             let text = m.content.as_deref().unwrap_or_default();
             if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
                 freeze_last(st)?;
-                st.last = Some(json!({"role":"system","content":[],"output_config":{"effort":level}}));
+                st.last = Some(PendingMsg {
+                    role: "system",
+                    content: Vec::new(),
+                    output_config: Some(AnthOutputConfig { effort: *level }),
+                });
                 st.dirty = true;
             }
-            let role = if m.role == "tool" { "user" } else { &m.role };
-            if !matches!(role, "user" | "assistant") { return Err("unsupported Messages role".into()); }
-            let mut blocks = Vec::new();
+            let role: &'static str = match m.role.as_str() {
+                "tool" | "user" => "user",
+                "assistant" => "assistant",
+                _ => return Err("unsupported Messages role".into()),
+            };
+            let mut blocks: Vec<WireBlock> = Vec::new();
             if let Some(raw) = m.reasoning_details.as_deref().filter(|_| role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref())) {
-                let stored: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Messages content")?;
+                let mut stored: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Messages content")?;
                 let mut at = st.prefix.clone();
                 if let Some(last) = &st.last { hash_message(&mut at, last); }
-                if let Some(c) = stored["content"].as_array().filter(|c| {
+                let matches = stored["content"].as_array().is_some_and(|c| {
                     stored["prefix"] == crate::text::hex(at.finish().as_ref()) && {
                         let t: String = c.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
                         let cs: Vec<_> = c.iter().filter(|b| b["type"] == "tool_use").collect();
@@ -97,36 +299,42 @@ pub(super) fn serialize_with_prefix(
                             b["id"] == c.id && b["name"] == c.function.name && serde_json::from_str::<Value>(&c.function.arguments).is_ok_and(|a| a == b["input"])
                         })
                     }
-                }) {
+                });
+                if matches {
+                    let c = stored["content"].as_array_mut().unwrap();
                     validate_blocks(c)?;
-                    blocks = c.clone();
+                    blocks = c.drain(..).map(WireBlock::Raw).collect();
                 }
             }
             if blocks.is_empty() {
                 if m.role == "tool" {
                     let id = m.tool_call_id.as_deref().filter(|s| !s.is_empty()).ok_or("Messages tool result lacks call ID")?;
                     let content = match m.images.as_deref().filter(|_| client.images) {
-                        Some(imgs) => image_content_parts(text, "text", imgs, |img| json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":img.data}})),
-                        None => json!(text),
+                        Some(imgs) => ToolResultContent::Parts(image_content_parts(text, "text", imgs, |img| json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":img.data}}))),
+                        None => ToolResultContent::Text(text.to_owned()),
                     };
-                    blocks.push(json!({"type":"tool_result","tool_use_id":id,"content":content}));
+                    blocks.push(WireBlock::ToolResult { tool_use_id: id.to_owned(), content });
                 } else {
-                    if !text.is_empty() && !(role == "assistant" && text.trim().is_empty()) { blocks.push(json!({"type":"text","text":text})); }
+                    if !text.is_empty() && !(role == "assistant" && text.trim().is_empty()) { blocks.push(WireBlock::Text(text.to_owned())); }
                     for call in m.tool_calls.iter().flatten() {
                         let args = match serde_json::from_str::<Value>(&call.function.arguments) {
                             Ok(v) if v.is_object() => v, Ok(v) => json!({"_raw": v}), Err(_) => json!({}),
                         };
-                        blocks.push(json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":args}));
+                        blocks.push(WireBlock::ToolUse { id: call.id.clone(), name: call.function.name.clone(), input: args });
                     }
                 }
             }
             if !blocks.is_empty() {
-                let base = if role == "user" && st.last.as_ref().is_some_and(|x| x["role"] == role) {
-                    let arr = st.last.as_mut().unwrap()["content"].as_array_mut().unwrap();
+                let base = if role == "user" && st.last.as_ref().is_some_and(|x| x.role == "user") {
+                    let arr = &mut st.last.as_mut().unwrap().content;
                     let n = arr.len(); arr.extend(blocks); n
-                } else { freeze_last(st)?; st.last = Some(json!({"role":role,"content":blocks})); 0 };
+                } else {
+                    freeze_last(st)?;
+                    st.last = Some(PendingMsg { role, content: blocks, output_config: None });
+                    0
+                };
                 if role == "user" {
-                    if let Some(off) = st.last.as_ref().unwrap()["content"].as_array().unwrap()[base..].iter().rposition(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.starts_with(crate::compaction::MILESTONE_PREFIX))) {
+                    if let Some(off) = st.last.as_ref().unwrap().content[base..].iter().rposition(WireBlock::is_milestone_text) {
                         st.ms_in_last = Some(base + off);
                     }
                 }
@@ -141,19 +349,21 @@ pub(super) fn serialize_with_prefix(
         if let Some(last) = &st.last { hash_message(&mut final_p, last); }
         st.final_digest = Some(final_p.finish());
         st.last_marked.clear();
-        if let Some(last) = &mut st.last {
-            let tail = last["content"].as_array().and_then(|c| c.len().checked_sub(1).filter(|&i| matches!(c[i]["type"].as_str(), Some("text" | "tool_use" | "tool_result"))));
-            for bi in [st.ms_in_last, tail].into_iter().flatten() { set_cache(&mut last["content"][bi], true); }
-            serde_json::to_writer(&mut st.last_marked, last).map_err(|_| "cannot serialize Messages request")?;
-            for bi in [st.ms_in_last, tail].into_iter().flatten() { set_cache(&mut last["content"][bi], false); }
+        if let Some(last) = &st.last {
+            let tail = last.content.len().checked_sub(1).filter(|&i| last.content[i].is_cacheable());
+            serde_json::to_writer(&mut st.last_marked, &last.marked(st.ms_in_last, tail)).map_err(|_| "cannot serialize Messages request")?;
         }
         st.dirty = false;
     }
     let (digest, ms_active) = (st.final_digest.unwrap(), st.ms_range.filter(|_| st.ms_in_last.is_none()));
-    let mut env = json!({"max_tokens": limit, "model": client.model, "stream": true});
-    if let Some(e) = effort { env["output_config"] = json!({"effort": e.as_str()}); }
-    if let Some(t) = client.temperature { env["temperature"] = json!(t); }
-    if fn_raw.is_some() { env["tool_choice"] = json!({"type": "auto"}); }
+    let env = AnthEnv {
+        max_tokens: limit,
+        model: &client.model,
+        output_config: effort.map(|effort| AnthOutputConfig { effort }),
+        stream: true,
+        temperature: client.temperature,
+        tool_choice: fn_raw.is_some().then_some(AnthToolChoice { kind: "auto" }),
+    };
     let mut buf = serde_json::to_vec(&env).map_err(|_| "cannot serialize Messages request")?;
     buf.reserve(sys_marked.len() + st.wire_bytes.len() + st.ms_marked.len() + st.last_marked.len() + fn_raw.map_or(0, |t| 9 + t.len()) + 16);
     buf.pop();
@@ -174,28 +384,25 @@ pub(super) fn serialize_with_prefix(
     *c_changes = changes;
     Ok((buf, digest, has_changes))
 }
-fn set_cache(v: &mut Value, on: bool) {
-    if let Some(o) = v.as_object_mut() {
-        if on { o.insert("cache_control".into(), json!({"type":"ephemeral"})); } else { o.remove("cache_control"); }
-    }
-}
 struct HashWriter<'a>(&'a mut Context);
 impl std::io::Write for HashWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.update(buf); Ok(buf.len()) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
-fn hash_message(hash: &mut Context, value: &Value) { let _ = serde_json::to_writer(HashWriter(hash), value); hash.update(b"\n"); }
+fn hash_message(hash: &mut Context, value: &PendingMsg) {
+    let _ = serde_json::to_writer(HashWriter(hash), &value.marked(None, None));
+    hash.update(b"\n");
+}
 fn freeze_last(st: &mut PrefixState) -> Result<(), String> {
-    let Some(mut last) = st.last.take() else { return Ok(()) };
+    let Some(last) = st.last.take() else { return Ok(()) };
     if !st.wire_bytes.is_empty() { st.wire_bytes.push(b','); }
     let lo = st.wire_bytes.len();
-    serde_json::to_writer(&mut st.wire_bytes, &last).map_err(|_| "cannot serialize Messages item")?;
+    serde_json::to_writer(&mut st.wire_bytes, &last.marked(None, None)).map_err(|_| "cannot serialize Messages item")?;
     let hi = st.wire_bytes.len();
     st.prefix.update(&st.wire_bytes[lo..hi]); st.prefix.update(b"\n");
     if let Some(bi) = st.ms_in_last.take() {
-        set_cache(&mut last["content"][bi], true);
         st.ms_marked.clear();
-        serde_json::to_writer(&mut st.ms_marked, &last).map_err(|_| "cannot serialize Messages item")?;
+        serde_json::to_writer(&mut st.ms_marked, &last.marked(Some(bi), None)).map_err(|_| "cannot serialize Messages item")?;
         st.ms_range = Some((lo, hi));
     }
     Ok(())
@@ -245,10 +452,33 @@ impl Serialize for BlockKind {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::RedactedThinking(v) => v.serialize(s),
-            Self::Text(t) => json!({"text": t, "type": "text"}).serialize(s),
-            Self::Thinking { thinking, signature: Some(sig) } => json!({"signature": sig, "thinking": thinking, "type": "thinking"}).serialize(s),
-            Self::Thinking { thinking, signature: None } => json!({"thinking": thinking, "type": "thinking"}).serialize(s),
-            Self::ToolUse { id, name, input, .. } => json!({"id": id, "input": input, "name": name, "type": "tool_use"}).serialize(s),
+            Self::Text(text) => {
+                #[derive(Serialize)]
+                struct B<'a> { text: &'a str, #[serde(rename = "type")] kind: &'static str }
+                B { text, kind: "text" }.serialize(s)
+            }
+            Self::Thinking { thinking, signature } => {
+                #[derive(Serialize)]
+                struct B<'a> {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    signature: Option<&'a str>,
+                    thinking: &'a str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                B { signature: signature.as_deref(), thinking, kind: "thinking" }.serialize(s)
+            }
+            Self::ToolUse { id, name, input, .. } => {
+                #[derive(Serialize)]
+                struct B<'a> {
+                    id: &'a str,
+                    input: &'a Value,
+                    name: &'a str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                B { id, input, name, kind: "tool_use" }.serialize(s)
+            }
         }
     }
 }
@@ -283,7 +513,15 @@ fn complete(blocks: Vec<BlockKind>, reason: &str, usage: Value, prefix: Option<&
 }
 struct Block { kind: BlockKind, closed: bool }
 #[derive(Default)]
-struct StreamState { started: bool, blocks: Vec<Block>, reason: Option<String>, usage: Value, dropped_cut_tool_use: bool, dropped_cut_thinking: bool }
+struct StreamState {
+    started: bool,
+    blocks: Vec<Block>,
+    ready_ids: std::collections::HashSet<String>,
+    reason: Option<String>,
+    usage: Value,
+    dropped_cut_tool_use: bool,
+    dropped_cut_thinking: bool,
+}
 #[derive(Deserialize)]
 struct AnthDelta<'a> { #[serde(rename = "type", borrow)] kind: Cow<'a, str>, index: usize, #[serde(borrow)] delta: AnthD<'a> }
 #[derive(Deserialize)]
@@ -363,6 +601,14 @@ impl StreamState {
                 }
                 if !b.kind.is_valid() { return Err("invalid or unsupported Messages content block".into()); }
                 b.closed = true;
+                if let BlockKind::ToolUse { id, name, input, .. } = &b.kind {
+                    if self.ready_ids.len() < MAX_TOOL_CALLS && !self.ready_ids.contains(id) {
+                        if let Some(tc) = try_ready_tool_call(id, name, &input.to_string()) {
+                            self.ready_ids.insert(id.clone());
+                            on_delta(StreamDelta::ToolCallReady(tc));
+                        }
+                    }
+                }
             }
             Some("message_delta") => {
                 let stop = event["delta"]["stop_reason"].as_str();
