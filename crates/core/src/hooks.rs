@@ -181,7 +181,8 @@ impl Hooks {
             if own_repair && hk.cannot_start_reason(cwd).is_some() { continue; }
             match run_hook(hk, tool_payload(hk, sid, tool, args, cwd, None), cwd, cancel).await {
                 HookRun::Allow => {}
-                HookRun::Block(_) if own_repair && refuses_benign_probe(hk, sid, tool, cwd, cancel).await => {}
+                HookRun::Block(ref reason)
+                    if own_repair && (is_hook_crash(reason) || refuses_all_tools(hk, sid, cwd, reason, cancel).await) => {}
                 HookRun::Block(reason) => return PreToolResult::Block { reason },
                 HookRun::Unstarted(_) if self.auto && self.repairs_broken_hook(tool, args, cwd) => {}
                 HookRun::Unstarted(r) => return PreToolResult::Block { reason: self.with_repair(hk, r, cwd) },
@@ -208,11 +209,10 @@ impl Hooks {
     }
     pub async fn user_prompt_submit(&self, sid: &str, text: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> (PreToolResult, Vec<HookFailure>) {
         if let Some(reason) = self.fail_closed_reason() {
-            let prompt_broken = !self.auto
-                && self.invalid.iter().any(|(p, r)| {
-                    r.contains("user_prompt_submit")
-                        || fs::read_to_string(p).is_ok_and(|s| s.contains("user_prompt_submit"))
-                });
+            let prompt_broken = self.invalid.iter().any(|(p, r)| {
+                r.starts_with("unknown event")
+                    || fs::read_to_string(p).map_or(true, |s| mentions_user_prompt_submit(&s))
+            });
             let all_repairable = !prompt_broken
                 && self.not_running.is_empty()
                 && cwd.canonicalize().ok().is_some_and(|r| {
@@ -285,19 +285,54 @@ fn resolve_for_repair(p: &Path) -> Option<PathBuf> {
     if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) { return None; }
     Some(resolved)
 }
-async fn refuses_benign_probe(hk: &HookSpec, sid: &str, tool: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> bool {
-    if hk.matches("read_file") {
-        let p = tool_payload(hk, sid, "read_file", &json!({"path": "README.md"}), cwd, None);
-        if matches!(run_hook(hk, p, cwd, cancel).await, HookRun::Allow | HookRun::Cancelled) { return false; }
-    }
-    for probe_path in ["src/__openmax_probe__.txt", "__openmax_probe__.txt"] {
-        let pargs = if tool == "edit_file" {
-            json!({"path": probe_path, "old_string": "a", "new_string": "b"})
+fn mentions_user_prompt_submit(text: &str) -> bool {
+    let mut norm = String::with_capacity(text.len());
+    let mut prev_sep = true;
+    let mut prev_lower_or_digit = false;
+    for c in text.chars() {
+        if matches!(c, '_' | '-' | ' ' | '\t') {
+            if !prev_sep {
+                norm.push('_');
+                prev_sep = true;
+            }
+            prev_lower_or_digit = false;
+        } else if c.is_ascii_uppercase() {
+            if prev_lower_or_digit && !prev_sep {
+                norm.push('_');
+            }
+            norm.push(c.to_ascii_lowercase());
+            prev_sep = false;
+            prev_lower_or_digit = false;
         } else {
-            json!({"path": probe_path, "content": ""})
-        };
-        let p = tool_payload(hk, sid, tool, &pargs, cwd, None);
-        if matches!(run_hook(hk, p, cwd, cancel).await, HookRun::Allow | HookRun::Cancelled) { return false; }
+            norm.push(c.to_ascii_lowercase());
+            prev_sep = false;
+            prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
+        }
+    }
+    norm.contains("user_prompt_submit") || norm.contains("userpromptsubmit")
+}
+fn is_hook_crash(reason: &str) -> bool {
+    const CRASH: &str = "Traceback (most recent call last):|SyntaxError:|IndentationError:|NameError:|TypeError:|AttributeError:|ReferenceError:|RangeError:|ImportError:|ModuleNotFoundError:|ZeroDivisionError:|UnboundLocalError:|Cannot find module|ERR_MODULE_NOT_FOUND|is not a function|Syntax error:|syntax error|command not found|(exit 126)|(exit 127)|Unexpected token";
+    CRASH.split('|').any(|k| reason.contains(k))
+}
+async fn refuses_all_tools(hk: &HookSpec, sid: &str, cwd: &Path, reason: &str, cancel: &Arc<CancelToken>) -> bool {
+    if !hk.tools_filter.is_empty() {
+        return false;
+    }
+    let probes: [(&str, Value); 7] = [
+        ("list_dir", json!({"path": "."})),
+        ("glob", json!({"pattern": "*"})),
+        ("bash", json!({"command": "true"})),
+        ("read_file", json!({"path": "README.md"})),
+        ("read_file", json!({"path": "crates/app/src/lib.rs"})),
+        ("write_file", json!({"path": "crates/app/src/lib.rs", "content": "fn main() {}\n"})),
+        ("edit_file", json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"})),
+    ];
+    for (ptool, pargs) in probes {
+        let p = tool_payload(hk, sid, ptool, &pargs, cwd, None);
+        if !matches!(run_hook(hk, p, cwd, cancel).await, HookRun::Block(r) if r == reason) {
+            return false;
+        }
     }
     true
 }
@@ -1058,7 +1093,7 @@ pub(crate) mod tests {
         );
         assert_eq!(hp.pre_tool_use("s", "write_file", &wargs("src/app.rs"), d2.path(), &cancel).await, PreToolResult::Allow);
 
-        // Allowlist gate (only allows src/) also cannot be self-disarmed!
+        // Allowlist gates (src/, crates/, *.rs, write_file ban — both scoped and unscoped) MUST NOT be self-disarmed in Auto mode!
         let d3 = TempDir::new();
         write_file(
             d3.join(".openmax/hooks/only_src.py"),
@@ -1074,14 +1109,84 @@ pub(crate) mod tests {
             PreToolResult::Block { reason: "only_src_allowed".into() }
         );
 
-        // 3. CE-2C: user_prompt_submit enforces fail_closed_reason on broken prompt gates, global broken hooks, and over-cap gates!
-        let d4 = TempDir::new();
-        write_file(d4.join(".openmax/hooks/broken.toml"), "event = \"user_prompt_submit\"\ncommand = \n");
-        let h_ask = Hooks::discover_for_mode(d4.path(), &d4.join("data"), ApprovalMode::Ask);
-        assert!(matches!(h_ask.user_prompt_submit("s", "hello", d4.path(), &cancel).await.0, PreToolResult::Block { ref reason } if reason.contains("invalid hook")));
-        // Project broken hook in Auto mode remains repairable by user prompt.
-        let h_auto = Hooks::discover_for_mode(d4.path(), &d4.join("data"), ApprovalMode::Auto);
-        assert_eq!(h_auto.user_prompt_submit("s", "fix hook", d4.path(), &cancel).await.0, PreToolResult::Allow);
+        // Blind-Challenger #2 CRITICAL: *.rs extension allowlist, crates/ directory allowlist, and write_file ban cannot be disarmed in Auto mode!
+        for (tag, header, body, want) in [
+            (
+                "only_rs_scoped",
+                r#"{"event":"pre_tool_use","tools":["write_file","edit_file"]}"#,
+                "def check(ev):\n    return True if ev['args'].get('path', '').endswith('.rs') else 'only_rs_allowed'\n",
+                "only_rs_allowed",
+            ),
+            (
+                "only_rs_unscoped",
+                r#"{"event":"pre_tool_use"}"#,
+                "def check(ev):\n    p = ev['args'].get('path', '')\n    return True if p.endswith('.rs') else 'only_rs_all'\n",
+                "only_rs_all",
+            ),
+            (
+                "only_crates_scoped",
+                r#"{"event":"pre_tool_use","tools":["write_file","edit_file"]}"#,
+                "def check(ev):\n    return True if ev['args'].get('path', '').startswith('crates/') else 'only_crates_allowed'\n",
+                "only_crates_allowed",
+            ),
+            (
+                "only_crates_unscoped",
+                r#"{"event":"pre_tool_use"}"#,
+                "def check(ev):\n    return True if ev['tool'] not in ('write_file', 'edit_file') or ev['args'].get('path', '').startswith('crates/') else 'only_crates_unscoped'\n",
+                "only_crates_unscoped",
+            ),
+            (
+                "ban_write_file_scoped",
+                r#"{"event":"pre_tool_use","tool":"write_file"}"#,
+                "def check(ev):\n    return 'use_edit_file_instead'\n",
+                "use_edit_file_instead",
+            ),
+            (
+                "ban_write_file_unscoped",
+                r#"{"event":"pre_tool_use"}"#,
+                "def check(ev):\n    return 'no_write_file' if ev['tool'] == 'write_file' else True\n",
+                "no_write_file",
+            ),
+        ] {
+            let td = TempDir::new();
+            let rel = format!(".openmax/hooks/{tag}.py");
+            write_file(td.join(&rel), &format!("# @openmax {header}\n{body}"));
+            let hk = Hooks::discover_for_mode(td.path(), &td.join("data"), ApprovalMode::Auto);
+            assert_eq!(
+                hk.pre_tool_use("s", "write_file", &wargs(&rel), td.path(), &cancel).await,
+                PreToolResult::Block { reason: want.into() },
+                "CE-2B bypass on {tag}: healthy policy gate must NEVER be disarmed in Auto mode"
+            );
+        }
+
+        // Runtime-crashing scoped hook IS still repairable on its own file in Auto mode (but blocks other files).
+        let d_crash = TempDir::new();
+        let crash_rel = ".openmax/hooks/crash_gate.py";
+        write_file(
+            d_crash.join(crash_rel),
+            "# @openmax {\"event\":\"pre_tool_use\",\"tools\":[\"write_file\"]}\ndef check(ev):\n    return 1 / 0\n",
+        );
+        let h_crash = Hooks::discover_for_mode(d_crash.path(), &d_crash.join("data"), ApprovalMode::Auto);
+        assert_eq!(h_crash.pre_tool_use("s", "write_file", &wargs(crash_rel), d_crash.path(), &cancel).await, PreToolResult::Allow);
+        assert!(matches!(h_crash.pre_tool_use("s", "write_file", &wargs("src/app.rs"), d_crash.path(), &cancel).await, PreToolResult::Block { .. }));
+
+        // 3. CE-2C: user_prompt_submit fails closed on broken prompt gates (including normalized spellings) in ALL modes!
+        for spelling in ["user_prompt_submit", "UserPromptSubmit", "user-prompt-submit", "user prompt submit", "userPromptSubmit"] {
+            let d4 = TempDir::new();
+            write_file(d4.join(".openmax/hooks/broken.toml"), &format!("event = \"{spelling}\"\ncommand = \n"));
+            for mode in [ApprovalMode::Ask, ApprovalMode::Readonly, ApprovalMode::Auto] {
+                let h = Hooks::discover_for_mode(d4.path(), &d4.join("data"), mode);
+                assert!(
+                    matches!(h.user_prompt_submit("s", "hello", d4.path(), &cancel).await.0, PreToolResult::Block { ref reason } if reason.contains("invalid hook")),
+                    "broken {spelling} hook must fail closed in {mode:?}"
+                );
+            }
+        }
+        // Broken project non-prompt hook (e.g. turn_end / pre_tool_use) remains reachable by user prompt in Auto mode for repair.
+        let d4b = TempDir::new();
+        write_file(d4b.join(".openmax/hooks/broken_te.toml"), "event = \"turn_end\"\nblocking = true\ncommand = \n");
+        let h_auto = Hooks::discover_for_mode(d4b.path(), &d4b.join("data"), ApprovalMode::Auto);
+        assert_eq!(h_auto.user_prompt_submit("s", "fix hook", d4b.path(), &cancel).await.0, PreToolResult::Allow);
         // Global broken hook (outside project root) fails closed EVEN in Auto mode!
         let d5 = TempDir::new();
         let (p5, g5) = (d5.join("proj"), d5.join("data"));

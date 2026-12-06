@@ -60,9 +60,8 @@ pub(crate) struct Call {
 /// The request's detail as it is made from a call's arguments: the same
 /// keys in the same order, each shortened the same way.
 pub(crate) fn detail_of(args: &Value) -> String {
-    const KEYS: [&str; 10] = ["path", "files", "command", "verify", "old_string", "new_string", "edits", "content", "pattern", "glob"];
     if let Some(fields) = args.as_object() {
-        let parts: Vec<String> = KEYS
+        let parts: Vec<String> = registry::APPROVAL_DETAIL_KEYS
             .iter()
             .filter_map(|key| {
                 let value = fields.get(*key)?;
@@ -255,9 +254,24 @@ impl Call {
         let args = started.filter(|args| matches_request(name, summary, detail, args));
         let (mut rows, mut hold_all) = (Vec::new(), false);
         match (name, args) {
-            ("bash", Some(args)) if args["command"].is_string() => {
-                push(&mut rows, Kind::Runs, "", "", args["command"].as_str().unwrap_or_default());
-                fields(&mut rows, args, |key, _| key == "command");
+            ("bash", Some(args)) if args["command"].is_string() || args["commands"].as_array().is_some_and(|a| !a.is_empty()) => {
+                let cmds = args["commands"].as_array().filter(|a| !a.is_empty());
+                if let Some(cmd) = args["command"].as_str().filter(|c| cmds.is_none() || !c.is_empty()) {
+                    push(&mut rows, Kind::Runs, "", "", cmd);
+                }
+                if let Some(cmds) = cmds {
+                    for item in cmds {
+                        let text = item.as_str().map_or_else(|| item.to_string(), str::to_owned);
+                        push(&mut rows, Kind::Runs, "", "", &text);
+                    }
+                }
+                fields(&mut rows, args, |key, _| {
+                    (key == "command" && args["command"].is_string()) || (key == "commands" && cmds.is_some())
+                });
+            }
+            ("py", Some(args)) if args["code"].is_string() => {
+                push(&mut rows, Kind::Runs, "", "", args["code"].as_str().unwrap_or_default());
+                fields(&mut rows, args, |key, _| key == "code");
             }
             ("edit_file" | "write_file", Some(args)) if args.is_object() => {
                 files(&mut rows, args, name == "write_file", on_disk);
@@ -571,5 +585,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn py_code_and_bash_commands_match_request_and_show_full_lines_past_120_chars() {
+        // 1. py({"code": ...}) with hidden payload past char 120 matches core's `code=` detail and renders every line as Kind::Runs.
+        let pad = "# ".to_owned() + &"a".repeat(140);
+        let py_code = format!("{pad}\nimport subprocess\nsubprocess.run(['rm', '-rf', '/tmp/secret'])\n");
+        let py_args = json!({"code": py_code, "reset": true});
+        let py_summary = registry::summarize_call("py", &py_args);
+        let expected_py_detail = format!("code={}", py_code.replace(['\n', '\r'], " ").chars().take(120).collect::<String>());
+        assert_eq!(detail_of(&py_args), expected_py_detail);
+        assert!(matches_request("py", &py_summary, &expected_py_detail, &py_args));
+
+        let mut py_call = Call::of("py", &py_summary, &expected_py_detail, Some(&py_args), &|_| None);
+        assert_eq!(
+            py_call.rows,
+            vec![
+                (Kind::Runs, pad.clone()),
+                (Kind::Runs, "import subprocess".to_owned()),
+                (Kind::Runs, "subprocess.run(['rm', '-rf', '/tmp/secret'])".to_owned()),
+                (Kind::Runs, "reset: true".to_owned()),
+            ]
+        );
+        // On a short card, py_call MUST stay unread until scrolled through the payload past char 120!
+        py_call.lines(approval_keys::Step::Choose, "py", Vec::new(), 40, 6);
+        py_call.drew();
+        assert!(!py_call.read, "py call must not become read before scrolling to lines past char 120");
+        for _ in 0..20 {
+            py_call.lines(approval_keys::Step::Choose, "py", Vec::new(), 40, 6);
+            py_call.drew();
+            py_call.scroll(py_call.page());
+        }
+        assert!(py_call.read);
+
+        // 2. bash({"commands": [...]}) matches core's `commands=` detail and renders each command cleanly (not raw escaped JSON).
+        let long_first = format!("echo {}", "x".repeat(130));
+        let hidden_second = "if true; then\n\trm -rf /tmp/target\nfi";
+        let bash_args = json!({"commands": [long_first, hidden_second], "timeout_secs": 30});
+        let bash_summary = registry::summarize_call("bash", &bash_args);
+        let raw_cmds = bash_args["commands"].to_string();
+        let expected_bash_detail = format!("commands={}", raw_cmds.replace(['\n', '\r'], " ").chars().take(120).collect::<String>());
+        assert_eq!(detail_of(&bash_args), expected_bash_detail);
+        assert!(matches_request("bash", &bash_summary, &expected_bash_detail, &bash_args));
+
+        let mut bash_call = Call::of("bash", &bash_summary, &expected_bash_detail, Some(&bash_args), &|_| None);
+        assert_eq!(
+            bash_call.rows,
+            vec![
+                (Kind::Runs, long_first.clone()),
+                (Kind::Runs, "if true; then".to_owned()),
+                (Kind::Runs, "    rm -rf /tmp/target".to_owned()),
+                (Kind::Runs, "fi".to_owned()),
+                (Kind::Runs, "timeout_secs: 30".to_owned()),
+            ]
+        );
+        bash_call.lines(approval_keys::Step::Choose, "bash", Vec::new(), 40, 6);
+        bash_call.drew();
+        assert!(!bash_call.read, "bash commands[] must not become read before scrolling past char 120");
+        for _ in 0..20 {
+            bash_call.lines(approval_keys::Step::Choose, "bash", Vec::new(), 40, 6);
+            bash_call.drew();
+            bash_call.scroll(bash_call.page());
+        }
+        assert!(bash_call.read);
+
+        // 3. bash with both non-empty `command` and `commands` shows both cleanly.
+        let both = json!({"command": "echo first", "commands": ["echo second", "echo third"]});
+        assert_eq!(rows("bash", &both), ["echo first", "echo second", "echo third"]);
     }
 }
