@@ -195,6 +195,10 @@ fn substitute(body: &str, args: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn substitute_for_test(body: &str, args: &str) -> String {
+    substitute(body, args)
+}
+#[cfg(test)]
 mod tests {
     use super::*;
 

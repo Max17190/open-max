@@ -184,7 +184,7 @@ pub(crate) fn shell_src_is_warm_safe(src: &str) -> bool {
             (0, b'\\') => return false,
             (0, b'#') if prev.is_none_or(|x| SH_DELIM.contains(&x)) => while b.get(i).is_some_and(|&x| x != b'\n') { i += 1; },
             (0, b' ' | b'\t' | b'\r') => { in_assign = false; i += 1; }
-            (0, b'\n' | b';' | b'|' | b'(' | b')' | b'&') if c != b'&' || next == Some(b'&') => {
+            (0, b'\n' | b';' | b'|' | b'(' | b')' | b'&') if (c != b'&' || next == Some(b'&')) && !(c == b'(' && next == Some(b'(')) => {
                 (cmd_pos, in_assign, cur_cmd) = (true, false, 0);
                 i += 1 + usize::from(c == b'&');
             }
@@ -1257,6 +1257,15 @@ async fn spawn_external(
 #[cfg(test)]
 impl ExtensionSnapshot {
     pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
+    pub(crate) fn external_for_test(&self) -> &[ToolSpec] { &self.external }
+}
+#[cfg(test)]
+pub(crate) fn resolve_nonexec_local_script_for_test(root: &Path, command: &str) -> Option<(String, Vec<String>)> {
+    resolve_nonexec_local_script(root, command)
+}
+#[cfg(test)]
+pub(crate) fn validate_properties_for_test(map: &Map<String, Value>, path: &str) -> Result<(), String> {
+    validate_properties(map, path)
 }
 #[cfg(test)]
 mod tests {

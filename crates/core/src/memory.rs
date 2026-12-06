@@ -214,6 +214,10 @@ fn section_and_identities(scan: &MemoryScan) -> (IndexSection, Vec<(String, u64)
 }
 
 #[cfg(test)]
+pub(crate) fn activation_for_test(ages_hours: &[f64]) -> f64 {
+    activation(ages_hours)
+}
+#[cfg(test)]
 fn memory_dir(project_root: &Path) -> PathBuf {
     project_root.join(MEMORY_DIR)
 }

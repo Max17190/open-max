@@ -620,7 +620,7 @@ impl Drop for TempIdx {
     }
 }
 #[cfg(test)]
-fn with_temp_idx<T>(f: impl FnOnce(&Path) -> T) -> Opt<T> { Some(f(&TempIdx::new()?.1)) }
+pub(crate) fn with_temp_idx<T>(f: impl FnOnce(&Path) -> T) -> Opt<T> { Some(f(&TempIdx::new()?.1)) }
 #[cfg(unix)]
 fn file_mode(m: &fs::Metadata) -> Opt<u32> {
     Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777)
@@ -813,7 +813,7 @@ pub(crate) enum ShellOp {
     CaseSemi,
     Bg,
 }
-const COMPILERS: &str = "gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as";
+const COMPILERS: &str = "gcc|g++|clang|clang++|cc|c++|rustc|javac|ar|ld|as";
 pub(crate) fn has_detach_primitive(cmd: &str) -> bool {
     const BG: &str = "setsid|nohup|disown|daemon|screen|tmux|start-stop-daemon|systemctl|supervisord";
     let b = cmd.as_bytes();
@@ -859,7 +859,7 @@ fn file_redir_state(s: &str) -> (bool, bool) {
 }
 pub(crate) fn has_file_redir(s: &str) -> bool { file_redir_state(s).0 }
 fn is_art_redir_v(t: &str) -> bool {
-    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf|gcc|g++|clang|clang++|cc|c++|rustc|ar|ld|as";
+    const RO: &str = "less|more|file|which|du|df|readlink|realpath|strings|nm|objdump|readelf|tree|echo|printf|gcc|g++|clang|clang++|cc|c++|rustc|javac|ar|ld|as";
     let ws = shell_words(clean_seg(t));
     let (w, a) = seg_cmd_slice(&ws);
     let fl = a.iter().any(|&x| matches!(x, "-V" | "--version" | "--help" | "-h"));
@@ -1383,17 +1383,18 @@ fn is_ro_check_seg(c: &str, st: bool) -> bool {
     let ws = shell_words(c);
     let (w, r) = unwrap_runner(&ws);
     let mf = r.iter().any(|&a| has_tok(MF, a) || a.starts_with("--fix=") || a.starts_with("--write="));
-    let of = r.iter().any(|&x| x == "-o" || x.starts_with("-o=") || x == "--output-file" || x.starts_with("--output-file="));
+    let of = r.iter().any(|&x| (!x.starts_with("--") && x.starts_with("-o")) || x == "--output-file" || x.starts_with("--output-file="));
+    if st && (mf || of) { return false; }
     let sub = r.iter().find(|a| !a.starts_with(['-', '+'])).copied();
     let r0 = r.first().copied();
     match w {
         "cargo" => !mf && sub.is_some_and(|s| s == "check" || (!st && matches!(s, "clippy" | "doc"))),
         "tsc" => !st || (r.contains(&"--noEmit") && !r.iter().any(|&a| has_tok("-b|--build|--emitDeclarationOnly", a))),
         "mypy" => !st || !r.iter().any(|&a| a.contains("report") || a.contains("junit-xml")),
-        "ruff" => !mf && (!st || (r0 == Some("check") && !of)),
+        "ruff" => !mf && (!st || r0 == Some("check")),
         "pyright" => !st || !r.iter().any(|&a| a.starts_with("--createstub")),
         "go" => r0.is_some_and(|s| s == "vet" || (!st && s == "build")),
-        "eslint" => !mf && (!st || !of),
+        "eslint" => !mf,
         "prettier" | "biome" if !st => !mf,
         "true" | ":" | "flake8" | "shellcheck" | "hadolint" if !st => true,
         "npm" | "pnpm" | "yarn" | "bun" if !st => {
@@ -1970,7 +1971,7 @@ impl<'a> ClosingCheck<'a> {
             }
         } else {
             self.st.non_triv |= non_triv;
-            if clean && (art_like || (changed && trailing_v) || (!changed && non_triv)) { self.mark_verified(!reg); }
+            if clean && (art_like || (changed && trailing_v) || (!changed && non_triv && !bld)) { self.mark_verified(!reg); }
             else if clean && self.st.mutated.is_empty() && !trv && !rec { self.st.last_bash_failed = false; }
         }
         changed
@@ -1984,7 +1985,7 @@ impl<'a> ClosingCheck<'a> {
         self.note_if_due_full(i, n, ro, r, std::env::var("OPENMAX_CHECK").ok().as_deref())
     }
     #[cfg(test)]
-    fn note_if_due_with_env(&mut self, i: usize, n: usize, ro: bool, e: Opt<&str>) -> Os {
+    pub(crate) fn note_if_due_with_env(&mut self, i: usize, n: usize, ro: bool, e: Opt<&str>) -> Os {
         self.note_if_due_full(i, n, ro, "Completed.", e)
     }
     fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, r: &str, e: Opt<&str>) -> Os {
@@ -2273,11 +2274,13 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &Val) -> Opt<String> {
     let text = text.trim();
     let mut names = schemas.as_array()?.iter().map(crate::registry::entry_name);
     if let Some(tagged) = text.strip_suffix("</tool_call>") {
-        let (p, body) = tagged.split_once("<tool_call>")?;
-        let ex = p.split_whitespace().last();
-        let ex = ex.is_some_and(|w| w.eq_ignore_ascii_case("example:"));
-        let lead = p.ends_with('\n') && p.starts_with(char::is_alphanumeric) && body.starts_with(['\n', '\r']);
-        (p.is_empty() || (lead && !p.contains("```") && !p.contains("~~~") && !ex)).then_some(())?;
+        let valid_lead = |(p, body): (&str, &str)| {
+            let ex = p.split_whitespace().last().is_some_and(|w| w.eq_ignore_ascii_case("example:"));
+            let lead = p.ends_with('\n') && p.starts_with(char::is_alphanumeric) && body.starts_with(['\n', '\r']);
+            p.is_empty() || (lead && !p.contains("```") && !p.contains("~~~") && !ex)
+        };
+        let (_, body) = tagged.split_once("<tool_call>").filter(|&s| valid_lead(s))
+            .or_else(|| tagged.rsplit_once("<tool_call>").filter(|&s| valid_lead(s)))?;
         static CALLEE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r#"^\{\s*("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap()
         });

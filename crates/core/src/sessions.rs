@@ -64,8 +64,8 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         return Ok(());
     }
     let (mut memo, _flock) = lock_store(core)?;
-    // A turn start that lost a race with the session's deletion must not bring its lock file back.
-    if reactivate && memo.removed.contains(id) { return Err(format!("session {id} was deleted")); }
+    // A turn start or late write that lost a race with the session's deletion must not bring its lock file back.
+    if memo.removed.contains(id) { return if reactivate { Err(format!("session {id} was deleted")) } else { Ok(()) }; }
     let path = session_file(core, id, "lock");
     let file = open_lock_file(&path).map_err(|e| format!("cannot open session lock {}: {e}", path.display()))?;
     let file = FileLock::try_take(file).map_err(|e| match e {
@@ -1026,6 +1026,14 @@ fn archive_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "arch
 #[cfg(test)]
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
     append_records_open(path, "", text.as_bytes(), ordered, false).map(|_| ())
+}
+#[cfg(test)]
+pub(crate) fn set_fail_append_after_for_test(n: Option<usize>) {
+    FAIL_APPEND_AFTER.with(|f| f.set(n));
+}
+#[cfg(test)]
+pub(crate) fn write_append_rollback_for_test(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result<Option<Stamp>> {
+    write_append_rollback(file, keep, bytes)
 }
 
 #[cfg(test)]

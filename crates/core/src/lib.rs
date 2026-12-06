@@ -43,3 +43,5 @@ pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod bug_properties_internal;
 #[cfg(test)]
 mod bug_props_wire_compaction;
+#[cfg(test)]
+mod bug_props_sessions_ext_notes;
