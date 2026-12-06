@@ -48,15 +48,27 @@ pub(crate) fn indent_span(n: usize) -> Span<'static> {
     }
 }
 
-pub(crate) fn push_indent_spans(
-    spans: &mut Vec<Span<'static>>,
-    indent: usize,
-    rail: Option<Style>,
-) {
-    if let (2.., Some(style)) = (indent, rail) {
-        spans.extend([Span::styled("│ ", style), indent_span(indent - 2)]);
-    } else if indent > 0 {
-        spans.push(indent_span(indent));
+/// The mark a block carries down its left edge, and its style. It is drawn again on each row a
+/// line of the block wraps onto: a code block's rail, or a quote's bar.
+pub(crate) type Rail = (&'static str, Style);
+
+pub(crate) fn rail_of(line: &Line<'static>) -> Option<Rail> {
+    let [first, _, ..] = line.spans.as_slice() else {
+        return None;
+    };
+    ["│ ", "▎"]
+        .into_iter()
+        .find(|mark| first.content == *mark)
+        .map(|mark| (mark, first.style))
+}
+
+pub(crate) fn push_indent_spans(spans: &mut Vec<Span<'static>>, indent: usize, rail: Option<Rail>) {
+    match rail.map(|(mark, style)| (mark, mark.chars().count(), style)) {
+        Some((mark, cells, style)) if indent >= cells => {
+            spans.extend([Span::styled(mark, style), indent_span(indent - cells)]);
+        }
+        _ if indent > 0 => spans.push(indent_span(indent)),
+        _ => {}
     }
 }
 
