@@ -43,6 +43,8 @@ struct Rule {
     tools: Vec<String>,
     arg_regex: Option<Regex>,
     deny_path_regex: Option<Regex>,
+    blanket_bash: bool,
+    tier: u8,
     index: usize,
     source: PathBuf,
 }
@@ -52,6 +54,7 @@ pub struct Permissions {
     fail_closed_reason: Option<String>,
     invalid_path: Option<PathBuf>,
     project_root: PathBuf,
+    root_canon: Option<PathBuf>,
     notices: Vec<String>,
 }
 #[derive(Deserialize)]
@@ -116,13 +119,15 @@ impl Permissions {
             return p;
         }
         let (mut rules, mut notices) = (Vec::new(), Vec::new());
-        for (path, bytes) in paths.iter().zip(raw) {
+        for (tier_i, (path, bytes)) in paths.iter().zip(raw).enumerate() {
             let Some(bytes) = bytes else { continue };
             let mut loaded = match load_bytes(path, &bytes) { Ok(r) => r, Err(r) => return Self::fail_closed(root, path, &r) };
+            let tier = tier_i.min(u8::MAX as usize) as u8;
+            for r in &mut loaded { r.tier = tier; }
             if mode != ApprovalMode::Auto { notices.extend(drop_global_allows(&mut loaded, path, data).map(|x| x.0)); }
             rules.append(&mut loaded);
         }
-        let perms = Self { rules, project_root: root.to_path_buf(), notices, ..Self::default() };
+        let perms = Self { rules, project_root: root.to_path_buf(), root_canon: root.canonicalize().ok(), notices, ..Self::default() };
         if let Ok(mut m) = PERMS_CACHE.lock() {
             if m.len() >= 64 && !m.contains_key(&key) { m.clear(); }
             m.insert(key, perms.clone());
@@ -136,6 +141,7 @@ impl Permissions {
             fail_closed_reason: Some(format!("permissions file {}: {r}", display_source(path, root, home_dir().as_deref()))),
             invalid_path: Some(path.to_path_buf()),
             project_root: root.to_path_buf(),
+            root_canon: root.canonicalize().ok(),
             ..Self::default()
         }
     }
@@ -146,10 +152,12 @@ impl Permissions {
     #[cfg(test)]
     fn from_files_for_mode(root: &Path, paths: &[PathBuf], data: &Path, mode: ApprovalMode) -> Self {
         let (mut rules, mut notices) = (Vec::new(), Vec::new());
-        for path in paths {
+        for (tier_i, path) in paths.iter().enumerate() {
             match load_file(path) {
                 FileLoad::Missing => {}
                 FileLoad::Ok(mut loaded) => {
+                    let tier = tier_i.min(u8::MAX as usize) as u8;
+                    for r in &mut loaded { r.tier = tier; }
                     if mode != ApprovalMode::Auto {
                         if let Some((notice, _)) = drop_global_allows(&mut loaded, path, data) { notices.push(notice); }
                     }
@@ -158,15 +166,18 @@ impl Permissions {
                 FileLoad::Invalid(reason) => return Self::fail_closed(root, path, &reason),
             }
         }
-        Self { rules, project_root: root.to_path_buf(), notices, ..Self::default() }
+        Self { rules, project_root: root.to_path_buf(), root_canon: root.canonicalize().ok(), notices, ..Self::default() }
     }
     pub fn notices(&self) -> &[String] { &self.notices }
     pub fn fail_closed_reason(&self) -> Option<&str> { self.fail_closed_reason.as_deref() }
+    fn root_canon(&self) -> Option<std::borrow::Cow<'_, Path>> {
+        self.root_canon.as_deref().map(std::borrow::Cow::Borrowed).or_else(|| self.project_root.canonicalize().ok().map(std::borrow::Cow::Owned))
+    }
     fn repairs_invalid_policy(&self, tool: &str, args: &Value) -> bool {
         if !matches!(tool, "write_file" | "edit_file") { return false; }
         let (Some(invalid), Some(raw)) = (&self.invalid_path, args["path"].as_str()) else { return false };
-        let (Ok(cand), Ok(inv), Ok(root)) = (self.project_root.join(raw).canonicalize(), invalid.canonicalize(), self.project_root.canonicalize()) else { return false };
-        cand == inv && cand.starts_with(&root)
+        let (Ok(cand), Ok(inv), Some(root)) = (self.project_root.join(raw).canonicalize(), invalid.canonicalize(), self.root_canon()) else { return false };
+        cand == inv && cand.starts_with(&*root)
     }
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
         if let Some(reason) = &self.fail_closed_reason {
@@ -175,26 +186,38 @@ impl Permissions {
         let deny_of = |r: &Rule, via: &str| PermissionDecision::Deny {
             reason: format!("permission rule denied tool {tool}{via} (rule {} in {})", r.index, display_source(&r.source, &self.project_root, home_dir().as_deref())),
         };
-        let (mut haystacks, mut bash_deny) = (None, None);
+        let (mut haystacks, mut bash_policy) = (None, None::<&Rule>);
         for rule in &self.rules {
-            if tool == "py" && bash_deny.is_none() && rule.effect == Effect::Deny && rule.arg_regex.is_none() && rule.tools.iter().any(|t| t == "bash") {
-                bash_deny = Some(rule);
+            if tool == "py" && bash_policy.is_none() && rule.blanket_bash {
+                bash_policy = Some(rule);
             }
             if !rule.tools.iter().any(|t| t == "*" || t == tool) { continue; }
             if let Some(re) = &rule.arg_regex {
-                let haystacks = haystacks.get_or_insert_with(|| arg_haystacks(&self.project_root, tool, args));
+                let haystacks = haystacks.get_or_insert_with(|| arg_haystacks(&self.project_root, self.root_canon().as_deref(), tool, args));
                 let path_re = rule.deny_path_regex.as_ref().unwrap_or(re);
                 if !haystacks.iter().any(|arg| match arg {
                     RuleArgument::Text(t) => re.is_match(t),
                     RuleArgument::RelativePath(p) => (!matches!(tool, "grep" | "glob") || rule.effect != Effect::Allow) && path_re.is_match(p),
                     RuleArgument::AbsolutePath(p) => rule.effect == Effect::Deny && path_re.is_match(p),
                     RuleArgument::OriginalPath(p) => rule.effect != Effect::Allow && re.is_match(p),
+                    RuleArgument::ExternalPath(p) => if rule.effect == Effect::Deny { path_re.is_match(p) } else { re.is_match(p) },
                 }) {
                     continue;
                 }
             }
-            if let Some(bd) = bash_deny.filter(|_| !(rule.effect == Effect::Deny || (rule.effect == Effect::Allow && rule.tools.iter().any(|t| t == "py")))) {
-                return deny_of(bd, " via bash deny");
+            if tool == "py" {
+                if let Some(bp) = bash_policy {
+                    let explicit_py = rule.tools.iter().any(|t| t == "py");
+                    match (bp.effect, rule.effect) {
+                        (Effect::Deny, Effect::Deny) => return deny_of(rule, ""),
+                        (Effect::Deny, Effect::Allow) if explicit_py && rule.tier <= bp.tier => return PermissionDecision::Allow,
+                        (Effect::Deny, _) => return deny_of(bp, " via bash deny"),
+                        (Effect::Ask, Effect::Deny) => return deny_of(rule, ""),
+                        (Effect::Ask, Effect::Allow) if explicit_py && rule.tier <= bp.tier => return PermissionDecision::Allow,
+                        (Effect::Ask, _) => return PermissionDecision::Ask,
+                        (Effect::Allow, _) => {}
+                    }
+                }
             }
             return match rule.effect {
                 Effect::Allow => PermissionDecision::Allow,
@@ -202,7 +225,16 @@ impl Permissions {
                 Effect::Deny => deny_of(rule, ""),
             };
         }
-        bash_deny.map_or(PermissionDecision::Default, |bd| deny_of(bd, " via bash deny"))
+        if tool == "py" {
+            if let Some(bp) = bash_policy {
+                return match bp.effect {
+                    Effect::Deny => deny_of(bp, " via bash deny"),
+                    Effect::Ask => PermissionDecision::Ask,
+                    Effect::Allow => PermissionDecision::Default,
+                };
+            }
+        }
+        PermissionDecision::Default
     }
 }
 fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
@@ -248,25 +280,68 @@ fn load_file(path: &Path) -> FileLoad {
         Err(reason) => FileLoad::Invalid(crate::text::one_line(&reason)),
     }
 }
+fn is_blanket_bash_regex(re: &Regex) -> bool {
+    ["echo 1", "true", "pwd", "0", "Z", "/", "_"].iter().all(|s| re.is_match(s))
+}
+fn normalize_permissions_value(val: &mut Value, is_json: bool) -> Result<(), String> {
+    if is_json && val.is_array() {
+        let arr = std::mem::replace(val, Value::Null);
+        *val = serde_json::json!({"rules": arr});
+    }
+    let Some(rules) = val.as_object_mut().and_then(|o| o.get_mut("rules")).and_then(Value::as_array_mut) else { return Ok(()); };
+    for (i, item) in rules.iter_mut().enumerate() {
+        let Some(obj) = item.as_object_mut() else { continue };
+        if obj.contains_key("tool") && obj.contains_key("tools") {
+            return Err(format!("rule {} specifies both tool and tools; failing closed", i + 1));
+        }
+        if !obj.contains_key("tools") && obj.get("tool").is_some_and(Value::is_array) {
+            if let Some(v) = obj.remove("tool") { obj.insert("tools".into(), v); }
+        } else if !obj.contains_key("tool") && obj.get("tools").is_some_and(Value::is_string) {
+            if let Some(Value::String(s)) = obj.remove("tools") { obj.insert("tools".into(), Value::Array(vec![Value::String(s)])); }
+        }
+        if !obj.contains_key("arg_regex") {
+            match (obj.contains_key("regex"), obj.contains_key("pattern")) {
+                (true, false) => if let Some(v) = obj.remove("regex") { obj.insert("arg_regex".into(), v); },
+                (false, true) => if let Some(v) = obj.remove("pattern") { obj.insert("arg_regex".into(), v); },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
 fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Rule>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| crate::text::one_line(&format!("unreadable ({e}); failing closed")))?;
     if text.trim().is_empty() { return Ok(Vec::new()); }
-    let file: PermissionsFile = if path.extension().is_some_and(|e| e == "json") {
+    let is_json = path.extension().is_some_and(|e| e == "json");
+    let mut val: Value = if is_json {
         serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "permissions"))
     } else {
-        toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "permissions"))
+        toml::from_str::<toml::Value>(text)
+            .map_err(|e| crate::spec::manifest_toml_error(&e, "permissions"))
+            .and_then(|tv| serde_json::to_value(tv).map_err(|e| format!("invalid TOML: {e}")))
     }.map_err(|e| crate::text::one_line(&format!("is malformed ({e}); failing closed")))?;
+    normalize_permissions_value(&mut val, is_json).map_err(|e| crate::text::one_line(&e))?;
+    let file: PermissionsFile = serde_json::from_value(val).map_err(|e| {
+        let m = crate::spec::manifest_json_error(&e, "permissions");
+        let m = if !is_json { m.replacen("invalid JSON: ", "invalid TOML: ", 1) } else { m };
+        crate::text::one_line(&format!("is malformed ({m}); failing closed"))
+    })?;
     let mut rules = Vec::with_capacity(file.rules.len());
     for (i, raw) in file.rules.into_iter().enumerate() {
         let idx = i + 1;
         let tools = match (raw.tool, raw.tools) {
             (Some(_), Some(_)) => return invalid(format!("rule {idx} specifies both tool and tools; failing closed")),
             (None, None) => return invalid(format!("rule {idx} is missing tool or tools; failing closed")),
-            (Some(t), None) => { let t = t.trim().to_string(); if t.is_empty() { continue; } vec![t] }
+            (Some(t), None) => {
+                let t = t.trim().to_string();
+                if t.is_empty() { return invalid(format!("rule {idx} has an empty tool name; failing closed")); }
+                vec![t]
+            }
             (None, Some(ts)) => {
-                let l: Vec<_> = ts.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
-                if l.is_empty() { return invalid(format!("rule {idx} has an empty tools list; failing closed")); }
-                l
+                if ts.is_empty() || ts.iter().any(|t| t.trim().is_empty()) {
+                    return invalid(format!("rule {idx} has an empty tool name in tools list; failing closed"));
+                }
+                ts.into_iter().map(|t| t.trim().to_string()).collect()
             }
         };
         let effect = match raw.effect.trim() {
@@ -280,7 +355,8 @@ fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Rule>, String> {
                 Ok((Some(re), dp.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?))
             }).map_err(|e| crate::text::one_line(&format!("rule {idx} has invalid arg_regex ({e}); failing closed")))?,
         };
-        rules.push(Rule { effect, tools, arg_regex, deny_path_regex, index: idx, source: path.to_path_buf() });
+        let blanket_bash = tools.iter().any(|t| t == "bash") && arg_regex.as_ref().is_none_or(is_blanket_bash_regex);
+        rules.push(Rule { effect, tools, arg_regex, deny_path_regex, blanket_bash, tier: 0, index: idx, source: path.to_path_buf() });
     }
     Ok(rules)
 }
@@ -290,20 +366,29 @@ fn display_source(path: &Path, project_root: &Path, home: Option<&Path>) -> Stri
     path.display().to_string()
 }
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
-enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), OriginalPath(String) }
-fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
+enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), OriginalPath(String), ExternalPath(String) }
+fn arg_haystacks(root: &Path, root_canon: Option<&Path>, tool: &str, args: &Value) -> Vec<RuleArgument> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-    let resolved = |path: String| match (crate::tools::resolve(root, &path), root.canonicalize()) {
-        (Ok(abs), Ok(r)) if abs.starts_with(&r) => {
-            let rel = abs.strip_prefix(&r).unwrap_or(&abs);
-            let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel }.display();
-            let mut out = vec![RuleArgument::RelativePath(rel.to_string()), RuleArgument::AbsolutePath(abs.display().to_string()), RuleArgument::OriginalPath(path)];
-            if abs.is_dir() {
-                out.extend([RuleArgument::RelativePath(format!("{rel}/")), RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/')))]);
+    let resolved = |path: String| {
+        if let Some(r) = root_canon {
+            if let Ok(abs) = crate::tools::resolve_with_canon(root, r, &path) {
+                if abs.starts_with(r) {
+                    let rel = abs.strip_prefix(r).unwrap_or(&abs);
+                    let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel }.display();
+                    let mut out = vec![RuleArgument::RelativePath(rel.to_string()), RuleArgument::AbsolutePath(abs.display().to_string()), RuleArgument::OriginalPath(path)];
+                    if abs.is_dir() {
+                        out.extend([RuleArgument::RelativePath(format!("{rel}/")), RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/')))]);
+                    }
+                    return out;
+                }
             }
-            out
         }
-        _ => vec![RuleArgument::Text(path)],
+        let is_dir = !path.is_empty() && Path::new(&path).is_dir();
+        let mut out = vec![RuleArgument::ExternalPath(path.clone())];
+        if is_dir {
+            out.push(RuleArgument::ExternalPath(format!("{}/", path.trim_end_matches('/'))));
+        }
+        out
     };
     match tool {
         "bash" => vec![RuleArgument::Text(arg("command"))],
@@ -580,5 +665,90 @@ tool = \"*\"
         std::fs::write(&ppath, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm -rf\"\n").unwrap();
         let p4 = Permissions::discover_for_mode(tmp.path(), &data, ApprovalMode::Auto);
         assert_eq!(p4.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Default);
+    }
+
+    #[test]
+    fn apex_v15_py_precedence_json_norm_and_ce2d_external_paths() {
+        let tmp = TempDir::new();
+        let data = tmp.join("data");
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(proj.join(".openmax")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let pp = proj.join(".openmax/permissions.toml");
+        let gp = data.join("permissions.toml");
+
+        // High #7a: Earlier blanket `allow bash` prevents shadowed `deny bash` from blocking `py`.
+        write_perms(&pp, "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n");
+        let p = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert_eq!(p.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Default);
+
+        // High #7b: Lower-precedence global `allow py` CANNOT override higher-precedence project `deny bash`.
+        write_perms(&pp, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n");
+        write_perms(&gp, "[[rules]]\neffect = \"allow\"\ntool = \"py\"\n");
+        let merged = Permissions::from_files_for_mode(&proj, &[pp.clone(), gp.clone()], &data, ApprovalMode::Auto);
+        assert!(matches!(merged.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Deny { .. }));
+
+        // High #7c: `ask bash` in Auto mode governs `py` and cannot be overridden by lower-precedence global `allow py`.
+        write_perms(&pp, "[[rules]]\neffect = \"ask\"\ntool = \"bash\"\n");
+        let merged_ask = Permissions::from_files_for_mode(&proj, &[pp.clone(), gp.clone()], &data, ApprovalMode::Auto);
+        assert_eq!(merged_ask.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Ask);
+
+        // High #7d: Same-tier project `allow py` still overrides project `ask bash` and `deny bash`.
+        write_perms(&pp, "[[rules]]\neffect = \"ask\"\ntool = \"bash\"\n[[rules]]\neffect = \"allow\"\ntool = \"py\"\n");
+        let same_tier = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert_eq!(same_tier.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Allow);
+
+        // High #7e: `deny bash` with blanket `arg_regex = ".*"` (or `^.*$`) also governs `py`.
+        for pat in [".*", "^.*$", ".+"] {
+            write_perms(&pp, &format!("[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"{pat}\"\n"));
+            let pb = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+            assert!(matches!(pb.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Deny { .. }), "pat={pat}");
+        }
+        let _ = std::fs::remove_file(&gp);
+
+        // Self-Ext JSON/TOML normalization + fail-closed preservation.
+        let _ = std::fs::remove_file(&pp);
+        let pj = proj.join(".openmax/permissions.json");
+        write_perms(&pj, r#"[
+            {"effect": "deny", "tool": ["bash", "py"], "regex": "rm\\s+-rf"},
+            {"effect": "deny", "tools": "read_file", "pattern": "/tmp/secret"}
+        ]"#);
+        let pjson = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(pjson.fail_closed_reason().is_none(), "{:?}", pjson.fail_closed_reason());
+        assert!(matches!(pjson.evaluate("bash", &json!({"command": "rm -rf /"})), PermissionDecision::Deny { .. }));
+        assert!(matches!(pjson.evaluate("py", &json!({"code": "rm -rf"})), PermissionDecision::Deny { .. }));
+        assert!(matches!(pjson.evaluate("read_file", &json!({"path": "/tmp/secret/key"})), PermissionDecision::Deny { .. }));
+
+        // CE-2D: Mixed-case external paths blocked by lowercase deny pattern on read_file, list_dir, glob.
+        assert!(matches!(pjson.evaluate("read_file", &json!({"path": "/TMP/SECRET/Key.pem"})), PermissionDecision::Deny { .. }));
+        write_perms(&pj, r#"{"rules":[{"effect":"deny","tools":["list_dir","glob"],"pattern":"/tmp/secret"}]}"#);
+        let pext = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(pext.evaluate("list_dir", &json!({"path": "/TMP/SECRET/Sub"})), PermissionDecision::Deny { .. }));
+        assert!(matches!(pext.evaluate("glob", &json!({"path": "/TMP/SECRET/Sub", "pattern": "*"})), PermissionDecision::Deny { .. }));
+
+        // Fail-closed preserved on [[rule]], uppercase "Allow", both tool+tools, and empty tool="".
+        let _ = std::fs::remove_file(&pj);
+        for bad in [
+            "[[rule]]\neffect = \"deny\"\ntool = \"bash\"\n",
+            "[[rules]]\neffect = \"Allow\"\ntool = \"bash\"\n",
+            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\ntools = [\"py\"]\n",
+            "[[rules]]\neffect = \"deny\"\ntool = \"\"\n",
+            "[[rules]]\neffect = \"deny\"\ntools = [\"bash\", \"\"]\n",
+        ] {
+            write_perms(&pp, bad);
+            let pf = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+            assert!(pf.fail_closed_reason().is_some(), "expected fail-closed for: {bad}");
+        }
+        let _ = std::fs::remove_file(&pp);
+        for bad_j in [
+            r#"{"rule":[{"effect":"deny","tool":"bash"}]}"#,
+            r#"[{"effect":"Allow","tool":"bash"}]"#,
+            r#"[{"effect":"deny","tool":"bash","tools":["py"]}]"#,
+            r#"[{"effect":"deny","tool":""}]"#,
+        ] {
+            write_perms(&pj, bad_j);
+            let pf = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+            assert!(pf.fail_closed_reason().is_some(), "expected fail-closed JSON for: {bad_j}");
+        }
     }
 }
