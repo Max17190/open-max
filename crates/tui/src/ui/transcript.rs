@@ -695,7 +695,7 @@ impl Transcript {
             return;
         };
         let held = self.held_block().map(|(bi, _)| bi);
-        let moved = |bi: usize| bi + runs.iter().take_while(|r| r.0 <= bi).count();
+        let moved = |bi: usize| bi + runs.partition_point(|r| r.0 <= bi);
         let (mut rows, mut below, mut next) = (0_isize, 0_isize, 0);
         let tail = self.blocks.split_off(first);
         for (bi, mut b) in (first..).zip(tail) {
@@ -765,8 +765,18 @@ impl Transcript {
         b.selectable = None;
         let id = b.id;
         self.wraps.retain(|&w| w != id);
-        // The line stays where it is on the screen: its rows open and close below it.
+        // The line stays where it is on the screen and its rows open and close below it. Where
+        // the rows it opens would run off the bottom, the view follows them down as far as it can
+        // with the line still in it.
         self.offset = self.offset.saturating_add_signed(rows);
+        let (view, tail) = self.view;
+        if open && view > 0 {
+            let end = self.total + tail;
+            let (top, last) = (self.index.start(head), self.index.start(head + run + 1));
+            let shows_all = end.saturating_sub(last);
+            let keeps_line = end.saturating_sub(top + view);
+            self.offset = self.offset.min(shows_all).max(keeps_line);
+        }
     }
 
     /// Opens the run that hides this block, if one does.
@@ -1477,9 +1487,15 @@ impl Transcript {
         else {
             return false;
         };
+        // A call inside a folded run is brought into view once its run is open.
+        let folded_away = self.blocks[i].hidden;
         self.reveal(i);
         self.selected = Some(i);
-        self.toggle_fold_selected()
+        let toggled = self.toggle_fold_selected();
+        if folded_away {
+            self.focus_block(i);
+        }
+        toggled
     }
 
     pub fn selected_copy_text(&self) -> Option<String> {
@@ -3009,6 +3025,42 @@ mod tests {
             t.fold_runs();
             t.settle_view(6, 0);
             assert_eq!(view(&mut t), reading, "scrolled up {back}");
+        }
+
+        // On a screen shorter than the transcript, a run that is opened is in view under its line: all
+        // of it where it fits, and from its first row where it does not. The last call's output,
+        // asked for while its run is folded, is in view too.
+        for (calls, fits) in [(3, true), (12, false)] {
+            let mut t = tr(40);
+            for n in 0..20 { t.push_assistant(lv(&format!("before {n}"))); }
+            for n in 0..calls { call(&mut t, n, true); }
+            t.push_assistant(lv("answer"));
+            t.wrap_all();
+            t.settle_view(10, 0);
+            t.fold_runs();
+            t.settle_view(10, 0);
+            let view = |t: &mut Transcript| {
+                t.settle_view(10, 0);
+                let (from, to) = t.window_rows(0, 0).unwrap();
+                text(&t.lines())[from..to].to_vec()
+            };
+            let line = format!("▸ {calls} tool calls");
+            assert!(view(&mut t).contains(&line));
+            let head = t.find_matches("tool calls")[0];
+            t.select_block(head);
+            assert!(t.toggle_fold_selected());
+            let open = view(&mut t);
+            let last = format!("✓ Shell echo {}", calls - 1);
+            assert!(open.contains(&format!("▾ {calls} tool calls")) && open.contains(&"✓ Shell echo 0".into()), "{open:?}");
+            assert_eq!(open.contains(&last), fits, "{open:?}");
+            assert_eq!(open[0].starts_with("▾ "), !fits, "{open:?}");
+            assert!(t.toggle_fold_selected());
+            assert!(view(&mut t).contains(&line));
+            t.clear_selection();
+            t.follow();
+            assert!(t.expand_last_tool());
+            let open = view(&mut t);
+            assert!(open.contains(&last) && open.iter().any(|r| r.trim() == format!("out {}", calls - 1)), "{open:?}");
         }
 
         // Whatever is pushed, folded, opened, closed, removed and resized, the transcript holds what

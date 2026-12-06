@@ -1496,6 +1496,31 @@ fn a_finished_turn_folds_its_runs_of_tool_rows_under_a_line_that_opens_them() {
     let shown = s.screen_when(10, |t| t.contains("▾ 4 tool calls") && t.contains("echo step-1"));
     assert!(shown.contains("▸ 3 tool calls"), "{shown}");
     s.quit();
+
+    // A run longer than the screen: opened, it is in view from its line down, and the output of
+    // its last call, asked for while the run is folded, is brought into view.
+    let many: Vec<Value> = (0..30)
+        .map(|n| json!({"id": format!("m{n}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": format!("echo long-{n:02}")}).to_string()}}))
+        .collect();
+    let many = json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":many}}]}).to_string();
+    let done = said("the long run is over");
+    let srv = Server::json(&[("200 OK", many.as_str()), ("200 OK", done.as_str())]);
+    let mut s = Session::spawn("fold-long", 100, 30, Some(&srv.url));
+    s.boot();
+    s.write(b"run them\r");
+    s.screen_when(30, |t| t.contains("the long run is over") && t.contains("▸ 30 tool calls"));
+    s.write(b"\t");
+    s.write(b"k");
+    s.write(b"\r");
+    let shown = s.screen_when(10, |t| t.contains("▾ 30 tool calls") && t.contains("echo long-00"));
+    assert!(!shown.contains("echo long-29") && !shown.contains("the long run is over"), "{shown}");
+    s.write(b"\r");
+    s.screen_when(10, |t| t.contains("▸ 30 tool calls") && !t.contains("echo long-"));
+    s.write(b"\x1b");
+    s.write(b"\x0f");
+    let shown = s.screen_when(10, |t| t.contains("echo long-29") && t.contains("  long-29"));
+    assert!(!shown.contains("echo long-00"), "{shown}");
+    s.quit();
 }
 
 #[test]

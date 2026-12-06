@@ -3035,6 +3035,11 @@ impl App {
                 // keeps them in sight, where they say how far it got.
                 if matches!(stop_reason.as_str(), "stop" | "tool_calls") {
                     self.transcript.fold_runs();
+                    // A fold moves the blocks after it, so an open find takes its match from where
+                    // the transcript now holds it.
+                    if let (Some((_, sel, ms)), Some(at)) = (&mut self.scroll_search, self.transcript.selected()) {
+                        if let Some(m) = ms.get_mut(*sel) { *m = at; }
+                    }
                     self.refilter_scroll_search(true);
                 } else {
                     self.transcript.keep_runs();
