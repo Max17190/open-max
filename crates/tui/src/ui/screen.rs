@@ -153,6 +153,21 @@ impl<W: Write> ShadowBackend<W> {
                 .inner
                 .draw(self.emit.iter().map(|&(x, y)| (x, y, cell(x, y))));
         }
+        // A frame of unstyled cells sets no style, so it has none to reset: most typed keys,
+        // streamed text and spinner ticks are such frames, and the reset is a third of their bytes.
+        let plain_frame =
+            self.held.is_empty() && self.updated.iter().all(|&(x, y, _, _)| plain(cell(x, y)));
+        if plain_frame {
+            let mut last = None::<(u16, u16)>;
+            for &(x, y, _, _) in &self.updated {
+                if !matches!(last, Some((lx, ly)) if x == lx + 1 && y == ly) {
+                    crossterm::queue!(self.inner, crossterm::cursor::MoveTo(x, y))?;
+                }
+                last = Some((x, y));
+                self.inner.write_all(cell(x, y).symbol().as_bytes())?;
+            }
+            return Ok(());
+        }
         self.inner
             .draw(self.updated.iter().filter_map(|&(x, y, _, kept)| {
                 if kept {
@@ -395,6 +410,14 @@ fn same(a: &Cell, b: &Cell) -> bool {
         && a.underline_color == b.underline_color
         && flags
         && a.symbol().as_bytes() == b.symbol().as_bytes()
+}
+/// Whether the cell draws in the terminal's own colors with no attribute set.
+#[inline]
+fn plain(cell: &Cell) -> bool {
+    cell.fg == Color::Reset
+        && cell.bg == Color::Reset
+        && cell.underline_color == Color::Reset
+        && cell.modifier.is_empty()
 }
 #[inline]
 fn ambiguous(cell: &Cell) -> bool {

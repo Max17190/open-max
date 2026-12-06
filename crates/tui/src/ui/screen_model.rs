@@ -545,7 +545,15 @@ impl Rig {
         let (written, plain_cells) = (cells(written), cells(&plain));
         let plain_frame = plain;
         let (written, plain) = (&written[..], &plain_cells[..]);
-        let identical = written == plain;
+        // A frame that sets no style is the plain backend's without the style reset that ends it.
+        const RESET: &[u8] = b"\x1b[39m\x1b[49m\x1b[59m\x1b[0m";
+        let sets_a_style = |bytes: &[u8]| {
+            bytes
+                .split(|&b| b == 0x1b)
+                .any(|seq| seq.iter().find(|b| b.is_ascii_alphabetic()) == Some(&b'm'))
+        };
+        let identical = written == plain
+            || (plain.strip_suffix(RESET) == Some(written) && !sets_a_style(written));
         self.scrolled_frames += usize::from(scrolled);
         self.identical_frames += usize::from(identical);
         if !scrolled && !identical {
