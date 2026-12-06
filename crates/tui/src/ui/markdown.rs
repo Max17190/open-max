@@ -485,12 +485,12 @@ mod tests {
         assert!(spans[0].style.add_modifier.contains(Modifier::ITALIC) && spans[2].style.add_modifier.contains(Modifier::BOLD));
 
         for text in [
+            "> a quote long enough to run over two rows and then a third one\nafter\n",
+            "See [the spec](https://example.com/spec) and [`a.rs`](src/a.rs), **[bold](b)** then [not one] (x).\n> quoted [link](https://example.com/a/long/path) that wraps\n",
             "a\r\nb\r\n",
             "# T\n\n- a\n- b\n\n**bold** `code` *it* 漢字 🦀\n",
             "intro\n```rust\nfn main() {\n    let v = f(x, y);\n}\n```\ntail wraps here\n",
             "```\nplain\n```\n\tTab `c`\n> quote wraps\n",
-            "> a quote long enough to run over two rows and then a third one\nafter\n",
-            "See [the spec](https://example.com/spec) and [`a.rs`](src/a.rs), **[bold](b)** then [not one] (x).\n> quoted [link](https://example.com/a/long/path) that wraps\n",
         ] {
             let batch = wrap_lines(&render(text), 30);
             for ch in [1usize, 5, text.len()] {
