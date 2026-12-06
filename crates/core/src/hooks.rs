@@ -1800,9 +1800,10 @@ pub(crate) mod tests {
             "dry_run_hook MUST NOT inherit host secrets: {info}"
         );
         let dry_cwd = info["cwd"].as_str().unwrap();
+        let ev_cwd = info["ev_cwd"].as_str().unwrap();
         assert_eq!(
-            info["ev_cwd"].as_str().unwrap(),
-            dry_cwd,
+            ev_cwd.strip_prefix("/private").unwrap_or(ev_cwd),
+            dry_cwd.strip_prefix("/private").unwrap_or(dry_cwd),
             "payload[cwd] MUST equal dry_dir, never root"
         );
         assert_ne!(Path::new(dry_cwd), tmp.path());

@@ -5786,9 +5786,13 @@ mod tests {
             .expect("non-git green#1 checkpoint");
         assert!(cp.oid.is_none());
         assert_eq!(cp.mem_files.len(), 1);
+        let app_key = fs::canonicalize(&dir)
+            .unwrap_or_else(|_| dir.clone())
+            .join("app.py");
         assert_eq!(
             cp.mem_files
-                .get(&dir.join("app.py"))
+                .get(&app_key)
+                .or_else(|| cp.mem_files.get(&dir.join("app.py")))
                 .and_then(|e| e.as_ref())
                 .map(|(b, _)| b.as_slice()),
             Some(b"v2_green\n".as_slice())

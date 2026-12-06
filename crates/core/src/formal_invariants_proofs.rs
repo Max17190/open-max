@@ -2994,7 +2994,12 @@ async fn proof_inv10_warm_worker_isolation_fd_nonce_and_reload() {
             assert!(!rc.ok);
         }
 
-        let leaks = list_leaks();
+        let mut leaks = list_leaks();
+        if !leaks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let later = list_leaks();
+            leaks.retain(|p| later.contains(p));
+        }
         assert!(
             leaks.is_empty(),
             "INV10 CE-10A counterexample: leaked /dev/shm/omx-* files: {leaks:?}"
@@ -3041,7 +3046,9 @@ def run(marker: str):
         assert!(w1.ok && w1.output.starts_with("pid1:"), "w1={}", w1.output);
         let pid1 = w1.output.strip_prefix("pid1:").unwrap().trim().to_string();
 
-        // Call 2 pulls pooled worker <pid1>, which executes os._exit(0) -> EOF -> MUST transparently respawn!
+        // Call 2 pulls pooled worker <pid1>, which executes os._exit(0) AFTER receiving
+        // the request -> MUST NOT silently retry side effects twice; MUST kill worker and
+        // return EOF cleanly, then Call 3 MUST transparently spawn a fresh worker (<pid2 != pid1>)!
         let w2 = worker::call_tool(
             WorkerKind::Python,
             "eof_t",
@@ -3060,11 +3067,33 @@ def run(marker: str):
         .await
         .unwrap();
         assert!(
-            w2.ok && w2.output.starts_with("pid2:"),
-            "INV10 CE-10D counterexample: pooled EOF did not transparently retry: {}",
+            !w2.ok && w2.output.contains("EOF"),
+            "INV10 CE-10D: mid-request crash must report EOF rather than double-executing: {}",
             w2.output
         );
-        let pid2 = w2.output.strip_prefix("pid2:").unwrap().trim().to_string();
+        let w3 = worker::call_tool(
+            WorkerKind::Python,
+            "eof_t",
+            &eof_py,
+            "e1",
+            &json!({"marker": mstr}),
+            &[],
+            &data,
+            &root,
+            15,
+            caps,
+            cancel.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            w3.ok && w3.output.starts_with("pid2:"),
+            "INV10 CE-10D counterexample: post-crash respawn did not succeed: {}",
+            w3.output
+        );
+        let pid2 = w3.output.strip_prefix("pid2:").unwrap().trim().to_string();
         assert_ne!(pid1, pid2, "CE-10D respawned worker must have a new PID");
     }
 

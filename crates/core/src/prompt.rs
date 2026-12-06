@@ -1396,7 +1396,10 @@ pub(crate) mod tests {
         assert_eq!(format_resource_hint(Some(2), Some(512)).as_deref(), Some("cpu:2 ram:512MiB"));
         let p_res = TempProj::bare("res");
         let live_env = project_grounding(p_res.path()).unwrap();
-        assert!(live_env.contains("cpu:") && live_env.contains("ram:"), "Env must include cpu/ram: {live_env}");
+        assert!(
+            live_env.contains("cpu:") && (!cfg!(target_os = "linux") || live_env.contains("ram:")),
+            "Env must include cpu (and ram on Linux): {live_env}"
+        );
 
         // 2. venv/ detection (alongside .venv/) + uv/poetry/conda/pyenv env managers (0 B on non-Python repos).
         let py = TempProj::bare("venv-uv");

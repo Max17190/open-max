@@ -2503,8 +2503,9 @@ mod tests {
         .await
         .unwrap();
         assert!(w1.ok && w1.output.starts_with("pid:"), "w1={}", w1.output);
-        // Simulate pooled worker crashing right as next call starts by closing its stdin/killing it cleanly after pooling?
         // Replace pooled worker with one that exits immediately when reading stdin (EOF before reply, still alive at try_wait!).
+        // Call 2 must report EOF cleanly (never silently re-running side effects) and kill the dead worker;
+        // Call 3 must transparently spawn a healthy fresh worker.
         {
             let key = pool_key(WorkerKind::Python, &root, Some(Vec::new()));
             let mut pool = lock(&POOL);
@@ -2554,9 +2555,31 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            w2.ok && w2.output.starts_with("pid:"),
-            "CE-10D respawn must succeed: w2={}",
+            !w2.ok && w2.output.contains("EOF"),
+            "mid-call EOF must fail closed without double execution: w2={}",
             w2.output
+        );
+        let w3 = call_tool(
+            WorkerKind::Python,
+            "ok_r",
+            &ok_py,
+            "r2",
+            &json!({}),
+            &[],
+            &data,
+            &root,
+            15,
+            caps,
+            cancel.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            w3.ok && w3.output.starts_with("pid:"),
+            "CE-10D post-EOF fresh worker spawn must succeed: w3={}",
+            w3.output
         );
 
         // 7. HFT hash_env(None) returns deterministic non-zero hash with zero OsString allocs.
