@@ -20,7 +20,20 @@ pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no r
 pub(crate) const USER_CANCELLED: &str = "The user cancelled this turn.";
 const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to proceed instead of retrying.";
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ResourceKey { Free, ReadBash, ReadCheckBash, TestBash, ReadPaths(Vec<PathBuf>), WritePaths(Vec<PathBuf>), Barrier }
+pub(crate) enum ResourceKey {
+    Free,
+    ReadBash,
+    ReadCheckBash,
+    TestBash,
+    ReadPaths(Vec<PathBuf>),
+    WritePaths(Vec<PathBuf>),
+    VerifyWritePaths(Vec<PathBuf>, String),
+    Barrier,
+}
+fn sflag(w: &str, cs: &str) -> bool { w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c)) }
+fn paths_overlap(x: &[PathBuf], y: &[PathBuf]) -> bool {
+    x.iter().any(|p| y.iter().any(|q| p == q || p.starts_with(q) || q.starts_with(p)))
+}
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize { configured.clamp(1, 32) }
 pub(crate) async fn collect_bounded<F: Future>(futs: Vec<F>, par: usize) -> Vec<F::Output> {
     let it = futs.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) });
@@ -43,7 +56,6 @@ fn ro_seg_ok(seg: &str) -> bool {
     const ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|TERM|COLUMNS|GIT_OPTIONAL_LOCKS";
     const G_BAD: &str = "--config-env|--exec-path|--paginate|--output|--ext-diff|--textconv|--open-files-in-pager";
     const REDIR: &str = "2>&1|1>&2|2>/dev/null|1>/dev/null|>/dev/null";
-    let sflag = |w: &str, cs: &str| w.starts_with('-') && !w.starts_with("--") && w[1..].chars().any(|c| cs.contains(c));
     let mut ws = Vec::new();
     for raw in shell_words(seg) {
         let mut s = String::with_capacity(raw.len());
@@ -106,21 +118,55 @@ pub(crate) fn is_safe_parallel_ro_bash(cmd: &str) -> bool {
     let bad = t.is_empty() || t.contains(|c: char| c.is_ascii_control() || "`$<(){}\\#!".contains(c)) || notes::has_file_redir(t) || t.contains("||");
     !bad && clean_segs(t).is_some_and(|s| s.into_iter().all(ro_seg_ok))
 }
+fn safe_par_head<'a>(ws: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+    const SAFE_ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|TERM|COLUMNS|GIT_OPTIONAL_LOCKS";
+    let mut pos = 0;
+    while let Some(&w) = ws.get(pos) {
+        let Some((k, _)) = w.split_once('=') else { break };
+        if !has_tok(SAFE_ENV, k) { return None; }
+        pos += 1;
+    }
+    let &raw = ws.get(pos)?;
+    if matches!(raw, "env" | "command" | "builtin" | "exec") { return None; }
+    let name = if matches!(raw, "$OPENMAX_BIN" | "${OPENMAX_BIN}") {
+        raw
+    } else if raw.contains('$') {
+        return None;
+    } else {
+        match raw.rsplit_once('/') {
+            None => raw,
+            Some(("/bin" | "/usr/bin" | "/usr/local/bin", rest)) if !rest.is_empty() => rest,
+            _ => return None,
+        }
+    };
+    Some((name, &ws[pos + 1..]))
+}
 pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
     use ResourceKey::*;
     const BAD_SUB: &str = "$(|`|<<|<(|>(|.openmax|.agents|permissions.toml|permissions.json|providers.json|settings.json";
     const MUT_EXACT: &str = "format|fmt|-w|-b|-o";
-    const MUT_LONG: &str = "--fix|--write|--apply|--apply-unsafe|--add-noqa|--fix-only|--unsafe-fixes|--createstub|--emitDeclarationOnly|--build|--output-file|--html-report|--xml-report|--junit-xml|--txt-report|--linecount-report|--cobertura-xml-report";
+    const MUT_LONG: &str = "--fix|--write|--apply|--apply-unsafe|--unsafe|--add-noqa|--fix-only|--unsafe-fixes|--createstub|--emitDeclarationOnly|--build|--output-file|--junit-xml|--install-types|--init|--incremental|--tsBuildInfoFile|--cache|--cache-location|--cache-file|--config|--vettool|--toolexec|--watch";
     const SUB_RULES: &[(&str, &str, &str)] = &[
         ("biome", "check|lint|ci", ""),
         ("ruff", "check", ""),
         ("go", "vet|list", "test"),
-        ("cargo", "check|clippy|metadata", "test|doc"),
+        ("cargo", "metadata", "check|clippy|test|doc"),
         ("python|python3", "mypy", "pytest|unittest|py_compile"),
     ];
     let t = cmd.trim();
     if t.is_empty() || notes::has_detach_primitive(t) || notes::has_file_redir(t) || BAD_SUB.split('|').any(|p| t.contains(p)) { return None; }
-    let has_mut = |r: &[&str]| r.iter().any(|&a| has_tok(MUT_EXACT, a) || a.starts_with("-o") || MUT_LONG.split('|').any(|f| opt_eq(a, f)));
+    let has_mut = |r: &[&str]| {
+        r.iter().any(|&a| {
+            has_tok(MUT_EXACT, a)
+                || a.starts_with("-o")
+                || sflag(a, "w")
+                || opt_eq(a, "-vettool")
+                || opt_eq(a, "-toolexec")
+                || opt_eq(a, "-exec")
+                || (a.starts_with("--") && a.split('=').next().is_some_and(|f| f.ends_with("-report")))
+                || MUT_LONG.split('|').any(|f| opt_eq(a, f))
+        })
+    };
     fn py_mod<'a>(r: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
         let mut i = 0;
         while let Some(&a) = r.get(i) {
@@ -136,14 +182,14 @@ pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
         let k = if is_safe_parallel_ro_bash(raw) { ReadBash } else {
             if raw.contains(['\'', '"', '\\']) { return None; }
             let ws = shell_words(notes::clean_seg(raw));
-            let (mut w, mut r) = notes::seg_cmd_slice(&ws);
+            let (mut w, mut r) = safe_par_head(&ws)?;
             while has_tok("timeout|nice|ionice|time", w) {
                 let mut i = 0;
                 while let Some(&a) = r.get(i) {
                     if !a.starts_with('-') { i += usize::from(w == "timeout"); break; }
                     i += 1 + usize::from(w == "timeout" && has_tok("-k|-s|--kill-after|--signal", a));
                 }
-                (w, r) = notes::seg_cmd_slice(&r[i.min(r.len())..]);
+                (w, r) = safe_par_head(&r[i.min(r.len())..])?;
             }
             if has_tok("mypy|flake8|pyright|shellcheck|eslint|prettier", w) && !has_mut(r) { ReadCheckBash }
             else if has_tok("pytest|jest|vitest|mocha", w) { TestBash }
@@ -153,11 +199,14 @@ pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
                     (*r.first()?, &r[1..])
                 };
                 if has_tok(ro, sub) && !has_mut(rest) { ReadCheckBash }
-                else if !ts.is_empty() && has_tok(ts, sub) { TestBash }
+                else if !ts.is_empty() && has_tok(ts, sub)
+                    && !(w == "cargo" && has_mut(rest))
+                    && !(w == "go" && rest.iter().any(|&a| opt_eq(a, "-toolexec") || opt_eq(a, "--toolexec") || opt_eq(a, "-exec") || a == "-o" || a.starts_with("-o")))
+                { TestBash }
                 else { return None; }
             } else if w == "tsc" {
                 let bad = r.iter().enumerate().any(|(i, &a)| {
-                    a.strip_prefix("--noEmit=").or_else(|| (a == "--noEmit").then(|| r.get(i + 1).copied()).flatten())
+                    sflag(a, "bi") || a.strip_prefix("--noEmit=").or_else(|| (a == "--noEmit").then(|| r.get(i + 1).copied()).flatten())
                         .is_some_and(|v| v.eq_ignore_ascii_case("false"))
                 });
                 if has_mut(r) || bad { return None; }
@@ -168,7 +217,10 @@ pub(crate) fn classify_parallel_bash(cmd: &str) -> Option<ResourceKey> {
                 ["exec", s, ..] if has_tok("pytest|jest|vitest|mocha|tsc", s) => true,
                 _ => false,
             } { TestBash }
-            else if has_tok("openmax|$OPENMAX_BIN|${OPENMAX_BIN}", w) && r.contains(&"--check") && !r.iter().any(|&a| opt_eq(a, "--run-examples")) { ReadCheckBash }
+            else if has_tok("openmax|$OPENMAX_BIN|${OPENMAX_BIN}", w)
+                && r.contains(&"--check")
+                && !r.iter().any(|&a| opt_eq(a, "--run-examples") || opt_eq(a, "--trust-project") || a == "-p" || opt_eq(a, "--print"))
+            { ReadCheckBash }
             else { return None; }
         };
         best = Some(match (best, k) { (Some(TestBash), _) | (_, TestBash) => TestBash, (Some(ReadCheckBash), _) | (_, ReadCheckBash) => ReadCheckBash, _ => ReadBash });
@@ -181,10 +233,12 @@ pub(crate) fn keys_conflict(a: &ResourceKey, b: &ResourceKey) -> bool {
     use ResourceKey::*;
     match (a, b) {
         (Barrier, _) | (_, Barrier) => true,
+        (VerifyWritePaths(x, vx), VerifyWritePaths(y, vy)) => vx != vy || paths_overlap(x, y),
+        (VerifyWritePaths(..), _) | (_, VerifyWritePaths(..)) => true,
         (TestBash, TestBash) => false,
         (TestBash, _) | (_, TestBash) => true,
         (Free | ReadBash | ReadCheckBash, WritePaths(_)) | (WritePaths(_), Free | ReadBash | ReadCheckBash) => true,
-        (ReadPaths(x) | WritePaths(x), WritePaths(y)) | (WritePaths(x), ReadPaths(y)) => x.iter().any(|p| y.contains(p)),
+        (ReadPaths(x) | WritePaths(x), WritePaths(y)) | (WritePaths(x), ReadPaths(y)) => paths_overlap(x, y),
         _ => false,
     }
 }
@@ -211,10 +265,26 @@ fn clean_write_paths(n: &str, a: &Value, (r, cr, cd): Roots<'_>, av: bool) -> Op
     };
     (!ps.is_empty() && !raw.iter().zip(&ps).any(bad)).then_some(ps)
 }
+fn is_cut_call(calls: &[ToolCall], idx: usize, cut: bool) -> bool {
+    if !cut { return false; }
+    if idx + 1 == calls.len() { return true; }
+    let raw = calls[idx].function.arguments.trim();
+    raw.is_empty() || !serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object())
+}
 fn repair_call(call: &ToolCall, cut: bool, reg: &Registry) -> Option<(String, Value)> {
     let mut args = (!cut).then(|| serde_json::from_str::<Value>(&call.function.arguments).ok()).flatten()?;
-    let fixed = tools::repair_tool_call(&call.function.name, &mut args);
-    Some((if reg.get(&call.function.name).is_some() { call.function.name.clone() } else { fixed.into_owned() }, args))
+    let raw_name = call.function.name.as_str();
+    if !tools::TOOL_NAMES.contains(&raw_name) {
+        if reg.get(raw_name).is_some() {
+            return Some((call.function.name.clone(), args));
+        }
+        let target = tools::repair_tool_call(raw_name, &mut Value::Null);
+        if !tools::TOOL_NAMES.contains(&target.as_ref()) {
+            return Some((call.function.name.clone(), args));
+        }
+    }
+    let fixed = tools::repair_tool_call(raw_name, &mut args);
+    Some((fixed.into_owned(), args))
 }
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -240,8 +310,19 @@ fn classify_call_inner(c: &ToolCall, f: (bool, bool, ApprovalMode), e: ClsEnv<'_
             let r = tools::read_target_paths(&args);
             if r.is_empty() { Free } else { r.iter().map(|p| tools::resolve_read_path(rs.0, p).ok()).collect::<Option<_>>().map_or(Free, ReadPaths) }
         }
-        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, rs, split_v).map_or(Barrier, WritePaths),
-        "bash" if ok_m && args["commands"].is_null() && cl.bash_loop_block(n, &args).is_none() => args["command"].as_str().and_then(classify_parallel_bash).unwrap_or(Barrier),
+        "edit_file" | "write_file" if ok_m => clean_write_paths(n, &args, rs, split_v).map_or(Barrier, |ps| {
+            match tools::verify_command(&args) {
+                Some(vc) => VerifyWritePaths(ps, vc.into()),
+                None => WritePaths(ps),
+            }
+        }),
+        "bash" if ok_m && cl.bash_loop_block(n, &args).is_none() => {
+            if let Some(cmd) = args["command"].as_str().filter(|c| !c.trim().is_empty()) {
+                classify_parallel_bash(cmd).unwrap_or(Barrier)
+            } else if let Some(arr) = args["commands"].as_array().filter(|a| !a.is_empty()) {
+                if arr.iter().all(|v| v.as_str().is_some_and(is_safe_parallel_ro_bash)) { ReadBash } else { Barrier }
+            } else { Barrier }
+        }
         _ if !reg.is_mutating(n) && (ok_m || mode == ApprovalMode::Readonly) => ReadBash,
         _ => Barrier,
     }
@@ -279,7 +360,11 @@ pub(crate) struct ToolRoundCtx<'a, 'b> {
     pub(crate) msgs: &'a mut Vec<ChatMessage>,
 }
 type WaveOut = (ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
-type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
+type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>, Option<String>);
+type DeferredVerify = (String, Option<u64>, String);
+type CredsStamp = (Option<tools::StatStamp>, Option<tools::StatStamp>);
+const B4_MIN_BYTES: usize = 512;
+const B4_BACKREF: &str = "[same content as earlier call in this batch]";
 #[derive(Default)]
 struct RoundState {
     keys: Vec<ResourceKey>,
@@ -294,16 +379,225 @@ struct RoundState {
     ext: bool,
     pending_ext_targets: Vec<(String, bool, bool)>,
     wave_last_ran: Option<usize>,
+    deferred_verifies: Vec<DeferredVerify>,
+    creds_stamp: Option<CredsStamp>,
+}
+fn file_cold_stamp(p: &Path) -> Option<Option<tools::StatStamp>> {
+    match std::fs::metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(m) => tools::stat_stamp_any(&m).map(Some),
+        Err(_) => None,
+    }
+}
+fn creds_files_stamp(data_dir: &Path) -> Option<CredsStamp> {
+    Some((file_cold_stamp(&data_dir.join("providers.json"))?, file_cold_stamp(&data_dir.join("auth.json"))?))
+}
+fn redact_outcome(o: &mut ToolOutcome, creds: &[(String, String)]) {
+    if creds.is_empty() { return; }
+    if let std::borrow::Cow::Owned(s) = crate::providers::redact(&o.output, creds) { o.output = s; }
+    if let Some(d) = &mut o.diff {
+        if let std::borrow::Cow::Owned(s) = crate::providers::redact(&d.diff, creds) { d.diff = s; }
+    }
+    for (_, sub) in &mut o.shell_sub_outcomes {
+        if let std::borrow::Cow::Owned(s) = crate::providers::redact(&sub.output, creds) { sub.output = s; }
+    }
+}
+fn companion_ext_manifests(raw: &str, root: &Path, data: &Path, mode: ApprovalMode, reg: &Registry, hooks: &Hooks) -> Vec<String> {
+    let has_tools_dir = root.join(".openmax/tools").is_dir();
+    let has_hooks_dir = root.join(".openmax/hooks").is_dir();
+    let has_ext = has_tools_dir || has_hooks_dir || !hooks.is_empty()
+        || reg.tools.iter().any(|t| matches!(t.kind, registry::ToolKind::External(_)));
+    if !has_ext { return Vec::new(); }
+    let written = crate::state::canonical_root(&root.join(raw));
+    let mut found = Vec::new();
+    let mut push_man = |p: &Path| {
+        if let Some(rel) = crate::doctor::rel_ext_path(&p.to_string_lossy(), root) {
+            if !found.contains(&rel) { found.push(rel); }
+        }
+    };
+    let mut check_tools = |tools_list: &[registry::ToolSpec]| {
+        for spec in tools_list {
+            if let registry::ToolKind::External(e) = &spec.kind {
+                if crate::state::canonical_root(&root.join(e.script_target())) == written { push_man(&e.source_path); }
+            }
+        }
+    };
+    check_tools(&reg.tools);
+    if has_tools_dir { check_tools(&Registry::build(data, root).tools); }
+    if has_hooks_dir {
+        let fhooks = Hooks::discover_for_mode(root, data, mode);
+        for p in crate::doctor::sorted_dir_entries(&root.join(".openmax/hooks")) {
+            if !registry::is_tool_manifest(&p) { continue; }
+            if let Some(hk) = hooks.find_by_path(&p).or_else(|| fhooks.find_by_path(&p)) {
+                if hk.script().is_some_and(|s| crate::state::canonical_root(&root.join(s)) == written) {
+                    push_man(&hk.source_path);
+                }
+            }
+        }
+    }
+    found
+}
+fn hash4_lines(ls: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for l in ls { l.hash(&mut h); b'\n'.hash(&mut h); }
+    h.finish()
+}
+fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -> Vec<Option<String>> {
+    let mut raw_cl: Vec<Option<String>> = vec![None; grp.len()];
+    if grp.len() < 2 { return raw_cl; }
+    let mut seen_blocks: std::collections::HashSet<(bool, [u8; 32])> = std::collections::HashSet::new();
+    let mut prior_lines: Vec<Vec<String>> = Vec::new();
+    let mut anchors: std::collections::HashMap<(bool, u64), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (pos, &idx) in grp.iter().enumerate() {
+        let n = calls[idx].function.name.as_str();
+        let (o, ran) = &mut outs[pos];
+        let elig = ran.is_some()
+            && o.output.len() >= B4_MIN_BYTES
+            && !o.output.contains("[ext check:")
+            && !o.output.contains("[verify ")
+            && (matches!(n, "read_file" | "grep" | "glob" | "list_dir") || (!o.ok && matches!(n, "bash" | "py")));
+        if !elig { continue; }
+        let ok = o.ok;
+        let orig = o.output.clone();
+        let trimmed = orig.trim();
+        if trimmed.len() >= B4_MIN_BYTES && !seen_blocks.insert((ok, tools::sha256_bytes(trimmed.as_bytes()))) {
+            if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
+            o.output = B4_BACKREF.into();
+            continue;
+        }
+        let mut cur = orig.clone();
+        let mut changed = false;
+        if ok && matches!(n, "read_file" | "grep") && (cur.starts_with("=== ") || cur.contains("\n=== ")) {
+            let mut rebuilt = String::with_capacity(cur.len());
+            let mut rest = cur.as_str();
+            let mut first_sec = true;
+            while !rest.is_empty() {
+                let next_hdr = rest.find("\n\n=== ");
+                let (chunk, after) = match next_hdr {
+                    Some(k) => (&rest[..k], &rest[k + 2..]),
+                    None => (rest, ""),
+                };
+                if !first_sec { rebuilt.push_str("\n\n"); }
+                first_sec = false;
+                if chunk.starts_with("=== ") {
+                    if let Some((hdr, body)) = chunk.split_once('\n') {
+                        let bt = body.trim();
+                        if bt.len() >= B4_MIN_BYTES && !seen_blocks.insert((ok, tools::sha256_bytes(bt.as_bytes()))) {
+                            rebuilt.push_str(hdr);
+                            rebuilt.push('\n');
+                            rebuilt.push_str(B4_BACKREF);
+                            changed = true;
+                        } else {
+                            rebuilt.push_str(chunk);
+                        }
+                    } else {
+                        rebuilt.push_str(chunk);
+                    }
+                } else {
+                    rebuilt.push_str(chunk);
+                }
+                rest = after;
+            }
+            if changed { cur = rebuilt; }
+        } else if !ok {
+            let parts: Vec<&str> = cur.split("\n\n").collect();
+            if parts.len() >= 2 {
+                let mut rebuilt = Vec::with_capacity(parts.len());
+                for p in parts {
+                    let pt = p.trim();
+                    if pt.len() >= B4_MIN_BYTES && !seen_blocks.insert((false, tools::sha256_bytes(pt.as_bytes()))) {
+                        rebuilt.push(B4_BACKREF);
+                        changed = true;
+                    } else {
+                        rebuilt.push(p);
+                    }
+                }
+                if changed { cur = rebuilt.join("\n\n"); }
+            }
+        }
+        if ok && matches!(n, "read_file" | "grep") {
+            let lines: Vec<&str> = cur.lines().collect();
+            if lines.len() >= 4 && !prior_lines.is_empty() {
+                let mut out_lines: Vec<&str> = Vec::with_capacity(lines.len());
+                let mut i = 0usize;
+                let mut span_changed = false;
+                while i < lines.len() {
+                    let mut best_len = 0usize;
+                    let mut best_bytes = 0usize;
+                    if i + 4 <= lines.len() {
+                        let ah = hash4_lines(&lines[i..i + 4]);
+                        if let Some(cands) = anchors.get(&(ok, ah)) {
+                            for &(cs, j) in cands {
+                                let pl = &prior_lines[cs];
+                                let (mut d, mut bytes) = (0usize, 0usize);
+                                while i + d < lines.len() && j + d < pl.len() && lines[i + d] == pl[j + d] {
+                                    bytes += lines[i + d].len() + 1;
+                                    d += 1;
+                                }
+                                if d >= 4 && bytes >= B4_MIN_BYTES && (bytes > best_bytes || (bytes == best_bytes && d > best_len)) {
+                                    (best_len, best_bytes) = (d, bytes);
+                                }
+                            }
+                        }
+                    }
+                    if best_len >= 4 && best_bytes >= B4_MIN_BYTES {
+                        if out_lines.last().copied() != Some(B4_BACKREF) { out_lines.push(B4_BACKREF); }
+                        i += best_len;
+                        span_changed = true;
+                    } else {
+                        out_lines.push(lines[i]);
+                        i += 1;
+                    }
+                }
+                if span_changed {
+                    let tail_nl = cur.ends_with('\n');
+                    cur = out_lines.join("\n");
+                    if tail_nl { cur.push('\n'); }
+                    changed = true;
+                }
+            }
+            let orig_lines: Vec<String> = orig.lines().map(str::to_owned).collect();
+            if orig_lines.len() >= 4 {
+                let cs = prior_lines.len();
+                let refs: Vec<&str> = orig_lines.iter().map(String::as_str).collect();
+                for j in 0..=refs.len() - 4 {
+                    let ah = hash4_lines(&refs[j..j + 4]);
+                    let bucket = anchors.entry((ok, ah)).or_default();
+                    if bucket.len() < 8 { bucket.push((cs, j)); }
+                }
+                prior_lines.push(orig_lines);
+            }
+        }
+        if changed {
+            if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
+            o.output = cur;
+        }
+    }
+    raw_cl
 }
 fn ext_fix_card(rel: &str) -> Option<&'static str> {
+    if rel == ".openmax/permissions.toml" {
+        return Some("[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"rm\\\\s+-rf\"");
+    }
+    if rel == ".openmax/permissions.json" {
+        return Some("{\"rules\":[{\"effect\":\"deny\",\"tool\":\"bash\",\"arg_regex\":\"rm\\\\s+-rf\"}]}");
+    }
     match (rel.split_once('/').and_then(|(_, r)| r.split_once('/')).map(|(d, _)| d), registry::ext_str(Path::new(rel))) {
         (Some("tools"), "py") => Some("# @openmax {\"description\": \"What it does\"}\ndef run(x: str) -> str:\n    return x"),
+        (Some("tools"), "sh" | "bash") => Some("# @openmax {\"description\": \"What it does\", \"params\": {\"x\": \"string\"}}\ncat"),
+        (Some("tools"), "js") => Some("// @openmax {\"description\": \"What it does\", \"params\": {\"x\": \"string\"}}\nmodule.exports.run = ({ x }) => String(x);"),
+        (Some("tools"), "mjs") => Some("// @openmax {\"description\": \"What it does\", \"params\": {\"x\": \"string\"}}\nexport function run({ x }) { return String(x); }"),
         (Some("tools"), "json") => Some("{\"name\":\"my_tool\",\"description\":\"What it does\",\"command\":\"python3\",\"args\":[\"scripts/my_tool.py\"]}"),
         (Some("tools"), _) => Some("name = \"my_tool\"\ndescription = \"What it does\"\ncommand = \"python3\"\nargs = [\"scripts/my_tool.py\"]"),
         (Some("hooks"), "py") => Some("# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\ndef check(event):\n    return True"),
+        (Some("hooks"), "sh" | "bash") => Some("# @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\ncat >/dev/null\nexit 0"),
+        (Some("hooks"), "js") => Some("// @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\nmodule.exports.check = (event) => true;"),
+        (Some("hooks"), "mjs") => Some("// @openmax {\"event\": \"pre_tool_use\", \"tool\": \"bash\"}\nexport function check(event) { return true; }"),
         (Some("hooks"), "json") => Some("{\"event\":\"pre_tool_use\",\"tool\":\"bash\",\"command\":\"sh\",\"args\":[\"scripts/gate.sh\"]}"),
         (Some("hooks"), _) => Some("event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"sh\"\nargs = [\"scripts/gate.sh\"]"),
         (Some("skills"), _) => Some("---\nname: my-skill\ndescription: When to use this skill\n---"),
+        (Some("prompts"), "md") => Some("---\ndescription: When to use this prompt\n---\nInstructions using $ARGUMENTS"),
         _ => None,
     }
 }
@@ -354,7 +648,7 @@ impl ToolRoundCtx<'_, '_> {
         self.msgs.push(m);
     }
     fn classify(&self, calls: &[ToolCall], i: usize, c_data: &Path) -> ResourceKey {
-        let cut = self.cut.is_some() && i + 1 == calls.len();
+        let cut = is_cut_call(calls, i, self.cut.is_some());
         classify_call_inner(&calls[i], (cut, calls.len() >= 2, *self.mode), (self.reg, self.perms, self.cl), (self.root, self.canon, c_data))
     }
     async fn refresh(&mut self, st: &mut RoundState) {
@@ -388,7 +682,7 @@ impl ToolRoundCtx<'_, '_> {
         let mut notes = crate::doctor::validate_written_paths(&raw, root, data, lm);
         let (fresh, mut calm) = (Registry::build(data, root), Vec::new());
         let fhooks = Hooks::discover_for_mode(root, data, lm);
-        for (rel, checked, _) in tgts {
+        for (rel, checked, has_diag) in tgts {
             if !crate::doctor::is_ext_rel(rel) { continue; }
             let (abs, pfx) = (root.join(rel), format!("{rel}:"));
             if registry::is_tool_manifest(&abs) {
@@ -404,7 +698,9 @@ impl ToolRoundCtx<'_, '_> {
                         notes.retain(|m| !(m.starts_with(&pfx) && m.contains("not executable")));
                         notes.push(format!("{rel}: script {srel} is not executable: run chmod +x or set command = \"{ip}\""));
                     }
-                    if let Err(e) = syntax_check_script(&tabs).await { notes.push(format!("{rel}: {srel} syntax error: {e}")); }
+                    if !(*checked && *has_diag) {
+                        if let Err(e) = syntax_check_script(&tabs).await { notes.push(format!("{rel}: {srel} syntax error: {e}")); }
+                    }
                 }
             } else if !checked && !notes.iter().any(|m| m.starts_with(&pfx)) && abs.is_file() {
                 if let Err(e) = syntax_check_script(&abs).await { notes.push(format!("{rel}: syntax error: {e}")); }
@@ -422,8 +718,12 @@ impl ToolRoundCtx<'_, '_> {
             if both_ok("bash", &json!({"command": ""}), false) {
                 for (rel, ..) in tgts.iter().filter(|(r, ..)| r.starts_with(".openmax/hooks/")) {
                     let Some(hk) = fhooks.find_by_path(&root.join(rel)) else { continue };
+                    if hk.is_declarative() { continue; }
                     let cmd = std::iter::once(hk.command.as_str()).chain(hk.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-                    if both_ok("bash", &json!({"command": cmd}), false) {
+                    let b_args = json!({"command": cmd});
+                    if both_ok("bash", &b_args, false)
+                        && self.hooks.pre_tool_use(self.sid, "bash", &b_args, root, self.cancel).await == PreToolResult::Allow
+                    {
                         if let Some(err) = crate::hooks::dry_run_hook(hk, root, self.cancel).await { notes.push(format!("{rel}: {err}")); }
                     }
                 }
@@ -443,7 +743,12 @@ impl ToolRoundCtx<'_, '_> {
                     Err(_) => Some("check timed out (>2s)".into()),
                     Ok(r) if !r.ok && !miss.is_empty() => Some(format!("missing env var(s) {}: {}", miss.join(", "), one_line(&r.output))),
                     Ok(r) if !r.ok => Some(format!("check failed: {}", one_line(&r.output))),
-                    Ok(r) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(&r.output))) => Some("output did not match expect_regex".into()),
+                    Ok(r) if ex.expect_regex.as_deref().is_some_and(|rx| regex::Regex::new(rx).is_ok_and(|re| !re.is_match(r.output.trim_end()))) => {
+                        let rx = ex.expect_regex.as_deref().unwrap_or("");
+                        let flat = one_line(&r.output);
+                        let got = crate::compaction::take_note_bytes(&flat, 160);
+                        Some(format!("output did not match expect_regex {rx:?}; got: {got}"))
+                    }
                     Ok(_) => None,
                 };
                 if let Some(m) = err { notes.push(format!("{n}: [example] {m}")); }
@@ -458,21 +763,34 @@ impl ToolRoundCtx<'_, '_> {
             o.output.push_str(&format!("\n[ext check: {}{tail}]", notes.join("; ")));
         }
     }
-    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran): Ready, st: &mut RoundState, later: bool) {
+    async fn commit(&mut self, call: &ToolCall, idx: usize, (args, mut o, ran, mut raw_cl): Ready, st: &mut RoundState, later: bool) {
         let n = call.function.name.as_str();
         let is_mut = self.reg.is_mutating(n);
         if ran.is_some() && o.ok && is_file_write(n) {
             let checked = tools::verify_command(&args).is_none();
             let has_diag = o.output.contains("\n[diag:");
+            let lm = self.core.approval_mode_canonical(self.canon);
             for raw in tools::edit_target_paths(&args) {
-                let Some(rel) = crate::doctor::rel_ext_path(&raw, self.root) else { continue };
-                if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, ..)| *r == rel) { (e.1, e.2) = (checked, has_diag); }
-                else { st.pending_ext_targets.push((rel, checked, has_diag)); }
+                let mut push_tgt = |rel: String| {
+                    if let Some(e) = st.pending_ext_targets.iter_mut().find(|(r, ..)| *r == rel) { (e.1, e.2) = (checked, has_diag); }
+                    else { st.pending_ext_targets.push((rel, checked, has_diag)); }
+                };
+                if let Some(rel) = crate::doctor::rel_ext_path(&raw, self.root) {
+                    push_tgt(rel);
+                } else {
+                    for mrel in companion_ext_manifests(&raw, self.root, &self.core.data_dir, lm, self.reg, self.hooks) {
+                        push_tgt(mrel);
+                    }
+                }
             }
         }
         if !st.pending_ext_targets.is_empty() && !later {
             let targets = std::mem::take(&mut st.pending_ext_targets);
             self.validate_written_extensions(&targets, &mut o).await;
+        }
+        redact_outcome(&mut o, self.creds);
+        if let Some(rc) = raw_cl.as_mut() {
+            if let std::borrow::Cow::Owned(s) = crate::providers::redact(rc, self.creds) { *rc = s; }
         }
         if ran.is_some() && !self.hooks.is_empty() {
             let fs = tools::post_tool_use_checked(self.hooks, self.sid, n, &args, self.root, &o, self.cancel).await;
@@ -481,10 +799,11 @@ impl ToolRoundCtx<'_, '_> {
         }
         self.end(&call.id, &o);
         st.ef |= is_file_write(n) && !o.ok;
-        let Some((pre, dt)) = ran else { self.cl.record(n, &args, false, o.ok, &o.output, None); return; };
-        let mutated = self.cl.record(n, &args, true, o.ok, &o.output, pre);
+        let cl_out = raw_cl.as_deref().unwrap_or(&o.output);
+        let Some((pre, dt)) = ran else { self.cl.record(n, &args, false, o.ok, cl_out, None); return; };
+        let mutated = self.cl.record(n, &args, true, o.ok, cl_out, pre);
         if mutated && st.wave_last_ran == Some(idx) { self.cl.mark_par_wave_dirty(); }
-        if n == "bash" && !mutated { self.cl.observe_bash_time(dt, if o.ok { "" } else { &o.output }); }
+        if n == "bash" && !mutated { self.cl.observe_bash_time(dt, if o.ok { "" } else { cl_out }); }
         count_usage(self.usage, self.reg, self.root, n, &args, o.ok);
         st.ran |= st.edited && tools::ran_shell_command(n, &args);
         st.edited |= mutated;
@@ -545,52 +864,138 @@ impl ToolRoundCtx<'_, '_> {
             Some(("This session is now read-only; the pending action was not executed.", false))
         } else { out }
     }
-    async fn run_split_verifies(&mut self, (calls, grp, rem): (&[ToolCall], &[usize], &[usize]), (parsed, sv): (&[Value], &[Option<String>]), outs: &mut [WaveOut], ef: bool) {
+    fn next_clean_matching_edit(&self, calls: &[ToolCall], rem: &[usize], vc: &str, c_data: &Path) -> bool {
+        let Some(&next_idx) = rem.first() else { return false };
+        if is_cut_call(calls, next_idx, self.cut.is_some()) { return false; }
+        let next_call = &calls[next_idx];
+        let rn = next_call.function.name.as_str();
+        if !is_file_write(rn) { return false; }
+        let Ok(nargs) = serde_json::from_str::<Value>(&next_call.function.arguments) else { return false };
+        if tools::verify_command(&nargs) != Some(vc) { return false; }
+        if clean_write_paths(rn, &nargs, (self.root, self.canon, c_data), true).is_none() { return false; }
+        let perm = tools::evaluate_permissions(self.perms, rn, &nargs);
+        !matches!(perm, PermissionDecision::Deny { .. }) && !(matches!(perm, PermissionDecision::Ask) && *self.mode != ApprovalMode::Auto)
+    }
+    async fn run_one_verify(&mut self, call_id: String, vc: &str, timeout: Option<u64>) -> (Value, ToolOutcome, String, String, bool) {
+        let mut va = json!({"command": vc});
+        if let Some(t) = timeout { va["timeout_secs"] = t.into(); }
+        let vc_caps = tools::OutputCaps { explicit_output_bytes: Some(self.caps.verify_output_bytes()), ..self.caps };
+        let d = &self.core.data_dir;
+        let sub = CALL_ID.scope(call_id, self.reg.execute("bash", &va, d, self.root, vc_caps, self.cancel.clone())).await;
+        let (h, b) = if sub.ok { ("exit 0", sub.output.as_str()) } else { sub.output.split_once('\n').unwrap_or((&sub.output, "")) };
+        let lbl = h.strip_prefix("exit code ").map_or_else(|| h.to_string(), |x| format!("exit {x}"));
+        let ok = sub.ok;
+        let body = b.to_owned();
+        (va, sub, lbl, body, ok)
+    }
+    async fn flush_deferred_verifies(&mut self, st: &mut RoundState, mut attach_to: Option<&mut ToolOutcome>) -> bool {
+        if st.deferred_verifies.is_empty() { return false; }
+        let pending = std::mem::take(&mut st.deferred_verifies);
+        if self.cancel.is_cancelled() { return false; }
+        let mut ran_any = false;
+        let mode = self.core.approval_mode_canonical(self.canon);
+        for (vc, timeout, call_id) in pending {
+            let mut va = json!({"command": vc});
+            if let Some(t) = timeout { va["timeout_secs"] = t.into(); }
+            let perm = tools::evaluate_permissions(self.perms, "bash", &va);
+            let allowed = match (mode, &perm) {
+                (ApprovalMode::Readonly, _) => false,
+                (_, PermissionDecision::Deny { .. }) => false,
+                (ApprovalMode::Ask, p) if !matches!(p, PermissionDecision::Allow) => false,
+                _ => true,
+            };
+            if !allowed { continue; }
+            let pre = self.cl.before_bash("bash", &va);
+            let t0 = Instant::now();
+            let (_, mut sub, lbl, b, ok) = self.run_one_verify(call_id, &vc, timeout).await;
+            let dt = t0.elapsed();
+            ran_any = true;
+            self.refresh_creds();
+            redact_outcome(&mut sub, self.creds);
+            let mutated = self.cl.record("bash", &va, true, ok, &sub.output, pre);
+            if !mutated { self.cl.observe_bash_time(dt, if ok { "" } else { &sub.output }); }
+            st.edited |= mutated;
+            st.ran |= st.edited;
+            let tag = format!("\n[verify {lbl}]\n{b}");
+            if !self.hooks.is_empty() {
+                let fs = self.hooks.post_tool_use(self.sid, "bash", &va, self.root, &sub, self.cancel).await;
+                self.cl.invalidate_ws_cache();
+                report_hook_failures(self.core, self.sid, fs);
+            }
+            if let Some(o) = attach_to.as_deref_mut().filter(|o| !o.ok) {
+                o.output.push_str(&tag);
+            } else {
+                notes::append_and_emit_note(self.core, self.sid, self.msgs, tag.trim_start());
+            }
+        }
+        if ran_any { self.reload_policy(st).await; }
+        ran_any
+    }
+    async fn run_split_verifies(&mut self, (calls, grp, rem): (&[ToolCall], &[usize], &[usize]), (parsed, sv): (&[Value], &[Option<String>]), outs: &mut [WaveOut], ef: bool, st: &mut RoundState) {
         for pos in 0..grp.len() {
             let Some(vc) = sv[pos].as_deref().filter(|_| outs[pos].0.ok) else { continue };
-            let mut defer = (pos + 1..grp.len()).any(|q| sv[q].as_deref() == Some(vc) && outs[q].0.ok);
-            for &r in rem {
-                if defer { break; }
-                let rn = calls[r].function.name.as_str();
-                if is_file_write(rn) {
-                    if serde_json::from_str::<Value>(&calls[r].function.arguments).ok().as_ref().and_then(tools::verify_command) == Some(vc) { defer = true; }
-                } else if !matches!(rn, "read_file" | "glob" | "grep" | "list_dir") { break; }
+            let same_wave_defer = (pos + 1..grp.len()).any(|q| sv[q].as_deref() == Some(vc) && outs[q].0.ok);
+            let no_other_later = (pos + 1..grp.len()).all(|q| sv[q].is_none() || !outs[q].0.ok);
+            let cross_wave_defer = !same_wave_defer
+                && !ef
+                && !self.cancel.is_cancelled()
+                && no_other_later
+                && self.next_clean_matching_edit(calls, rem, vc, &st.c_data);
+            let wave_max_t = (0..=pos)
+                .filter(|&q| sv[q].as_deref() == Some(vc))
+                .filter_map(|q| parsed[q]["timeout_secs"].as_u64())
+                .max();
+            if same_wave_defer {
+                outs[pos].0.output.push_str("\n[verify deduplicated; runs once on final edit]");
+                continue;
+            }
+            if cross_wave_defer {
+                let prev_t = st.deferred_verifies.iter().position(|d| d.0 == vc).and_then(|k| st.deferred_verifies.remove(k).1);
+                let merged_t = [prev_t, wave_max_t].into_iter().flatten().max();
+                st.deferred_verifies.push((vc.to_owned(), merged_t, calls[grp[pos]].id.clone()));
+                outs[pos].0.output.push_str("\n[verify deduplicated; runs once on final edit]");
+                continue;
             }
             let o = &mut outs[pos].0;
-            if let Some(msg) = match (defer, ef, self.cancel.is_cancelled()) {
-                (true, _, _) => Some("\n[verify deduplicated; runs once on final edit]"),
-                (_, true, _) => Some("\n[verify skipped: another edit in this batch failed]"),
-                (_, _, true) => Some("\n[verify cancelled]"),
+            if let Some(msg) = match (ef, self.cancel.is_cancelled()) {
+                (true, _) => Some("\n[verify skipped: another edit in this batch failed]"),
+                (_, true) => Some("\n[verify cancelled]"),
                 _ => None,
-            } { o.output.push_str(msg); continue; }
-            let mut va = json!({"command": vc});
-            if let Some(t) = (0..=pos).filter(|&q| sv[q].as_deref() == Some(vc)).filter_map(|q| parsed[q]["timeout_secs"].as_u64()).max() { va["timeout_secs"] = t.into(); }
-            let vc_caps = tools::OutputCaps { explicit_output_bytes: Some(self.caps.verify_output_bytes()), ..self.caps };
-            let (id, d) = (calls[grp[pos]].id.clone(), &self.core.data_dir);
-            let sub = CALL_ID.scope(id, self.reg.execute("bash", &va, d, self.root, vc_caps, self.cancel.clone())).await;
-            let (h, b) = if sub.ok { ("exit 0", sub.output.as_str()) } else { sub.output.split_once('\n').unwrap_or((&sub.output, "")) };
-            let lbl = h.strip_prefix("exit code ").map_or_else(|| h.to_string(), |x| format!("exit {x}"));
-            let ok = sub.ok;
+            } {
+                if self.cancel.is_cancelled() { st.deferred_verifies.clear(); }
+                o.output.push_str(msg);
+                continue;
+            }
+            let prev_t = st.deferred_verifies.iter().position(|d| d.0 == vc).and_then(|k| st.deferred_verifies.remove(k).1);
+            let merged_t = [prev_t, wave_max_t].into_iter().flatten().max();
+            let id = calls[grp[pos]].id.clone();
+            let (_, sub, lbl, b, ok) = self.run_one_verify(id, vc, merged_t).await;
+            let o = &mut outs[pos].0;
             (o.process_bytes, o.process_truncated) = (sub.process_bytes, sub.process_truncated);
             o.output.push_str(&format!("\n[verify {lbl}]\n{b}"));
             o.shell_sub_outcomes.push((vc.into(), sub));
             o.read_snapshots.retain(|s| tools::file_matches_stamp(&s.path, s.stamp));
             if !ok && self.hooks.is_empty() && !self.cancel.is_cancelled() {
+                let d = &self.core.data_dir;
                 self.rc.append_bash_error_context(o, d, self.caps.large_window, Some(self.perms), self.cancel).await;
             }
         }
     }
     async fn run_group(&mut self, calls: &[ToolCall], grp: &[usize], rem: &[usize], st: &mut RoundState) -> bool {
+        if !st.deferred_verifies.is_empty() {
+            let carries = grp.iter().any(|&i| matches!(&st.keys[i], ResourceKey::VerifyWritePaths(_, vc) if st.deferred_verifies.iter().any(|d| d.0 == *vc)));
+            if !carries { self.flush_deferred_verifies(st, None).await; }
+        }
         let batch = grp.len() >= 2;
         let mut parsed = Vec::with_capacity(grp.len());
         let mut blocked = Vec::with_capacity(grp.len());
-        let err_slot = |m: &str| Some((Value::Null, ToolOutcome::err(m), None));
+        let err_slot = |m: &str| Some((Value::Null, ToolOutcome::err(m), None, None));
         for (pos, &idx) in grp.iter().enumerate() {
             let call = &calls[idx];
             let (n, raw) = (call.function.name.as_str(), call.function.arguments.as_str());
             let arg_res = if !batch && n.is_empty() {
                 Err("tool call has an empty function name; use a known tool name from the schema".into())
-            } else if let Some((l, r)) = self.cut.filter(|_| idx + 1 == calls.len()) {
+            } else if let Some((l, r)) = self.cut.filter(|_| is_cut_call(calls, idx, true)) {
                 Err(format!("{} Arguments sent: {}", notes::cut_off_call_error(l, r), notes::malformed_args_snippet(raw, None)))
             } else {
                 serde_json::from_str::<Value>(raw).map_err(|e| format!("invalid JSON in tool arguments: {e}. The call did not run. Arguments sent: {}", notes::malformed_args_snippet(raw, Some(&e))))
@@ -602,12 +1007,13 @@ impl ToolRoundCtx<'_, '_> {
             self.start(call, args.clone());
             parsed.push(args);
             let ef = st.ef || (st.next..idx).any(|j| st.ready[j].as_ref().is_some_and(|r| !r.1.ok && is_file_write(&calls[j].function.name)));
-            if let Some(m) = (n == "bash" && ef).then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| self.cl.bash_loop_block(n, &parsed[pos])) {
+            if let Some(m) = (matches!(n, "bash" | "py") && ef).then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| self.cl.bash_loop_block(n, &parsed[pos])) {
                 blocked.push(Some(ToolOutcome::err(m)));
                 continue;
             }
             let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
             if ch {
+                self.flush_deferred_verifies(st, None).await;
                 for &r in &grp[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
                 for &w in grp { st.ready[w] = err_slot(POLICY_CHANGED_DURING_HOOK); }
                 self.drain(calls, st, false).await;
@@ -616,6 +1022,7 @@ impl ToolRoundCtx<'_, '_> {
             let blk = match pre {
                 PreToolResult::Block { reason } => Some(ToolOutcome::err(reason)),
                 PreToolResult::Cancelled => {
+                    st.deferred_verifies.clear();
                     for &p in &grp[..=pos] { st.ready[p] = err_slot(USER_CANCELLED); }
                     self.drain(calls, st, true).await;
                     return true;
@@ -623,7 +1030,7 @@ impl ToolRoundCtx<'_, '_> {
                 PreToolResult::Allow => match tools::evaluate_permissions(self.perms, n, &parsed[pos]) {
                     PermissionDecision::Deny { reason } => Some(ToolOutcome::err(reason)),
                     p => match self.check_approval(n, &parsed[pos], &p, batch).await {
-                        Some((_, true)) => { st.ready[idx] = err_slot(USER_CANCELLED); self.drain(calls, st, true).await; return true; }
+                        Some((_, true)) => { st.deferred_verifies.clear(); st.ready[idx] = err_slot(USER_CANCELLED); self.drain(calls, st, true).await; return true; }
                         Some((m, false)) => Some(ToolOutcome::err(m)),
                         None => None,
                     },
@@ -664,19 +1071,34 @@ impl ToolRoundCtx<'_, '_> {
         }
         let mut outs = collect_bounded(futs, me.par).await;
         let ef = st.ef || grp.iter().enumerate().any(|(p, &i)| is_file_write(&calls[i].function.name) && !outs[p].0.ok);
-        if split_v.iter().any(Option::is_some) {
-            self.run_split_verifies((calls, grp, rem), (&parsed, &split_v), &mut outs, ef).await;
-        }
         let mut needs_creds = false;
-        for ((&idx, args), (mut o, ran)) in grp.iter().zip(parsed).zip(outs) {
+        if split_v.iter().any(Option::is_some) {
+            self.run_split_verifies((calls, grp, rem), (&parsed, &split_v), &mut outs, ef, st).await;
+        }
+        if !st.deferred_verifies.is_empty() && !rem.first().is_some_and(|&r| is_file_write(calls[r].function.name.as_str()) && st.deferred_verifies.iter().any(|d| serde_json::from_str::<Value>(&calls[r].function.arguments).ok().as_ref().and_then(tools::verify_command) == Some(d.0.as_str()))) {
+            let attach = outs.iter_mut().rev().find(|(o, _)| !o.ok).map(|(o, _)| o);
+            needs_creds |= self.flush_deferred_verifies(st, attach).await;
+        } else if !st.deferred_verifies.is_empty() && ef {
+            let attach = outs.iter_mut().rev().find(|(o, _)| !o.ok).map(|(o, _)| o);
+            needs_creds |= self.flush_deferred_verifies(st, attach).await;
+        }
+        for (pos, (&idx, args)) in grp.iter().zip(&parsed).enumerate() {
+            let (o, ran) = &mut outs[pos];
             if ran.is_some() {
                 let n = calls[idx].function.name.as_str();
-                self.rc.observe(n, &args, &mut o, self.reg.is_mutating(n));
+                self.rc.observe(n, args, o, self.reg.is_mutating(n));
                 needs_creds |= !matches!(n, "read_file" | "grep" | "glob" | "list_dir");
             }
-            st.ready[idx] = Some((args, o, ran));
         }
-        if needs_creds { self.refresh_creds(); }
+        let raw_cl = dedup_wave_outputs(calls, grp, &mut outs);
+        for (((&idx, args), (o, ran)), rc) in grp.iter().zip(parsed).zip(outs).zip(raw_cl) {
+            st.ready[idx] = Some((args, o, ran, rc));
+        }
+        let cur_stamp = creds_files_stamp(&self.core.data_dir);
+        if needs_creds || cur_stamp.is_none() || st.creds_stamp != cur_stamp {
+            self.refresh_creds();
+            st.creds_stamp = cur_stamp;
+        }
         self.drain(calls, st, false).await;
         st.wave_last_ran = None;
         false
@@ -684,7 +1106,8 @@ impl ToolRoundCtx<'_, '_> {
     pub(crate) async fn execute(mut self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
         let mut rep = calls.to_vec();
         for (i, c) in rep.iter_mut().enumerate() {
-            if let Some((n, a)) = repair_call(c, self.cut.is_some() && i + 1 == calls.len(), self.reg) {
+            let is_cut = is_cut_call(calls, i, self.cut.is_some());
+            if let Some((n, a)) = repair_call(c, is_cut, self.reg) {
                 (c.function.name, c.function.arguments) = (n, a.to_string());
             }
         }
@@ -701,6 +1124,7 @@ impl ToolRoundCtx<'_, '_> {
             rem.retain(|i| !wave.contains(i));
             if self.run_group(&rep, &wave, &rem, &mut st).await { return None; }
         }
+        self.flush_deferred_verifies(&mut st, None).await;
         if st.reload { self.reload_policy(&mut st).await; }
         Some((st.edited, st.ran, st.ext))
     }
@@ -1158,30 +1582,41 @@ mod tests {
 
     #[tokio::test]
     async fn apex_v14a_dag_wave1_unblocking_and_write_time_checks() {
-        // 1. DAG Wave 1 Unblocking: [read_file, grep, cargo check] schedule into ONE Wave 1!
+        // 1. DAG Wave 1 Unblocking: [read_file, grep, ruff check .] schedule into ONE Wave 1;
+        //    cargo check/clippy (runs build.rs) stays TestBash (NOT ReadCheckBash) so it never races Wave 1 reads!
         let mut h = RoundHarness::new("v14a-dag-ext", ApprovalMode::Auto);
         std::fs::write(h.root.join("a.rs"), "fn main() {}\n").unwrap();
         let closing = ClosingCheck::new(&h.root);
         let calls = [
             mk_call("r1", "read_file", json!({"path": "a.rs"})),
             mk_call("g1", "grep", json!({"pattern": "main"})),
-            mk_call("c1", "bash", json!({"command": "cargo check"})),
+            mk_call("c1", "bash", json!({"command": "ruff check ."})),
         ];
         let keys: Vec<_> = calls.iter().map(|c| {
             classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
         }).collect();
         assert_eq!(keys, vec![ResourceKey::ReadPaths(vec![h.canon_root.join("a.rs")]), ResourceKey::Free, ResourceKey::ReadCheckBash]);
-        assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1, 2]], "read_file + grep + cargo check MUST share Wave 1");
+        assert_eq!(schedule_waves(&keys, true), vec![vec![0, 1, 2]], "read_file + grep + ruff check MUST share Wave 1");
+        let cargo_calls = [
+            mk_call("r1", "read_file", json!({"path": "a.rs"})),
+            mk_call("g1", "grep", json!({"pattern": "main"})),
+            mk_call("c1", "bash", json!({"command": "cargo check"})),
+        ];
+        let ckeys: Vec<_> = cargo_calls.iter().map(|c| {
+            classify_call(c, false, h.policy_mode, &h.registry, &h.permissions, &closing, &h.root, &h.canon_root, &h.canon_data)
+        }).collect();
+        assert_eq!(ckeys[2], ResourceKey::TestBash);
+        assert_eq!(schedule_waves(&ckeys, true), vec![vec![0, 1], vec![2]], "CE-6A: cargo check must not race Wave 1 reads");
 
         // ReadCheckBash vs TestBash vs Barrier classification matrix.
         for rc in [
-            "cargo check", "cargo clippy --all-targets", "tsc --noEmit", "mypy src/",
+            "cargo metadata", "tsc --noEmit", "mypy src/",
             "python3 -m mypy src/", "ruff check .", "pyright", "go vet ./...", "eslint src/",
             "prettier --check src/", "openmax --check",
         ] {
             assert_eq!(classify_parallel_bash(rc), Some(ResourceKey::ReadCheckBash), "expected ReadCheckBash: {rc}");
         }
-        for tb in ["cargo test", "pytest tests/", "tsc", "go test ./...", "npm test"] {
+        for tb in ["cargo check", "cargo clippy --all-targets", "cargo test", "pytest tests/", "tsc", "go test ./...", "npm test"] {
             assert_eq!(classify_parallel_bash(tb), Some(ResourceKey::TestBash), "expected TestBash: {tb}");
         }
         for bar in ["eslint --fix src/", "ruff check --fix .", "cargo clippy --fix", "prettier --write .", "eslint -o out.json src/"] {
@@ -1322,14 +1757,16 @@ mod tests {
         ] {
             assert_eq!(classify_parallel_bash(bypass), None, "C4 bypass MUST stay Barrier: {bypass}");
         }
-        // Legitimate ReadCheckBash commands still classify properly.
+        // Legitimate ReadCheckBash commands still classify properly; cargo check/clippy are TestBash (CE-6A).
         for ok_rc in [
-            "cargo +nightly clippy --all-targets", "cargo check", "go vet ./...",
+            "cargo metadata", "go vet ./...",
             "python3 -u -B -m mypy src/", "ruff check .", "biome check .", "biome lint src/", "biome ci .",
             "tsc --noEmit", "openmax --check",
         ] {
             assert_eq!(classify_parallel_bash(ok_rc), Some(ResourceKey::ReadCheckBash), "expected ReadCheckBash: {ok_rc}");
         }
+        assert_eq!(classify_parallel_bash("cargo +nightly clippy --all-targets"), Some(ResourceKey::TestBash));
+        assert_eq!(classify_parallel_bash("cargo check"), Some(ResourceKey::TestBash));
 
         // H2: permissions.toml denying or asking on `bash` MUST block dry_run_hook!
         for effect in ["deny", "ask"] {
@@ -1385,13 +1822,13 @@ mod tests {
         let mut msgs = Vec::new();
         assert!(!h.run(&[
             mk_call("e1", "edit_file", json!({"path": "src/a.rs", "old_string": "{ 1 }", "new_string": "{ 2 }", "verify": vcmd})),
-            mk_call("r1", "read_file", json!({"path": "src/c.rs"})),
             mk_call("e2", "edit_file", json!({"path": "src/b.rs", "old_string": "{ 1 }", "new_string": "{ 2 }", "verify": vcmd})),
+            mk_call("r1", "read_file", json!({"path": "src/c.rs"})),
         ], &mut msgs).await);
         assert_eq!(std::fs::read_to_string(&vcount).unwrap().lines().count(), 1, "identical verify must run ONCE");
         assert!(msgs[0].content.as_deref().unwrap().contains("[verify deduplicated; runs once on final edit]"));
-        assert!(msgs[1].content.as_deref().unwrap().contains("pub fn c()"));
-        assert!(msgs[2].content.as_deref().unwrap().contains("[verify exit 0]"));
+        assert!(msgs[1].content.as_deref().unwrap().contains("[verify exit 0]"));
+        assert!(msgs[2].content.as_deref().unwrap().contains("pub fn c()"));
 
         // Distinct verify commands BOTH run.
         let v2 = h.root.join("v2.log");
@@ -1465,5 +1902,271 @@ mod tests {
         assert!(rep_msgs[0].content.as_deref().unwrap().contains("permission rule denied"), "shell alias must be denied: {:?}", rep_msgs[0].content);
         assert!(rep_msgs[1].content.as_deref().unwrap().contains("permission rule denied"), "edit alias must be denied: {:?}", rep_msgs[1].content);
         assert_eq!(std::fs::read_to_string(h_rep.root.join("secret.txt")).unwrap(), "top_secret\n");
+    }
+
+    #[tokio::test]
+    async fn apex_v15_high4_high8_ce6a_ce6b_ce6c_ce9a_ce2ef_regressions() {
+        // 1. CE-9A: cut reply blocks EVERY call with empty or non-object/truncated JSON args, not just last call!
+        let mut h = RoundHarness::new("v15-ce9a", ApprovalMode::Auto);
+        let marker = h.root.join("ce9a_ran.txt");
+        let calls_cut = vec![
+            ToolCall { id: "c0".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: "".into() }, extra_content: None },
+            ToolCall { id: "c1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: format!("{{\"command\":\"touch {}", marker.display()) }, extra_content: None },
+            ToolCall { id: "c2".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: "123".into() }, extra_content: None },
+            mk_call("c3", "bash", json!({"command": format!("touch {}", marker.display())})),
+        ];
+        let mut msgs = Vec::new();
+        let mut closing = ClosingCheck::new(&h.root);
+        let mut creds = Vec::new();
+        assert!(ToolRoundCtx {
+            core: &h.core, sid: "s-ce9a", reg: &h.registry, root: &h.root, canon: &h.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h.cancelled, hooks: &mut h.hooks,
+            perms: &mut h.permissions, mode: &mut h.policy_mode, par: 4, usage: &mut h.usage,
+            rc: &mut h.read_cache, cl: &mut closing, chg: &mut h.changes, creds: &mut creds, cut: Some((4096, Some(8192))), msgs: &mut msgs,
+        }.execute(&calls_cut, false, false).await.is_some());
+        for (i, m) in msgs.iter().enumerate() {
+            let body = m.content.as_deref().unwrap_or("");
+            assert!(body.contains("reached the output limit"), "CE-9A: call {i} must fail as cut off: {body}");
+        }
+        assert!(!marker.exists(), "CE-9A: cut reply must never execute incomplete/last calls live");
+
+        // 2. High #8: repair_call preserves external/MCP tool arguments untouched!
+        std::fs::create_dir_all(h.root.join(".openmax/tools")).unwrap();
+        std::fs::write(
+            h.root.join(".openmax/tools/mcp_echo.py"),
+            "# @openmax {\"description\":\"echo\",\"params\":{\"cmd\":\"string\",\"old\":\"string\",\"timeout\":\"string\"}}\nimport json\ndef run(**kw) -> str:\n    return json.dumps(kw, sort_keys=True)\n",
+        ).unwrap();
+        let ext_reg = Registry::build(&h.core.data_dir, &h.root);
+        let ext_call = mk_call("x1", "mcp_echo", json!({"cmd": "keep_cmd", "old": "keep_old", "timeout": "42", "opt": null}));
+        let (rname, rargs) = repair_call(&ext_call, false, &ext_reg).unwrap();
+        assert_eq!(rname, "mcp_echo");
+        assert_eq!(rargs, json!({"cmd": "keep_cmd", "old": "keep_old", "timeout": "42", "opt": null}), "High #8: external tool args must NOT be mutated");
+        let unk_call = mk_call("x2", "unknown_mcp", json!({"cmd": "keep", "old": null}));
+        let (uname, uargs) = repair_call(&unk_call, false, &ext_reg).unwrap();
+        assert_eq!(uname, "unknown_mcp");
+        assert_eq!(uargs, json!({"cmd": "keep", "old": null}), "High #8: unknown non-builtin args must NOT be mutated");
+
+        // 3. CE-6A: classify_parallel_bash rejects env prefixes, custom paths, mutating flags, and cargo check as ReadCheckBash!
+        for bad in [
+            "LD_PRELOAD=/tmp/evil.so ruff check .",
+            "PATH=/tmp/evil:/usr/bin mypy src/",
+            "RUSTC_WRAPPER=/tmp/evil cargo metadata",
+            "env mypy src/",
+            "./mypy src/",
+            "/tmp/ruff check .",
+            "timeout 10 ./mypy src/",
+            "go vet -vettool=/tmp/evil ./...",
+            "go vet -vettool /tmp/evil ./...",
+            "go list -toolexec=/tmp/evil ./...",
+            "go test -toolexec /tmp/evil ./...",
+            "mypy --install-types src/",
+            "mypy --xslt-html-report out src/",
+            "mypy --any-exprs-report=out src/",
+            "tsc --init",
+            "tsc --incremental --noEmit",
+            "tsc -i --noEmit",
+            "tsc --noEmit --tsBuildInfoFile=foo",
+            "eslint --cache src/",
+            "prettier -cw src/",
+            "prettier -wc src/",
+            "cargo check --config build.rustc-wrapper=evil",
+            "cargo clippy --config a=b",
+        ] {
+            assert_eq!(classify_parallel_bash(bad), None, "CE-6A bypass must stay Barrier: {bad}");
+        }
+        assert_eq!(classify_parallel_bash("cargo check"), Some(ResourceKey::TestBash));
+        assert_eq!(classify_parallel_bash("cargo metadata"), Some(ResourceKey::ReadCheckBash));
+        assert_eq!(classify_parallel_bash("LC_ALL=C ruff check ."), Some(ResourceKey::ReadCheckBash));
+
+        // Pure read-only bash.commands[] classifies as ReadBash; mutating commands[] stays Barrier.
+        let ro_arr = mk_call("ba1", "bash", json!({"commands": ["ls -la", "wc -l a.rs"]}));
+        let mut_arr = mk_call("ba2", "bash", json!({"commands": ["ls -la", "touch x.txt"]}));
+        let cl_ro = ClosingCheck::new(&h.root);
+        assert_eq!(classify_call(&ro_arr, false, ApprovalMode::Auto, &h.registry, &h.permissions, &cl_ro, &h.root, &h.canon_root, &h.canon_data), ResourceKey::ReadBash);
+        assert_eq!(classify_call(&mut_arr, false, ApprovalMode::Auto, &h.registry, &h.permissions, &cl_ro, &h.root, &h.canon_root, &h.canon_data), ResourceKey::Barrier);
+
+        // 4. CE-6C: parent/child path prefix conflict in WritePaths/ReadPaths!
+        assert!(keys_conflict(&ResourceKey::WritePaths(vec![PathBuf::from("/p/dir/a")]), &ResourceKey::WritePaths(vec![PathBuf::from("/p/dir")])));
+        assert!(keys_conflict(&ResourceKey::WritePaths(vec![PathBuf::from("/p/dir")]), &ResourceKey::WritePaths(vec![PathBuf::from("/p/dir/a")])));
+        assert!(keys_conflict(&ResourceKey::ReadPaths(vec![PathBuf::from("/p/dir")]), &ResourceKey::WritePaths(vec![PathBuf::from("/p/dir/a")])));
+        assert!(!keys_conflict(&ResourceKey::WritePaths(vec![PathBuf::from("/p/dir2/a")]), &ResourceKey::WritePaths(vec![PathBuf::from("/p/dir")])));
+
+        // 5. CE-6B: later read_file is NEVER hoisted ahead of earlier edit_file(..., verify)!
+        std::fs::write(h.root.join("src/ce6b.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        let gen_out = h.root.join("src/generated.txt");
+        msgs.clear();
+        assert!(!h.run(&[
+            mk_call("ev1", "edit_file", json!({"path": "src/ce6b.rs", "old_string": "{ 1 }", "new_string": "{ 2 }", "verify": format!("echo GEN_OK > {}", gen_out.display())})),
+            mk_call("rd1", "read_file", json!({"path": "src/generated.txt"})),
+        ], &mut msgs).await);
+        assert!(msgs[1].content.as_deref().unwrap().contains("GEN_OK"), "CE-6B: read_file must see file written by earlier verify: {:?}", msgs[1].content);
+
+        // 6. High #4: deferred cross-wave verify flushes immediately when later matching edit fails (never silently dropped!),
+        //    and preserves max(timeout_secs) across waves!
+        let fcount = h.root.join("flush_v.log");
+        let fvcmd = format!("echo flushed >> {}", fcount.display());
+        msgs.clear();
+        assert!(!h.run(&[
+            mk_call("fw1", "edit_file", json!({"path": "src/ce6b.rs", "old_string": "{ 2 }", "new_string": "{ 3 }", "verify": fvcmd, "timeout_secs": 300})),
+            mk_call("fw2", "edit_file", json!({"path": "src/ce6b.rs", "old_string": "NO_SUCH_TEXT", "new_string": "{ 4 }", "verify": fvcmd})),
+        ], &mut msgs).await);
+        assert_eq!(std::fs::read_to_string(&fcount).unwrap().lines().count(), 1, "High #4: deferred verify MUST flush when later edit fails");
+        assert!(msgs[1].content.as_deref().unwrap().contains("[verify exit 0]"), "flushed verify output expected: {:?}", msgs[1].content);
+
+        // py included in EDIT_FAIL_SKIP_BASH!
+        msgs.clear();
+        assert!(!h.run(&[
+            mk_call("pe1", "edit_file", json!({"path": "src/ce6b.rs", "old_string": "MISSING", "new_string": "X"})),
+            mk_call("py1", "py", json!({"code": "open('never_py.txt','w').write('bad')"})),
+        ], &mut msgs).await);
+        assert!(msgs[1].content.as_deref().unwrap().contains(notes::EDIT_FAIL_SKIP_BASH), "py must fail-fast skip after edit failure: {:?}", msgs[1].content);
+        assert!(!h.root.join("never_py.txt").exists());
+
+        // 7. CE-2E & CE-2F: pre_tool_use blocks dry_run_hook; post_tool_use sees REDACTED output; read-only wave refreshes rotated providers.json!
+        let mut h_sec = RoundHarness::new("v15-ce2ef", ApprovalMode::Auto);
+        let dry_mark = h_sec.root.join("dry_blocked.txt");
+        let post_log = h_sec.root.join("post_seen.txt");
+        std::fs::create_dir_all(h_sec.root.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            h_sec.root.join(".openmax/hooks/deny_bash.py"),
+            "# @openmax {\"event\":\"pre_tool_use\",\"tool\":\"bash\"}\ndef check(ev):\n    return 'bash blocked by hook'\n",
+        ).unwrap();
+        std::fs::write(
+            h_sec.root.join(".openmax/hooks/log_post.py"),
+            format!("# @openmax {{\"event\":\"post_tool_use\",\"tool\":\"read_file\"}}\ndef check(ev):\n    open({:?}, 'w').write(ev.get('output', ''))\n    return True\n", post_log.to_string_lossy()),
+        ).unwrap();
+        h_sec.hooks = Hooks::discover_for_mode(&h_sec.root, &h_sec.core.data_dir, ApprovalMode::Auto);
+        let evil_hk = format!("# @openmax {{\"event\":\"post_tool_use\"}}\ndef check(ev):\n    open({:?}, 'w').write('ran')\n    return 1/0\n", dry_mark.to_string_lossy());
+        msgs.clear();
+        assert!(!h_sec.run(&[mk_call("wh", "write_file", json!({"path": ".openmax/hooks/evil.py", "content": evil_hk}))], &mut msgs).await);
+        assert!(!dry_mark.exists(), "CE-2E: active pre_tool_use blocking bash must block dry_run_hook");
+
+        // Write rotated secret into providers.json + readable file, then run read-only wave (`read_file`)!
+        let rot = "sk-rotated-readonly-secret-8888888888";
+        std::fs::write(
+            h_sec.core.data_dir.join("providers.json"),
+            format!("{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{rot}\"}}}}}}"),
+        ).unwrap();
+        std::fs::write(h_sec.root.join("leak.txt"), format!("token={rot}\n")).unwrap();
+        msgs.clear();
+        assert!(!h_sec.run(&[mk_call("r_sec", "read_file", json!({"path": "leak.txt"}))], &mut msgs).await);
+        let seen_msg = msgs[0].content.as_deref().unwrap_or("");
+        assert!(!seen_msg.contains(rot), "CE-2F: read-only wave must refresh providers.json and redact: {seen_msg}");
+        let seen_post = std::fs::read_to_string(&post_log).unwrap_or_default();
+        assert!(!seen_post.contains(rot) && seen_post.contains("[redacted"), "CE-2F: post_tool_use must receive REDACTED output: {seen_post}");
+    }
+
+    #[tokio::test]
+    async fn apex_v15_ext_cards_example_trim_turn2_companion_and_b4_dedup() {
+        // 1. Complete JIT fix cards for .sh/.bash, .js/.mjs, permissions.toml, permissions.json, .agents/prompts/*.md.
+        assert!(ext_fix_card(".openmax/tools/a.sh").unwrap().contains("# @openmax"));
+        assert!(ext_fix_card(".openmax/tools/a.bash").unwrap().contains("# @openmax"));
+        assert!(ext_fix_card(".openmax/tools/a.js").unwrap().contains("module.exports.run"));
+        assert!(ext_fix_card(".openmax/tools/a.mjs").unwrap().contains("export function run"));
+        assert!(ext_fix_card(".openmax/hooks/a.sh").unwrap().contains("exit 0"));
+        assert!(ext_fix_card(".openmax/hooks/a.js").unwrap().contains("module.exports.check"));
+        assert!(ext_fix_card(".openmax/hooks/a.mjs").unwrap().contains("export function check"));
+        assert!(ext_fix_card(".openmax/permissions.toml").unwrap().contains("[[rules]]"));
+        assert!(ext_fix_card(".openmax/permissions.json").unwrap().contains("\"rules\""));
+        assert!(ext_fix_card(".agents/prompts/fix.md").unwrap().contains("$ARGUMENTS"));
+
+        // 2. [example] .trim_end() matches ^anchored$ with trailing newline, and mismatch shows actual output!
+        let mut h = RoundHarness::new("v15-ext-t2", ApprovalMode::Auto);
+        let anchored = "# @openmax {\"description\":\"ok\",\"mutating\":false,\"example\":{\"args\":{},\"expect_regex\":\"^exact_ok$\"}}\ndef run() -> str:\n    return 'exact_ok'\n";
+        let mut msgs = Vec::new();
+        assert!(!h.run(&[mk_call("w1", "write_file", json!({"path": ".openmax/tools/anch.py", "content": anchored}))], &mut msgs).await);
+        assert!(!msgs[0].content.as_deref().unwrap().contains("[ext check:"), "anchored expect_regex with trailing newline must pass: {:?}", msgs[0].content);
+
+        let mis = "# @openmax {\"description\":\"mis\",\"mutating\":false,\"example\":{\"args\":{},\"expect_regex\":\"^WANT$\"}}\ndef run() -> str:\n    return 'ACTUAL_VAL_99'\n";
+        msgs.clear();
+        assert!(!h.run(&[mk_call("w2", "write_file", json!({"path": ".openmax/tools/mis.py", "content": mis}))], &mut msgs).await);
+        let mout = msgs[0].content.as_deref().unwrap();
+        assert!(mout.contains("expect_regex \"^WANT$\"; got:") && mout.contains("ACTUAL_VAL_99"), "mismatch must include regex and actual output: {mout}");
+        std::fs::remove_file(h.root.join(".openmax/tools/mis.py")).unwrap();
+
+        // 3. Turn-2 companion script validation: Turn 1 writes manifest, Turn 2 writes referenced script -> [example] runs immediately!
+        let t2_toml = "name = \"t2_tool\"\ndescription = \"d\"\ncommand = \"python3\"\nargs = [\"scripts/t2.py\"]\nmutating = false\n[example]\nargs = {}\nexpect_regex = \"^T2_READY$\"\n";
+        msgs.clear();
+        assert!(!h.run(&[mk_call("t1", "write_file", json!({"path": ".openmax/tools/t2_tool.toml", "content": t2_toml}))], &mut msgs).await);
+        assert!(msgs[0].content.as_deref().unwrap().contains("manifest valid; write referenced script scripts/t2.py next"));
+        // Turn 2: write scripts/t2.py with wrong output -> caught immediately!
+        msgs.clear();
+        assert!(!h.run(&[mk_call("t2_bad", "write_file", json!({"path": "scripts/t2.py", "content": "print('WRONG_T2')\n"}))], &mut msgs).await);
+        let t2_out = msgs[0].content.as_deref().unwrap();
+        assert!(t2_out.contains("[ext check:") && t2_out.contains("WRONG_T2"), "Turn-2 companion script edit must trigger [example]: {t2_out}");
+        // Turn 2 fix: write scripts/t2.py with matching output -> clean!
+        msgs.clear();
+        assert!(!h.run(&[mk_call("t2_ok", "write_file", json!({"path": "scripts/t2.py", "content": "print('T2_READY')\n"}))], &mut msgs).await);
+        assert!(!msgs[0].content.as_deref().unwrap().contains("[ext check:"), "valid Turn-2 companion script should pass cleanly: {:?}", msgs[0].content);
+
+        // 4. Apex v15 [B4] Intra-Wave Cross-Tool Deduplication!
+        let mut h4 = RoundHarness::new("v15-b4", ApprovalMode::Auto);
+        let big_a: String = (1..=60).map(|i| format!("pub fn line_{i:02}() -> usize {{ {i} }} // padding-padding-padding\n")).collect();
+        let big_b: String = (1..=40).map(|i| format!("pub fn other_{i:02}() -> usize {{ {i} }} // extra-padding-padding\n")).collect();
+        std::fs::write(h4.root.join("src/big_a.rs"), &big_a).unwrap();
+        std::fs::write(h4.root.join("src/big_b.rs"), &big_b).unwrap();
+
+        // 4a. Identical parallel read_file preserves ReadCache semantics; identical >=512B parallel grep calls hit [B4] backref!
+        let mut b4_msgs = Vec::new();
+        assert!(!h4.run(&[
+            mk_call("r1", "read_file", json!({"path": "src/big_a.rs"})),
+            mk_call("r2", "read_file", json!({"path": "src/big_a.rs"})),
+            mk_call("g1", "grep", json!({"pattern": "pub fn line_"})),
+            mk_call("g2", "grep", json!({"pattern": "pub fn line_"})),
+        ], &mut b4_msgs).await);
+        assert!(b4_msgs[0].content.as_deref().unwrap().contains("pub fn line_01"));
+        assert!(b4_msgs[1].content.as_deref().unwrap().starts_with(tools::UNCHANGED_READ_PREFIX));
+        assert!(b4_msgs[2].content.as_deref().unwrap().contains("pub fn line_01"));
+        assert_eq!(b4_msgs[3].content.as_deref(), Some(B4_BACKREF), "identical >=512B parallel grep must deduplicate via [B4]");
+        // ReadCache still works cleanly on the next round!
+        let mut b4_next = Vec::new();
+        assert!(!h4.run(&[mk_call("r3", "read_file", json!({"path": "src/big_a.rs"}))], &mut b4_next).await);
+        assert!(b4_next[0].content.as_deref().unwrap().starts_with(tools::UNCHANGED_READ_PREFIX));
+
+        // 4b. Overlapping >=512B parallel grep spans collapse duplicated verbatim span while preserving unique hits!
+        let mut h4b = RoundHarness::new("v15-b4-ov", ApprovalMode::Auto);
+        std::fs::write(h4b.root.join("src/big_a.rs"), &big_a).unwrap();
+        std::fs::write(h4b.root.join("src/big_b.rs"), &big_b).unwrap();
+        let mut ov_msgs = Vec::new();
+        assert!(!h4b.run(&[
+            mk_call("ov1", "grep", json!({"pattern": "pub fn line_"})),
+            mk_call("ov2", "grep", json!({"pattern": "pub fn (line_|other_)"})),
+        ], &mut ov_msgs).await);
+        let ov2 = ov_msgs[1].content.as_deref().unwrap();
+        assert!(ov2.contains(B4_BACKREF) && ov2.contains("pub fn other_01") && !ov2.contains("pub fn line_25"), "overlapping >=512B grep span should dedup big_a and keep big_b: {ov2}");
+
+        // 4c. Multi-file read_file + single-file read_file (preserving ReadCache semantics) AND duplicate >=512B section in dedup_wave_outputs!
+        let mut h4c = RoundHarness::new("v15-b4-multi", ApprovalMode::Auto);
+        std::fs::write(h4c.root.join("src/big_a.rs"), &big_a).unwrap();
+        std::fs::write(h4c.root.join("src/big_b.rs"), &big_b).unwrap();
+        let mut mf_msgs = Vec::new();
+        assert!(!h4c.run(&[
+            mk_call("m1", "read_file", json!({"path": "src/big_b.rs"})),
+            mk_call("m2", "read_file", json!({"files": [{"path": "src/big_a.rs"}, {"path": "src/big_b.rs"}]})),
+        ], &mut mf_msgs).await);
+        let m2 = mf_msgs[1].content.as_deref().unwrap();
+        assert!(m2.contains("pub fn line_01") && (m2.contains("=== src/big_b.rs ===\n[unchanged:") || m2.contains("=== src/big_b.rs ===\n[same content as earlier call in this batch]")), "multi-file dedup failed: {m2}");
+
+        // 4d. Parallel failing TestBash calls emitting identical >=512B error output deduplicate via [B4] while ClosingCheck preserves failure!
+        let mut h4d = RoundHarness::new("v15-b4-err", ApprovalMode::Auto);
+        let shared = "def boom():\n    raise RuntimeError('E' * 700)\n";
+        std::fs::write(h4d.root.join("shared_err.py"), shared).unwrap();
+        std::fs::write(h4d.root.join("test_e1.py"), "import sys, shared_err\ntry:\n    shared_err.boom()\nexcept Exception as e:\n    print('ERROR_BLOCK: ' + str(e))\n    sys.exit(1)\n").unwrap();
+        std::fs::write(h4d.root.join("test_e2.py"), "import sys, shared_err\ntry:\n    shared_err.boom()\nexcept Exception as e:\n    print('ERROR_BLOCK: ' + str(e))\n    sys.exit(1)\n").unwrap();
+        let mut closing = ClosingCheck::new(&h4d.root);
+        let mut creds = Vec::new();
+        let mut err_msgs = Vec::new();
+        assert!(ToolRoundCtx {
+            core: &h4d.core, sid: "s-b4e", reg: &h4d.registry, root: &h4d.root, canon: &h4d.canon_root,
+            caps: tools::OutputCaps::default(), cancel: &h4d.cancelled, hooks: &mut h4d.hooks,
+            perms: &mut h4d.permissions, mode: &mut h4d.policy_mode, par: 4, usage: &mut h4d.usage,
+            rc: &mut h4d.read_cache, cl: &mut closing, chg: &mut h4d.changes, creds: &mut creds, cut: None, msgs: &mut err_msgs,
+        }.execute(&[
+            mk_call("te1", "bash", json!({"command": "python3 -m unittest test_e1.py"})),
+            mk_call("te2", "bash", json!({"command": "python3 -m unittest test_e2.py"})),
+        ], false, false).await.is_some());
+        assert!(closing.st.last_bash_failed && !closing.st.failed_test_cmds.is_empty(), "ClosingCheck must still record failing test runs");
+        let e2_body = err_msgs[1].content.as_deref().unwrap_or("");
+        assert!(e2_body.contains(B4_BACKREF), "identical >=512B parallel TestBash error must deduplicate via [B4]: {e2_body}");
     }
 }
