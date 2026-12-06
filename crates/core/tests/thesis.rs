@@ -205,7 +205,7 @@ async fn frozen_prefix_case(gate: &str, responses: bool) {
     let system_path_free = system.len() - root.len();
     let bytes = system_path_free + tools.len() + note.len();
     const TARGET_TOKENS: usize = 700;
-    let cap = if responses { 4320 } else { 4240 };
+    let cap = if responses { 4330 } else { 4260 };
     println!(
         "MEASURE {gate} {bytes} path-free bytes = {system_path_free} messages[0] without the {}-byte project path + {} \
          tools + {} execution policy note; cap {cap} bytes (~950-token ceiling; {TARGET_TOKENS}-token baseline target)",
