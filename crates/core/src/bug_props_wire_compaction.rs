@@ -31,8 +31,8 @@ use crate::client::{
 };
 use crate::compaction::tests::{
     after_last_assistant_for_test, apply_stale_for_test, plan_has_prune, plan_stale_for_test,
-    spend_tokens, tail_cap_tokens_for_test, ARCHIVED_READ_STUB_TEST, MAX_SESSION_IMAGES_TEST,
-    OBS_PRUNE_ANTI_ROT_ACT_TEST,
+    spend_tokens, tail_cap_tokens_for_test, ARCHIVED_READ_STUB_TEST, MAX_SESSION_IMAGES_KEEP_TEST,
+    MAX_SESSION_IMAGES_TEST, OBS_PRUNE_ANTI_ROT_ACT_TEST,
 };
 use crate::compaction::{
     bound_session_images, compaction_trigger, counted_prompt_ratio, eoq_threshold, fold_core,
@@ -2760,7 +2760,10 @@ async fn prop_t1_13_sliding_session_image_cap_and_filename_interleaving() {
             assert_eq!(older_remaining, 0, "trial {trial}: count={after_cnt} > {MAX_SESSION_IMAGES_TEST} with {older_remaining} older images left");
         }
         if orig_cnt > MAX_SESSION_IMAGES_TEST && older_remaining > 0 {
-            assert!(after_cnt <= 4, "trial {trial}: count eviction batch must drop to <= 4 when older images remain, got {after_cnt}");
+            assert!(
+                after_cnt <= MAX_SESSION_IMAGES_KEEP_TEST,
+                "trial {trial}: count eviction batch must drop to <= {MAX_SESSION_IMAGES_KEEP_TEST} when older images remain, got {after_cnt}"
+            );
         }
         if after_bytes > eff_cap {
             assert_eq!(older_remaining, 0, "trial {trial}: bytes={after_bytes} > {eff_cap} with {older_remaining} older images left");

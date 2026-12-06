@@ -1247,7 +1247,7 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     assert_eq!(caps, vec![16_384, 32_768], "Part B.1a: High-effort notes must start at 16384 and retry at 2x (32768)");
     assert!(!cut && summary.contains("Full summary:"), "got summary={summary:?}, cut={cut}");
 
-    // (3) Long bash exploration pacing (>= 240s cumulative OR >= 2 timeouts & >= 120s OR >= 3 timeouts) -> LONG_BASH_PACE_NOTE once.
+    // (3) Long bash exploration pacing (>= 600s cumulative OR >= 2 timeouts & >= 120s OR >= 3 timeouts) -> LONG_BASH_PACE_NOTE once.
     let mut tcc = ClosingCheck::new(&project);
     tcc.observe_bash_time(std::time::Duration::from_secs(60), "Error: timed out after 60s");
     assert!(tcc.take_loop_hint().is_none(), "single 60s timeout must not fire LONG_BASH_PACE_NOTE");
@@ -1256,9 +1256,9 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     tcc.observe_bash_time(std::time::Duration::from_secs(90), "Error: timed out after 90s");
     assert!(tcc.take_loop_hint().is_none(), "LONG_BASH_PACE_NOTE fires once per edit cycle");
     let mut tcc2 = ClosingCheck::new(&project);
-    tcc2.observe_bash_time(std::time::Duration::from_secs(120), "ok");
-    assert!(tcc2.take_loop_hint().is_none(), "120s < 240s without timeout");
-    tcc2.observe_bash_time(std::time::Duration::from_secs(120), "ok");
+    tcc2.observe_bash_time(std::time::Duration::from_secs(300), "ok");
+    assert!(tcc2.take_loop_hint().is_none(), "300s < 600s without timeout");
+    tcc2.observe_bash_time(std::time::Duration::from_secs(300), "ok");
     assert_eq!(tcc2.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
 
     // (4) Repeat CutKind::Thought (>= 2nd within 15 turns without edit) -> script-compute escalation.

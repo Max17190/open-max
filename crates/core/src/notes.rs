@@ -2822,7 +2822,7 @@ impl<'a> ClosingCheck<'a> {
         }
         let (ms, to, cyc) = s.bash_pace;
         let slow =
-            (ms >= 240_000 || to >= 3 || (to >= 2 && ms >= 120_000)) && cyc != Some(s.edit_cycle);
+            (ms >= 600_000 || to >= 3 || (to >= 2 && ms >= 120_000)) && cyc != Some(s.edit_cycle);
         slow.then(|| {
             s.bash_pace.2 = Some(s.edit_cycle);
             LONG_BASH_PACE_NOTE.into()
@@ -3425,7 +3425,7 @@ impl<'a> ClosingCheck<'a> {
                 slot => *slot = Some((sig, 1, false)),
             }
         }
-        let trailing_v = has_trailing_verify(&segs) && !(pure_wr && had_dirty_code);
+        let trailing_v = has_trailing_verify(&cmd, &segs) && !(pure_wr && had_dirty_code);
         let q_assert = segs
             .iter()
             .any(|(s, _)| match seg_cmd_slice(&shell_words(s)) {
@@ -3525,8 +3525,74 @@ impl<'a> ClosingCheck<'a> {
         note
     }
 }
-fn has_trailing_verify(segs: &[(&str, ShellOp)]) -> bool {
-    const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file|pwd|nl|du|df|od|xxd|hexdump";
+fn heredoc_body_for_seg<'a>(cmd: &'a str, idx: usize, segs: &[(&str, ShellOp)]) -> Option<&'a str> {
+    let base = cmd.as_ptr() as usize;
+    let end_all = base + cmd.len();
+    let s = segs.get(idx)?.0;
+    let s_ptr = s.as_ptr() as usize;
+    if s_ptr < base || s_ptr + s.len() > end_all {
+        return None;
+    }
+    let after = (s_ptr - base) + s.len();
+    let next_start = segs
+        .get(idx + 1)
+        .and_then(|(ns, _)| {
+            let p = ns.as_ptr() as usize;
+            (p >= base + after && p <= end_all).then_some(p - base)
+        })
+        .unwrap_or(cmd.len());
+    let gap = cmd.get(after..next_start)?;
+    let nl = gap.find('\n')?;
+    Some(&gap[nl + 1..])
+}
+fn is_ro_verify_heredoc(cmd: &str, idx: usize, segs: &[(&str, ShellOp)]) -> bool {
+    const INTERP: &str = "python|python3|node|ruby|perl|php|Rscript|julia";
+    const WR_HINTS: &[&str] = &[
+        ".write_text(",
+        ".write_bytes(",
+        "writeFile",
+        "write_file",
+        "shutil.copy",
+        "shutil.move",
+        "os.replace",
+        "os.rename",
+        "os.remove",
+        "os.unlink",
+        ".unlink(",
+        "Path.write",
+        "np.save",
+        "torch.save",
+        "pickle.dump",
+        "json.dump(",
+        ".to_csv(",
+        "\"w\"",
+        "'w'",
+        "\"wb\"",
+        "'wb'",
+        "\"a\"",
+        "'a'",
+        "\"ab\"",
+        "'ab'",
+        "\"w+\"",
+        "'w+'",
+        "\"r+\"",
+        "'r+'",
+        "\"x\"",
+        "'x'",
+    ];
+    let raw = segs[idx].0;
+    if !raw.contains("<<") || has_file_redir(raw) {
+        return false;
+    }
+    let (w, _) = cmd_head(clean_seg(raw));
+    if !has_tok(INTERP, w) {
+        return false;
+    }
+    heredoc_body_for_seg(cmd, idx, segs)
+        .is_some_and(|body| !body.trim().is_empty() && !WR_HINTS.iter().any(|h| body.contains(h)))
+}
+fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
+    const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file|pwd|nl|du|df|od|xxd|hexdump|ldd|readelf|objdump|nm|strings|size";
     const HSH: &str = "sha256sum|md5sum|sha1sum|sha512sum|shasum|cksum";
     const NON_WK: &str =
         "cd|export|set|unset|shopt|umask|local|readonly|true|:|mkdir|rm|chmod|touch|ln";
@@ -3580,18 +3646,22 @@ fn has_trailing_verify(segs: &[(&str, ShellOp)]) -> bool {
             .iter()
             .all(|(_, op)| !matches!(op, ShellOp::Or | ShellOp::Bg));
         let all_ok = ops_ok
-            && r.iter().all(|(s, _)| {
-                (!has_file_redir(s) || is_art_redir_v(s.trim()))
-                    && !s.contains("<<")
-                    && !is_mut(s.trim())
+            && (i + 1..end).all(|idx| {
+                let s = segs[idx].0;
+                let ro_hd = is_ro_verify_heredoc(cmd, idx, segs);
+                let redir_ok = ro_hd || !has_file_redir(s) || is_art_redir_v(s.trim());
+                let hd_ok = ro_hd || !s.contains("<<");
+                redir_ok && hd_ok && (ro_hd || !is_mut(s.trim()))
             });
-        let any_v = r.iter().any(|(s, _)| {
+        let any_v = (i + 1..end).any(|idx| {
+            let s = segs[idx].0;
             let t = s.trim();
             !t.is_empty()
-                && !is_triv(t)
-                && !is_pure_file_write_cmd(t)
-                && !is_recall_only_cmd(t)
-                && !is_mut(t)
+                && (is_ro_verify_heredoc(cmd, idx, segs)
+                    || (!is_triv(t)
+                        && !is_pure_file_write_cmd(t)
+                        && !is_recall_only_cmd(t)
+                        && !is_mut(t)))
         });
         if has_wk && !r.is_empty() && all_ok && any_v {
             return true;
@@ -7334,7 +7404,7 @@ mod tests {
         ] {
             let segs = split_shell_segments(cmd);
             assert!(
-                has_trailing_verify(&segs),
+                has_trailing_verify(cmd, &segs),
                 "expected has_trailing_verify == true for `{cmd}`"
             );
         }
@@ -7445,7 +7515,7 @@ mod tests {
             "mkdir -p out && printf 'e2e4\\n' > out/move.txt && cat out/move.txt",
         ] {
             assert!(
-                has_trailing_verify(&split_shell_segments(ok_deliv)),
+                has_trailing_verify(ok_deliv, &split_shell_segments(ok_deliv)),
                 "expected has_trailing_verify == true for `{ok_deliv}`"
             );
         }
@@ -7464,7 +7534,7 @@ mod tests {
             "cat > app.py && printf 'e2e4\\n' > move.txt && cat move.txt",
         ] {
             assert!(
-                !has_trailing_verify(&split_shell_segments(bad_deliv)),
+                !has_trailing_verify(bad_deliv, &split_shell_segments(bad_deliv)),
                 "must NOT treat `{bad_deliv}` as verified"
             );
         }
@@ -7751,6 +7821,33 @@ mod tests {
             .expect("dead detached daemon after sleep+true must trigger closing check");
         assert!(note.contains(&format!("sh (pid {pid})")), "{note}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v20_trailing_verify_ro_heredoc_ldd_and_slow_compile_pace() {
+        // 1. Read-only python3 verification heredoc after running target script clears dirty check.
+        let cmd_py = "cd /app && python3 jump_analyzer.py example.mp4 && cat output.toml && python3 - <<'EOF'\nimport tomllib\nwith open('output.toml', 'rb') as f:\n    d = tomllib.load(f)\nassert len(d) > 0\nEOF";
+        assert!(has_trailing_verify(cmd_py, &split_shell_segments(cmd_py)));
+
+        // 2. Binary copy + run + trailing od/ldd/ls inspection clears dirty check.
+        let cmd_ldd = "cd /app && cp /tmp/cli_static cli_tool && chmod +x cli_tool && ./cli_tool weights.json img.png && printf 'ok'; od -An -tx1 prediction.txt && ldd cli_tool 2>&1 | head -3; ls -l cli_tool";
+        assert!(has_trailing_verify(cmd_ldd, &split_shell_segments(cmd_ldd)));
+
+        // 3. Write heredocs (cat > file or python writing file) MUST NOT pass as trailing verify!
+        let cmd_wr_cat = "cd /app && cat > app.py <<'EOF'\nprint(1)\nEOF";
+        assert!(!has_trailing_verify(cmd_wr_cat, &split_shell_segments(cmd_wr_cat)));
+        let cmd_wr_py = "cd /app && ls && python3 - <<'PY'\nfrom pathlib import Path\nPath('app.py').write_text('x')\nPY";
+        assert!(!has_trailing_verify(cmd_wr_py, &split_shell_segments(cmd_wr_py)));
+
+        // 4. Clean 300s compile with 0 timeouts does NOT trigger LONG_BASH_PACE_NOTE (requires >=600s or >=2 timeouts).
+        let dir = std::env::temp_dir().join(format!("omx-v20-pace-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut lb = ClosingCheck::new(&dir);
+        lb.observe_bash_time(std::time::Duration::from_secs(300), "compiled ok\n");
+        assert_eq!(lb.take_loop_hint(), None);
+        lb.observe_bash_time(std::time::Duration::from_secs(305), "compiled ok\n");
+        assert_eq!(lb.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
         let _ = fs::remove_dir_all(&dir);
     }
 }
