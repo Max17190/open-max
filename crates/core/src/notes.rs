@@ -235,7 +235,7 @@ pub(crate) async fn report_schemas_over_budget(c: &AC, s: &str, m: &mut Msgs, st
     let text = format!("[tool schemas cost ~{st} tokens of the ~{b} this context window can spend on a request. They are resent whole every request, so history compacts early and a long turn may not fit at all. Price each tool with bash: openmax --spec usage, retire one you are not using (delete its .toml; the tools array drops it at /reload or in a new session), or raise context_tokens for this model.]");
     m.push(CM::note(one_line(&text)));
 }
-pub(crate) fn execution_policy_note(mode: ApprovalMode) -> String {
+pub fn execution_policy_note(mode: ApprovalMode) -> String {
     let d = match mode {
         Mode::Auto => {
             "run authorized work & extensions; deny/validation apply; r/w /tmp/openmax-scratch"

@@ -4,6 +4,7 @@ use crate::client::{ChatClient, StreamDelta, TRUNCATED};
 use crate::compaction as cmp;
 use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult, TurnEndAttempt};
+pub use crate::notes::execution_policy_note;
 use crate::notes::{self, ChangeWatch, ClosingCheck, CutKind};
 use crate::permissions::{Permissions, TurnPermissions};
 use crate::refreeze as rf;

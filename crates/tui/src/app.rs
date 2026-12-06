@@ -806,7 +806,7 @@ impl App {
                 "user" => {
                     if let Some(t) = &m.content {
                         if m.harness_note {
-                            self.note(note_body(t));
+                            self.note(&reader_note(t));
                         } else {
                             self.insert_user_block(t);
                         }
@@ -2393,8 +2393,9 @@ impl App {
                 let lvls = self.effort_levels();
                 let sel = lvls.iter().position(|l| *l == cur).unwrap_or(0);
                 let rows = lvls.iter().map(|l| {
-                    let d = ["requested level; model validates support", "omit the request setting"][usize::from(*l == "default")];
-                    (format!("/effort {l}"), format!("effort {l}"), d)
+                    // One row says what the list is; the rest are the levels alone.
+                    let d = ["", "send no level: the model uses its own"][usize::from(*l == "default")];
+                    (format!("/effort {l}"), (*l).to_string(), d)
                 });
                 self.open_slash_popup(rows, sel);
             }
@@ -2927,7 +2928,7 @@ impl App {
                 self.note(&format!("toolbox changed: re-frozen with {}, {}{detail}", plural(tools, "tool"), plural(skills, "skill")));
                 self.note_tool_runs(runs);
             }
-            HarnessNote { text, .. } => self.note(note_body(&text)),
+            HarnessNote { text, .. } => self.note(&reader_note(&text)),
             Compacted { tokens_before: b, tokens_after: a, compacted_messages: n } => {
                 if self.compacting {
                     (self.compacting, self.running) = (false, false);
@@ -3588,6 +3589,27 @@ fn model_selection(
         model,
         ..c.clone()
     }
+}
+/// What a note says to the person reading it, line by line. The note on the execution policy is
+/// written for the model, in its shorthand; the person is told the same things in words: the
+/// mode, what it lets run, and where scratch files go. Every other line is shown as it is. A
+/// saved session can hold that note as one line among several, so each line is looked at.
+fn reader_note(text: &str) -> String {
+    use config::ApprovalMode::{Ask, Auto, Readonly};
+    const WORDS: [(config::ApprovalMode, &str); 3] = [
+        (Auto, "auto mode · tools run without asking · deny rules and checks still apply · scratch files in /tmp/openmax-scratch"),
+        (Ask, "ask mode · a call that changes something waits for your approval unless a rule allows it · scratch files in /tmp/openmax-scratch"),
+        (Readonly, "read-only mode · calls that change something or need approval are off"),
+    ];
+    let said = |line: &str| {
+        // The first and the last line of several have lost a bracket to the note's own pair.
+        let bare = line.trim();
+        let bare = bare.strip_prefix('[').unwrap_or(bare);
+        let bare = bare.strip_suffix(']').unwrap_or(bare);
+        let words = WORDS.iter().find(|(mode, _)| note_body(&agent::execution_policy_note(*mode)) == bare);
+        words.map_or(line, |(_, words)| words).to_owned()
+    };
+    note_body(text).split('\n').map(said).collect::<Vec<_>>().join("\n")
 }
 fn note_body(text: &str) -> &str {
     let t = text.trim();
@@ -4732,6 +4754,21 @@ mod tests {
 
         assert_eq!(parse_change_counts("wrote notes.md (+3 −0)"), Some((3, 0)));
         assert_eq!(parse_change_counts("odd (+x −1)"), None);
+        // Each mode's note is said in words; any other note is shown as written, without its brackets.
+        for (mode, said) in [
+            (config::ApprovalMode::Auto, "auto mode · "),
+            (config::ApprovalMode::Ask, "ask mode · "),
+            (config::ApprovalMode::Readonly, "read-only mode · "),
+        ] {
+            let note = open_max_core::agent::execution_policy_note(mode);
+            let shown = super::reader_note(&note);
+            assert!(shown.starts_with(said) && !shown.contains("execution policy"), "{shown}");
+        }
+        assert_eq!(super::reader_note("[toolbox changed]"), "toolbox changed");
+        // A saved session can hold the mode's note as one line among several.
+        let several = format!("[first note]\n\n{}\n\n[last note]", open_max_core::agent::execution_policy_note(config::ApprovalMode::Ask));
+        let shown = super::reader_note(&several);
+        assert!(shown.starts_with("first note]\n\nask mode · ") && shown.ends_with("\n\n[last note") && !shown.contains("execution policy"), "{shown}");
         let (mut a2, d2) = app_fixture();
         let meta = sessions::create(&a2.core, a2.project.display().to_string()).unwrap();
         let to = open_max_core::agent::APPROVAL_TIMEOUT_MESSAGE.to_string();
@@ -4745,8 +4782,15 @@ mod tests {
             tc("c5", "bash", r#"{"command":"./refused.sh"}"#),
             tc("c6", "bash", r#"{"command":"./stopped.sh"}"#),
         ];
+        // The mode's note, saved as one line among others.
+        let mut noted = ChatMessage::user(format!(
+            "[first note]\n\n{}",
+            open_max_core::agent::execution_policy_note(config::ApprovalMode::Ask)
+        ));
+        noted.harness_note = true;
         let msgs = [
             ChatMessage::user("go"),
+            noted,
             th,
             ChatMessage::assistant(Some(String::new()), Some(calls)),
             ChatMessage::tool("c1", "1 (+9 −0)"),
@@ -4759,6 +4803,7 @@ mod tests {
         sessions::save_messages(&a2.core, &meta.id, &msgs, &mut 0, false);
         a2.replay(&meta.id);
         let text = btxt(&render_app(&mut a2, 100, 40));
+        assert!(text.contains("first note") && text.contains("ask mode · a call that changes something") && !text.contains("execution policy"), "{text}");
         assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
         assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
         // A declined call is saved after `Error: `: resumed, its row says the same word as when it was live.

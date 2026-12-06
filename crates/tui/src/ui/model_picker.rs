@@ -99,6 +99,10 @@ impl ModelPickerState {
     }
 }
 pub(crate) fn render(f: &mut Frame, area: Rect, st: &ModelPickerState) {
+    // The box is as tall as its rows: the filter, every model there is, and the keys. It keeps
+    // that height while the list is filtered, so it does not jump as a letter is typed.
+    let rows = u16::try_from(st.items.len().max(1) + 2).unwrap_or(u16::MAX);
+    let area = Rect { height: area.height.min(rows.saturating_add(2)), ..area };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme::BORDER))

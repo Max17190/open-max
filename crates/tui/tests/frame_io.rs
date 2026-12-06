@@ -721,7 +721,10 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
         .is_none());
     // Signing out of the account in use clears the selection too: its entry and models stay.
     s.write(b"/model\r");
-    s.see("work-model");
+    let picker = s.see("work-model");
+    // The picker's box ends under its last row, however tall the terminal is.
+    let keys = picker.lines().position(|row| row.contains("enter select")).expect("the picker's keys are shown");
+    assert!(picker.lines().nth(keys + 1).is_some_and(|row| row.starts_with('╰')), "{picker}");
     s.write(b"\r");
     let chosen = s.screen_when(10, |t| t.contains("model set to work-model"));
     assert!(chosen.contains("model set to work-model"), "{chosen}");
@@ -1346,7 +1349,9 @@ fn permissions_and_effort_pickers_keep_project_and_run_scopes_separate() {
             && cfg["context_tokens"] == 16384
     );
     s.write(b"/effort\r");
-    s.see("effort default");
+    // One row says what the list is; the others are the levels alone.
+    let levels = s.see("send no level: the model uses its own");
+    assert!(levels.lines().any(|row| row.trim() == "high") && !levels.contains("model validates support"), "{levels}");
     s.write(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     assert!(s.see("requested: high").contains("· high"));
     assert_eq!(s.ws.json_data("settings.json")["reasoning_effort"], "high");
@@ -1406,6 +1411,12 @@ fn auto_mode_shows_tool_commands_and_diff_review() {
     s.write(b"make changes\r");
     let shown = s.see_settled("changes made");
     assert!(s.ws.project.join("shell-made.txt").exists());
+    // The note on the mode is in words for the person, not in the shorthand the model is given.
+    assert!(
+        shown.contains("• auto mode · tools run without asking · deny rules and checks still apply · scratch files in /tmp/openmax-scratch")
+            && !shown.contains("execution policy"),
+        "{shown}"
+    );
     assert!(shown.contains("tool wordfreq runs: '/bin/echo' 'release-7f3a'"));
 
     s.write(b"/diff\r");
