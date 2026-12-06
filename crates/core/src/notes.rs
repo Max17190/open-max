@@ -1675,6 +1675,12 @@ mod proc_watch {
             })
             .collect()
     }
+    pub(super) fn cmdline(pid: u32) -> Option<String> {
+        let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let s = String::from_utf8_lossy(&bytes).replace('\0', " ");
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    }
 }
 #[cfg(not(target_os = "linux"))]
 mod proc_watch {
@@ -1687,6 +1693,9 @@ mod proc_watch {
     }
     pub(super) fn new_daemons(_: &HashSet<u32>, _: &Path) -> Vec<Daemon> {
         Vec::new()
+    }
+    pub(super) fn cmdline(_: u32) -> Option<String> {
+        None
     }
 }
 fn daemon_alive(d: &Daemon) -> bool {
@@ -1719,6 +1728,38 @@ fn shell_wraps_oneshot_build(cmd: &str) -> bool {
         };
     }
     false
+}
+const SERVER_DAEMONS: &str = "nginx|uvicorn|gunicorn|flask|serve|server|daemon|sshd|redis|postgres|postmaster|mysqld|mariadbd|mongod|socat|grpc|httpd|caddy|traefik|haproxy|apache2|celery|jupyter|memcached|supervisord";
+fn is_server_word(w: &str) -> bool {
+    let t = w.trim_matches(['\'', '"', '`', '(', ')', '{', '}', '[', ']', ',', ';']);
+    if t.is_empty()
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+        || has_ext(Path::new(t), "log|out|err|pid|txt|json|csv|md")
+    {
+        return false;
+    }
+    let base = t.rsplit('/').next().unwrap_or(t);
+    base.split(['-', '_', '.', ':', '='])
+        .any(|p| !p.is_empty() && has_ci(SERVER_DAEMONS, p))
+}
+fn is_server_cmd(cmd: &str) -> bool {
+    cmd.split(|c: char| {
+        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\'' | '"' | '(' | ')')
+    })
+    .any(is_server_word)
+}
+fn daemon_seg_cmd<'a>(ws: &'a [&'a str]) -> (&'a str, &'a [&'a str]) {
+    let i = ws
+        .iter()
+        .position(|w| {
+            !is_env_wrap(w)
+                && !has_tok("while|until|if|elif|then|do|else|fi|done|!", w)
+        })
+        .unwrap_or(ws.len());
+    ws.get(i).map_or(("", &[]), |h| {
+        (h.rsplit('/').next().unwrap_or(h), &ws[i + 1..])
+    })
 }
 fn detached_from_output(output: &str) -> Vec<Daemon> {
     let Some((_, rest)) = output.rsplit_once("outside the group are still running: ") else {
@@ -2452,6 +2493,7 @@ pub(crate) struct ClosingState {
     edit_counts: HashMap<PathBuf, usize>,
     loop_nudged: HashSet<PathBuf>,
     daemons: Vec<Daemon>,
+    server_daemons: HashSet<(u32, u64)>,
     pub(crate) executed_rounds: usize,
     round_executed: bool,
     edit_cycle: u32,
@@ -2952,14 +2994,109 @@ impl<'a> ClosingCheck<'a> {
     }
     fn add_daemons(&mut self, found: Vec<Daemon>, cmd: &str) {
         let sh = shell_wraps_oneshot_build(cmd);
+        let cmd_srv = is_server_cmd(cmd);
         for d in found {
             let skip = is_oneshot_build_name(&d.2)
                 || (sh && has_tok("sh|bash|dash|zsh", &d.2))
                 || self.st.daemons.iter().any(|x| x.0 == d.0 && x.1 == d.1);
             let false = skip else { continue };
+            let proc_srv = is_server_word(&d.2)
+                || proc_watch::cmdline(d.0).is_some_and(|cl| is_server_cmd(&cl));
+            if cmd_srv || proc_srv {
+                self.st.server_daemons.insert((d.0, d.1));
+            }
             self.st.daemons.push(d);
             self.st.asked[1] = false;
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prune_finished_daemons(
+        &mut self,
+        is_py: bool,
+        py_code: &str,
+        cmd: &str,
+        segs: &[(&str, ShellOp)],
+        eff_ok: bool,
+        crash: bool,
+        prev_live: &[u32],
+    ) {
+        if self.st.daemons.is_empty() {
+            return;
+        }
+        let is_kill_probe = |args: &[&str]| {
+            args.contains(&"-0")
+                || args.windows(2).any(|w| w[0] == "-s" && w[1] == "0")
+        };
+        let has_kill = !is_py
+            && segs.iter().any(|&(s, _)| {
+                let ws = shell_words(clean_seg(s));
+                match daemon_seg_cmd(&ws) {
+                    ("pkill" | "killall", _) => true,
+                    ("kill", args) => !is_kill_probe(args),
+                    _ => false,
+                }
+            });
+        let srvs = &self.st.server_daemons;
+        if has_kill {
+            self.st.daemons.retain(|d| {
+                if daemon_alive(d) {
+                    return true;
+                }
+                let is_srv = is_server_word(&d.2) || srvs.contains(&(d.0, d.1));
+                let targeted = prev_live.contains(&d.0)
+                    || !is_srv
+                    || cmd.contains(&d.0.to_string())
+                    || cmd.contains(d.2.as_str());
+                !targeted
+            });
+        } else if eff_ok && !crash {
+            const DAEMON_NOOP: &str =
+                "sleep|true|false|:|echo|printf|cd|pwd|export|set|unset|shopt|umask|local|readonly|for";
+            const JOB_INSPECT: &str =
+                "wait|ps|pgrep|pidof|jobs|tail|cat|head|grep|egrep|fgrep|rg|ls|stat|wc|file|find|diff|cmp|test|[|[[|awk|sed|jq|less|more";
+            let (has_real_check, has_job_inspect) = if is_py {
+                let spawns = has_sub(py_code, "Popen|fork|setsid|start_new_session|spawn");
+                let sleep_only = has_sub(py_code, "sleep")
+                    && !has_sub(py_code, "open|read|rd(|rg(|assert|print|Path|os.path");
+                let real = !py_code.trim().is_empty() && !spawns && !sleep_only;
+                (real, real)
+            } else {
+                let (mut real, mut insp) = (false, false);
+                for &(s, op) in segs {
+                    if op == ShellOp::Bg {
+                        continue;
+                    }
+                    let ws = shell_words(clean_seg(s));
+                    let (w, args) = daemon_seg_cmd(&ws);
+                    if !w.is_empty() && !has_tok(DAEMON_NOOP, w) {
+                        real = true;
+                        if has_tok(JOB_INSPECT, w) || (w == "kill" && is_kill_probe(args)) {
+                            insp = true;
+                        }
+                    }
+                }
+                (real, insp)
+            };
+            if has_real_check {
+                self.st.daemons.retain(|d| {
+                    if daemon_alive(d) {
+                        return true;
+                    }
+                    let is_srv = is_server_word(&d.2) || srvs.contains(&(d.0, d.1));
+                    if is_srv {
+                        return true;
+                    }
+                    // Prune completed non-server background job if it was already dead before
+                    // this passing check/verification started, OR if this passing command
+                    // explicitly waited on / inspected the job or its logs.
+                    prev_live.contains(&d.0) && !has_job_inspect
+                });
+            }
+        }
+        let live_keys = &self.st.daemons;
+        self.st
+            .server_daemons
+            .retain(|k| live_keys.iter().any(|d| (d.0, d.1) == *k));
     }
     fn advance_edit_cycle(&mut self) {
         let s = &mut self.st;
@@ -3080,18 +3217,16 @@ impl<'a> ClosingCheck<'a> {
             crate::tools::bash_commands_for_notes(a).join(" && ")
         };
         let segs = split_shell_segments(&cmd);
-        let has_kill = |(s, _): &(&str, ShellOp)| {
-            has_tok(
-                "kill|pkill|killall",
-                seg_cmd_slice(&shell_words(clean_seg(s))).0,
-            )
-        };
-        if !self.st.daemons.is_empty() && segs.iter().any(has_kill) {
-            let pl = p.as_ref().map_or(&[][..], |s| &s.2);
-            self.st
-                .daemons
-                .retain(|d| !(pl.contains(&d.0) && !daemon_alive(d)));
-        }
+        let (clean, eff_ok, crash) = self.eval_verify(&cmd, ok, o);
+        self.prune_finished_daemons(
+            is_py,
+            py_code,
+            &cmd,
+            &segs,
+            eff_ok,
+            crash,
+            p.as_ref().map_or(&[][..], |s| &s.2),
+        );
         self.add_daemons(detached_from_output(o), &cmd);
         if let Some(b) = p.as_ref().and_then(|s| s.1.as_ref()) {
             self.add_daemons(proc_watch::new_daemons(b, &self.root_canon), &cmd);
@@ -3142,7 +3277,6 @@ impl<'a> ClosingCheck<'a> {
             post_ws = Some(after);
         }
         let (was_dirty, changed) = (self.is_dirty(), del || !chg.is_empty());
-        let (clean, eff_ok, _) = self.eval_verify(&cmd, ok, o);
         let (trv, rec) = if is_py {
             (is_trivial_py(py_code), false)
         } else {
@@ -7439,6 +7573,183 @@ mod tests {
         rec_bash(&mut cc5, "pytest", false, "1 failed", || {});
         assert_eq!(cc5.note_if_due_with_env(6, 20, false, None), None);
         assert_eq!(cc5.st.emitted_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v19_p2_b3_completed_batch_script_vs_dead_server_daemon_closing_check() {
+        let dir = temp_ws("v19-p2-b3-daemon");
+        let spawn_tracked = |cc: &mut ClosingCheck<'_>, cmd: &str, lbl: &str| {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let out = format!(
+                "started\n[Processes they started outside the group are still running: {lbl} ({pid})]"
+            );
+            rec_bash(cc, cmd, true, &out, || {});
+            (child, pid)
+        };
+        let finish = |mut child: std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+
+        // 1. Backgrounded python3 batch script finishes, then passing `cat result.txt` -> NO false positive!
+        let mut cc_cat = ClosingCheck::new(&dir);
+        cc_cat.st.executed_rounds = 4;
+        let (child, _pid) = spawn_tracked(
+            &mut cc_cat,
+            "nohup python3 infer.py > infer.log 2>&1 &",
+            "python3",
+        );
+        assert_eq!(cc_cat.st.daemons.len(), 1);
+        assert!(cc_cat.st.server_daemons.is_empty());
+        finish(child);
+        rec_bash(&mut cc_cat, "cat result.txt", true, "accuracy=0.98\n", || {});
+        assert!(
+            cc_cat.st.daemons.is_empty(),
+            "completed python3 batch script must be pruned after passing `cat result.txt`"
+        );
+        assert_eq!(cc_cat.note_if_due_with_env(4, 20, false, None), None);
+
+        // 2. Backgrounded python3 batch script finishes before non-trivial `python3 verify.py` -> NO false positive!
+        let mut cc_ver = ClosingCheck::new(&dir);
+        cc_ver.st.executed_rounds = 4;
+        let (child, _pid) = spawn_tracked(
+            &mut cc_ver,
+            "nohup python3 fit_pystan.py > fit.log 2>&1 &",
+            "python3",
+        );
+        finish(child);
+        rec_bash(&mut cc_ver, "python3 verify.py", true, "all checks passed\n", || {});
+        assert!(
+            cc_ver.st.daemons.is_empty(),
+            "completed python3 batch script must be pruned after passing verification"
+        );
+        assert_eq!(cc_ver.note_if_due_with_env(4, 20, false, None), None);
+
+        // 3. Backgrounded python3 batch script finishes DURING `sleep 0.1 && tail -n 10 fit.log` -> NO false positive!
+        let mut cc_wait = ClosingCheck::new(&dir);
+        cc_wait.st.executed_rounds = 4;
+        let (mut child, _pid) = spawn_tracked(
+            &mut cc_wait,
+            "nohup python3 run_stan.py > fit.log 2>&1 &",
+            "python3",
+        );
+        rec_bash(
+            &mut cc_wait,
+            "sleep 0.1 && tail -n 10 fit.log",
+            true,
+            "sampling complete: Rhat=1.00\n",
+            || {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        assert!(
+            cc_wait.st.daemons.is_empty(),
+            "batch script finishing during wait+tail with clean log must be pruned"
+        );
+        assert_eq!(cc_wait.note_if_due_with_env(4, 20, false, None), None);
+
+        // 4. Crashed batch script whose inspected log shows a Traceback is NOT pruned!
+        let mut cc_crash = ClosingCheck::new(&dir);
+        cc_crash.st.executed_rounds = 4;
+        let (child, pid) = spawn_tracked(
+            &mut cc_crash,
+            "nohup python3 train.py > train.log 2>&1 &",
+            "python3",
+        );
+        finish(child);
+        rec_bash(
+            &mut cc_crash,
+            "cat train.log",
+            true,
+            "Traceback (most recent call last):\nRuntimeError: OOM\n",
+            || {},
+        );
+        assert_eq!(
+            cc_crash.st.daemons.len(),
+            1,
+            "crashed batch script with Traceback output must NOT be pruned"
+        );
+        assert!(cc_crash
+            .note_if_due_with_env(4, 20, false, None)
+            .unwrap()
+            .contains(&format!("python3 (pid {pid})")));
+
+        // 5. Dead servers (`uvicorn`, `nginx`, `python3 -m http.server`, `python3 -m uvicorn`)
+        //    followed by `cat result.txt` / `pytest` STILL trigger the dead-daemon closing check!
+        for (cmd, lbl) in [
+            ("nohup uvicorn app:app --port 8000 > srv.log 2>&1 &", "uvicorn"),
+            ("nginx -c nginx.conf", "nginx"),
+            ("nohup python3 -m http.server 8000 > srv.log 2>&1 &", "python3"),
+            ("setsid python3 -m uvicorn app:app --port 8000 &", "python3"),
+        ] {
+            let mut cc_srv = ClosingCheck::new(&dir);
+            cc_srv.st.executed_rounds = 4;
+            let (child, pid) = spawn_tracked(&mut cc_srv, cmd, lbl);
+            assert!(
+                !cc_srv.st.server_daemons.is_empty(),
+                "{cmd} ({lbl}) must be classified as a server daemon"
+            );
+            finish(child);
+            rec_bash(&mut cc_srv, "cat result.txt", true, "ok\n", || {});
+            rec_bash(&mut cc_srv, "pytest -q", true, "2 passed in 0.1s\n", || {});
+            assert_eq!(
+                cc_srv.st.daemons.len(),
+                1,
+                "dead server {cmd} ({lbl}) must NOT be pruned by cat/pytest"
+            );
+            let note = cc_srv
+                .note_if_due_with_env(4, 20, false, None)
+                .expect("dead server must trigger closing check");
+            assert!(note.contains(&format!("{lbl} (pid {pid})")), "{note}");
+        }
+
+        // 6. Server intentionally stopped via `kill` / `pkill` IS pruned and does NOT trigger!
+        let mut cc_kill = ClosingCheck::new(&dir);
+        cc_kill.st.executed_rounds = 4;
+        let (mut child, pid) = spawn_tracked(
+            &mut cc_kill,
+            "nohup uvicorn app:app --port 8000 &",
+            "uvicorn",
+        );
+        rec_bash(&mut cc_kill, &format!("kill {pid}"), true, "", || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        assert!(cc_kill.st.daemons.is_empty() && cc_kill.st.server_daemons.is_empty());
+        assert_eq!(cc_kill.note_if_due_with_env(4, 20, false, None), None);
+
+        // 7. Detached `setsid sh -c 'sleep 0.35' &` followed ONLY by `sleep` / `true` / `echo`
+        //    STILL triggers the dead-daemon closing check!
+        let mut cc_sleep = ClosingCheck::new(&dir);
+        cc_sleep.st.executed_rounds = 4;
+        let (mut child, pid) = spawn_tracked(
+            &mut cc_sleep,
+            "setsid sh -c 'sleep 0.35' </dev/null >/dev/null 2>&1 & true",
+            "sh",
+        );
+        rec_bash(&mut cc_sleep, "sleep 0.55", true, "", || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        rec_bash(&mut cc_sleep, "true", true, "", || {});
+        rec_bash(&mut cc_sleep, "echo ok", true, "ok\n", || {});
+        assert_eq!(
+            cc_sleep.st.daemons.len(),
+            1,
+            "sleep/true/echo must NOT prune dead detached daemon"
+        );
+        let note = cc_sleep
+            .note_if_due_with_env(4, 20, false, None)
+            .expect("dead detached daemon after sleep+true must trigger closing check");
+        assert!(note.contains(&format!("sh (pid {pid})")), "{note}");
 
         let _ = fs::remove_dir_all(&dir);
     }

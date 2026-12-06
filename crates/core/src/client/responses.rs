@@ -66,6 +66,10 @@ struct RespTextVerbosity {
     verbosity: &'static str,
 }
 #[derive(Serialize)]
+struct PromptCacheOptions {
+    ttl: &'static str,
+}
+#[derive(Serialize)]
 struct RespRequestBody<'a> {
     model: &'a str,
     store: bool,
@@ -79,6 +83,8 @@ struct RespRequestBody<'a> {
     text: Option<RespTextVerbosity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<PromptCacheOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -282,6 +288,11 @@ pub(super) fn serialize_clean(
         && !providers::TOOLS_FIELD
             .iter()
             .any(|(h, p)| providers::serves(&c.base_url, &c.model, h, p));
+    let is_gpt6 = c
+        .model
+        .rsplit('/')
+        .next()
+        .is_some_and(|m| m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("gpt-6")));
     let body = RespRequestBody {
         model: &c.model,
         store: false,
@@ -292,6 +303,8 @@ pub(super) fn serialize_clean(
         text: providers::route_supports_text_verbosity(&c.model)
             .then_some(RespTextVerbosity { verbosity: "low" }),
         prompt_cache_key: c.cache_key.as_deref(),
+        prompt_cache_options: (c.chatgpt.is_none() && c.cache_key.is_some() && is_gpt6)
+            .then_some(PromptCacheOptions { ttl: "30m" }),
         max_output_tokens: c.chatgpt.is_none().then_some(limit),
         temperature: c.chatgpt.is_none().then_some(c.temperature).flatten(),
     };
@@ -1011,6 +1024,7 @@ pub(crate) mod tests {
             "previous_response_id",
             "tools",
             "prompt_cache_retention",
+            "prompt_cache_options",
             "user",
         ] {
             assert!(sub.get(k).is_none(), "{k}");
@@ -1247,5 +1261,51 @@ pub(crate) mod tests {
             job.await.unwrap();
             assert!(unf.is_none() && p == want_partial);
         }
+    }
+
+    #[test]
+    fn gpt6_responses_prompt_cache_options_ttl_30m() {
+        let msgs = [ChatMessage::system("r"), ChatMessage::user("t")];
+        let build = |url: &str, model: &str, with_key: bool| {
+            let mut c = ChatClient::new(url.into(), None, model.into(), None, 64);
+            c.wire_api = crate::providers::WireApi::Responses;
+            if with_key {
+                c = c.for_conversation("sess-1");
+            }
+            c
+        };
+
+        // GPT-6 models with cache_key emit `"prompt_cache_options":{"ttl":"30m"}`.
+        for model in ["gpt-6-luna", "gpt-6.2-sol", "openai/GPT-6-luna"] {
+            let c = build("https://api.openai.com/v1", model, true);
+            let raw = String::from_utf8(serialize(&c, &msgs, c.reply_reserve, "[]").unwrap()).unwrap();
+            assert!(
+                raw.contains(r#""prompt_cache_options":{"ttl":"30m"}"#),
+                "{model} missing 30m prompt_cache_options: {raw}"
+            );
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(val["prompt_cache_options"], json!({"ttl": "30m"}));
+        }
+
+        // GPT-6 without cache_key omits prompt_cache_options.
+        let no_key = build("https://api.openai.com/v1", "gpt-6-luna", false);
+        assert!(ser(&no_key, &msgs, "[]").get("prompt_cache_options").is_none());
+
+        // Non-GPT-6 models (scripted mocks, gpt-5, etc.) omit prompt_cache_options even with cache_key.
+        for model in ["scripted", "gpt-5", "gpt-5.6", "grok-4"] {
+            let c = build("https://api.openai.com/v1", model, true);
+            assert!(
+                ser(&c, &msgs, "[]").get("prompt_cache_options").is_none(),
+                "{model} must omit prompt_cache_options"
+            );
+        }
+
+        // ChatGPT-account endpoints omit prompt_cache_options even on GPT-6 with cache_key.
+        let dir = std::env::temp_dir().join(format!("omx-resp-ttl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = build(crate::chatgpt::API, "gpt-6.2-sol", true);
+        plan.chatgpt = Some(crate::chatgpt::tests::seeded(&dir));
+        assert!(ser(&plan, &msgs, "[]").get("prompt_cache_options").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
