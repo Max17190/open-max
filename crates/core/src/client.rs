@@ -180,19 +180,23 @@ pub(crate) fn details_repeat_plaintext(raw: &RawValue, mut rem: &str, allow_othe
     }
     rem.is_empty()
 }
-fn chat_replay(m: &ChatMessage, origin: &str) -> (bool, bool) {
-    let replay = m.reasoning_origin.as_deref() == Some(origin);
+fn chat_replay(m: &ChatMessage, origin: &str, prefer_details: bool) -> (bool, bool) {
+    if m.reasoning_origin.as_deref() != Some(origin) {
+        return (false, false);
+    }
+    if prefer_details && m.reasoning_details.is_some() {
+        return (true, false);
+    }
     let mut pt = [m.reasoning_content.as_deref(), m.reasoning.as_deref()]
         .into_iter()
         .flatten();
-    let repeated = replay
-        && pt.next().is_some_and(|t| {
-            pt.all(|o| o == t)
-                && m.reasoning_details.as_deref().is_some_and(|r| {
-                    m.cached_details_repeat_plaintext(r, t, true, details_repeat_plaintext)
-                })
-        });
-    (replay, replay && !repeated)
+    let repeated = pt.next().is_some_and(|t| {
+        pt.all(|o| o == t)
+            && m.reasoning_details.as_deref().is_some_and(|r| {
+                m.cached_details_repeat_plaintext(r, t, true, details_repeat_plaintext)
+            })
+    });
+    (true, !repeated)
 }
 pub(crate) fn blank_on_wire(m: &ChatMessage, replay: bool) -> bool {
     m.role == "assistant"
@@ -240,14 +244,14 @@ fn run_images_item(run: &[&ChatMessage], mark_last: bool) -> Option<WireItem<'st
 }
 impl Serialize for WireMessages<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(messages, origin, marks, _prefer, use_img, has_tail) = *self;
+        let Self(messages, origin, marks, prefer, use_img, has_tail) = *self;
         let sent: Vec<_> = messages
             .iter()
             .filter(|m| !blank_on_wire(m, m.reasoning_origin.as_deref() == Some(origin)))
             .collect();
         let (last, mut run) = (sent.len().saturating_sub(1), 0);
         serializer.collect_seq(sent.iter().enumerate().flat_map(|(at, m)| {
-            let (replay, plain) = chat_replay(m, origin);
+            let (replay, plain) = chat_replay(m, origin, prefer);
             if m.role != "tool" {
                 run = at + 1;
             }
@@ -807,7 +811,7 @@ impl ChatClient {
         };
         let est = move |m: &ChatMessage| {
             let (r, p) = if chat {
-                chat_replay(m, origin)
+                chat_replay(m, origin, prefer)
             } else {
                 (m.reasoning_origin.as_deref() == Some(origin), false)
             };
@@ -4807,5 +4811,120 @@ pub(crate) mod tests {
         ] {
             assert_eq!(fast_chat_delta(dup, &mut scratch), None, "must reject duplicate key: {}", String::from_utf8_lossy(dup));
         }
+    }
+
+    #[test]
+    fn prefer_reasoning_details_suppresses_non_verbatim_plaintext_with_estimator_parity() {
+        let mut c_pref = ChatClient::new(
+            "https://api.example.com/v1".into(),
+            None,
+            "m".into(),
+            None,
+            64,
+        );
+        c_pref.prefer_reasoning_details = true;
+        let c_or = ChatClient::new(
+            "https://openrouter.ai/api/v1".into(),
+            None,
+            "m".into(),
+            None,
+            64,
+        );
+        let c_std = ChatClient::new(
+            "https://api.example.com/v1".into(),
+            None,
+            "m".into(),
+            None,
+            64,
+        );
+        assert!(c_pref.prefers_reasoning_details());
+        assert!(c_or.prefers_reasoning_details());
+        assert!(!c_std.prefers_reasoning_details());
+
+        let summary_and_enc = RawValue::from_string(
+            json!([
+                {"type": "reasoning.summary", "summary": "concise summary"},
+                {"type": "reasoning.encrypted", "data": "gAAAAABopaquePayload1234=="}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        for cl in [&c_pref, &c_or] {
+            let origin = cl.origin();
+            let mut m = ChatMessage::assistant(Some("answer".into()), None);
+            m.reasoning_origin = Some(origin.clone());
+            m.reasoning_details = Some(summary_and_enc.clone());
+            m.reasoning_content = Some("long non-verbatim reasoning_content ".repeat(40));
+            m.reasoning = Some("long non-verbatim reasoning ".repeat(40));
+
+            let body: Value = serde_json::from_slice(
+                &serialize_chat_request_body(cl, &[ChatMessage::user("hi"), m.clone()], 64, "[]")
+                    .unwrap(),
+            )
+            .unwrap();
+            let wire_m = &body["messages"][1];
+            assert!(
+                wire_m.get("reasoning_details").is_some(),
+                "reasoning_details must be sent on wire: {wire_m}"
+            );
+            assert!(
+                wire_m.get("reasoning_content").is_none(),
+                "prefer_reasoning_details must omit non-verbatim reasoning_content: {wire_m}"
+            );
+            assert!(
+                wire_m.get("reasoning").is_none(),
+                "prefer_reasoning_details must omit non-verbatim reasoning: {wire_m}"
+            );
+
+            let (ratio_orig, est) = cl.message_estimator(&origin);
+            assert!(ratio_orig.ends_with(":details"));
+            let est_tok = est(&m);
+            let details_only = m.estimated_tokens_with_replay(true, false);
+            let with_plain = m.estimated_tokens_with_replay(true, true);
+            assert_eq!(
+                est_tok, details_only,
+                "message_estimator must count ONLY reasoning_details when prefer_reasoning_details=true"
+            );
+            assert!(
+                est_tok < with_plain,
+                "details-only estimate ({est_tok}) must be strictly smaller than duplicated ({with_plain})"
+            );
+
+            // Without reasoning_details, plaintext reasoning still replays & is counted normally.
+            let mut plain_only = ChatMessage::assistant(Some("answer".into()), None);
+            plain_only.reasoning_origin = Some(origin.clone());
+            plain_only.reasoning_content = Some("plaintext-only thought".repeat(10));
+            let body_p: Value = serde_json::from_slice(
+                &serialize_chat_request_body(
+                    cl,
+                    &[ChatMessage::user("hi"), plain_only.clone()],
+                    64,
+                    "[]",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(body_p["messages"][1].get("reasoning_content").is_some());
+            assert_eq!(est(&plain_only), plain_only.estimated_tokens_with_replay(true, true));
+        }
+
+        // Standard endpoint (prefer_reasoning_details == false) keeps non-verbatim plaintext + details with estimator parity.
+        let std_origin = c_std.origin();
+        let mut m_std = ChatMessage::assistant(Some("answer".into()), None);
+        m_std.reasoning_origin = Some(std_origin.clone());
+        m_std.reasoning_details = Some(summary_and_enc);
+        m_std.reasoning_content = Some("non-verbatim thought ".repeat(30));
+        let body_std: Value = serde_json::from_slice(
+            &serialize_chat_request_body(&c_std, &[ChatMessage::user("hi"), m_std.clone()], 64, "[]")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body_std["messages"][1].get("reasoning_details").is_some());
+        assert!(body_std["messages"][1].get("reasoning_content").is_some());
+        assert_eq!(
+            c_std.message_estimator(&std_origin).1(&m_std),
+            m_std.estimated_tokens_with_replay(true, true)
+        );
     }
 }

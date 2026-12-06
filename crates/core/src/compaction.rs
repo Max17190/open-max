@@ -27,18 +27,18 @@ pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 120_000;
 pub(crate) const EOQ_MAX_TOKENS: usize = 768_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
-pub(crate) const OBS_PRUNE_MIN_MSG_TOKENS: usize = 450;
-pub(crate) const OBS_PRUNE_LOW_MIN_TOTAL_TOKENS: usize = 16_000;
-pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 28_000;
+pub(crate) const OBS_PRUNE_MIN_MSG_TOKENS: usize = 250;
+pub(crate) const OBS_PRUNE_LOW_MIN_TOTAL_TOKENS: usize = 12_000;
+pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 16_000;
 #[cfg(test)]
 pub(crate) const OBS_PRUNE_HORIZON_TURNS: f64 = 25.0;
-pub(crate) const OBS_PRUNE_COOLDOWN_TURNS: u32 = 28;
-pub(crate) const OBS_PRUNE_LOW_RATIO_COOLDOWN_TURNS: u32 = 14;
+pub(crate) const OBS_PRUNE_COOLDOWN_TURNS: u32 = 16;
+pub(crate) const OBS_PRUNE_LOW_RATIO_COOLDOWN_TURNS: u32 = 10;
 pub(crate) const OBS_PRUNE_CLIFF_COOLDOWN_TURNS: u32 = 4;
-pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 14;
-pub(crate) const OBS_PRUNE_KEEP_MIN_TOKENS: usize = 28_000;
-const OBS_PRUNE_ANTI_ROT_ACT: usize = 120_000;
-const OBS_PRUNE_ANTI_ROT_MIN_SAVED: usize = 24_000;
+pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 8;
+pub(crate) const OBS_PRUNE_KEEP_MIN_TOKENS: usize = 18_000;
+const OBS_PRUNE_ANTI_ROT_ACT: usize = 85_000;
+const OBS_PRUNE_ANTI_ROT_MIN_SAVED: usize = 14_000;
 const OBS_PRUNE_CLIFF_EMERGENCY_MARGIN: usize = 24_000;
 const MAX_FALLBACK_MILESTONES: usize = 2;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 8;
@@ -49,7 +49,7 @@ pub(crate) const MAX_AUTO_FOLDS: u32 = 10;
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
 pub(crate) const KEEP_RECENT_TOKENS: usize = 20_000;
 pub const IMAGE_BYTES: usize = 16 << 20;
-const MAX_SESSION_IMAGES: usize = 8;
+const MAX_SESSION_IMAGES: usize = 16;
 const PROJECTION_TIMEOUT: Duration = Duration::from_millis(400);
 pub(crate) const MAX_MILESTONE_BYTES: usize = 14_336;
 const MAX_EPOCH_SUMMARY_BYTES: usize = 6_500;
@@ -971,11 +971,8 @@ impl EpochController {
         let (big, lmin) = (ep.context_tokens > 200_000, EOQ_LARGE_MIN_TOKENS);
         let (bl, pl) = match (big, la.is_none() && ep.context_tokens >= 400_000, r <= 6.0) {
             (false, _, _) => (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS),
-            (true, true, true) => (band(25, lmin, 220_000), band(30, 130_000, 220_000)),
-            (true, true, false) => (
-                band(70, lmin, EOQ_MAX_TOKENS),
-                band(75, 130_000, EOQ_MAX_TOKENS),
-            ),
+            (true, true, true) => (band(12, 95_000, 125_000), band(16, 115_000, 150_000)),
+            (true, true, false) => (band(14, 110_000, 145_000), band(18, 130_000, 175_000)),
             (true, false, lo) => (
                 band([50, 40][usize::from(lo)], lmin, 512_000),
                 band(65, 130_000, 640_000),
@@ -1289,7 +1286,22 @@ pub(crate) struct PruneOutcome {
     pub(crate) pruned_tokens: usize,
     pub(crate) invalidated_reads: bool,
 }
-type PrunePick = (usize, usize, String, bool);
+#[derive(Clone, Debug)]
+pub(crate) enum PruneAction {
+    ReplaceTool(String),
+    StripReasoning,
+}
+impl From<&str> for PruneAction {
+    fn from(s: &str) -> Self {
+        Self::ReplaceTool(s.into())
+    }
+}
+impl From<String> for PruneAction {
+    fn from(s: String) -> Self {
+        Self::ReplaceTool(s)
+    }
+}
+type PrunePick = (usize, usize, PruneAction, bool);
 fn starts_any(s: &str, list: &str) -> bool {
     list.split('|').any(|p| s.starts_with(p))
 }
@@ -1409,9 +1421,9 @@ fn extract_bash_commands_fast(raw: &str) -> Vec<String> {
 }
 fn obs_prune_floor(ep: &ActiveEndpoint) -> usize {
     match cache_ratio(ep) {
-        r if r <= 6.0 => 60_000,
-        r if r <= 12.0 => 110_000,
-        _ => 120_000,
+        r if r <= 6.0 => 55_000,
+        r if r <= 12.0 => 75_000,
+        _ => 85_000,
     }
 }
 fn obs_prune_cooldown(ep: &ActiveEndpoint) -> u32 {
@@ -1622,7 +1634,7 @@ fn plan_stale_observations_with_total(
         let stub = obs_prune_stub(tn, lbl, body, err);
         let sv = mtok.saturating_sub(to_real(estimate_tokens(stub.len()) + 8, f));
         if sv > 0 {
-            dst.push((ti, sv, stub, inv));
+            dst.push((ti, sv, PruneAction::ReplaceTool(stub), inv));
         }
     };
     let norm = |xs: &[String], pc: &mut PathCache| -> Vec<PathBuf> {
@@ -1641,6 +1653,21 @@ fn plan_stale_observations_with_total(
         }
         if m.role != "assistant" {
             continue;
+        }
+        if ep.wire_api == crate::providers::WireApi::ChatCompletions
+            && idx < tail
+            && (m.reasoning_content.is_some()
+                || m.reasoning.is_some()
+                || m.reasoning_details.is_some())
+            && !client::blank_on_wire(m, false)
+        {
+            let r_tok = to_real(
+                est(m).saturating_sub(m.estimated_tokens_with_replay(false, false)),
+                f,
+            );
+            if r_tok >= OBS_PRUNE_MIN_MSG_TOKENS {
+                cands.push((idx, r_tok, PruneAction::StripReasoning, false));
+            }
         }
         for c in m.tool_calls.iter().flatten() {
             let Some(&ti) = tidx.get(c.id.as_str()) else {
@@ -1779,8 +1806,19 @@ fn apply_stale_observations(
     rc: &mut Rc,
 ) -> (usize, bool) {
     let (n, mut inv_cache) = (ps.len(), false);
-    for (idx, _, stub, inv) in ps {
-        (ms[idx].content, inv_cache) = (Some(stub), inv_cache | inv);
+    for (idx, _, action, inv) in ps {
+        match action {
+            PruneAction::ReplaceTool(stub) => ms[idx].content = Some(stub),
+            PruneAction::StripReasoning => {
+                let m = &mut ms[idx];
+                m.reasoning_content = None;
+                m.reasoning = None;
+                m.reasoning_details = None;
+                m.reasoning_origin = None;
+                m.tok_cache = Default::default();
+            }
+        }
+        inv_cache |= inv;
     }
     if inv_cache {
         let start = t1.min(ms.len());
@@ -2829,7 +2867,7 @@ pub(crate) async fn bound_session_images(
     for m in ms[..at].iter_mut().filter(|m| m.role == "tool") {
         let k = m.images.as_ref().map_or(0, Vec::len);
         let over_b = left > b || (by_b && left > b / 2);
-        let over_c = cnt > MAX_SESSION_IMAGES || (by_c && cnt > MAX_SESSION_IMAGES / 2);
+        let over_c = cnt > MAX_SESSION_IMAGES || (by_c && cnt > 4);
         if k == 0 {
             continue;
         }
@@ -3073,7 +3111,7 @@ pub(crate) mod tests {
     pub(crate) fn spend_tokens(sp: &RequestSpend) -> usize {
         sp.tokens
     }
-    pub(crate) type TestPrunePick = (usize, usize, String, bool);
+    pub(crate) type TestPrunePick = PrunePick;
     pub(crate) fn plan_stale_for_test(
         root: &Path,
         ep: &ActiveEndpoint,
@@ -3628,8 +3666,8 @@ pub(crate) mod tests {
                 .fold
         );
         ctrl.turns_since_fold = EPOCH_FIRST_COOLDOWN_TURNS;
-        // On a >=400k flat-priced 1M window with cheap cache (r > 6), floor is 70-75% of w (686k base at w=980k),
-        // so neither 190k nor 420k triggers a premature fold; 700k (>686k) folds cleanly.
+        // On a >=400k flat-priced 1M window with cheap cache (r > 6), anti-context-rot caps floor at 14-18%
+        // (137k..175k at w=980k) instead of the old 734k dead zone: 190k at turn 24 waits on EOQ decay, while 420k and 700k fold cleanly.
         assert!(
             !ctrl
                 .plan(
@@ -3647,20 +3685,19 @@ pub(crate) mod tests {
                 .fold
         );
         assert!(
-            !ctrl
-                .plan(
-                    &ds_ep,
-                    &settings,
-                    980_000,
-                    100,
-                    1.0,
-                    None,
-                    true,
-                    false,
-                    &msgs_420k,
-                    &ChatMessage::estimated_tokens
-                )
-                .fold
+            ctrl.plan(
+                &ds_ep,
+                &settings,
+                980_000,
+                100,
+                1.0,
+                None,
+                true,
+                false,
+                &msgs_420k,
+                &ChatMessage::estimated_tokens
+            )
+            .fold
         );
         assert!(
             ctrl.plan(
@@ -3677,7 +3714,7 @@ pub(crate) mod tests {
             )
             .fold
         );
-        // Expensive-cache GLM 5:1 (r <= 6) caps >=400k flat-priced EOQ floor at <= 220k instead of 686k, so 420k folds.
+        // Expensive-cache GLM 5:1 (r <= 6) caps >=400k flat-priced EOQ floor at <= 150k, so 420k folds cleanly.
         assert!(
             ctrl.plan(
                 &glm_ep,
@@ -3698,16 +3735,18 @@ pub(crate) mod tests {
             turns_since_fold: 40,
             ..Default::default()
         };
-        assert_eq!(
-            c0.metrics(
+        let base_c0 = c0
+            .metrics(
                 &ds_ep,
                 (980_000, true, EPOCH_KEEP_MIN_TOKENS),
                 &msgs_190k,
                 1.0,
-                &ChatMessage::estimated_tokens
+                &ChatMessage::estimated_tokens,
             )
-            .4,
-            686_000
+            .4;
+        assert!(
+            (110_000..=175_000).contains(&base_c0),
+            "1M DeepSeek EOQ must be in 110k..=175k, got {base_c0}"
         );
         assert!(
             c0.metrics(
@@ -3717,7 +3756,7 @@ pub(crate) mod tests {
                 1.0,
                 &ChatMessage::estimated_tokens
             )
-            .4 <= 220_000
+            .4 <= 150_000
         );
         c0.folds = 1;
         assert_eq!(
@@ -3729,7 +3768,7 @@ pub(crate) mod tests {
                 &ChatMessage::estimated_tokens
             )
             .4,
-            754_600
+            (base_c0 as f64 * 1.10).round() as usize
         );
         c0.folds = 2;
         assert_eq!(
@@ -3741,7 +3780,7 @@ pub(crate) mod tests {
                 &ChatMessage::estimated_tokens
             )
             .4,
-            768_000
+            (base_c0 as f64 * 1.15).round() as usize
         );
         c0.folds = 5;
         assert_eq!(
@@ -3753,7 +3792,7 @@ pub(crate) mod tests {
                 &ChatMessage::estimated_tokens
             )
             .4,
-            768_000
+            (base_c0 as f64 * 1.15).round() as usize
         );
 
         let small_ep = frontier_endpoint(EPOCH_FRONTIER_WINDOW, None);
@@ -4435,7 +4474,7 @@ pub(crate) mod tests {
                 .4,
             120_000
         );
-        // L0.3: >=400k flat-priced 1M window uses 70% floor (641_200 at w=916_000) instead of old 50% (458_000).
+        // Anti-context-rot >=400k flat-priced 1M floor: band(14, 110_000, 145_000) = 128_240 at w=916_000.
         assert_eq!(
             ec_old
                 .metrics(
@@ -4446,7 +4485,7 @@ pub(crate) mod tests {
                     est
                 )
                 .4,
-            641_200
+            128_240
         );
         assert_eq!(
             ec_old
@@ -4799,8 +4838,8 @@ pub(crate) mod tests {
             assert!(c <= prev, "non-monotonic at age={age}: {c} > {prev}");
             prev = c;
         }
-        // >=400k flat-priced aged floor: cheap-cache (r > 6) stays 70% of w (266_000 at w=380_000),
-        // while expensive-cache GLM (r <= 6) caps at band(25, EOQ_LARGE_MIN_TOKENS, 220_000) = 120_000.
+        // >=400k flat-priced aged floor: cheap-cache (r > 6) uses band(14, 110_000, 145_000) = 110_000 at w=380_000,
+        // while expensive-cache GLM (r <= 6) caps at band(12, 95_000, 125_000) = 95_000.
         assert_eq!(
             EpochController {
                 turns_since_fold: 90,
@@ -4814,7 +4853,7 @@ pub(crate) mod tests {
                 est
             )
             .4,
-            120_000
+            95_000
         );
         assert_eq!(
             EpochController {
@@ -4829,7 +4868,7 @@ pub(crate) mod tests {
                 est
             )
             .4,
-            266_000
+            110_000
         );
 
         // 3. is_trivial_inspect_bash uses split_shell_segments, rejects sed write flags, git -c, single-quoted find -delete, and bg &.
@@ -4870,7 +4909,8 @@ pub(crate) mod tests {
         let est: Est<'_> = &ChatMessage::estimated_tokens;
         let settings = crate::config::Settings::default();
 
-        // (a) 1M flat-priced DeepSeek does NOT prematurely fold at 250k.
+        // (a) 1M flat-priced DeepSeek uses healthy anti-context-rot cap (~110k..175k, NOT the 734k dead zone):
+        // folds cleanly at 250k while still holding off below floor at 110k.
         let ds_1m_flat = frontier_endpoint(
             1_000_000,
             Some(crate::providers::Prices {
@@ -4882,6 +4922,15 @@ pub(crate) mod tests {
                 long_multiplier: None,
             }),
         );
+        let mut msgs_110k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..11 {
+            msgs_110k.extend(tool_exchange(
+                &format!("s{i}"),
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                &"x".repeat(40_000),
+            ));
+        }
         let mut msgs_250k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..25 {
             msgs_250k.extend(tool_exchange(
@@ -4906,22 +4955,39 @@ pub(crate) mod tests {
                     None,
                     true,
                     false,
-                    &msgs_250k,
+                    &msgs_110k,
                     est
                 )
                 .fold
         );
         assert!(
             ec_flat
-                .metrics(
+                .plan(
                     &ds_1m_flat,
-                    (980_000, true, EPOCH_KEEP_MIN_TOKENS),
-                    &msgs_250k,
+                    &settings,
+                    980_000,
+                    100,
                     1.0,
+                    None,
+                    true,
+                    false,
+                    &msgs_250k,
                     est
                 )
-                .4
-                >= 686_000
+                .fold
+        );
+        let ds_c = ec_flat
+            .metrics(
+                &ds_1m_flat,
+                (980_000, true, EPOCH_KEEP_MIN_TOKENS),
+                &msgs_250k,
+                1.0,
+                est,
+            )
+            .4;
+        assert!(
+            (110_000..=175_000).contains(&ds_c),
+            "1M flat DeepSeek EOQ threshold must sit in 110k..=175k anti-rot band, got {ds_c}"
         );
 
         // (b) Priced-cliff 272k still respects the 272k - 24k = 248k ceiling and folds at 252k.
@@ -4976,7 +5042,7 @@ pub(crate) mod tests {
         let mut rc = crate::tools::ReadCache::with_caps(&project, caps);
 
         let mut unprof = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        // 48k stale bash right at the start, followed by 160k of unique unedited reads + tail -> T=160k >> D=48k => S < 0.
+        // 48k stale bash right at the start, followed by 160k of unique unedited reads in <16 turns (anti_rot=false) -> T=160k >> D=48k => S < 0.
         for i in 0..4 {
             unprof.extend(tool_exchange(
                 &format!("sb{i}"),
@@ -4985,12 +5051,12 @@ pub(crate) mod tests {
                 &"b".repeat(48_000),
             ));
         }
-        for i in 0..16 {
+        for i in 0..10 {
             unprof.extend(tool_exchange(
                 &format!("ur{i}"),
                 "read_file",
                 &format!(r#"{{"path":"uniq_{i}.rs"}}"#),
-                &"u".repeat(40_000),
+                &"u".repeat(64_000),
             ));
         }
         let tail_u = epoch_tail(&unprof, 2, 1.0, est);
@@ -5219,10 +5285,10 @@ pub(crate) mod tests {
         };
         let mut ms = vec![
             ChatMessage::system("sys"),
-            ChatMessage::user("inspect 12 images"),
+            ChatMessage::user("inspect 18 images"),
         ];
-        // 5 prior turns x 2 images = 10 images in ms[..at]
-        for turn in 0..5 {
+        // 7 prior turns x 2 images = 14 images + latest 2 = 16 images (at MAX_SESSION_IMAGES=16 -> ZERO eviction!)
+        for turn in 0..7 {
             let mut ex = tool_exchange(
                 &format!("p{turn}"),
                 "read_file",
@@ -5232,33 +5298,47 @@ pub(crate) mod tests {
             ex[1].images = Some(vec![mk_img(turn * 2), mk_img(turn * 2 + 1)]);
             ms.extend(ex);
         }
-        // Latest turn: 2 images in ms[at..] (total = 12 small images, well below 16 MiB byte cap)
+        let mut p7 = tool_exchange(
+            "p7",
+            "read_file",
+            r#"{"path":"p7.png"}"#,
+            "p7 read",
+        );
+        p7[1].images = Some(vec![mk_img(14), mk_img(15)]);
+        ms.extend(p7);
+        assert!(
+            !bound_session_images(&core, &sid, &mut ms, None).await,
+            "16 images (<= MAX_SESSION_IMAGES) must not bust KV cache"
+        );
+        assert_eq!(
+            ms.iter()
+                .map(|m| m.images.as_ref().map_or(0, Vec::len))
+                .sum::<usize>(),
+            16
+        );
+
+        // Latest turn: 2 images in ms[at..] (total = 18 > 16) -> evicts down to 4 in ONE batch!
         let mut latest = tool_exchange(
             "latest",
             "read_file",
             r#"{"path":"latest.png"}"#,
             "latest read",
         );
-        latest[1].images = Some(vec![mk_img(10), mk_img(11)]);
+        latest[1].images = Some(vec![mk_img(16), mk_img(17)]);
         ms.extend(latest);
 
-        bound_session_images(&core, &sid, &mut ms, None).await;
+        assert!(bound_session_images(&core, &sid, &mut ms, None).await);
 
         let active_images: usize = ms
             .iter()
             .map(|m| m.images.as_ref().map_or(0, Vec::len))
             .sum();
-        assert!(
-            active_images <= MAX_SESSION_IMAGES / 2,
-            "expected 50% hysteresis <= {}, got {active_images}",
-            MAX_SESSION_IMAGES / 2
-        );
         assert_eq!(
             active_images, 4,
-            "50% hysteresis evicts 4 oldest turns (8 images) bringing 12 -> 4"
+            "batch hysteresis evicts 7 oldest turns (14 images) bringing 18 -> 4 in one shot"
         );
-        // Oldest 4 turns (p0..p3) evicted to lines; turns p4 + latest preserved!
-        for evicted in ["p0", "p1", "p2", "p3"] {
+        // Oldest 7 turns (p0..p6) evicted to lines; turns p7 + latest preserved!
+        for evicted in ["p0", "p1", "p2", "p3", "p4", "p5", "p6"] {
             let m = ms
                 .iter()
                 .find(|m| m.tool_call_id.as_deref() == Some(evicted))
@@ -5266,11 +5346,11 @@ pub(crate) mod tests {
             assert!(m.images.is_none(), "{evicted} should have been evicted");
             let body = m.content.as_deref().unwrap();
             assert!(
-                body.contains("a request carries at most 8 images"),
+                body.contains("a request carries at most 16 images"),
                 "{body}"
             );
         }
-        for kept in ["p4", "latest"] {
+        for kept in ["p7", "latest"] {
             let m = ms
                 .iter()
                 .find(|m| m.tool_call_id.as_deref() == Some(kept))
@@ -5283,33 +5363,40 @@ pub(crate) mod tests {
         }
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(
             e.event,
-            AgentEvent::HarnessNote { text, .. } if text.contains("8 older images are now lines") && text.contains("8 images")
+            AgentEvent::HarnessNote { text, .. } if text.contains("14 older images are now lines") && text.contains("16 images")
         )));
-        // Hysteresis preserves prefix stability: adding 2 images on the next turn (4 -> 6 <= 8) evicts ZERO images!
-        let mut next_turn = tool_exchange("next1", "read_file", r#"{"path":"next1.png"}"#, "next");
-        next_turn[1].images = Some(vec![mk_img(12), mk_img(13)]);
-        ms.extend(next_turn);
-        bound_session_images(&core, &sid, &mut ms, None).await;
+        // Hysteresis preserves prefix stability: adding 12 more images (4 -> 16 <= 16) evicts ZERO images!
+        for step in 0..6 {
+            let mut next_turn = tool_exchange(
+                &format!("next{step}"),
+                "read_file",
+                r#"{"path":"next.png"}"#,
+                "next",
+            );
+            next_turn[1].images = Some(vec![mk_img(20 + step * 2), mk_img(21 + step * 2)]);
+            ms.extend(next_turn);
+            assert!(!bound_session_images(&core, &sid, &mut ms, None).await);
+        }
         assert_eq!(
             ms.iter()
                 .map(|m| m.images.as_ref().map_or(0, Vec::len))
                 .sum::<usize>(),
-            6
+            16
         );
         assert!(ms
             .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("p4"))
+            .find(|m| m.tool_call_id.as_deref() == Some("p7"))
             .unwrap()
             .images
             .is_some());
 
-        // Even if the newest turn alone carries >8 images, ms[at..] is NEVER evicted!
+        // Even if the newest turn alone carries >16 images, ms[at..] is NEVER evicted!
         let mut big_latest = vec![ChatMessage::system("sys"), ChatMessage::user("many")];
         let mut ex0 = tool_exchange("old0", "read_file", r#"{"path":"a.png"}"#, "old");
         ex0[1].images = Some(vec![mk_img(0)]);
         big_latest.extend(ex0);
         let mut ex1 = tool_exchange("new0", "read_file", r#"{"path":"b.png"}"#, "new");
-        ex1[1].images = Some((1..=10).map(mk_img).collect());
+        ex1[1].images = Some((1..=18).map(mk_img).collect());
         big_latest.extend(ex1);
         bound_session_images(&core, &sid, &mut big_latest, None).await;
         assert!(big_latest
@@ -5326,7 +5413,7 @@ pub(crate) mod tests {
                 .images
                 .as_ref()
                 .map(Vec::len),
-            Some(10)
+            Some(18)
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5373,18 +5460,18 @@ pub(crate) mod tests {
             }),
         );
 
-        // 1. Adaptive marathon horizon & thresholds (128k floor, 110k low-ratio vs 135k high-ratio).
+        // 1. Adaptive marathon horizon & thresholds (55k low-ratio vs 85k high-ratio).
         assert!((obs_prune_horizon(0) - 25.0).abs() < 1e-9);
         assert!((obs_prune_horizon(40) - 34.0).abs() < 1e-9);
         assert!((obs_prune_horizon(100) - 65.0).abs() < 1e-9);
-        assert_eq!(OBS_PRUNE_MIN_MSG_TOKENS, 450);
-        assert_eq!(OBS_PRUNE_MIN_TOTAL_TOKENS, 28_000);
-        assert_eq!(OBS_PRUNE_COOLDOWN_TURNS, 28);
+        assert_eq!(OBS_PRUNE_MIN_MSG_TOKENS, 250);
+        assert_eq!(OBS_PRUNE_MIN_TOTAL_TOKENS, 16_000);
+        assert_eq!(OBS_PRUNE_COOLDOWN_TURNS, 16);
 
-        // Verify 128k window wakes up plan_stale_observations at >=110k active + >=28 turns,
-        // while DeepSeek (cache_ratio=33.75 > 12) stays silent at ~118k and wakes up at >=135k.
+        // Verify 128k GLM window wakes up plan_stale_observations at >=55k active + >=10 turns,
+        // while DeepSeek (cache_ratio=33.75 > 12) stays silent at ~73k and wakes up at >=85k.
         let mut ms_floor = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        for i in 0..32 {
+        for i in 0..20 {
             ms_floor.extend(tool_exchange(
                 &format!("b{i}"),
                 "bash",
@@ -5394,32 +5481,32 @@ pub(crate) mod tests {
         }
         let act_floor = real_tok(&ms_floor[2..], 1.0, est);
         assert!(
-            (112_000..130_000).contains(&act_floor),
+            (65_000..84_000).contains(&act_floor),
             "act_floor={act_floor}"
         );
         let mut c128 = EpochController {
-            turns_since_fold: 32,
-            turns_since_prune: 32,
+            turns_since_fold: 20,
+            turns_since_prune: 20,
             ..Default::default()
         };
         assert!(
             c128.plan(&glm_128k, &settings, 128_000, 1_000, 1.0, None, true, false, &ms_floor, est)
                 .prune
                 .is_some(),
-            "128k window must wake up at >=110k"
+            "128k window must wake up at >=55k"
         );
         let mut cds = EpochController {
-            turns_since_fold: 32,
-            turns_since_prune: 32,
+            turns_since_fold: 20,
+            turns_since_prune: 20,
             ..Default::default()
         };
         assert!(
             cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est)
                 .prune
                 .is_none(),
-            "DeepSeek 33:1 must stay below 135k floor"
+            "DeepSeek 33:1 must stay silent below 85k floor"
         );
-        for i in 32..38 {
+        for i in 20..25 {
             ms_floor.extend(tool_exchange(
                 &format!("b{i}"),
                 "bash",
@@ -5431,7 +5518,7 @@ pub(crate) mod tests {
             cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est)
                 .prune
                 .is_some(),
-            "DeepSeek 33:1 must wake up at >=135k"
+            "DeepSeek 33:1 must wake up at >=85k"
         );
 
         // 2. Medium observations (>=450 tok / ~1.8KiB), resolved vs unresolved bash errors, spill handle retention,
@@ -5693,8 +5780,8 @@ pub(crate) mod tests {
             }
             let kv_hit_rate = cached_prefix_tok as f64 / total_prompt_tok.max(1) as f64;
             eprintln!("[v14a marathon] {label}: prunes={prune_turns:?} first_act={first_prune_act:?} kv_hit_rate={:.2}%", kv_hit_rate * 100.0);
-            let max_prunes = if cache_ratio(ep) <= 6.0 { 8 } else { 4 };
-            let min_kv = if cache_ratio(ep) <= 6.0 { 0.960 } else { 0.980 };
+            let max_prunes = if cache_ratio(ep) <= 6.0 { 12 } else { 8 };
+            let min_kv = if cache_ratio(ep) <= 6.0 { 0.945 } else { 0.965 };
             assert!(
                 prune_turns.len() >= min_prunes && prune_turns.len() <= max_prunes,
                 "{label}: expected {min_prunes}..={max_prunes} prunes, got {prune_turns:?}"
@@ -5722,8 +5809,8 @@ pub(crate) mod tests {
                 long_multiplier: None,
             }),
         );
-        run_marathon(&glm_256k, 240_000, 60_000, 6, 2, "GLM-5:1-256k");
-        run_marathon(&ds_1m, 900_000, 120_000, 6, 1, "DeepSeek-33:1-1M");
+        run_marathon(&glm_256k, 240_000, 55_000, 6, 2, "GLM-5:1-256k");
+        run_marathon(&ds_1m, 900_000, 85_000, 6, 1, "DeepSeek-33:1-1M");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5923,10 +6010,10 @@ pub(crate) mod tests {
                 long_multiplier: None,
             }),
         );
-        assert_eq!(obs_prune_min_total(&glm, 120_000), 16_000);
-        assert_eq!(obs_prune_min_total(&ds, 120_000), 28_000);
-        assert_eq!(obs_prune_min_total(&luna, 120_000), 28_000);
-        assert_eq!(obs_prune_min_total(&luna, 245_000), 16_000);
+        assert_eq!(obs_prune_min_total(&glm, 120_000), 12_000);
+        assert_eq!(obs_prune_min_total(&ds, 120_000), 16_000);
+        assert_eq!(obs_prune_min_total(&luna, 120_000), 16_000);
+        assert_eq!(obs_prune_min_total(&luna, 245_000), 12_000);
 
         let mut near_ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..25 {
@@ -6049,7 +6136,7 @@ pub(crate) mod tests {
             "gpt-6-luna 150-turn marathon: peak_tok={peak_tok} (>=260k!), prunes={lprunes}"
         );
 
-        // 3. GLM-5.3 (5:1) uses 16k prune floor, folds superseded edit_file (>450 tok) + duplicate grep, protects latest edit/user/reasoning/tail.
+        // 3. GLM-5.3 (5:1) uses 12k prune floor, folds superseded edit_file (>250 tok) + duplicate grep, protects latest edit/user/short reasoning/tail.
         let mut gms = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("keep glm prompt"),
@@ -6062,7 +6149,7 @@ pub(crate) mod tests {
         );
         e_old[0].reasoning_content = Some("keep reasoning decision".into());
         gms.extend(e_old);
-        for i in 0..8 {
+        for i in 0..6 {
             gms.extend(tool_exchange(
                 &format!("g_dup_{i}"),
                 "grep",
@@ -6082,7 +6169,7 @@ pub(crate) mod tests {
             r#"{"path":"src/b.rs","old_string":"x","new_string":"y"}"#,
             &format!("edited src/b.rs\n{}", "+b\n".repeat(1_600)),
         ));
-        for i in 0..14 {
+        for i in 0..OBS_PRUNE_KEEP_TURNS {
             gms.extend(tool_exchange(
                 &format!("gtail_{i}"),
                 "read_file",
@@ -6101,14 +6188,14 @@ pub(crate) mod tests {
         assert!(
             plan_stale_observations(&project, &ds, &gms, (2, gtail), (30, false), 1.0, est)
                 .is_none(),
-            "DeepSeek 33:1 must decline below 28k floor"
+            "DeepSeek 33:1 must decline below 16k floor"
         );
         let (gpicks, gsaved) =
             plan_stale_observations(&project, &glm, &gms, (2, gtail), (30, true), 1.0, est)
-                .expect("GLM 5:1 must prune at >=16k");
+                .expect("GLM 5:1 must prune at >=12k");
         assert!(
-            (16_000..28_000).contains(&gsaved),
-            "expected 16k..28k savings, got {gsaved}"
+            (12_000..16_000).contains(&gsaved),
+            "expected 12k..16k savings, got {gsaved}"
         );
         let mut grc = crate::tools::ReadCache::new(&project);
         apply_stale_observations(&project, &mut gms, 2, gpicks, &mut grc);
@@ -6156,7 +6243,7 @@ pub(crate) mod tests {
             ),
             "unsuperseded edit_file must be protected"
         );
-        for i in 0..14 {
+        for i in 0..OBS_PRUNE_KEEP_TURNS {
             assert!(!is_obs_prune_stub(
                 gms.iter()
                     .find(|m| m.tool_call_id.as_deref() == Some(&format!("gtail_{i}")))
@@ -7224,6 +7311,359 @@ pub(crate) mod tests {
             0,
             "cliff_prune must use 0 LLM calls"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v19_eoq_1m_deepseek_healthy_anti_rot_band_not_734k() {
+        let est: Est<'_> = &ChatMessage::estimated_tokens;
+        let ds_1m = frontier_endpoint(
+            1_048_576,
+            Some(crate::providers::Prices {
+                input: 0.28,
+                cached_input: 0.028,
+                output: 0.42,
+                cache_write: None,
+                long_above: None,
+                long_multiplier: None,
+            }),
+        );
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..30 {
+            ms.extend(tool_exchange(
+                &format!("t{i}"),
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                &"x".repeat(20_000),
+            ));
+        }
+        // Standard 1M DeepSeek (10:1 cache) across fresh/aged and pre-edit/post-edit sits in 110k..=175k (NOT 734k!).
+        for (turns, ed) in [(24, true), (24, false), (40, true), (90, true), (90, false)] {
+            let ec = EpochController {
+                turns_since_fold: turns,
+                ..Default::default()
+            };
+            let c = ec
+                .metrics(&ds_1m, (1_048_576, ed, EPOCH_KEEP_MIN_TOKENS), &ms, 1.0, est)
+                .4;
+            assert!(
+                (110_000..=175_000).contains(&c),
+                "1M DeepSeek (turns={turns}, ed={ed}) expected EOQ in 110k..=175k, got {c}"
+            );
+        }
+        // High-ratio 33:1 1M DeepSeek aged also lands in 110k..=175k (not 734k).
+        let ds_33 = frontier_endpoint(
+            1_048_576,
+            Some(crate::providers::Prices {
+                input: 0.27,
+                cached_input: 0.008,
+                output: 1.1,
+                cache_write: None,
+                long_above: None,
+                long_multiplier: None,
+            }),
+        );
+        let c33_aged = EpochController {
+            turns_since_fold: 90,
+            ..Default::default()
+        }
+        .metrics(&ds_33, (1_048_576, true, EPOCH_KEEP_MIN_TOKENS), &ms, 1.0, est)
+        .4;
+        assert!(
+            (110_000..=175_000).contains(&c33_aged),
+            "1M DeepSeek 33:1 aged expected 110k..=175k, got {c33_aged}"
+        );
+
+        // Tariff-cliff models (gpt-6-luna / gpt-6.2-sol) keep the la.is_some() branch 100% intact.
+        for model in ["gpt-6-luna", "gpt-6.2-sol"] {
+            let mut ep = frontier_endpoint(1_000_000, None);
+            ep.model = model.into();
+            assert_eq!(ep.tariff_cliff_tokens(), Some(272_000));
+            let c_cliff = EpochController {
+                turns_since_fold: 40,
+                verified_clean: true,
+                ..Default::default()
+            }
+            .metrics(&ep, (980_000, true, EPOCH_KEEP_MIN_TOKENS), &ms, 1.0, est)
+            .4;
+            assert!(
+                c_cliff <= 272_000 - 24_000,
+                "{model} cliff cap violated: {c_cliff}"
+            );
+        }
+    }
+
+    #[test]
+    fn v19_obs_prune_strips_stale_chat_reasoning_preserving_tail_tiny_wire_api_and_non_blank() {
+        let base = std::env::temp_dir().join(format!("omx-v19-rsn-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let sample = project.join("keep.rs");
+        std::fs::write(&sample, "pub fn keep() -> i32 { 7 }\n").unwrap();
+
+        let mut rc = crate::tools::ReadCache::new(&project);
+        let r_args = serde_json::json!({"path": "keep.rs"});
+        let mut r_out = crate::tools::read_file_for_test(
+            &project,
+            &r_args,
+            crate::tools::OutputCaps::default(),
+            &CancelToken::default(),
+        );
+        rc.observe("read_file", &r_args, &mut r_out, false);
+        assert!(rc.lookup("read_file", &r_args).is_some());
+
+        let glm_chat = frontier_endpoint(
+            200_000,
+            Some(crate::providers::Prices {
+                input: 1.0,
+                cached_input: 0.2,
+                output: 3.0,
+                cache_write: None,
+                long_above: None,
+                long_multiplier: None,
+            }),
+        );
+        let mut glm_resp = glm_chat.clone();
+        glm_resp.wire_api = crate::providers::WireApi::Responses;
+        let mut glm_anth = glm_chat.clone();
+        glm_anth.wire_api = crate::providers::WireApi::Anthropic;
+
+        let client = ChatClient::from_endpoint(&glm_chat);
+        let origin = client.origin();
+        let (_, est_fn) = client.message_estimator(&origin);
+        let est: Est<'_> = &est_fn;
+
+        let mk_details = |tag: &str, len: usize| {
+            serde_json::value::RawValue::from_string(
+                serde_json::json!([
+                    {"type": "reasoning.text", "text": format!("{tag}: {}", "t".repeat(len))}
+                ])
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+
+        // 1. Plain-content assistant message with large stale reasoning_content (>= 250 tok) -> MUST strip!
+        let idx_plain = ms.len();
+        let mut m_plain = ChatMessage::assistant(Some("Checked module layout.".into()), None);
+        m_plain.reasoning_origin = Some(origin.clone());
+        m_plain.reasoning_content = Some("deep stale analysis ".repeat(350));
+        ms.push(m_plain);
+
+        // 2. Tiny reasoning (< 250 tok) -> MUST stay intact!
+        let idx_tiny = ms.len();
+        let mut ex_tiny = tool_exchange("tiny_r", "bash", r#"{"command":"ls"}"#, "ok");
+        ex_tiny[0].reasoning_origin = Some(origin.clone());
+        ex_tiny[0].reasoning_content = Some("keep reasoning decision".into());
+        ms.extend(ex_tiny);
+
+        // 3. Reasoning-only assistant message (blank_on_wire(m, false) == true) -> MUST NOT strip!
+        let idx_blank = ms.len();
+        let mut m_blank = ChatMessage::assistant(Some("   \n".into()), None);
+        m_blank.reasoning_origin = Some(origin.clone());
+        m_blank.reasoning_content = Some("orphan thought ".repeat(400));
+        ms.push(m_blank);
+
+        // 4. Stale tool-calling assistant turns with large reasoning_details + reasoning/reasoning_content
+        //    and tiny tool results ("ok", < 250 tok so ZERO tool outputs are pruned!).
+        let mut stale_asst_idxs = Vec::new();
+        for i in 0..10 {
+            stale_asst_idxs.push(ms.len());
+            let mut ex = tool_exchange(&format!("st_{i}"), "bash", r#"{"command":"true"}"#, "ok");
+            ex[0].reasoning_origin = Some(origin.clone());
+            ex[0].reasoning_details = Some(mk_details(&format!("st_{i}"), 8_000));
+            ex[0].reasoning = Some(format!("alt_{i} {}", "r".repeat(4_000)));
+            ex[0].reasoning_content = Some(format!("rc_{i} {}", "c".repeat(4_000)));
+            // Warm tok_cache before pruning to verify apply_stale_observations resets it.
+            let _ = est(&ex[0]);
+            ms.extend(ex);
+        }
+
+        // 5. Protected 8-turn tail with large reasoning -> MUST ALL stay intact!
+        let mut tail_asst_idxs = Vec::new();
+        for i in 0..OBS_PRUNE_KEEP_TURNS {
+            tail_asst_idxs.push(ms.len());
+            let mut ex = tool_exchange(
+                &format!("tail_{i}"),
+                "read_file",
+                &format!(r#"{{"path":"tail_{i}.rs"}}"#),
+                &"k".repeat(10_000),
+            );
+            ex[0].reasoning_origin = Some(origin.clone());
+            ex[0].reasoning_content = Some(format!("recent tail thought {i} {}", "z".repeat(8_000)));
+            ex[0].reasoning_details = Some(mk_details(&format!("tail_{i}"), 8_000));
+            ms.extend(ex);
+        }
+
+        let tail = tier2_tail_start(
+            &ms,
+            2,
+            OBS_PRUNE_KEEP_TURNS,
+            OBS_PRUNE_KEEP_MIN_TOKENS,
+            1.0,
+            est,
+        );
+        assert_eq!(tail, tail_asst_idxs[0], "tail must start at first kept turn");
+
+        // NEVER strips reasoning on WireApi::Responses or WireApi::Anthropic!
+        assert!(
+            plan_stale_observations(&project, &glm_resp, &ms, (2, tail), (30, true), 1.0, est)
+                .is_none(),
+            "WireApi::Responses must NEVER strip reasoning"
+        );
+        assert!(
+            plan_stale_observations(&project, &glm_anth, &ms, (2, tail), (30, true), 1.0, est)
+                .is_none(),
+            "WireApi::Anthropic must NEVER strip reasoning"
+        );
+
+        // On WireApi::ChatCompletions, stale reasoning before tail is stripped in one batch!
+        let pre_total: usize = ms.iter().map(est).sum();
+        let (picks, saved) =
+            plan_stale_observations(&project, &glm_chat, &ms, (2, tail), (30, true), 1.0, est)
+                .expect("ChatCompletions must plan stale reasoning strip");
+        assert!(
+            saved >= OBS_PRUNE_LOW_MIN_TOTAL_TOKENS,
+            "expected >= {} saved, got {saved}",
+            OBS_PRUNE_LOW_MIN_TOTAL_TOKENS
+        );
+        assert!(picks.iter().all(|p| p.0 < tail));
+
+        let (cnt, inv_cache) = apply_stale_observations(&project, &mut ms, 2, picks, &mut rc);
+        assert!(cnt >= 10, "expected >= 10 stripped assistant msgs, got {cnt}");
+        assert!(
+            !inv_cache,
+            "reasoning-only strip must NOT set inv_cache = true"
+        );
+        assert!(
+            rc.lookup("read_file", &r_args).is_some(),
+            "ReadCache must stay intact after reasoning-only strip"
+        );
+
+        // Stripped plain-content & tool-calling assistant messages: all reasoning cleared, wire non-blank, tok_cache reset.
+        for &idx in std::iter::once(&idx_plain).chain(stale_asst_idxs.iter()) {
+            let m = &ms[idx];
+            assert!(m.reasoning_content.is_none(), "idx={idx} reasoning_content");
+            assert!(m.reasoning.is_none(), "idx={idx} reasoning");
+            assert!(m.reasoning_details.is_none(), "idx={idx} reasoning_details");
+            assert!(m.reasoning_origin.is_none(), "idx={idx} reasoning_origin");
+            assert!(!client::blank_on_wire(m, false), "idx={idx} became blank on wire!");
+            assert_eq!(est(m), m.estimated_tokens_with_replay(false, false));
+        }
+        assert_eq!(ms[idx_plain].content.as_deref(), Some("Checked module layout."));
+
+        // Tiny reasoning (< 250 tok) preserved!
+        assert_eq!(
+            ms[idx_tiny].reasoning_content.as_deref(),
+            Some("keep reasoning decision")
+        );
+
+        // Reasoning-only message preserved (NEVER leaves blank assistant message on wire)!
+        assert!(
+            ms[idx_blank].reasoning_content.is_some(),
+            "reasoning-only assistant message must not be stripped to blank"
+        );
+        assert!(
+            !client::blank_on_wire(&ms[idx_blank], true),
+            "preserved reasoning-only message remains non-blank with replay"
+        );
+
+        // Protected 8-turn tail reasoning 100% preserved!
+        for &idx in &tail_asst_idxs {
+            assert!(
+                ms[idx].reasoning_content.is_some() && ms[idx].reasoning_details.is_some(),
+                "tail assistant idx={idx} reasoning must stay intact"
+            );
+        }
+
+        // Token count dropped by at least saved, and second pass is idempotent (None).
+        let post_total: usize = ms.iter().map(est).sum();
+        assert!(
+            pre_total.saturating_sub(post_total) >= saved.saturating_sub(16),
+            "post_total={post_total} did not drop by saved={saved} from pre_total={pre_total}"
+        );
+        assert!(
+            plan_stale_observations(&project, &glm_chat, &ms, (2, tail), (30, true), 1.0, est)
+                .is_none(),
+            "second pass after stripping must be idempotent (None)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v19_bound_session_images_allows_16_and_evicts_17_to_4_in_one_batch() {
+        let base = std::env::temp_dir().join(format!("omx-v19-img16-{}", uuid::Uuid::new_v4()));
+        let (core, _rx) = Core::new(base.join("data")).unwrap();
+        let sid = sessions::create(&core, base.display().to_string()).unwrap().id;
+        core.sessions
+            .lock()
+            .await
+            .insert(sid.clone(), crate::state::SessionData::default());
+
+        let mk_img = |i: usize| crate::types::Image {
+            mime: "image/png".into(),
+            data: format!("{i:04}AAAA"),
+            width: 10,
+            height: 10,
+            label: Some(format!("shot_{i}.png")),
+        };
+        let count_imgs = |ms: &[ChatMessage]| -> usize {
+            ms.iter()
+                .map(|m| m.images.as_ref().map_or(0, Vec::len))
+                .sum()
+        };
+
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("vision")];
+        // Add 16 single-image turns -> ZERO cache busts!
+        for i in 0..16 {
+            let mut ex = tool_exchange(&format!("img_{i}"), "read_file", r#"{"path":"s.png"}"#, "img");
+            ex[1].images = Some(vec![mk_img(i)]);
+            ms.extend(ex);
+            assert!(
+                !bound_session_images(&core, &sid, &mut ms, None).await,
+                "turn {i} ({} images <= 16) must not evict",
+                i + 1
+            );
+        }
+        assert_eq!(count_imgs(&ms), 16);
+
+        // 17th image triggers ONE batch eviction down to 4 (evicting img_0..img_12, keeping img_13..img_16)!
+        let mut ex16 = tool_exchange("img_16", "read_file", r#"{"path":"s.png"}"#, "img");
+        ex16[1].images = Some(vec![mk_img(16)]);
+        ms.extend(ex16);
+        assert!(bound_session_images(&core, &sid, &mut ms, None).await);
+        assert_eq!(count_imgs(&ms), 4, "17 images must evict down to 4 in one batch");
+        for i in 0..13 {
+            let m = ms
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(&format!("img_{i}")))
+                .unwrap();
+            assert!(m.images.is_none(), "img_{i} should be evicted");
+        }
+        for i in 13..17 {
+            let m = ms
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(&format!("img_{i}")))
+                .unwrap();
+            assert_eq!(m.images.as_ref().map(Vec::len), Some(1), "img_{i} should be kept");
+        }
+
+        // Adding 12 more images (4 -> 16) causes ZERO additional evictions!
+        for i in 17..29 {
+            let mut ex = tool_exchange(&format!("img_{i}"), "read_file", r#"{"path":"s.png"}"#, "img");
+            ex[1].images = Some(vec![mk_img(i)]);
+            ms.extend(ex);
+            assert!(
+                !bound_session_images(&core, &sid, &mut ms, None).await,
+                "img_{i} (total {} <= 16) must not bust cache",
+                4 + (i - 16)
+            );
+        }
+        assert_eq!(count_imgs(&ms), 16);
 
         let _ = std::fs::remove_dir_all(&base);
     }
