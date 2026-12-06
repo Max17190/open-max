@@ -2518,10 +2518,10 @@ async fn proof_inv8_compaction_monotonicity_272k_cliff_and_milestone_cap() {
         );
     }
 
-    // Hole 3: `obs_prune_min_total` drops to 16k near the 272k cliff vs 28k below cliff!
-    assert_eq!(obs_prune_min_total(&ep_272k, 100_000), 28_000);
-    assert_eq!(obs_prune_min_total(&ep_272k, 230_000), 16_000);
-    assert_eq!(obs_prune_min_total(&ep_272k, 250_000), 16_000);
+    // Hole 3: `obs_prune_min_total` drops to 12k near the 272k cliff vs 16k below cliff!
+    assert_eq!(obs_prune_min_total(&ep_272k, 100_000), 16_000);
+    assert_eq!(obs_prune_min_total(&ep_272k, 230_000), 12_000);
+    assert_eq!(obs_prune_min_total(&ep_272k, 250_000), 12_000);
 
     // 33:1 / 20:1 / 5:1 cache-ratio pruner regimes:
     let ep_33 = mk_ep(
@@ -2560,10 +2560,10 @@ async fn proof_inv8_compaction_monotonicity_272k_cliff_and_milestone_cap() {
             long_multiplier: None,
         }),
     );
-    // Min-total threshold: 5:1 uses 16k; 20:1 & 33:1 use 28k (away from cliff).
-    assert_eq!(obs_prune_min_total(&ep_5, 80_000), 16_000);
-    assert_eq!(obs_prune_min_total(&ep_20, 80_000), 28_000);
-    assert_eq!(obs_prune_min_total(&ep_33, 80_000), 28_000);
+    // Min-total threshold: 5:1 uses 12k; 20:1 & 33:1 use 16k (away from cliff).
+    assert_eq!(obs_prune_min_total(&ep_5, 80_000), 12_000);
+    assert_eq!(obs_prune_min_total(&ep_20, 80_000), 16_000);
+    assert_eq!(obs_prune_min_total(&ep_33, 80_000), 16_000);
 
     // Rent-or-buy savings ordering: expensive cache (5:1) > moderate (20:1) > ultra-cheap (33:1)!
     for (del, rew) in [(20_000, 40_000), (40_000, 60_000), (60_000, 30_000)] {

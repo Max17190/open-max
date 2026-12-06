@@ -33,6 +33,7 @@ pub(crate) const OBS_PRUNE_MIN_TOTAL_TOKENS: usize = 16_000;
 #[cfg(test)]
 pub(crate) const OBS_PRUNE_HORIZON_TURNS: f64 = 25.0;
 pub(crate) const OBS_PRUNE_COOLDOWN_TURNS: u32 = 16;
+const OBS_PRUNE_BEATS_FOLD_TURNS: u32 = 28;
 pub(crate) const OBS_PRUNE_LOW_RATIO_COOLDOWN_TURNS: u32 = 10;
 pub(crate) const OBS_PRUNE_CLIFF_COOLDOWN_TURNS: u32 = 4;
 pub(crate) const OBS_PRUNE_KEEP_TURNS: usize = 8;
@@ -1068,7 +1069,7 @@ impl EpochController {
         let p_turns = [ep_turns, self.turns_since_prune][usize::from(self.prunes > 0)];
         let (cliff, imm) = (ep.tariff_cliff_tokens(), cliff_no_llm(ep, tr));
         let cliff_em = in_cliff_em(ep, tr) && (self.turns_since_fold > 0 || self.folds > 0 || imm);
-        let pr_ok = elig && ep.context_tokens >= 128_000;
+        let pr_ok = elig && lim > 0 && ep.context_tokens >= 128_000;
         let near = is_near_tariff_cliff(ep, tr);
         let can_fold = elig
             && total <= trig
@@ -1101,7 +1102,7 @@ impl EpochController {
         let vc = self.verified_clean;
         let anti_wake = OBS_PRUNE_ANTI_ROT_ACT + usize::from(vc) * (OBS_PRUNE_ANTI_ROT_ACT / 2);
         let wake = fold || (!vc && act >= obs_prune_floor(ep)) || act >= anti_wake;
-        let p_beats = !fold || cliff_prune || em_cliff || p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
+        let p_beats = !fold || cliff_prune || em_cliff || p_turns >= OBS_PRUNE_BEATS_FOLD_TURNS;
         if ((can_prune && wake) || cliff_prune || em_cliff) && p_beats {
             let ts = |k, m| tier2_tail_start(ms, t1, k, m, f, est);
             let p_std = || ts(OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS);

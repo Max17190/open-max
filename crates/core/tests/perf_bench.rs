@@ -849,8 +849,8 @@ fn regression_b2_symbol_read_and_b1_impact_radar() {
         )
         .await;
         assert!(
-            ed.ok && ed.output.contains("[impact: compute_tariff_v15 ->"),
-            "impact radar missing: {}",
+            ed.ok && !ed.output.contains("[impact:") && !ed.output.contains("[test:"),
+            "edit_file must succeed cleanly without speculative nudges: {}",
             ed.output
         );
     });
@@ -1327,8 +1327,8 @@ fn hft_v15_release_benchmark_matrix() {
                     cancel.clone(),
                 ));
                 assert!(
-                    out.ok && out.output.contains("[impact: compute_tariff_v15 ->"),
-                    "impact radar missing: {}",
+                    out.ok && !out.output.contains("[impact:") && !out.output.contains("[test:"),
+                    "edit_file must succeed cleanly without speculative nudges: {}",
                     out.output
                 );
             })
@@ -1336,7 +1336,7 @@ fn hft_v15_release_benchmark_matrix() {
         let impact_ms = impact_us / 1_000.0;
         push_row(
             &mut table,
-            "Post-edit Symbol Impact Radar `[B1]` (500-file repo sig edit)",
+            "Clean edit_file (500-file repo sig edit, zero radar bloat)",
             format!("{impact_ms:.2} ms/op"),
             "< 5.0 ms/op",
             impact_ms < 5.0,

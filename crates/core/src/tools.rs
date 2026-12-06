@@ -1423,12 +1423,6 @@ impl CachedFile {
                 .slice_bytes(s, e)
                 .is_none_or(|b| b <= READ_CACHE_NARROW_BYTES)
     }
-    fn is_small_file(&self) -> bool {
-        self.total_lines <= 120
-            && self
-                .slice_bytes(1, self.total_lines)
-                .is_none_or(|b| b <= 4_096)
-    }
     fn ranges_are_narrow(&self, raw: &[Span]) -> bool {
         if spans_line_count(raw) > READ_CACHE_NARROW_LINES {
             return false;
@@ -2738,9 +2732,6 @@ impl ReadCache {
             return None;
         }
         let range = if unranged {
-            if e.is_small_file() {
-                return None;
-            }
             if is_lock_or_minified(&canon) {
                 e.covered_range(
                     1,
@@ -3165,8 +3156,6 @@ impl ReadCache {
                         self.collapse_snapshot(&snap, output, None, &bases, trailer.as_deref());
                 }
             } else if e.in_context && !e.from_edit {
-                let unranged_snap =
-                    !snap.is_ranged && !snap.is_explicit_window && !snap.outlined_unranged;
                 let wide_eof = e.reached_eof && !e.ranges_are_narrow(&snap.shown_spans);
                 let eof_lbl = |r: String| {
                     if eof_c {
@@ -3187,9 +3176,7 @@ impl ReadCache {
                 } else if snap.outlined_unranged {
                     e.covered_unranged(self.default_read_lines, self.outline_lines)
                         .map(|r| (r, false))
-                } else if (unranged_snap && e.is_small_file())
-                    || (snap.is_explicit_window && e.slice_is_narrow(off, req_end, lim))
-                {
+                } else if snap.is_explicit_window && e.slice_is_narrow(off, req_end, lim) {
                     None
                 } else if !eof_c {
                     e.covered_range(off, req_end, lim).map(|r| {
@@ -3218,7 +3205,6 @@ impl ReadCache {
                 if stub_hit.is_none()
                     && (!snap.is_ranged || !eof_c)
                     && !snap.outlined_unranged
-                    && !(unranged_snap && e.is_small_file())
                 {
                     modified = self.collapse_snapshot(
                         &snap,
@@ -16882,8 +16868,8 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
         );
         assert!(
             grc.lookup("read_file", &json!({"path": "src/g1.rs"}))
-                .is_none(),
-            "small <=120L file from sparse grep must not stub unranged read"
+                .is_some(),
+            "sparse grep full-file body must hit ReadCache on immediate repeat read"
         );
 
         let dense_body: String = (1..=6)
@@ -19501,28 +19487,8 @@ E   + and   expected = 99
             huge_stub.output
         );
 
-        // 4. ReadCache never stubs post-edit reads, never stubs small <=120L & <=4KiB files, and expires after 4 rounds.
-        let small_120: String = (1..=120).map(|i| format!("let small_{i:03} = {i};\n")).collect();
-        assert!(small_120.len() <= 4_096, "small_120 len={}", small_120.len());
-        std::fs::write(root.join("src/small120.rs"), &small_120).unwrap();
+        // 4. ReadCache never stubs post-edit reads and expires exact duplicate stubs after 4 rounds.
         let mut rc = ReadCache::with_caps(&root, lw);
-        let sm_args = json!({"path": "src/small120.rs"});
-        let mut sm1 = read_file_for_test(&root, &sm_args, lw, &cancel);
-        rc.observe("read_file", &sm_args, &mut sm1, false);
-        assert!(
-            rc.lookup("read_file", &sm_args).is_none(),
-            "small <=120L/<=4KiB file must never stub on lookup"
-        );
-        let mut sm2 = read_file_for_test(&root, &sm_args, lw, &cancel);
-        rc.observe("read_file", &sm_args, &mut sm2, false);
-        assert!(
-            !sm2.output.starts_with(UNCHANGED_READ_PREFIX)
-                && !sm2.output.contains("unchanged")
-                && sm2.output.contains("1 let small_001 = 1;")
-                && sm2.output.contains("120 let small_120 = 120;"),
-            "small <=120L/<=4KiB file must never stub or collapse in observe: {}",
-            sm2.output
-        );
 
         let big_160: String = (1..=160)
             .map(|i| format!("let big_{i:03} = {i}; // padding_for_cache\n"))
