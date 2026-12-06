@@ -1,11 +1,12 @@
+use crate::lock;
+use crate::state::Core;
+use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
-use crate::state::Core;
-use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
 pub const UNTITLED: &str = "New session";
 pub const PERSISTED_STALE: usize = usize::MAX;
 const EVENTS_BATCH: usize = 64 * 1024;
@@ -32,139 +33,245 @@ pub struct ForkedFrom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
 }
-fn root_of(meta: &SessionMeta) -> &str {
-    meta.forked_from.as_ref().map_or(meta.id.as_str(), |f| f.root_id.as_deref().unwrap_or(&f.parent_id))
+fn root_of(m: &SessionMeta) -> &str {
+    m.forked_from.as_ref().map_or(m.id.as_str(), |f| {
+        f.root_id.as_deref().unwrap_or(&f.parent_id)
+    })
 }
-pub(crate) struct SessionOwner { _file: FileLock, detach: bool }
-pub fn attach(core: &Core, id: &str) -> Result<(), String> { claim_session(core, id, true, true) }
-pub(crate) fn ensure_owned(core: &Core, id: &str) -> Result<(), String> { claim_session(core, id, true, false) }
+pub(crate) struct SessionOwner {
+    _file: FileLock,
+    detach: bool,
+}
+pub fn attach(core: &Core, id: &str) -> Result<(), String> {
+    claim_session(core, id, true, true)
+}
+pub(crate) fn ensure_owned(core: &Core, id: &str) -> Result<(), String> {
+    claim_session(core, id, true, false)
+}
 fn require_owned(core: &Core, id: &str) -> bool {
-    ensure_owned(core, id).map_err(|message| core.send_agent(id, AgentEvent::Error { message })).is_ok()
+    ensure_owned(core, id)
+        .map_err(|message| core.send_agent(id, AgentEvent::Error { message }))
+        .is_ok()
 }
-fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).write(true).truncate(false).open(path)
+fn open_lock_file(p: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(p)
 }
-fn check_transcript(core: &Core, memo: &mut StoreMemo, id: &str, force: bool) -> Result<(), String> {
+fn lock_wait(p: &Path) -> Result<FileLock, String> {
+    let f = open_lock_file(p).map_err(|e| format!("cannot open {}: {e}", p.display()))?;
+    FileLock::wait(f).map_err(|e| format!("cannot lock {}: {e}", p.display()))
+}
+fn check_transcript(
+    core: &Core,
+    memo: &mut StoreMemo,
+    id: &str,
+    force: bool,
+) -> Result<(), String> {
     let path = session_file(core, id, "messages.json");
     let seen = stamp(&path);
     if force || seen.is_none() || memo.transcripts.get(id).map(|t| t.stamp) != seen {
-        let clean = validate_messages_locked(&path)?.unwrap_or(false);
-        remember_transcript(memo, id, seen.map(|stamp| TranscriptState { stamp, clean, ours: false, file: None }));
+        let clean = scan_transcript(&path, false)?.is_some_and(|(_, nl)| nl);
+        if let Some(stamp) = seen {
+            memo.transcripts.insert(
+                id.into(),
+                TranscriptState {
+                    stamp,
+                    clean,
+                    ours: false,
+                    file: None,
+                },
+            );
+        } else {
+            memo.transcripts.remove(id);
+        }
     }
     Ok(())
 }
 fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Result<(), String> {
-    let mut owners = core.session_owners.lock().unwrap();
-    if let Some(owner) = owners.get_mut(id) {
+    let mut owners = lock(&core.session_owners);
+    if let Some(o) = owners.get_mut(id) {
         if reactivate {
-            let (mut memo, _flock) = lock_store(core)?;
+            let (mut memo, _fl) = lock_store(core)?;
             check_transcript(core, &mut memo, id, false)?;
-            owner.detach = false;
+            o.detach = false;
         }
         return Ok(());
     }
-    let (mut memo, _flock) = lock_store(core)?;
-    // A turn start or late write that lost a race with the session's deletion must not bring its lock file back.
-    if memo.removed.contains(id) { return if reactivate { Err(format!("session {id} was deleted")) } else { Ok(()) }; }
+    let (mut memo, _fl) = lock_store(core)?;
+    if memo.removed.contains(id) {
+        return if reactivate {
+            Err(format!("session {id} was deleted"))
+        } else {
+            Ok(())
+        };
+    }
     let path = session_file(core, id, "lock");
-    let file = open_lock_file(&path).map_err(|e| format!("cannot open session lock {}: {e}", path.display()))?;
-    let file = FileLock::try_take(file).map_err(|e| match e {
+    let f = open_lock_file(&path)
+        .map_err(|e| format!("cannot open session lock {}: {e}", path.display()))?;
+    let file = FileLock::try_take(f).map_err(|e| match e {
         fs::TryLockError::WouldBlock => format!("session {id} is already open in another process; close it there or start a new session"),
         fs::TryLockError::Error(e) => format!("cannot lock session {id}: {e}"),
     })?;
-    if validate { check_transcript(core, &mut memo, id, true)?; }
-    if let Ok(Some(metas)) = read_index(core) {
-        if let Some(meta) = metas.iter().find(|m| m.id == id) {
-            memo.listed.insert(id.into(), root_of(meta).into());
-            core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.entry(id.into()).or_default();
-        }
+    if validate {
+        check_transcript(core, &mut memo, id, true)?;
     }
-    owners.insert(id.into(), SessionOwner { _file: file, detach: false });
+    if let Some(m) = read_index(core)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .iter()
+        .find(|m| m.id == id)
+    {
+        memo.listed.insert(id.into(), root_of(m).into());
+        lock(&core.event_log).pending.entry(id.into()).or_default();
+    }
+    owners.insert(
+        id.into(),
+        SessionOwner {
+            _file: file,
+            detach: false,
+        },
+    );
     Ok(())
 }
-struct TranscriptState { stamp: Stamp, clean: bool, ours: bool, file: Option<File> }
+struct TranscriptState {
+    stamp: Stamp,
+    clean: bool,
+    ours: bool,
+    file: Option<File>,
+}
 #[derive(Default)]
 pub(crate) struct StoreMemo {
-    listed: HashMap<String, String>, removed: HashSet<String>, transcripts: HashMap<String, TranscriptState>,
-    usage: HashMap<String, (Stamp, File)>, manifests: HashMap<String, Vec<u8>>,
+    listed: HashMap<String, String>,
+    removed: HashSet<String>,
+    transcripts: HashMap<String, TranscriptState>,
+    usage: HashMap<String, (Stamp, File)>,
+    manifests: HashMap<String, Vec<u8>>,
+}
+impl StoreMemo {
+    fn evict(&mut self, id: &str) {
+        self.listed.remove(id);
+        self.transcripts.remove(id);
+        self.usage.remove(id);
+    }
 }
 #[derive(Default)]
-struct EventBuf { lines: Vec<u8>, stamp: Option<Stamp>, file: Option<File> }
+struct EventBuf {
+    lines: Vec<u8>,
+    stamp: Option<Stamp>,
+    file: Option<File>,
+}
 #[derive(Default)]
-pub(crate) struct EventLog { pending: HashMap<String, EventBuf> }
+pub(crate) struct EventLog {
+    pending: HashMap<String, EventBuf>,
+}
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
-    let Some(buf) = log.pending.get_mut(&envelope.session_id) else { return };
+    let Some(buf) = log.pending.get_mut(&envelope.session_id) else {
+        return;
+    };
     push_event(&mut buf.lines, envelope);
-    if buf.lines.len() >= EVENTS_BATCH { write_events(core, &envelope.session_id, buf); }
+    if buf.lines.len() >= EVENTS_BATCH {
+        write_events(core, &envelope.session_id, buf);
+    }
 }
-pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) -> Vec<AgentEventEnvelope> {
-    let receipts: Vec<_> = events.into_iter().map(|event| AgentEventEnvelope { session_id: id.into(), event }).collect();
-    if let Some(buf) = core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.get_mut(id) {
-        receipts.iter().for_each(|r| push_event(&mut buf.lines, r));
+pub(crate) fn record_receipts(
+    core: &Core,
+    id: &str,
+    events: Vec<AgentEvent>,
+) -> Vec<AgentEventEnvelope> {
+    let rs: Vec<_> = events
+        .into_iter()
+        .map(|event| AgentEventEnvelope {
+            session_id: id.into(),
+            event,
+        })
+        .collect();
+    if let Some(buf) = lock(&core.event_log).pending.get_mut(id) {
+        rs.iter().for_each(|r| push_event(&mut buf.lines, r));
         write_events(core, id, buf);
     }
-    receipts
+    rs
 }
-fn push_event(lines: &mut Vec<u8>, envelope: &AgentEventEnvelope) {
+fn push_event(lines: &mut Vec<u8>, env: &AgentEventEnvelope) {
     let start = lines.len();
-    if envelope.write_json_line(lines).is_ok() {
+    if env.write_json_line(lines).is_ok() {
         lines.push(b'\n');
     } else {
         lines.truncate(start);
     }
 }
 fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
-    if buf.lines.is_empty() { return; }
-    let path = session_file(core, id, "events.jsonl");
-    let mut clean = buf.stamp.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
-    if clean {
-        if let (Some(f), Some(prev)) = (buf.file.as_mut(), buf.stamp) {
-            if let Ok(st) = write_append_rollback(f, prev.2, &buf.lines) {
-                buf.stamp = st;
-                buf.lines.clear();
-                return;
-            }
-            buf.file = None;
-            clean = false;
-        }
-    } else {
-        buf.file = None;
+    if buf.lines.is_empty() {
+        return;
     }
-    let res = append_records_open(&path, EVENTS_HEADER, &buf.lines, false, clean)
-        .or_else(|_| if clean { append_records_open(&path, EVENTS_HEADER, &buf.lines, false, false) } else { Err(String::new()) });
+    let path = session_file(core, id, "events.jsonl");
+    let mut clean = buf
+        .stamp
+        .is_some_and(|p| stamp(&path).is_some_and(|s| s == p && s.2 > 0));
+    if !clean {
+        buf.file = None;
+    } else if let (Some(f), Some(p)) = (buf.file.as_mut(), buf.stamp) {
+        if let Ok(st) = write_append_rollback(f, p.2, &buf.lines) {
+            buf.stamp = st;
+            buf.lines.clear();
+            return;
+        }
+        buf.file = None;
+        clean = false;
+    }
+    let res = append_records_open(&path, EVENTS_HEADER, &buf.lines, false, clean).or_else(|e| {
+        if clean {
+            append_records_open(&path, EVENTS_HEADER, &buf.lines, false, false)
+        } else {
+            Err(e)
+        }
+    });
     buf.lines.clear();
-    (buf.stamp, buf.file) = match res { Ok((s, f, _)) => (s, Some(f)), Err(_) => (None, None) };
+    (buf.stamp, buf.file) = match res {
+        Ok((s, f, _)) => (s, Some(f)),
+        Err(_) => (None, None),
+    };
 }
 #[inline(always)]
 fn scan_json_str(b: &[u8], mut i: usize) -> Option<usize> {
-    let start = i;
-    let mut high = 0u64;
+    let (start, mut high) = (i, 0u64);
     let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
     while i < b.len() {
         while i + 8 <= b.len() {
             let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
             high |= x;
-            let hit = (!x & x.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080)
-                | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
-            if hit == 0 { i += 8; continue; }
+            let ctrl = !x & x.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080;
+            let hit = ctrl | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
+            if hit == 0 {
+                i += 8;
+                continue;
+            }
             i += (hit.trailing_zeros() >> 3) as usize;
             break;
         }
         match *b.get(i)? {
             b'"' => {
-                return ((high & 0x8080_8080_8080_8080) == 0
-                    || std::str::from_utf8(&b[start..i]).is_ok())
-                    .then_some(i + 1);
+                let ok =
+                    high & 0x8080_8080_8080_8080 == 0 || std::str::from_utf8(&b[start..i]).is_ok();
+                return ok.then_some(i + 1);
             }
             b'\\' => {
-                if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) {
-                    i += 2;
-                } else {
+                if !matches!(
+                    b.get(i + 1),
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')
+                ) {
                     return None;
                 }
+                i += 2;
             }
             0x20..=0x7F => i += 1,
-            0x80..=0xFF => { high |= 0x80; i += 1; }
+            0x80..=0xFF => {
+                high |= 0x80;
+                i += 1;
+            }
             _ => return None,
         }
     }
@@ -174,18 +281,28 @@ fn fast_json(b: &[u8], mut i: usize, d: u8) -> Option<usize> {
     match *b.get(i)? {
         b'"' => scan_json_str(b, i + 1),
         b'{' | b'[' if d < 64 => {
-            let (obj, close) = (b[i] == b'{', if b[i] == b'{' { b'}' } else { b']' });
+            let (obj, close) = (b[i] == b'{', b[i] + 2);
             i += 1;
-            if *b.get(i)? == close { return Some(i + 1); }
+            if *b.get(i)? == close {
+                return Some(i + 1);
+            }
             loop {
                 if obj {
-                    if *b.get(i)? != b'"' { return None; }
+                    if *b.get(i)? != b'"' {
+                        return None;
+                    }
                     i = scan_json_str(b, i + 1)?;
-                    if *b.get(i)? != b':' { return None; }
+                    if *b.get(i)? != b':' {
+                        return None;
+                    }
                     i += 1;
                 }
-                i = if *b.get(i)? == b'"' { scan_json_str(b, i + 1)? } else { fast_json(b, i, d + 1)? };
-                match *b.get(i)? { b',' => i += 1, c if c == close => return Some(i + 1), _ => return None }
+                i = fast_json(b, i, d + 1)?;
+                match *b.get(i)? {
+                    b',' => i += 1,
+                    c if c == close => return Some(i + 1),
+                    _ => return None,
+                }
             }
         }
         b't' if b[i..].starts_with(b"true") => Some(i + 4),
@@ -194,14 +311,28 @@ fn fast_json(b: &[u8], mut i: usize, d: u8) -> Option<usize> {
         c @ (b'-' | b'0'..=b'9') => {
             i += usize::from(c == b'-');
             let s = i;
-            if *b.get(i)? == b'0' { i += 1; if b.get(i).is_some_and(u8::is_ascii_digit) { return None; } }
-            else if b[i].is_ascii_digit() { while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; } }
-            else { return None; }
+            let eat = |j: &mut usize| {
+                while b.get(*j).is_some_and(u8::is_ascii_digit) {
+                    *j += 1;
+                }
+            };
+            if *b.get(i)? == b'0' {
+                i += 1;
+                if b.get(i).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            } else if b[i].is_ascii_digit() {
+                eat(&mut i);
+            } else {
+                return None;
+            }
             if b.get(i) == Some(&b'.') {
                 i += 1;
                 let f = i;
-                while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
-                if i == f { return None; }
+                eat(&mut i);
+                if i == f {
+                    return None;
+                }
             }
             (i - s <= 18 && !matches!(b.get(i), Some(b'e' | b'E'))).then_some(i)
         }
@@ -209,96 +340,136 @@ fn fast_json(b: &[u8], mut i: usize, d: u8) -> Option<usize> {
     }
 }
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
-    let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
-    let unwritable = |e: io::Error| format!("cannot write the replay: {e}");
-    let mut reader = io::BufReader::with_capacity(65_536, File::open(path).map_err(unreadable)?);
+    let p = path.display();
+    let rd = |e: io::Error| format!("cannot read {p}: {e}");
+    let wr = |e: io::Error| format!("cannot write the replay: {e}");
+    let mut r = io::BufReader::with_capacity(65_536, File::open(path).map_err(rd)?);
     let mut line = Vec::new();
-    if reader.fill_buf().map_err(unreadable)?.starts_with(EVENTS_HEADER.as_bytes()) {
-        reader.consume(EVENTS_HEADER.len());
+    if r.fill_buf()
+        .map_err(rd)?
+        .starts_with(EVENTS_HEADER.as_bytes())
+    {
+        r.consume(EVENTS_HEADER.len());
     } else {
-        reader.read_until(b'\n', &mut line).map_err(unreadable)?;
-        let hdr = serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line)).ok();
-        match hdr.as_ref().and_then(|h| h.get("format")?.as_str()) {
+        r.read_until(b'\n', &mut line).map_err(rd)?;
+        let hdr =
+            serde_json::from_slice::<serde_json::Value>(line.strip_suffix(b"\n").unwrap_or(&line))
+                .ok();
+        match hdr.as_ref().and_then(|h| h["format"].as_str()) {
             Some(EVENTS_FORMAT) => {}
-            Some(fmt) if fmt.starts_with("openmax-events/") => return Err(format!("{} is an event log in {fmt}; this build replays {EVENTS_FORMAT}", path.display())),
-            _ => return Err(format!("{} is not an openmax event log", path.display())),
+            Some(f) if f.starts_with("openmax-events/") => {
+                return Err(format!(
+                    "{p} is an event log in {f}; this build replays {EVENTS_FORMAT}"
+                ))
+            }
+            _ => return Err(format!("{p} is not an openmax event log")),
         }
     }
     let slow_ok = |rec: &[u8]| {
         let t = rec.trim_ascii_start();
         t.first() == Some(&b'{')
-            && std::str::from_utf8(t).is_ok_and(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok())
+            && std::str::from_utf8(t)
+                .is_ok_and(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok())
     };
-    let mut number = 2usize;
+    let mut num = 2usize;
     loop {
-        let chunk = reader.fill_buf().map_err(unreadable)?;
-        if chunk.is_empty() { break; }
+        let chunk = r.fill_buf().map_err(rd)?;
+        if chunk.is_empty() {
+            break;
+        }
         if let Some(last_nl) = memchr::memrchr(b'\n', chunk) {
-            let (end, mut pos) = (last_nl + 1, 0usize);
+            let (end, mut pos) = (last_nl + 1, 0);
             while pos < end {
-                if chunk.get(pos) == Some(&b'{') {
-                    if let Some(next) = fast_json(&chunk[..end], pos, 0).filter(|&n| chunk.get(n) == Some(&b'\n')) {
-                        number += 1; pos = next + 1; continue;
-                    }
+                let fast = (chunk[pos] == b'{')
+                    .then(|| fast_json(&chunk[..end], pos, 0))
+                    .flatten();
+                if let Some(n) = fast.filter(|&n| chunk.get(n) == Some(&b'\n')) {
+                    num += 1;
+                    pos = n + 1;
+                    continue;
                 }
                 let nl = pos + memchr::memchr(b'\n', &chunk[pos..end]).unwrap();
                 if !slow_ok(&chunk[pos..nl]) {
-                    if pos > 0 { out.write_all(&chunk[..pos]).map_err(unwritable)?; }
-                    return Err(format!("{} is damaged at line {number}", path.display()));
+                    if pos > 0 {
+                        out.write_all(&chunk[..pos]).map_err(wr)?;
+                    }
+                    return Err(format!("{p} is damaged at line {num}"));
                 }
-                number += 1; pos = nl + 1;
+                num += 1;
+                pos = nl + 1;
             }
-            out.write_all(&chunk[..end]).map_err(unwritable)?;
-            reader.consume(end);
+            out.write_all(&chunk[..end]).map_err(wr)?;
+            r.consume(end);
         } else {
             line.clear();
-            if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 { break; }
+            if r.read_until(b'\n', &mut line).map_err(rd)? == 0 {
+                break;
+            }
             let rec = line.strip_suffix(b"\n");
-            if rec.is_none() && is_torn(&line) { break; }
+            if rec.is_none() && is_torn(&line) {
+                break;
+            }
             let rec = rec.unwrap_or(&line);
-            if !slow_ok(rec) { return Err(format!("{} is damaged at line {number}", path.display())); }
-            number += 1;
-            out.write_all(rec).and_then(|()| out.write_all(b"\n")).map_err(unwritable)?;
+            if !slow_ok(rec) {
+                return Err(format!("{p} is damaged at line {num}"));
+            }
+            num += 1;
+            out.write_all(rec)
+                .and_then(|()| out.write_all(b"\n"))
+                .map_err(wr)?;
         }
     }
-    out.flush().map_err(unwritable)
+    out.flush().map_err(wr)
 }
 pub(crate) type Stamp = (u64, u64, u64, SystemTime, (i64, i64));
-fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
+fn stamp_meta(m: &fs::Metadata) -> Option<Stamp> {
     #[cfg(unix)]
-    let (dev, ino, changed) = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec())) };
+    let (dev, ino, chg) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino(), (m.ctime(), m.ctime_nsec()))
+    };
     #[cfg(not(unix))]
-    let (dev, ino, changed) = (0, 0, (0, 0));
-    Some((dev, ino, meta.len(), meta.modified().ok()?, changed))
+    let (dev, ino, chg) = (0, 0, (0, 0));
+    Some((dev, ino, m.len(), m.modified().ok()?, chg))
 }
-pub(crate) fn stamp(path: &Path) -> Option<Stamp> { stamp_meta(&fs::metadata(path).ok()?) }
-fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<TranscriptState>) {
-    match seen { Some(s) => { memo.transcripts.insert(id.into(), s); } None => { memo.transcripts.remove(id); } }
+pub(crate) fn stamp(p: &Path) -> Option<Stamp> {
+    stamp_meta(&fs::metadata(p).ok()?)
 }
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
-    let mut state = core.sessions.try_lock().map_err(|_| "session state is busy; try again")?;
-    let running = core.running.lock().unwrap();
-    let mut owners = core.session_owners.lock().unwrap();
+    let mut state = core
+        .sessions
+        .try_lock()
+        .map_err(|_| "session state is busy; try again")?;
+    let (running, mut owners) = (lock(&core.running), lock(&core.session_owners));
     if running.contains(id) {
-        if let Some(o) = owners.get_mut(id) { o.detach = true; }
+        if let Some(o) = owners.get_mut(id) {
+            o.detach = true;
+        }
     } else {
         state.remove(id);
         release(core, &mut owners, id);
     }
     Ok(())
 }
-pub(crate) fn finish_detach(core: &Core, id: &str, state: &mut HashMap<String, crate::state::SessionData>) {
-    let mut owners = core.session_owners.lock().unwrap();
-    if owners.get(id).is_some_and(|o| o.detach) { state.remove(id); release(core, &mut owners, id); }
+pub(crate) fn finish_detach(
+    core: &Core,
+    id: &str,
+    state: &mut HashMap<String, crate::state::SessionData>,
+) {
+    let mut owners = lock(&core.session_owners);
+    if owners.get(id).is_some_and(|o| o.detach) {
+        state.remove(id);
+        release(core, &mut owners, id);
+    }
 }
 fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
-    let mut memo = core.sessions_lock.lock().unwrap();
+    let mut memo = lock(&core.sessions_lock);
     flush_manifest(&mut memo, core, id);
-    memo.listed.remove(id);
-    memo.transcripts.remove(id);
-    memo.usage.remove(id);
-    let mut log = core.event_log.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut buf) = log.pending.remove(id) { write_events(core, id, &mut buf); }
+    memo.evict(id);
+    let mut log = lock(&core.event_log);
+    if let Some(mut buf) = log.pending.remove(id) {
+        write_events(core, id, &mut buf);
+    }
     drop((log, memo));
     owners.remove(id);
 }
@@ -307,11 +478,29 @@ fn sessions_dir(core: &Core) -> PathBuf {
     let _ = fs::create_dir_all(&dir);
     dir
 }
-fn session_file(core: &Core, id: &str, ext: &str) -> PathBuf { sessions_dir(core).join(format!("{id}.{ext}")) }
-pub fn archive_display(core: &Core, id: &str) -> String { session_file(core, id, "archive.jsonl").display().to_string() }
-pub fn messages_display(core: &Core, id: &str) -> String { session_file(core, id, "messages.json").display().to_string() }
-pub fn compaction_display(core: &Core, id: &str) -> String { session_file(core, id, "compaction.jsonl").display().to_string() }
-pub fn unix_now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+fn session_file(core: &Core, id: &str, ext: &str) -> PathBuf {
+    sessions_dir(core).join(format!("{id}.{ext}"))
+}
+pub fn archive_display(core: &Core, id: &str) -> String {
+    session_file(core, id, "archive.jsonl")
+        .display()
+        .to_string()
+}
+pub fn messages_display(core: &Core, id: &str) -> String {
+    session_file(core, id, "messages.json")
+        .display()
+        .to_string()
+}
+pub fn compaction_display(core: &Core, id: &str) -> String {
+    session_file(core, id, "compaction.jsonl")
+        .display()
+        .to_string()
+}
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub ts: u64,
@@ -336,16 +525,26 @@ pub struct TokenUsage {
     pub cache_write_tokens: Option<u64>,
 }
 pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
-    if !require_owned(core, id) { return; }
-    let mut memo = core.sessions_lock.lock().unwrap();
-    if !still_indexed_locked(&memo, core, id) { return; }
-    let Ok(mut buf) = serde_json::to_vec(record) else { return };
+    if !require_owned(core, id) {
+        return;
+    }
+    let mut memo = lock(&core.sessions_lock);
+    if !still_indexed_locked(&memo, core, id) {
+        return;
+    }
+    let Ok(mut buf) = serde_json::to_vec(record) else {
+        return;
+    };
     buf.push(b'\n');
     let path = session_file(core, id, "usage.jsonl");
     if let Some((prev, f)) = memo.usage.get_mut(id) {
         if stamp(&path) == Some(*prev) {
             if let Ok(st) = write_append_rollback(f, prev.2, &buf) {
-                match st { Some(s) => *prev = s, None => { memo.usage.remove(id); } }
+                if let Some(s) = st {
+                    *prev = s;
+                } else {
+                    memo.usage.remove(id);
+                }
                 return;
             }
         }
@@ -360,132 +559,179 @@ pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     }
 }
 pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
-    let Ok(text) = fs::read_to_string(session_file(core, id, "usage.jsonl")) else { return Vec::new() };
-    text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let Ok(t) = fs::read_to_string(session_file(core, id, "usage.jsonl")) else {
+        return Vec::new();
+    };
+    t.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 pub fn cache_hit_totals(records: &[TokenUsage]) -> Option<(u64, u64)> {
-    let (mut cached, mut prompt, mut reported) = (0u64, 0u64, false);
+    let (mut c, mut p, mut any) = (0u64, 0u64, false);
     for r in records {
-        if let Some(c) = r.cached_tokens {
-            reported = true;
-            (cached, prompt) = (cached.saturating_add(c), prompt.saturating_add(r.prompt_tokens));
+        if let Some(x) = r.cached_tokens {
+            any = true;
+            c = c.saturating_add(x);
+            p = p.saturating_add(r.prompt_tokens);
         }
     }
-    reported.then_some((cached, prompt))
+    any.then_some((c, p))
 }
 pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
-    let text = fs::read_to_string(session_file(core, id, "compaction.jsonl")).ok()?;
-    text.lines().rev().filter(|l| !l.trim().is_empty()).find_map(|l| serde_json::from_str(l).ok())
+    let t = fs::read_to_string(session_file(core, id, "compaction.jsonl")).ok()?;
+    t.lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .find_map(|l| serde_json::from_str(l).ok())
 }
-pub fn save_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
-    let Some(json) = manifest_json(core, id, manifest) else { return };
-    let mut memo = core.sessions_lock.lock().unwrap();
-    memo.manifests.insert(id.into(), json);
-    flush_manifest(&mut memo, core, id);
+pub fn save_manifest(core: &Core, id: &str, m: &crate::registry::RegistryManifest) {
+    defer_manifest(core, id, m);
+    settle_manifest(core, id);
 }
-/// Holds a new session's first manifest in the memo until `settle_manifest`
-/// writes it, or whatever takes the memo to write the session's transcript,
-/// fork it, release it or end its turn writes it first.
-pub(crate) fn defer_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
-    let Some(json) = manifest_json(core, id, manifest) else { return };
-    core.sessions_lock.lock().unwrap().manifests.insert(id.into(), json);
-}
-fn manifest_json(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) -> Option<Vec<u8>> {
-    if !require_owned(core, id) { return None; }
-    serde_json::to_vec_pretty(manifest).ok()
-}
-fn flush_manifest(memo: &mut StoreMemo, core: &Core, id: &str) {
-    let Some(json) = memo.manifests.remove(id) else { return };
-    if !still_indexed_locked(memo, core, id) { return; }
-    if let Err(e) = write_atomic(&session_file(core, id, "manifest.json"), json) {
-        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist registry manifest: {e}") });
+pub(crate) fn defer_manifest(core: &Core, id: &str, m: &crate::registry::RegistryManifest) {
+    if require_owned(core, id) {
+        if let Ok(json) = serde_json::to_vec_pretty(m) {
+            lock(&core.sessions_lock).manifests.insert(id.into(), json);
+        }
     }
 }
-pub(crate) fn settle_manifest(core: &Core, id: &str) { flush_manifest(&mut core.sessions_lock.lock().unwrap(), core, id); }
+fn flush_manifest(memo: &mut StoreMemo, core: &Core, id: &str) {
+    let Some(json) = memo.manifests.remove(id) else {
+        return;
+    };
+    if !still_indexed_locked(memo, core, id) {
+        return;
+    }
+    if let Err(e) = write_atomic(&session_file(core, id, "manifest.json"), json) {
+        core.send_agent(
+            id,
+            AgentEvent::Error {
+                message: format!("warning: failed to persist registry manifest: {e}"),
+            },
+        );
+    }
+}
+pub(crate) fn settle_manifest(core: &Core, id: &str) {
+    flush_manifest(&mut lock(&core.sessions_lock), core, id);
+}
 pub fn load_manifest(core: &Core, id: &str) -> Option<crate::registry::RegistryManifest> {
-    fs::read_to_string(session_file(core, id, "manifest.json")).ok()
-        .and_then(|s| serde_json::from_str::<crate::registry::RegistryManifest>(&s).ok())
+    let s = fs::read_to_string(session_file(core, id, "manifest.json")).ok()?;
+    serde_json::from_str::<crate::registry::RegistryManifest>(&s)
+        .ok()
         .filter(|m| m.version == crate::registry::MANIFEST_VERSION)
 }
-pub fn index_diagnostic(core: &Core) -> Option<String> { load_index_checked(core).err() }
+pub fn index_diagnostic(core: &Core) -> Option<String> {
+    load_index_checked(core).err()
+}
 pub fn refusal_with_repair(core: &Core, reason: String) -> String {
     match read_index(core) {
-        Err(damage) if damage == reason => format!("{reason}; run openmax --check for the repair"),
+        Err(d) if d == reason => format!("{reason}; run openmax --check for the repair"),
         _ => reason,
     }
 }
 pub(crate) fn index_damage(data_dir: &Path) -> Option<(PathBuf, String)> {
-    let path = data_dir.join("sessions").join("index.json");
-    read_index_at(&path).err().map(|reason| (path, reason))
+    let p = data_dir.join("sessions").join("index.json");
+    read_index_at(&p).err().map(|r| (p, r))
 }
-fn read_index(core: &Core) -> Result<Option<Vec<SessionMeta>>, String> { read_index_at(&sessions_dir(core).join("index.json")) }
-fn read_index_at(path: &Path) -> Result<Option<Vec<SessionMeta>>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("session index {} is unreadable ({e})", path.display())),
-    };
-    #[cfg(any(test, feature = "test-hooks"))]
-    INDEX_BYTES_READ.with(|read| read.set(read.get() + text.len()));
-    serde_json::from_str(&text).map(Some).map_err(|e| format!("session index {} does not parse ({e})", path.display()))
+fn read_index(core: &Core) -> Result<Option<Vec<SessionMeta>>, String> {
+    read_index_at(&sessions_dir(core).join("index.json"))
 }
-fn load_index_checked(core: &Core) -> Result<Vec<SessionMeta>, String> {
-    let _store = lock_store(core)?;
+fn index_or_empty(core: &Core) -> Result<Vec<SessionMeta>, String> {
     read_index(core).map(Option::unwrap_or_default)
 }
-fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, String> {
-    if memo.removed.contains(id) { return Ok(false); }
-    if memo.listed.contains_key(id) { return Ok(true); }
-    Ok(read_index(core)?.unwrap_or_default().iter().any(|m| m.id == id))
+fn read_index_at(path: &Path) -> Result<Option<Vec<SessionMeta>>, String> {
+    let p = path.display();
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("session index {p} is unreadable ({e})")),
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    INDEX_BYTES_READ.with(|r| r.set(r.get() + text.len()));
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("session index {p} does not parse ({e})"))
 }
-fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool { matches!(indexed_locked(memo, core, id), Ok(true)) }
+fn load_index_checked(core: &Core) -> Result<Vec<SessionMeta>, String> {
+    let _s = lock_store(core)?;
+    index_or_empty(core)
+}
+fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, String> {
+    if memo.removed.contains(id) {
+        return Ok(false);
+    }
+    if memo.listed.contains_key(id) {
+        return Ok(true);
+    }
+    Ok(index_or_empty(core)?.iter().any(|m| m.id == id))
+}
+fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool {
+    matches!(indexed_locked(memo, core, id), Ok(true))
+}
 fn save_index(core: &Core, metas: &[SessionMeta]) -> Result<(), String> {
-    write_atomic(&sessions_dir(core).join("index.json"), serde_json::to_vec(metas).map_err(|e| e.to_string())?)
+    write_atomic(
+        &sessions_dir(core).join("index.json"),
+        serde_json::to_vec(metas).map_err(|e| e.to_string())?,
+    )
 }
 pub(crate) struct FileLock(File);
 impl FileLock {
-    pub(crate) fn wait(file: File) -> io::Result<Self> { file.lock()?; Ok(Self(file)) }
-    pub(crate) fn try_take(file: File) -> Result<Self, fs::TryLockError> { file.try_lock()?; Ok(Self(file)) }
+    pub(crate) fn wait(f: File) -> io::Result<Self> {
+        f.lock()?;
+        Ok(Self(f))
+    }
+    pub(crate) fn try_take(f: File) -> Result<Self, fs::TryLockError> {
+        f.try_lock()?;
+        Ok(Self(f))
+    }
 }
-impl Drop for FileLock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 fn with_index<R>(core: &Core, f: impl FnOnce(&mut Vec<SessionMeta>) -> R) -> Result<R, String> {
-    let _store = lock_store(core)?;
-    let mut metas = read_index(core)?.unwrap_or_default();
-    let result = f(&mut metas);
+    let _s = lock_store(core)?;
+    let mut metas = index_or_empty(core)?;
+    let r = f(&mut metas);
     save_index(core, &metas)?;
-    Ok(result)
+    Ok(r)
 }
 fn lock_store(core: &Core) -> Result<(std::sync::MutexGuard<'_, StoreMemo>, FileLock), String> {
     #[cfg(any(test, feature = "test-hooks"))]
     STORE_LOCKS.with(|n| n.set(n.get() + 1));
-    let guard = core.sessions_lock.lock().unwrap();
-    let path = sessions_dir(core).join("index.lock");
-    let file = open_lock_file(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let flock = FileLock::wait(file).map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok((guard, flock))
+    Ok((
+        lock(&core.sessions_lock),
+        lock_wait(&sessions_dir(core).join("index.lock"))?,
+    ))
 }
-pub(crate) fn shifted_resume_points(points: &[u64], before: usize, after: usize, head: usize) -> Vec<u64> {
-    let h = head as u64;
-    let mut out: Vec<u64> = points.iter().map(|&p| {
-        if p < h { p } else if after <= before { p.saturating_sub((before - after) as u64).max(h + 1) } else { p.saturating_add((after - before) as u64) }
-    }).collect();
+pub(crate) fn shifted_resume_points(
+    points: &[u64],
+    before: usize,
+    after: usize,
+    head: usize,
+) -> Vec<u64> {
+    let (h, mut out) = (head as u64, Vec::with_capacity(points.len()));
+    for &p in points {
+        let q = if p < h {
+            p
+        } else if after <= before {
+            p.saturating_sub((before - after) as u64).max(h + 1)
+        } else {
+            p.saturating_add((after - before) as u64)
+        };
+        out.push(q);
+    }
     out.sort_unstable();
     out.dedup();
     out
 }
-pub(crate) fn commit_compaction(
-    core: &Core, id: &str, messages: &[ChatMessage], archive: &[ChatMessage],
-    record: Option<&CompactionRecord>, before_len: usize, head: usize,
-) -> Result<(), String> {
-    ensure_owned(core, id)?;
-    let (mut memo, _flock) = lock_store(core)?;
-    flush_manifest(&mut memo, core, id);
-    let Ok(Some(mut metas)) = read_index(core) else { return Err("compaction requires a readable session index".into()); };
-    let pos = metas.iter().position(|m| m.id == id).ok_or("compaction session was deleted")?;
-    load_messages_locked(core, id)?;
-    let rollback_append = |entry: Option<(PathBuf, File, u64, bool)>| {
-        if let Some((path, file, keep, existed)) = entry {
-            #[expect(clippy::disallowed_methods, reason = "rolls back uncommitted compaction append on transaction failure")]
+struct RollbackGuard(Vec<(PathBuf, File, u64, bool)>);
+impl RollbackGuard {
+    fn rollback(&mut self) {
+        for (path, file, keep, existed) in self.0.drain(..).rev() {
+            #[expect(clippy::disallowed_methods, reason = "compaction rollback")]
             let _ = file.set_len(keep);
             if !existed && keep == 0 {
                 drop(file);
@@ -495,79 +741,135 @@ pub(crate) fn commit_compaction(
             }
             let _ = sync_dir(parent_dir(&path));
         }
+    }
+}
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+pub(crate) fn commit_compaction(
+    core: &Core,
+    id: &str,
+    messages: &[ChatMessage],
+    archive: &[ChatMessage],
+    record: Option<&CompactionRecord>,
+    before_len: usize,
+    head: usize,
+) -> Result<(), String> {
+    ensure_owned(core, id)?;
+    let (mut memo, _fl) = lock_store(core)?;
+    flush_manifest(&mut memo, core, id);
+    let Ok(Some(mut metas)) = read_index(core) else {
+        return Err("compaction requires a readable session index".into());
     };
-    let arch_rb = if !archive.is_empty() {
-        let path = session_file(core, id, "archive.jsonl");
-        let existed = path.exists();
-        let (_, file, keep) = append_records_open(&path, "", &serialize_jsonl(archive)?, true, false)?;
-        Some((path, file, keep, existed))
-    } else { None };
-    let comp_rb = if let Some(record) = record {
-        let path = session_file(core, id, "compaction.jsonl");
-        let existed = path.exists();
-        let mut line = match serde_json::to_vec(record) {
-            Ok(v) => v,
-            Err(e) => { rollback_append(arch_rb); return Err(e.to_string()); }
-        };
+    let pos = metas
+        .iter()
+        .position(|m| m.id == id)
+        .ok_or("compaction session was deleted")?;
+    let msg_path = session_file(core, id, "messages.json");
+    scan_transcript(&msg_path, true)?;
+    let mut rb = RollbackGuard(Vec::new());
+    let mut rec_append = |ext: &str, bytes: &[u8]| -> Result<(), String> {
+        let p = session_file(core, id, ext);
+        let existed = p.exists();
+        let (_, f, keep) =
+            append_records_open(&p, "", bytes, true, false).map_err(|e| e.to_string())?;
+        rb.0.push((p, f, keep, existed));
+        Ok(())
+    };
+    if !archive.is_empty() {
+        rec_append("archive.jsonl", &serialize_jsonl(archive)?)?;
+    }
+    if let Some(r) = record {
+        let mut line = serde_json::to_vec(r).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        match append_records_open(&path, "", &line, true, false) {
-            Ok((_, file, keep)) => Some((path, file, keep, existed)),
-            Err(e) => { rollback_append(arch_rb); return Err(e); }
-        }
-    } else { None };
-    let before = (metas[pos].resume_points.clone(), metas[pos].turn_ends.clone());
+        rec_append("compaction.jsonl", &line)?;
+    }
+    let before = (
+        metas[pos].resume_points.clone(),
+        metas[pos].turn_ends.clone(),
+    );
     metas[pos].resume_points = shifted_resume_points(&before.0, before_len, messages.len(), head);
-    metas[pos].turn_ends = before.1.as_deref().map(|e| shifted_resume_points(e, before_len, messages.len(), head));
+    metas[pos].turn_ends = before
+        .1
+        .as_deref()
+        .map(|e| shifted_resume_points(e, before_len, messages.len(), head));
     #[cfg(test)]
     if FAIL_COMPACTION_INDEX_WRITE.with(|f| f.replace(false)) {
-        rollback_append(comp_rb);
-        rollback_append(arch_rb);
         return Err("injected compaction index failure".into());
     }
-    if let Err(e) = save_index(core, &metas) {
-        rollback_append(comp_rb);
-        rollback_append(arch_rb);
-        return Err(e);
-    }
+    save_index(core, &metas)?;
     memo.transcripts.remove(id);
-    let msg_path = session_file(core, id, "messages.json");
-    #[cfg(test)]
-    let pre = if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) { Err("injected compaction transcript failure".into()) } else { Ok(()) };
-    #[cfg(not(test))]
-    let pre: Result<(), String> = Ok(());
-    if let Err(error) = pre.and_then(|()| write_atomic(&msg_path, serialize_jsonl(messages)?)) {
-        rollback_append(comp_rb);
-        rollback_append(arch_rb);
+    let write_res = (|| {
+        #[cfg(test)]
+        if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) {
+            return Err("injected compaction transcript failure".into());
+        }
+        write_atomic(&msg_path, serialize_jsonl(messages)?)
+    })();
+    if let Err(err) = write_res {
+        rb.rollback();
         (metas[pos].resume_points, metas[pos].turn_ends) = before;
-        return Err(match save_index(core, &metas) {
-            Ok(()) => error,
-            Err(r) => format!("{error}; the replay boundaries could not be restored either: {r}"),
-        });
+        return match save_index(core, &metas) {
+            Ok(()) => Err(err),
+            Err(r) => Err(format!(
+                "{err}; the replay boundaries could not be restored either: {r}"
+            )),
+        };
     }
-    remember_transcript(&mut memo, id, stamp(&msg_path).map(|s| TranscriptState { stamp: s, clean: !messages.is_empty(), ours: true, file: None }));
+    rb.0.clear();
+    if let Some(stamp) = stamp(&msg_path) {
+        memo.transcripts.insert(
+            id.into(),
+            TranscriptState {
+                stamp,
+                clean: !messages.is_empty(),
+                ours: true,
+                file: None,
+            },
+        );
+    }
     Ok(())
 }
-fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     replace_atomic(path, bytes.as_ref(), 0o666, |_| Ok(())).map_err(|e| e.to_string())?;
-    sync_dir(parent_dir(path)).map_err(|e| e.to_string())?;
-    Ok(())
+    sync_dir(parent_dir(path)).map_err(|e| e.to_string())
 }
 pub(crate) fn replace_atomic(
-    path: &Path, bytes: &[u8], mode: u32, prepare: impl FnOnce(&File) -> io::Result<()>,
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    prepare: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     replace_atomic_opts(path, bytes, mode, true, prepare)
 }
 pub(crate) fn replace_atomic_opts(
-    path: &Path, bytes: &[u8], mode: u32, do_sync: bool, prepare: impl FnOnce(&File) -> io::Result<()>,
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    do_sync: bool,
+    prepare: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seed = *SEED.get_or_init(|| u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap()));
+    let seed = *SEED.get_or_init(|| {
+        u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap())
+    });
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut base = path.file_name().ok_or_else(|| io::Error::other("path has no file name"))?.to_string_lossy().into_owned();
-    base.truncate(crate::text::floor_char_boundary(&base, 64));
-    let tmp = parent_dir(path).join(format!("{base}.{seed:016x}{seq:08x}.tmp"));
+    let raw = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("path has no file name"))?
+        .to_string_lossy();
+    let tmp = parent_dir(path).join(format!(
+        "{}.{seed:016x}{seq:08x}.tmp",
+        crate::util::truncate_bytes(&raw, 64)
+    ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -578,85 +880,108 @@ pub(crate) fn replace_atomic_opts(
     let done = (|| {
         prepare(&file)?;
         file.write_all(bytes)?;
-        if do_sync { sync(&file, &tmp)?; }
+        if do_sync {
+            sync(&file, &tmp)?;
+        }
         drop(file);
         #[cfg(not(unix))]
-        if path.is_dir() { return Err(io::Error::other(format!("{} is a directory", path.display()))); }
+        if path.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is a directory",
+                path.display()
+            )));
+        }
         fs::rename(&tmp, path)
     })();
-    done.inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+    done.inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
-pub(crate) fn sync(file: &File, path: &Path) -> io::Result<()> { sync_device(file, path).map_err(|e| cannot_sync(e, path)) }
+pub(crate) fn sync(file: &File, path: &Path) -> io::Result<()> {
+    sync_device(file, path).map_err(|e| cannot_sync(e, path))
+}
 fn sync_device(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
-    SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
+    SYNCED.with(|s| s.borrow_mut().push(path.to_path_buf()));
     #[cfg(test)]
     SYNC_LOG.lock().unwrap().push(path.to_path_buf());
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = path;
-    if cfg!(test) { return Ok(()); }
+    if cfg!(test) {
+        return Ok(());
+    }
     #[cfg(target_vendor = "apple")]
     {
-        use std::os::fd::AsRawFd;
-        let fd = file.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) != -1 || libc::fsync(fd) != -1 } { Ok(()) }
-        else { Err(io::Error::last_os_error()) }
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+        if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) != -1 || libc::fsync(fd) != -1 } {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
     #[cfg(not(target_vendor = "apple"))]
     file.sync_all()
 }
-fn cannot_sync(e: io::Error, path: &Path) -> io::Error { io::Error::new(e.kind(), format!("cannot sync {}: {e}", path.display())) }
+fn cannot_sync(e: io::Error, path: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("cannot sync {}: {e}", path.display()))
+}
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    if !cfg!(unix) { return Ok(()); }
+    if !cfg!(unix) {
+        return Ok(());
+    }
     let synced = sync_device(&File::open(dir).map_err(|e| cannot_sync(e, dir))?, dir);
     #[cfg(test)]
-    let synced = FAIL_DIR_SYNC.with(|f| f.get()).map_or(synced, |c| Err(io::Error::from_raw_os_error(c)));
+    let synced = FAIL_DIR_SYNC
+        .with(|f| f.get())
+        .map_or(synced, |c| Err(io::Error::from_raw_os_error(c)));
     #[cfg(unix)]
-    let unsupported = [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM, libc::EROFS];
+    #[allow(unreachable_patterns)]
+    let ign = |c| {
+        matches!(
+            c,
+            libc::EINVAL
+                | libc::EBADF
+                | libc::ENOTSUP
+                | libc::EOPNOTSUPP
+                | libc::EPERM
+                | libc::EROFS
+        )
+    };
     #[cfg(not(unix))]
-    let unsupported: [i32; 0] = [];
+    let ign = |_| false;
     match synced {
-        Err(e) if !e.raw_os_error().is_some_and(|c| unsupported.contains(&c)) => Err(cannot_sync(e, dir)),
+        Err(e) if !e.raw_os_error().is_some_and(ign) => Err(cannot_sync(e, dir)),
         _ => Ok(()),
     }
 }
 fn estimate_jsonl_bytes(messages: &[ChatMessage]) -> usize {
-    messages.iter().fold(0usize, |acc, m| {
-        let str_bytes = m.role.len()
-            .saturating_add(m.content.as_deref().map_or(0, str::len))
-            .saturating_add(m.tool_call_id.as_deref().map_or(0, str::len))
-            .saturating_add(m.reasoning_content.as_deref().map_or(0, str::len))
-            .saturating_add(m.reasoning.as_deref().map_or(0, str::len))
-            .saturating_add(m.reasoning_origin.as_deref().map_or(0, str::len))
-            .saturating_add(m.effort.as_deref().map_or(0, str::len))
-            .saturating_add(m.archived_tool_output.as_deref().map_or(0, str::len))
-            .saturating_add(m.tool_calls.as_deref().map_or(0, |cs| {
-                cs.iter().fold(0usize, |a, c| {
-                    a.saturating_add(c.id.len())
-                        .saturating_add(c.kind.len())
-                        .saturating_add(c.function.name.len())
-                        .saturating_add(c.function.arguments.len())
-                })
-            }));
-        let raw_bytes = m.reasoning_details.as_deref().map_or(0, |r| r.get().len())
-            .saturating_add(m.tool_calls.as_deref().map_or(0, |cs| {
-                cs.iter().filter_map(|c| c.extra_content.as_deref()).map(|e| e.get().len()).sum()
-            }))
-            .saturating_add(m.images.as_deref().map_or(0, |imgs| {
-                imgs.iter().fold(0usize, |a, im| {
-                    a.saturating_add(64)
-                        .saturating_add(im.mime.len())
-                        .saturating_add(im.data.len())
-                        .saturating_add(im.label.as_deref().map_or(0, str::len))
-                })
-            }));
-        let tc_overhead = m.tool_calls.as_deref().map_or(0, |cs| 24 + cs.len() * 72);
-        acc.saturating_add(160)
-            .saturating_add(tc_overhead)
-            .saturating_add(str_bytes)
-            .saturating_add(str_bytes >> 3)
-            .saturating_add(raw_bytes)
-    })
+    let (mut tot, opt) = (0usize, |s: &Option<String>| {
+        s.as_deref().map_or(0, str::len)
+    });
+    for m in messages {
+        let mut s =
+            m.role.len() + opt(&m.content) + opt(&m.tool_call_id) + opt(&m.reasoning_content);
+        s += opt(&m.reasoning)
+            + opt(&m.reasoning_origin)
+            + opt(&m.effort)
+            + opt(&m.archived_tool_output);
+        let (mut raw, mut tc) = (
+            m.reasoning_details.as_deref().map_or(0, |r| r.get().len()),
+            0usize,
+        );
+        if let Some(cs) = m.tool_calls.as_deref() {
+            tc = 24 + cs.len() * 72;
+            for c in cs {
+                s += c.id.len() + c.kind.len() + c.function.name.len() + c.function.arguments.len();
+                raw += c.extra_content.as_deref().map_or(0, |e| e.get().len());
+            }
+        }
+        for im in m.images.as_deref().unwrap_or(&[]) {
+            raw += 64 + im.mime.len() + im.data.len() + opt(&im.label);
+        }
+        tot = tot.saturating_add(160 + tc + s + (s >> 3) + raw);
+    }
+    tot
 }
 fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(estimate_jsonl_bytes(messages));
@@ -687,52 +1012,75 @@ fn write_append_rollback(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result
     match res {
         Ok(meta) => Ok(stamp_meta(&meta)),
         Err(e) => {
-            #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
+            #[expect(clippy::disallowed_methods, reason = "append rollback")]
             let _ = file.set_len(keep);
             Err(e)
         }
     }
 }
-fn append_records_open(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(Option<Stamp>, File, u64), String> {
-    (|| -> io::Result<(Option<Stamp>, File, u64)> {
-        let mut file = OpenOptions::new().create(!clean).append(true).read(true).open(path)?;
-        let len = file.metadata()?.len();
-        let (mut keep, mut need_nl) = (len, false);
-        let fast_clean = clean && len > 0 && {
-            let mut last = [0u8; 1];
-            file.seek(SeekFrom::Start(len - 1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] == b'\n'
-        };
-        if !fast_clean {
-            let (mut block, mut end, mut start) = ([0u8; 4096], len, 0u64);
-            while end > 0 {
-                let begin = end.saturating_sub(block.len() as u64);
-                let part = &mut block[..(end - begin) as usize];
-                file.seek(SeekFrom::Start(begin))?;
-                file.read_exact(part)?;
-                if let Some(i) = part.iter().rposition(|&b| b == b'\n') { start = begin + i as u64 + 1; break; }
-                end = begin;
+fn append_records_open(
+    path: &Path,
+    opening: &str,
+    text: &[u8],
+    ordered: bool,
+    clean: bool,
+) -> io::Result<(Option<Stamp>, File, u64)> {
+    let mut file = OpenOptions::new()
+        .create(!clean)
+        .append(true)
+        .read(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let (mut keep, mut need_nl) = (len, false);
+    let fast_clean = clean && len > 0 && {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::Start(len - 1)).is_ok()
+            && file.read_exact(&mut last).is_ok()
+            && last[0] == b'\n'
+    };
+    if !fast_clean {
+        let (mut block, mut end, mut start) = ([0u8; 4096], len, 0u64);
+        while end > 0 {
+            let begin = end.saturating_sub(4096);
+            let part = &mut block[..(end - begin) as usize];
+            file.seek(SeekFrom::Start(begin))?;
+            file.read_exact(part)?;
+            if let Some(i) = memchr::memrchr(b'\n', part) {
+                start = begin + i as u64 + 1;
+                break;
             }
-            if start < len {
-                let mut line = Vec::new();
-                file.seek(SeekFrom::Start(start))?;
-                file.read_to_end(&mut line)?;
-                if is_torn(&line) {
-                    #[expect(clippy::disallowed_methods, reason = "cuts only a torn last line, which holds no record")]
-                    file.set_len(start)?;
-                    keep = start;
-                } else { need_nl = true; }
+            end = begin;
+        }
+        if start < len {
+            let mut line = Vec::new();
+            file.seek(SeekFrom::Start(start))?;
+            file.read_to_end(&mut line)?;
+            if is_torn(&line) {
+                #[expect(clippy::disallowed_methods, reason = "cut torn tail")]
+                file.set_len(start)?;
+                keep = start;
+            } else {
+                need_nl = true;
             }
         }
-        let prefix = if keep == 0 { opening.as_bytes() } else { b"" };
-        let st = if !need_nl && prefix.is_empty() {
-            write_append_rollback(&mut file, keep, text)?
-        } else {
-            let buf: Vec<u8> = need_nl.then_some(&b"\n"[..]).into_iter().chain([prefix, text]).flatten().copied().collect();
-            write_append_rollback(&mut file, keep, &buf)?
-        };
-        if ordered { sync(&file, path)?; sync_dir(parent_dir(path))?; }
-        Ok((st, file, keep))
-    })().map_err(|e| e.to_string())
+    }
+    let prefix = if keep == 0 { opening.as_bytes() } else { b"" };
+    let st = if !need_nl && prefix.is_empty() {
+        write_append_rollback(&mut file, keep, text)?
+    } else {
+        let mut buf = Vec::with_capacity(usize::from(need_nl) + prefix.len() + text.len());
+        if need_nl {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(text);
+        write_append_rollback(&mut file, keep, &buf)?
+    };
+    if ordered {
+        sync(&file, path)?;
+        sync_dir(parent_dir(path))?;
+    }
+    Ok((st, file, keep))
 }
 fn is_torn(line: &[u8]) -> bool {
     let end = line.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
@@ -740,47 +1088,78 @@ fn is_torn(line: &[u8]) -> bool {
 }
 pub fn list(core: &Core, project: &str) -> Result<Vec<SessionMeta>, String> {
     let wanted = crate::state::canonical_root(Path::new(project));
-    let mut metas: Vec<_> = load_index_checked(core)?.into_iter().enumerate()
-        .filter(|(_, m)| m.project == project || Path::new(&m.project) == wanted.as_path()).collect();
+    let all = load_index_checked(core)?;
+    let mut metas: Vec<_> = all
+        .into_iter()
+        .enumerate()
+        .filter(|(_, m)| m.project == project || Path::new(&m.project) == wanted.as_path())
+        .collect();
     metas.sort_by_key(|(i, m)| std::cmp::Reverse((m.updated_at, *i)));
     Ok(metas.into_iter().map(|(_, m)| m).collect())
 }
-pub fn latest(core: &Core, project: &str) -> Result<Option<SessionMeta>, String> { Ok(list(core, project)?.into_iter().next()) }
+pub fn latest(core: &Core, project: &str) -> Result<Option<SessionMeta>, String> {
+    Ok(list(core, project)?.into_iter().next())
+}
 pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
     let now = unix_now();
     let meta = SessionMeta {
-        id: uuid::Uuid::new_v4().to_string(), project, title: UNTITLED.into(), created_at: now, updated_at: now,
-        resume_points: Vec::new(), forked_from: None, turn_ends: Some(Vec::new()),
+        id: uuid::Uuid::new_v4().to_string(),
+        project,
+        title: UNTITLED.into(),
+        created_at: now,
+        updated_at: now,
+        resume_points: Vec::new(),
+        forked_from: None,
+        turn_ends: Some(Vec::new()),
     };
-    let m = meta.clone();
-    with_index(core, move |metas| metas.push(m))?;
+    with_index(core, |metas| metas.push(meta.clone()))?;
     Ok(meta)
 }
 pub fn rewind_history(core: &Core, id: &str) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
-    let _store = lock_store(core)?;
-    let metas = read_index(core)?.unwrap_or_default();
-    let parent = metas.iter().find(|m| m.id == id).ok_or_else(|| format!("no session {id} to rewind"))?;
+    let _s = lock_store(core)?;
+    let metas = index_or_empty(core)?;
+    let parent = metas
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("no session {id} to rewind"))?;
     fork_history(core, parent)
 }
-fn fork_history(core: &Core, parent: &SessionMeta) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
-    let messages = load_messages_locked(core, &parent.id)?.map_or_else(Vec::new, |(m, _)| m);
+fn fork_history(
+    core: &Core,
+    parent: &SessionMeta,
+) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
+    let messages = scan_transcript(&session_file(core, &parent.id, "messages.json"), true)?
+        .map_or_else(Vec::new, |(m, _)| m);
     let ends = turn_ends(parent.turn_ends.as_deref(), &messages);
     Ok((messages, ends))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForkAt { End, Turn(usize) }
+pub enum ForkAt {
+    End,
+    Turn(usize),
+}
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
-    let (mut memo, _flock) = lock_store(core)?;
+    let (mut memo, _fl) = lock_store(core)?;
     flush_manifest(&mut memo, core, parent_id);
-    let mut metas = read_index(core)?.unwrap_or_default();
-    let parent = metas.iter().find(|m| m.id == parent_id).ok_or_else(|| format!("no session {parent_id} to fork"))?;
+    let mut metas = index_or_empty(core)?;
+    let parent = metas
+        .iter()
+        .find(|m| m.id == parent_id)
+        .ok_or_else(|| format!("no session {parent_id} to fork"))?;
     let (messages, ends) = fork_history(core, parent)?;
     let cut = match at {
         ForkAt::End => messages.len(),
-        ForkAt::Turn(n) => n.checked_sub(1).and_then(|i| ends.get(i)).copied()
+        ForkAt::Turn(n) => n
+            .checked_sub(1)
+            .and_then(|i| ends.get(i))
+            .copied()
             .ok_or_else(|| format!("no turn {n} to rewind to; the session has {}", ends.len()))?,
     };
-    if cut == 0 { return Err(format!("nothing to fork: session {parent_id} has no message yet")); }
+    if cut == 0 {
+        return Err(format!(
+            "nothing to fork: session {parent_id} has no message yet"
+        ));
+    }
     let mut copy = Vec::new();
     for ext in ["manifest.json", "compaction.jsonl"] {
         let p = session_file(core, parent_id, ext);
@@ -791,49 +1170,109 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
         }
     }
     let (at, now) = (cut as u64, unix_now());
+    let resume_points = parent
+        .resume_points
+        .iter()
+        .copied()
+        .filter(|&p| p < at)
+        .collect();
+    let forked_from = Some(ForkedFrom {
+        parent_id: parent_id.into(),
+        message_index: at,
+        root_id: Some(root_of(parent).into()),
+    });
+    let turn_ends = Some(
+        ends.into_iter()
+            .filter(|&e| e <= cut)
+            .map(|e| e as u64)
+            .collect(),
+    );
     let child = SessionMeta {
-        id: uuid::Uuid::new_v4().to_string(), project: parent.project.clone(), title: parent.title.clone(),
-        created_at: now, updated_at: now,
-        resume_points: parent.resume_points.iter().copied().filter(|&p| p < at).collect(),
-        forked_from: Some(ForkedFrom { parent_id: parent_id.into(), message_index: at, root_id: Some(root_of(parent).into()) }),
-        turn_ends: Some(ends.into_iter().filter(|&e| e <= cut).map(|e| e as u64).collect()),
+        id: uuid::Uuid::new_v4().to_string(),
+        project: parent.project.clone(),
+        title: parent.title.clone(),
+        created_at: now,
+        updated_at: now,
+        resume_points,
+        forked_from,
+        turn_ends,
     };
-    write_atomic(&session_file(core, &child.id, "messages.json"), serialize_jsonl(&messages[..cut])?)?;
-    for (ext, b) in copy { write_atomic(&session_file(core, &child.id, ext), b)?; }
+    write_atomic(
+        &session_file(core, &child.id, "messages.json"),
+        serialize_jsonl(&messages[..cut])?,
+    )?;
+    for (ext, b) in copy {
+        write_atomic(&session_file(core, &child.id, ext), b)?;
+    }
     metas.push(child.clone());
     save_index(core, &metas)?;
     Ok(child)
 }
 pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usize> {
     let len = messages.len();
-    let Some(recorded) = recorded else {
-        let opens: Vec<_> = (0..len).filter(|&i| messages[i].role == "user" && (i == 0 || messages[i - 1].role != "user")).collect();
-        return opens.iter().skip(1).copied().chain(opens.first().map(|_| len)).collect();
+    let Some(rec) = recorded else {
+        let opens: Vec<_> = (0..len)
+            .filter(|&i| messages[i].role == "user" && (i == 0 || messages[i - 1].role != "user"))
+            .collect();
+        let mut out = if opens.len() > 1 {
+            opens[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if !opens.is_empty() {
+            out.push(len);
+        }
+        return out;
     };
-    let mut ends: Vec<_> = recorded.iter().map(|&e| e as usize).filter(|&e| e > 0 && e <= len).collect();
+    let mut ends: Vec<_> = rec
+        .iter()
+        .filter_map(|&e| (e > 0 && e as usize <= len).then_some(e as usize))
+        .collect();
     ends.sort_unstable();
     ends.dedup();
-    if messages[ends.last().copied().unwrap_or(0)..].iter().any(|m| m.role == "user" && !m.harness_note) { ends.push(len); }
+    if messages[ends.last().copied().unwrap_or(0)..]
+        .iter()
+        .any(|m| m.role == "user" && !m.harness_note)
+    {
+        ends.push(len);
+    }
     ends
 }
-pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> { load_index_checked(core).unwrap_or_default().into_iter().find(|m| m.id == id) }
+pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> {
+    load_index_checked(core)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| m.id == id)
+}
 pub(crate) fn conversation_root(core: &Core, id: &str) -> String {
-    core.sessions_lock.lock().unwrap().listed.get(id).cloned().unwrap_or_else(|| id.into())
+    lock(&core.sessions_lock)
+        .listed
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| id.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResumeEdit { Insert(u64), Remove(u64) }
+pub enum ResumeEdit {
+    Insert(u64),
+    Remove(u64),
+}
 pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result<(), String> {
     ensure_owned(core, id)?;
     with_index(core, |metas| {
-        let Some(m) = metas.iter_mut().find(|m| m.id == id) else { return };
-        for points in std::iter::once(&mut m.resume_points).chain(m.turn_ends.as_mut()) {
+        let Some(m) = metas.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        for pts in std::iter::once(&mut m.resume_points).chain(m.turn_ends.as_mut()) {
             for &edit in edits {
                 match edit {
-                    ResumeEdit::Insert(at) => points.iter_mut().filter(|p| **p >= at).for_each(|p| *p = p.saturating_add(1)),
+                    ResumeEdit::Insert(at) => pts
+                        .iter_mut()
+                        .filter(|p| **p >= at)
+                        .for_each(|p| *p = p.saturating_add(1)),
                     ResumeEdit::Remove(at) => {
-                        points.iter_mut().filter(|p| **p > at).for_each(|p| *p -= 1);
-                        points.sort_unstable();
-                        points.dedup();
+                        pts.iter_mut().filter(|p| **p > at).for_each(|p| *p -= 1);
+                        pts.sort_unstable();
+                        pts.dedup();
                     }
                 }
             }
@@ -841,44 +1280,66 @@ pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result
     })
 }
 pub fn record_resume_point(core: &Core, id: &str, message_index: u64) {
-    if !require_owned(core, id) || message_index == 0 { return; }
+    if !require_owned(core, id) || message_index == 0 {
+        return;
+    }
     let _ = with_index(core, |metas| {
-        if let Some(m) = metas.iter_mut().find(|m| m.id == id && !m.resume_points.contains(&message_index)) {
+        if let Some(m) = metas
+            .iter_mut()
+            .find(|m| m.id == id && !m.resume_points.contains(&message_index))
+        {
             m.resume_points.push(message_index);
         }
     });
 }
-pub fn delete(core: &Core, id: &str) -> Result<(), String> { remove(core, id, false).map(|_| ()) }
+pub fn delete(core: &Core, id: &str) -> Result<(), String> {
+    remove(core, id, false).map(|_| ())
+}
 pub fn discard_if_empty(core: &Core, id: &str) -> Result<bool, String> {
-    if backed(core, id) { Ok(false) } else { remove(core, id, true) }
+    if backed(core, id) {
+        Ok(false)
+    } else {
+        remove(core, id, true)
+    }
 }
 pub fn backed(core: &Core, id: &str) -> bool {
-    ["messages.json", "archive.jsonl", "compaction.jsonl"].iter().any(|ext| session_file(core, id, ext).exists())
+    ["messages.json", "archive.jsonl", "compaction.jsonl"]
+        .iter()
+        .any(|ext| session_file(core, id, ext).exists())
 }
 fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     claim_session(core, id, false, false)?;
-    if !only_if_empty { core.cancel(id); }
+    if !only_if_empty {
+        core.cancel(id);
+    }
     let (mut memo, flock) = lock_store(core)?;
-    if only_if_empty && backed(core, id) { return Ok(false); }
-    let mut metas = read_index(core)?.unwrap_or_default();
+    if only_if_empty && backed(core, id) {
+        return Ok(false);
+    }
+    let mut metas = index_or_empty(core)?;
     metas.retain(|m| m.id != id);
     save_index(core, &metas)?;
     memo.manifests.remove(id);
-    memo.listed.remove(id);
-    memo.usage.remove(id);
-    remember_transcript(&mut memo, id, None);
+    memo.evict(id);
     memo.removed.insert(id.into());
-    core.event_log.lock().unwrap_or_else(|e| e.into_inner()).pending.remove(id);
-    for ext in ["messages.json", "manifest.json", "compaction.jsonl", "archive.jsonl", "usage.jsonl", "events.jsonl", "lock"] {
+    lock(&core.event_log).pending.remove(id);
+    for ext in
+        "messages.json manifest.json compaction.jsonl archive.jsonl usage.jsonl events.jsonl lock"
+            .split(' ')
+    {
         let _ = fs::remove_file(session_file(core, id, ext));
     }
     drop((memo, flock));
-    if only_if_empty { core.cancel(id); }
+    if only_if_empty {
+        core.cancel(id);
+    }
     let _ = detach(core, id);
     Ok(true)
 }
 fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
-    if !require_owned(core, id) { return; }
+    if !require_owned(core, id) {
+        return;
+    }
     let _ = with_index(core, |metas| {
         if let Some(i) = metas.iter().position(|m| m.id == id) {
             let mut m = metas.remove(i);
@@ -888,129 +1349,238 @@ fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
         }
     });
 }
-pub fn set_title_if_new(core: &Core, id: &str, title: &str) { set_turn_title(core, id, title_of(title)) }
-pub(crate) fn title_of(text: &str) -> String { text.trim().chars().take(48).collect() }
+pub fn set_title_if_new(core: &Core, id: &str, title: &str) {
+    set_turn_title(core, id, title_of(title))
+}
+pub(crate) fn title_of(text: &str) -> String {
+    text.trim().chars().take(48).collect()
+}
 pub(crate) fn set_turn_title(core: &Core, id: &str, title: String) {
-    if title.is_empty() { let _ = require_owned(core, id); return; }
+    if title.is_empty() {
+        let _ = require_owned(core, id);
+        return;
+    }
     touch_meta(core, id, |m| {
         #[cfg(test)]
         hold_touch(id);
-        if m.title == UNTITLED { m.title = title; }
+        if m.title == UNTITLED {
+            m.title = title;
+        }
     });
 }
-pub fn touch(core: &Core, id: &str) { touch_meta(core, id, |_| {}); }
+pub fn touch(core: &Core, id: &str) {
+    touch_meta(core, id, |_| {});
+}
 pub fn end_turn(core: &Core, id: &str, messages: &[ChatMessage]) {
     touch_meta(core, id, |m| {
-        let ends = m.turn_ends.get_or_insert_with(|| turn_ends(None, messages).into_iter().map(|e| e as u64).collect());
+        let ends = m.turn_ends.get_or_insert_with(|| {
+            turn_ends(None, messages)
+                .into_iter()
+                .map(|e| e as u64)
+                .collect()
+        });
         let end = messages.len() as u64;
-        if !ends.contains(&end) { ends.push(end); ends.sort_unstable(); }
+        if !ends.contains(&end) {
+            ends.push(end);
+            ends.sort_unstable();
+        }
     });
 }
 pub fn load_messages(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, String> {
-    let _store = lock_store(core)?;
-    Ok(load_messages_locked(core, id)?.map(|(m, _)| m))
+    let _s = lock_store(core)?;
+    Ok(scan_transcript(&session_file(core, id, "messages.json"), true)?.map(|(m, _)| m))
 }
-fn read_transcript_bytes(path: &Path) -> Result<Option<(Vec<u8>, usize)>, String> {
+fn scan_transcript(path: &Path, keep: bool) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
     let p = path.display();
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("transcript {p} is unreadable: {e}; original file preserved")),
+        Err(e) => {
+            return Err(format!(
+                "transcript {p} is unreadable: {e}; original file preserved"
+            ))
+        }
     };
     #[cfg(test)]
     TRANSCRIPT_READS.with(|r| r.set(r.get() + 1));
     let tail = memchr::memrchr(b'\n', &bytes).map_or(0, |i| i + 1);
-    let end = if tail < bytes.len() && is_torn(&bytes[tail..]) { tail } else { bytes.len() };
-    std::str::from_utf8(&bytes[..end]).map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
-    Ok(Some((bytes, end)))
-}
-fn scan_transcript(path: &Path, keep: bool) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
-    let Some((bytes, end)) = read_transcript_bytes(path)? else { return Ok(None) };
+    let end = if tail < bytes.len() && is_torn(&bytes[tail..]) {
+        tail
+    } else {
+        bytes.len()
+    };
+    let text = std::str::from_utf8(&bytes[..end])
+        .map_err(|e| format!("transcript {p} is unreadable: {e}; original file preserved"))?;
     let (mut parsed, mut any) = (Vec::new(), false);
-    for (i, line) in std::str::from_utf8(&bytes[..end]).unwrap().lines().enumerate() {
-        if line.trim().is_empty() { continue; }
-        let msg: ChatMessage = serde_json::from_str(line)
-            .map_err(|e| format!("transcript {} is damaged at line {}: {e}; original file preserved", path.display(), i + 1))?;
-        if keep { parsed.push(msg); }
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: ChatMessage = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "transcript {p} is damaged at line {}: {e}; original file preserved",
+                i + 1
+            )
+        })?;
+        if keep {
+            parsed.push(msg);
+        }
         any = true;
     }
-    if !any { return Err(format!("transcript {} holds no complete record; original file preserved", path.display())); }
+    if !any {
+        return Err(format!(
+            "transcript {p} holds no complete record; original file preserved"
+        ));
+    }
     Ok(Some((parsed, bytes.ends_with(b"\n"))))
 }
-fn load_messages_locked(core: &Core, id: &str) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
-    scan_transcript(&session_file(core, id, "messages.json"), true)
-}
-fn validate_messages_locked(path: &Path) -> Result<Option<bool>, String> {
-    Ok(scan_transcript(path, false)?.map(|(_, nl)| nl))
-}
-pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
-    let mut run = || -> Result<(), String> {
-        ensure_owned(core, id)?;
-        let needs_rewrite = rewrite || messages.len() < *persisted;
-        if !needs_rewrite && *persisted > 0 && messages.len() == *persisted { return Ok(()); }
-        let whole = needs_rewrite || (*persisted == 0 && !messages.is_empty());
-        let slice = if whole { messages } else { &messages[*persisted..] };
-        let payload = (whole || !slice.is_empty()).then(|| serialize_jsonl(slice)).transpose()?;
-        let path = session_file(core, id, "messages.json");
-        let (mut memo, _flock) = lock_store(core)?;
-        flush_manifest(&mut memo, core, id);
-        if !indexed_locked(&memo, core, id)? { return Ok(()); }
-        let (exists, cur_st) = match fs::metadata(&path) {
-            Ok(m) => (true, stamp_meta(&m)),
-            Err(e) if e.kind() == ErrorKind::NotFound => (false, None),
-            Err(_) => (true, None),
-        };
-        let clean = cur_st.and_then(|s| {
-            let t = memo.transcripts.get(id)?;
-            let aged = cfg!(unix) && s.4.0 < (unix_now() as i64).saturating_sub(1);
-            (t.stamp == s && (aged || (t.ours && !needs_rewrite))).then_some(t.clean)
-        });
-        if (if needs_rewrite { clean.is_none() } else { *persisted == 0 }) && exists && validate_messages_locked(&path)?.is_some() && !needs_rewrite {
-            return Err("an existing transcript must be loaded before appending".into());
-        }
-        let (known, wrote) = (whole || clean.is_some(), payload.is_some());
-        let cached = memo.transcripts.get_mut(id).and_then(|t| t.file.take()).filter(|_| !whole && clean == Some(true));
-        let res = match payload {
-            Some(bytes) if whole => write_atomic(&path, bytes).map(|()| (stamp(&path), None)),
-            Some(bytes) => match cached {
-                Some(mut f) => write_append_rollback(&mut f, cur_st.map_or(0, |s| s.2), &bytes).map(|st| (st, Some(f))).map_err(|e| e.to_string()),
-                None => append_records_open(&path, "", &bytes, false, clean == Some(true)).map(|(st, f, _)| (st, Some(f))),
-            }.or_else(|a| {
-                serialize_jsonl(messages).and_then(|b| write_atomic(&path, b)).map(|()| (stamp(&path), None))
-                    .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
-            }),
-            None => Ok((None, None)),
-        };
-        let Ok((st, file)) = res else { memo.transcripts.remove(id); return res.map(|_| ()); };
-        if wrote {
-            remember_transcript(&mut memo, id, st.filter(|_| known).map(|s| TranscriptState { stamp: s, clean: !messages.is_empty(), ours: true, file }));
-        }
-        *persisted = messages.len();
-        Ok(())
-    };
-    match run() {
+pub fn save_messages(
+    core: &Core,
+    id: &str,
+    messages: &[ChatMessage],
+    persisted: &mut usize,
+    rewrite: bool,
+) -> bool {
+    match save_messages_inner(core, id, messages, persisted, rewrite) {
         Ok(()) => true,
         Err(reason) => {
-            if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
-            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
+            if rewrite && *persisted > 0 {
+                *persisted = PERSISTED_STALE;
+            }
+            core.send_agent(
+                id,
+                AgentEvent::Error {
+                    message: format!("warning: failed to persist session to disk: {reason}"),
+                },
+            );
             false
         }
     }
 }
+fn save_messages_inner(
+    core: &Core,
+    id: &str,
+    messages: &[ChatMessage],
+    persisted: &mut usize,
+    rewrite: bool,
+) -> Result<(), String> {
+    ensure_owned(core, id)?;
+    let needs_rewrite = rewrite || messages.len() < *persisted;
+    if !needs_rewrite && *persisted > 0 && messages.len() == *persisted {
+        return Ok(());
+    }
+    let whole = needs_rewrite || (*persisted == 0 && !messages.is_empty());
+    let slice = if whole {
+        messages
+    } else {
+        &messages[*persisted..]
+    };
+    let payload = (whole || !slice.is_empty())
+        .then(|| serialize_jsonl(slice))
+        .transpose()?;
+    let path = session_file(core, id, "messages.json");
+    let (mut memo, _fl) = lock_store(core)?;
+    flush_manifest(&mut memo, core, id);
+    if !indexed_locked(&memo, core, id)? {
+        return Ok(());
+    }
+    let (exists, cur_st) = match fs::metadata(&path) {
+        Ok(m) => (true, stamp_meta(&m)),
+        Err(e) if e.kind() == ErrorKind::NotFound => (false, None),
+        Err(_) => (true, None),
+    };
+    let clean = cur_st.and_then(|s| {
+        let t = memo.transcripts.get(id)?;
+        let aged = cfg!(unix) && s.4 .0 < (unix_now() as i64).saturating_sub(1);
+        (t.stamp == s && (aged || (t.ours && !needs_rewrite))).then_some(t.clean)
+    });
+    if (if needs_rewrite {
+        clean.is_none()
+    } else {
+        *persisted == 0
+    }) && exists
+        && scan_transcript(&path, false)?.is_some()
+        && !needs_rewrite
+    {
+        return Err("an existing transcript must be loaded before appending".into());
+    }
+    let (known, wrote) = (whole || clean.is_some(), payload.is_some());
+    let cached = (!whole && clean == Some(true))
+        .then(|| memo.transcripts.get_mut(id)?.file.take())
+        .flatten();
+    let res = match payload {
+        Some(bytes) if whole => write_atomic(&path, bytes).map(|()| (stamp(&path), None)),
+        Some(bytes) => {
+            let app = match cached {
+                Some(mut f) => write_append_rollback(&mut f, cur_st.map_or(0, |s| s.2), &bytes)
+                    .map(|st| (st, Some(f))),
+                None => append_records_open(&path, "", &bytes, false, clean == Some(true))
+                    .map(|(st, f, _)| (st, Some(f))),
+            };
+            app.or_else(|a| {
+                let b = serialize_jsonl(messages)
+                    .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))?;
+                write_atomic(&path, b)
+                    .map(|()| (stamp(&path), None))
+                    .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
+            })
+        }
+        None => Ok((None, None)),
+    };
+    let Ok((st, file)) = res else {
+        memo.transcripts.remove(id);
+        return res.map(|_| ());
+    };
+    if wrote {
+        if let Some(stamp) = st.filter(|_| known) {
+            memo.transcripts.insert(
+                id.into(),
+                TranscriptState {
+                    stamp,
+                    clean: !messages.is_empty(),
+                    ours: true,
+                    file,
+                },
+            );
+        } else {
+            memo.transcripts.remove(id);
+        }
+    }
+    *persisted = messages.len();
+    Ok(())
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct UsageEntry { pub calls: u64, pub ok: u64, pub err: u64, pub last_used: u64 }
+pub struct UsageEntry {
+    pub calls: u64,
+    pub ok: u64,
+    pub err: u64,
+    pub last_used: u64,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageFile {
-    #[serde(default)] pub version: u32,
-    #[serde(default)] pub total_calls: u64,
-    #[serde(default)] pub tools: BTreeMap<String, UsageEntry>,
-    #[serde(default)] pub skills: BTreeMap<String, UsageEntry>,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub total_calls: u64,
+    #[serde(default)]
+    pub tools: BTreeMap<String, UsageEntry>,
+    #[serde(default)]
+    pub skills: BTreeMap<String, UsageEntry>,
 }
 #[derive(Debug, Default)]
-pub struct UsageDelta { pub tools: Vec<(String, bool)>, pub skills: Vec<String> }
-impl UsageDelta { pub fn is_empty(&self) -> bool { self.tools.is_empty() && self.skills.is_empty() } }
+pub struct UsageDelta {
+    pub tools: Vec<(String, bool)>,
+    pub skills: Vec<String>,
+}
+impl UsageDelta {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.skills.is_empty()
+    }
+}
 fn extension_usage_dir(data_dir: &Path, project_root: &Path) -> PathBuf {
-    data_dir.join("ledger").join(crate::text::project_key(project_root))
+    data_dir
+        .join("ledger")
+        .join(crate::text::project_key(project_root))
 }
 pub fn load_extension_usage(data_dir: &Path, project_root: &Path) -> Result<UsageFile, String> {
     let path = extension_usage_dir(data_dir, project_root).join("usage.json");
@@ -1021,20 +1591,40 @@ pub fn load_extension_usage(data_dir: &Path, project_root: &Path) -> Result<Usag
     };
     serde_json::from_str(&text).map_err(|e| format!("{} is malformed: {e}", path.display()))
 }
-pub fn record_extension_usage(data_dir: &Path, project_root: &Path, delta: &UsageDelta) -> Result<(), String> {
-    if delta.is_empty() { return Ok(()); }
+pub fn record_extension_usage(
+    data_dir: &Path,
+    project_root: &Path,
+    delta: &UsageDelta,
+) -> Result<(), String> {
+    if delta.is_empty() {
+        return Ok(());
+    }
     let dir = extension_usage_dir(data_dir, project_root);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let lock = open_lock_file(&dir.join("ledger.lock")).map_err(|e| format!("cannot open usage lock: {e}"))?;
-    let _lock = FileLock::wait(lock).map_err(|e| format!("cannot lock usage: {e}"))?;
-    let (ts, mut file) = (unix_now(), load_extension_usage(data_dir, project_root).unwrap_or_default());
+    let _lock = lock_wait(&dir.join("ledger.lock"))?;
+    let (ts, mut file) = (
+        unix_now(),
+        load_extension_usage(data_dir, project_root).unwrap_or_default(),
+    );
     file.version = 1;
-    for (is_tool, name, ok) in delta.tools.iter().map(|(n, ok)| (true, n, *ok)).chain(delta.skills.iter().map(|n| (false, n, true))) {
-        let e = if is_tool { &mut file.tools } else { &mut file.skills }.entry(name.clone()).or_default();
-        (e.calls, e.ok, e.err, e.last_used) = (e.calls + 1, e.ok + u64::from(ok), e.err + u64::from(!ok), ts);
-        file.total_calls += 1;
+    let bump = |map: &mut BTreeMap<String, UsageEntry>, name: &String, ok: bool, tot: &mut u64| {
+        let e = map.entry(name.clone()).or_default();
+        e.calls += 1;
+        e.ok += u64::from(ok);
+        e.err += u64::from(!ok);
+        e.last_used = ts;
+        *tot += 1;
+    };
+    for (n, ok) in &delta.tools {
+        bump(&mut file.tools, n, *ok, &mut file.total_calls);
     }
-    write_atomic(&dir.join("usage.json"), serde_json::to_vec(&file).map_err(|e| e.to_string())?)
+    for n in &delta.skills {
+        bump(&mut file.skills, n, true, &mut file.total_calls);
+    }
+    write_atomic(
+        &dir.join("usage.json"),
+        serde_json::to_vec(&file).map_err(|e| e.to_string())?,
+    )
 }
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
@@ -1045,7 +1635,11 @@ thread_local! {
 /// The syncs, index bytes read and store locks taken on the calling thread so far.
 #[cfg(feature = "test-hooks")]
 pub fn thread_store_io() -> (usize, usize, usize) {
-    (SYNCED.with(|s| s.borrow().len()), INDEX_BYTES_READ.with(std::cell::Cell::get), STORE_LOCKS.with(std::cell::Cell::get))
+    (
+        SYNCED.with(|s| s.borrow().len()),
+        INDEX_BYTES_READ.with(std::cell::Cell::get),
+        STORE_LOCKS.with(std::cell::Cell::get),
+    )
 }
 #[cfg(test)]
 thread_local! {
@@ -1059,14 +1653,27 @@ thread_local! {
 #[cfg(test)]
 pub(crate) static SYNC_LOG: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
-type TouchGate = (String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+type TouchGate = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 /// Turn-start title touches to hold, by session: each signals its sender once it holds the store lock, then waits for its receiver.
 #[cfg(test)]
 pub(crate) static TOUCH_GATES: std::sync::Mutex<Vec<TouchGate>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 fn hold_touch(id: &str) {
-    let gate = { let mut gates = TOUCH_GATES.lock().unwrap(); gates.iter().position(|g| g.0 == id).map(|i| gates.remove(i)) };
-    if let Some((_, held, release)) = gate { let _ = held.send(()); let _ = release.recv(); }
+    let gate = {
+        let mut gates = TOUCH_GATES.lock().unwrap();
+        gates
+            .iter()
+            .position(|g| g.0 == id)
+            .map(|i| gates.remove(i))
+    };
+    if let Some((_, held, release)) = gate {
+        let _ = held.send(());
+        let _ = release.recv();
+    }
 }
 #[cfg(all(test, unix))]
 pub(crate) fn raw_flock(path: &Path) -> Option<FileLock> {
@@ -1078,63 +1685,123 @@ pub(crate) fn raw_flock(path: &Path) -> Option<FileLock> {
 #[cfg(test)]
 pub fn append_compaction(core: &Core, id: &str, record: &CompactionRecord) {
     let memo = core.sessions_lock.lock().unwrap();
-    if !still_indexed_locked(&memo, core, id) { return; }
-    let Ok(line) = serde_json::to_string(record) else { return };
-    if let Err(e) = OpenOptions::new().create(true).append(true).open(compaction_path(core, id)).and_then(|mut f| writeln!(f, "{line}")) {
-        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist compaction record: {e}") });
+    if !still_indexed_locked(&memo, core, id) {
+        return;
+    }
+    let Ok(line) = serde_json::to_string(record) else {
+        return;
+    };
+    if let Err(e) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(compaction_path(core, id))
+        .and_then(|mut f| writeln!(f, "{line}"))
+    {
+        core.send_agent(
+            id,
+            AgentEvent::Error {
+                message: format!("warning: failed to persist compaction record: {e}"),
+            },
+        );
     }
 }
 #[cfg(test)]
 pub fn append_archive(core: &Core, id: &str, messages: &[ChatMessage]) -> bool {
-    if messages.is_empty() { return true; }
+    if messages.is_empty() {
+        return true;
+    }
     let memo = core.sessions_lock.lock().unwrap();
-    if !still_indexed_locked(&memo, core, id) { return true; }
+    if !still_indexed_locked(&memo, core, id) {
+        return true;
+    }
     let mut lines = String::new();
     for msg in messages {
-        let Ok(line) = serde_json::to_string(msg) else { continue };
+        let Ok(line) = serde_json::to_string(msg) else {
+            continue;
+        };
         lines.push_str(&line);
         lines.push('\n');
     }
-    match OpenOptions::new().create(true).append(true).open(archive_path(core, id)).and_then(|mut f| f.write_all(lines.as_bytes())) {
+    match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(archive_path(core, id))
+        .and_then(|mut f| f.write_all(lines.as_bytes()))
+    {
         Ok(()) => true,
-        Err(e) => { core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to archive compacted messages: {e}") }); false }
+        Err(e) => {
+            core.send_agent(
+                id,
+                AgentEvent::Error {
+                    message: format!("warning: failed to archive compacted messages: {e}"),
+                },
+            );
+            false
+        }
     }
 }
 #[cfg(test)]
 pub fn load_archive(core: &Core, id: &str) -> Vec<ChatMessage> {
-    let Ok(text) = fs::read_to_string(archive_path(core, id)) else { return Vec::new() };
-    text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let Ok(text) = fs::read_to_string(archive_path(core, id)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 #[cfg(test)]
 pub(crate) fn touch_at(core: &Core, id: &str, ts: u64) {
     let _ = with_index(core, |metas| {
-        if let Some(m) = metas.iter_mut().find(|m| m.id == id) { m.updated_at = ts; }
+        if let Some(m) = metas.iter_mut().find(|m| m.id == id) {
+            m.updated_at = ts;
+        }
     });
 }
 #[cfg(test)]
-fn index_path(core: &Core) -> PathBuf { sessions_dir(core).join("index.json") }
+fn index_path(core: &Core) -> PathBuf {
+    sessions_dir(core).join("index.json")
+}
 #[cfg(test)]
-fn lock_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "lock") }
+fn lock_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "lock")
+}
 #[cfg(test)]
-fn messages_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "messages.json") }
+fn messages_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "messages.json")
+}
 #[cfg(test)]
-fn manifest_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "manifest.json") }
+fn manifest_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "manifest.json")
+}
 #[cfg(test)]
-fn compaction_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "compaction.jsonl") }
+fn compaction_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "compaction.jsonl")
+}
 #[cfg(test)]
-fn events_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "events.jsonl") }
+fn events_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "events.jsonl")
+}
 #[cfg(test)]
-fn archive_path(core: &Core, id: &str) -> PathBuf { session_file(core, id, "archive.jsonl") }
+fn archive_path(core: &Core, id: &str) -> PathBuf {
+    session_file(core, id, "archive.jsonl")
+}
 #[cfg(test)]
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
-    append_records_open(path, "", text.as_bytes(), ordered, false).map(|_| ())
+    append_records_open(path, "", text.as_bytes(), ordered, false)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 #[cfg(test)]
 pub(crate) fn set_fail_append_after_for_test(n: Option<usize>) {
     FAIL_APPEND_AFTER.with(|f| f.set(n));
 }
 #[cfg(test)]
-pub(crate) fn write_append_rollback_for_test(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result<Option<Stamp>> {
+pub(crate) fn write_append_rollback_for_test(
+    file: &mut File,
+    keep: u64,
+    bytes: &[u8],
+) -> io::Result<Option<Stamp>> {
     write_append_rollback(file, keep, bytes)
 }
 
@@ -1210,7 +1877,15 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let (d, r) = (data.clone(), root.clone());
             let writer = std::thread::spawn(move || {
-                record_extension_usage(&d, &r, &UsageDelta { tools: vec![("t".into(), true)], skills: vec![] }).unwrap();
+                record_extension_usage(
+                    &d,
+                    &r,
+                    &UsageDelta {
+                        tools: vec![("t".into(), true)],
+                        skills: vec![],
+                    },
+                )
+                .unwrap();
                 tx.send(()).unwrap();
             });
             assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -1225,29 +1900,82 @@ mod tests {
         let env = TestEnv::new("compact-atomic");
         let id = env.session("project");
         let mut orig = vec![ChatMessage::system("rules"), ChatMessage::user("first")];
-        for i in 0..6 { orig.push(ChatMessage::user(format!("m{i}"))); }
+        for i in 0..6 {
+            orig.push(ChatMessage::user(format!("m{i}")));
+        }
         assert!(save_messages(&env.core, &id, &orig, &mut 0, true));
         record_resume_point(&env.core, &id, 6);
         end_turn(&env.core, &id, &orig[..4]);
         end_turn(&env.core, &id, &orig);
-        let cand = vec![orig[0].clone(), orig[1].clone(), ChatMessage::user("digest"), orig[7].clone()];
+        let cand = vec![
+            orig[0].clone(),
+            orig[1].clone(),
+            ChatMessage::user("digest"),
+            orig[7].clone(),
+        ];
 
         FAIL_COMPACTION_INDEX_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[2..7], Some(&comp_rec(1, 2, "d1")), orig.len(), 2).is_err());
+        assert!(commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[2..7],
+            Some(&comp_rec(1, 2, "d1")),
+            orig.len(),
+            2
+        )
+        .is_err());
         assert_eq!(meta(&env.core, &id).unwrap().resume_points, vec![6]);
 
         FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[2..7], None, orig.len(), 2).is_err());
-        assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), orig.len());
+        assert!(
+            commit_compaction(&env.core, &id, &cand, &orig[2..7], None, orig.len(), 2).is_err()
+        );
+        assert_eq!(
+            load_messages(&env.core, &id).unwrap().unwrap().len(),
+            orig.len()
+        );
 
-        OpenOptions::new().create(true).append(true).open(archive_path(&env.core, &id)).unwrap().write_all(b"{\"role\":\"user\",\"content\":\"torn").unwrap();
-        commit_compaction(&env.core, &id, &cand, &orig[2..7], Some(&comp_rec(2, 2, "d2")), orig.len(), 2).unwrap();
-        assert_eq!((meta(&env.core, &id).unwrap().resume_points, meta(&env.core, &id).unwrap().turn_ends), (vec![3], Some(vec![3, 4])));
-        assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), cand.len());
-        let archived: Vec<String> = load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect();
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(archive_path(&env.core, &id))
+            .unwrap()
+            .write_all(b"{\"role\":\"user\",\"content\":\"torn")
+            .unwrap();
+        commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[2..7],
+            Some(&comp_rec(2, 2, "d2")),
+            orig.len(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                meta(&env.core, &id).unwrap().resume_points,
+                meta(&env.core, &id).unwrap().turn_ends
+            ),
+            (vec![3], Some(vec![3, 4]))
+        );
+        assert_eq!(
+            load_messages(&env.core, &id).unwrap().unwrap().len(),
+            cand.len()
+        );
+        let archived: Vec<String> = load_archive(&env.core, &id)
+            .into_iter()
+            .filter_map(|m| m.content)
+            .collect();
         assert!(archived.ends_with(&["m0", "m1", "m2", "m3", "m4"].map(String::from)));
 
-        OpenOptions::new().append(true).open(compaction_path(&env.core, &id)).unwrap().write_all(b"{torn\n").unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(compaction_path(&env.core, &id))
+            .unwrap()
+            .write_all(b"{torn\n")
+            .unwrap();
         assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d2");
     }
 
@@ -1257,29 +1985,52 @@ mod tests {
         assert_eq!(shifted_resume_points(&[2, 4, 10], 9, 6, 3), vec![2, 4, 7]);
         assert_eq!(shifted_resume_points(&[2, 3, 10], 9, 10, 3), vec![2, 4, 11]);
         let gated = vec![
-            ChatMessage::system("s"), ChatMessage::user("u1"), ChatMessage::assistant(Some("a1".into()), None),
-            ChatMessage::user("fix"), ChatMessage::assistant(Some("a2".into()), None),
-            ChatMessage::user("u2"), ChatMessage::assistant(Some("a3".into()), None),
+            ChatMessage::system("s"),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant(Some("a1".into()), None),
+            ChatMessage::user("fix"),
+            ChatMessage::assistant(Some("a2".into()), None),
+            ChatMessage::user("u2"),
+            ChatMessage::assistant(Some("a3".into()), None),
         ];
         assert_eq!(turn_ends(Some(&[7, 5, 5, 0, 12]), &gated), [5, 7]);
         assert_eq!(turn_ends(None, &gated), [3, 5, 7]);
 
         // Same-second tie-breaking & discard_if_empty.
         let (a, b) = (env.session("/tmp/tie"), env.session("/tmp/tie"));
-        with_index(&env.core, |ms| ms.iter_mut().for_each(|m| m.updated_at = 1_000)).unwrap();
+        with_index(&env.core, |ms| {
+            ms.iter_mut().for_each(|m| m.updated_at = 1_000)
+        })
+        .unwrap();
         assert_eq!(latest(&env.core, "/tmp/tie").unwrap().unwrap().id, b);
         touch(&env.core, &a);
-        with_index(&env.core, |ms| ms.iter_mut().for_each(|m| m.updated_at = 1_000)).unwrap();
+        with_index(&env.core, |ms| {
+            ms.iter_mut().for_each(|m| m.updated_at = 1_000)
+        })
+        .unwrap();
         assert_eq!(latest(&env.core, "/tmp/tie").unwrap().unwrap().id, a);
-        save_manifest(&env.core, &b, &crate::registry::Registry::builtin_only().to_manifest());
+        save_manifest(
+            &env.core,
+            &b,
+            &crate::registry::Registry::builtin_only().to_manifest(),
+        );
         assert_eq!(discard_if_empty(&env.core, &b), Ok(true));
         assert!(!manifest_path(&env.core, &b).exists());
 
         // Fork copies prefix + manifest + compaction and preserves root_id; invalid forks leave store unchanged.
         let parent = env.session("/tmp/p");
         assert!(save_messages(&env.core, &parent, &gated, &mut 0, true));
-        save_manifest(&env.core, &parent, &crate::registry::Registry::builtin_only().to_manifest());
-        append_text(&compaction_path(&env.core, &parent), "{\"digest\":\"d\"}\n", false).unwrap();
+        save_manifest(
+            &env.core,
+            &parent,
+            &crate::registry::Registry::builtin_only().to_manifest(),
+        );
+        append_text(
+            &compaction_path(&env.core, &parent),
+            "{\"digest\":\"d\"}\n",
+            false,
+        )
+        .unwrap();
         end_turn(&env.core, &parent, &gated[..5]);
         end_turn(&env.core, &parent, &gated);
         record_resume_point(&env.core, &parent, 5);
@@ -1288,8 +2039,14 @@ mod tests {
         apply_resume_edits(&env.core, &parent, &[ResumeEdit::Remove(0)]).unwrap();
 
         let child = fork(&env.core, &parent, ForkAt::Turn(1)).unwrap();
-        assert_eq!(load_messages(&env.core, &child.id).unwrap().unwrap().len(), 5);
-        assert!(manifest_path(&env.core, &child.id).exists() && compaction_path(&env.core, &child.id).exists());
+        assert_eq!(
+            load_messages(&env.core, &child.id).unwrap().unwrap().len(),
+            5
+        );
+        assert!(
+            manifest_path(&env.core, &child.id).exists()
+                && compaction_path(&env.core, &child.id).exists()
+        );
         let gc = fork(&env.core, &child.id, ForkAt::End).unwrap();
         assert_eq!(root_of(&gc), parent);
         attach(&env.core, &gc.id).unwrap();
@@ -1311,23 +2068,48 @@ mod tests {
         env.core.send_agent(&id, tok("held"));
         other.send_agent(&id, tok("foreign"));
         assert!(!log.exists());
-        record_receipts(&env.core, &id, vec![AgentEvent::Done { stop_reason: "stop".into() }]);
+        record_receipts(
+            &env.core,
+            &id,
+            vec![AgentEvent::Done {
+                stop_reason: "stop".into(),
+            }],
+        );
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.contains("held") && !text.contains("foreign") && !text.contains("unheld"));
         detach(&env.core, &id).unwrap();
         attach(&other, &id).unwrap();
         other.send_agent(&id, tok("cont"));
         detach(&other, &id).unwrap();
-        assert_eq!(fs::read_to_string(&log).unwrap().matches(EVENTS_HEADER).count(), 1);
+        assert_eq!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .matches(EVENTS_HEADER)
+                .count(),
+            1
+        );
 
-        let u = |ts, p, c| TokenUsage { ts, prompt_tokens: p, completion_tokens: 10, cached_tokens: c, ..Default::default() };
+        let u = |ts, p, c| TokenUsage {
+            ts,
+            prompt_tokens: p,
+            completion_tokens: 10,
+            cached_tokens: c,
+            ..Default::default()
+        };
         append_usage(&env.core, &id, &u(1, 1000, Some(900)));
         append_usage(&env.core, &id, &u(2, 5000, None));
-        assert_eq!(cache_hit_totals(&load_usage(&env.core, &id)), Some((900, 1000)));
+        assert_eq!(
+            cache_hit_totals(&load_usage(&env.core, &id)),
+            Some((900, 1000))
+        );
 
         // Delete cancels token and blocks resurrection across all sidecars.
         let cancel = std::sync::Arc::new(crate::state::CancelToken::default());
-        env.core.cancel_flags.lock().unwrap().insert(id.clone(), cancel.clone());
+        env.core
+            .cancel_flags
+            .lock()
+            .unwrap()
+            .insert(id.clone(), cancel.clone());
         delete(&env.core, &id).unwrap();
         assert!(cancel.is_cancelled());
         assert!(attach(&env.core, &id).is_err() && !session_file(&env.core, &id, "lock").exists());
@@ -1336,8 +2118,20 @@ mod tests {
         append_archive(&env.core, &id, &[ChatMessage::user("late")]);
         save_messages(&env.core, &id, &[ChatMessage::user("late")], &mut 0, true);
         env.core.send_agent(&id, tok("late"));
-        for suffix in ["messages.json", "manifest.json", "compaction.jsonl", "archive.jsonl", "usage.jsonl", "events.jsonl"] {
-            assert!(!sessions_dir(&env.core).join(format!("{id}.{suffix}")).exists(), "{suffix}");
+        for suffix in [
+            "messages.json",
+            "manifest.json",
+            "compaction.jsonl",
+            "archive.jsonl",
+            "usage.jsonl",
+            "events.jsonl",
+        ] {
+            assert!(
+                !sessions_dir(&env.core)
+                    .join(format!("{id}.{suffix}"))
+                    .exists(),
+                "{suffix}"
+            );
         }
     }
 
@@ -1348,7 +2142,11 @@ mod tests {
         let idx = index_path(&env.core);
         fs::write(&idx, "[{\"id\":\"trunc").unwrap();
         touch(&env.core, &id);
-        assert!(latest(&env.core, "/tmp/p").is_err() && create(&env.core, "/tmp/p".into()).is_err() && index_damage(&env.dir).is_some());
+        assert!(
+            latest(&env.core, "/tmp/p").is_err()
+                && create(&env.core, "/tmp/p".into()).is_err()
+                && index_damage(&env.dir).is_some()
+        );
         assert_eq!(fs::read_to_string(&idx).unwrap(), "[{\"id\":\"trunc");
         fs::remove_file(&idx).unwrap();
 
@@ -1358,7 +2156,11 @@ mod tests {
         let msgs = vec![ChatMessage::system("rules"), ChatMessage::user("keep")];
         SYNCED.with(|s| s.take());
         assert!(save_messages(&env.core, &id, &msgs, &mut 0, false));
-        assert!(SYNCED.with(|s| s.take())[0].file_name().unwrap().to_string_lossy().ends_with(".tmp"));
+        assert!(SYNCED.with(|s| s.take())[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".tmp"));
 
         // Corrupt transcripts fail closed and are never overwritten.
         let good = line(&msgs[0]) + &line(&msgs[1]);
@@ -1375,14 +2177,21 @@ mod tests {
         }
 
         // Torn tail (partial JSON / split UTF-8 / NULs) recovers cleanly.
-        for frag in [&b"{\"role\":\"assistant\",\"content\":\"half"[..], b"{\"role\":\"assistant\",\"content\":\"caf\xc3", b"\0\0\0\0"] {
+        for frag in [
+            &b"{\"role\":\"assistant\",\"content\":\"half"[..],
+            b"{\"role\":\"assistant\",\"content\":\"caf\xc3",
+            b"\0\0\0\0",
+        ] {
             fs::write(&path, [good.as_bytes(), frag].concat()).unwrap();
             let mut m = load_messages(&env.core, &id).unwrap().unwrap();
             assert_eq!(m.len(), 2);
             let mut p = 2;
             m.push(ChatMessage::user("next"));
             assert!(save_messages(&env.core, &id, &m, &mut p, false));
-            assert_eq!(fs::read_to_string(&path).unwrap(), good.clone() + &line(&m[2]));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                good.clone() + &line(&m[2])
+            );
         }
 
         // Compaction syncs archive before transcript rewrite; dir-sync EIO fails closed while ENOTSUP succeeds.
@@ -1390,20 +2199,36 @@ mod tests {
         SYNCED.with(|s| s.take());
         commit_compaction(&env.core, &id, &cand, &msgs[1..], None, msgs.len(), 2).unwrap();
         let synced = SYNCED.with(|s| s.take());
-        let arch = synced.iter().position(|p| *p == archive_path(&env.core, &id)).unwrap();
-        let rw = synced.iter().position(|p| p.file_name().unwrap().to_string_lossy().starts_with(&format!("{id}.messages.json."))).unwrap();
+        let arch = synced
+            .iter()
+            .position(|p| *p == archive_path(&env.core, &id))
+            .unwrap();
+        let rw = synced
+            .iter()
+            .position(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{id}.messages.json."))
+            })
+            .unwrap();
         assert!(arch < rw);
         #[cfg(unix)]
         {
             assert!(save_messages(&env.core, &id, &msgs, &mut 0, true));
             FAIL_DIR_SYNC.with(|f| f.set(Some(libc::ENOTSUP)));
-            assert!(commit_compaction(&env.core, &id, &cand, &msgs[1..], None, msgs.len(), 2).is_ok());
+            assert!(
+                commit_compaction(&env.core, &id, &cand, &msgs[1..], None, msgs.len(), 2).is_ok()
+            );
             assert!(save_messages(&env.core, &id, &msgs, &mut 0, true));
             FAIL_DIR_SYNC.with(|f| f.set(Some(libc::EIO)));
-            assert!(commit_compaction(&env.core, &id, &cand, &msgs[1..], None, msgs.len(), 2).is_err());
+            assert!(
+                commit_compaction(&env.core, &id, &cand, &msgs[1..], None, msgs.len(), 2).is_err()
+            );
             FAIL_DIR_SYNC.with(|f| f.set(None));
         }
-        assert!(std::iter::from_fn(|| env.rx.try_recv().ok()).any(|e| matches!(e.event, AgentEvent::Error { .. })));
+        assert!(std::iter::from_fn(|| env.rx.try_recv().ok())
+            .any(|e| matches!(e.event, AgentEvent::Error { .. })));
     }
 
     #[test]
@@ -1413,14 +2238,24 @@ mod tests {
         let id = env.session("/tmp/p");
         attach(&env.core, &id).unwrap();
         assert!(attach(&second, &id).is_err() && delete(&second, &id).is_err());
-        assert!(!save_messages(&second, &id, &[ChatMessage::user("x")], &mut 0, false));
+        assert!(!save_messages(
+            &second,
+            &id,
+            &[ChatMessage::user("x")],
+            &mut 0,
+            false
+        ));
         detach(&env.core, &id).unwrap();
 
         #[cfg(unix)]
         {
             let slock = lock_path(&env.core, &id);
             let older = raw_flock(&slock).unwrap();
-            assert!(attach(&env.core, &id).is_err() && delete(&env.core, &id).is_err() && discard_if_empty(&env.core, &id).is_err());
+            assert!(
+                attach(&env.core, &id).is_err()
+                    && delete(&env.core, &id).is_err()
+                    && discard_if_empty(&env.core, &id).is_err()
+            );
             drop(older);
             attach(&env.core, &id).unwrap();
             let spawning = crate::execution::PausedSpawn::start();
@@ -1438,10 +2273,16 @@ mod tests {
 
         // 4-way concurrent attach race grants ownership to exactly one core.
         let bar = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let racers: Vec<_> = (0..4).map(|_| {
-            let (d, id, b) = (env.dir.clone(), id.clone(), bar.clone());
-            std::thread::spawn(move || { let (c, _) = Core::new(d).unwrap(); b.wait(); (attach(&c, &id).is_ok(), c) })
-        }).collect();
+        let racers: Vec<_> = (0..4)
+            .map(|_| {
+                let (d, id, b) = (env.dir.clone(), id.clone(), bar.clone());
+                std::thread::spawn(move || {
+                    let (c, _) = Core::new(d).unwrap();
+                    b.wait();
+                    (attach(&c, &id).is_ok(), c)
+                })
+            })
+            .collect();
         let res: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
         assert_eq!(res.iter().filter(|(ok, _)| *ok).count(), 1);
     }
@@ -1454,7 +2295,16 @@ mod tests {
         INDEX_BYTES_READ.with(|r| r.set(0));
         let msgs = vec![ChatMessage::system("rules"), ChatMessage::user("first")];
         assert!(save_messages(&env.core, &id, &msgs, &mut 0, false));
-        append_usage(&env.core, &id, &TokenUsage { ts: 1, prompt_tokens: 10, completion_tokens: 1, ..Default::default() });
+        append_usage(
+            &env.core,
+            &id,
+            &TokenUsage {
+                ts: 1,
+                prompt_tokens: 10,
+                completion_tokens: 1,
+                ..Default::default()
+            },
+        );
         assert_eq!(INDEX_BYTES_READ.with(|r| r.get()), 0);
 
         // Outside transcript tamper detected even when mtime is restored (unix ctime check).
@@ -1471,7 +2321,9 @@ mod tests {
             for tick in 0u64.. {
                 fs::write(&probe, tick.to_string()).unwrap();
                 let pm = fs::metadata(&probe).unwrap();
-                if (pm.ctime(), pm.ctime_nsec()) > (saved.ctime(), saved.ctime_nsec()) { break; }
+                if (pm.ctime(), pm.ctime_nsec()) > (saved.ctime(), saved.ctime_nsec()) {
+                    break;
+                }
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1479,8 +2331,15 @@ mod tests {
             let l2 = tampered.iter().position(|&b| b == b'\n').unwrap() + 1;
             tampered[l2] = b'x';
             fs::write(&path, &tampered).unwrap();
-            fs::File::options().write(true).open(&path).unwrap().set_modified(saved.modified().unwrap()).unwrap();
-            assert!(attach(&env.core, &id).unwrap_err().contains("damaged at line 2"));
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(saved.modified().unwrap())
+                .unwrap();
+            assert!(attach(&env.core, &id)
+                .unwrap_err()
+                .contains("damaged at line 2"));
         }
 
         // Relative-path & symlink-retargeting isolation.
@@ -1489,27 +2348,49 @@ mod tests {
         assert!(list(&env.core, &here).unwrap().is_empty());
         #[cfg(unix)]
         {
-            let (first, second, link) = (env.dir.join("f1"), env.dir.join("f2"), env.dir.join("lnk"));
+            let (first, second, link) =
+                (env.dir.join("f1"), env.dir.join("f2"), env.dir.join("lnk"));
             fs::create_dir_all(&first).unwrap();
             fs::create_dir_all(&second).unwrap();
             std::os::unix::fs::symlink(&first, &link).unwrap();
-            let (r1, r2) = (fs::canonicalize(&first).unwrap(), fs::canonicalize(&second).unwrap());
+            let (r1, r2) = (
+                fs::canonicalize(&first).unwrap(),
+                fs::canonicalize(&second).unwrap(),
+            );
             let s1 = env.session(&r1.display().to_string());
             let s2 = env.session(&r2.display().to_string());
-            assert_eq!(latest(&env.core, &link.display().to_string()).unwrap().unwrap().id, s1);
+            assert_eq!(
+                latest(&env.core, &link.display().to_string())
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                s1
+            );
             fs::rename(&r1, env.dir.join("moved")).unwrap();
             std::os::unix::fs::symlink(&second, &r1).unwrap();
-            assert_eq!(list(&env.core, &second.display().to_string()).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), vec![s2]);
+            assert_eq!(
+                list(&env.core, &second.display().to_string())
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>(),
+                vec![s2]
+            );
         }
 
         // Manifest round-trip without rediscovery & future version rejection.
         let proj = env.dir.join("project");
         fs::create_dir_all(proj.join(".openmax/tools")).unwrap();
-        fs::write(proj.join(".openmax/tools/deploy.toml"), "name = \"deploy\"\ndescription = \"d\"\ncommand = \"/bin/true\"\nmutating = true\n").unwrap();
+        fs::write(
+            proj.join(".openmax/tools/deploy.toml"),
+            "name = \"deploy\"\ndescription = \"d\"\ncommand = \"/bin/true\"\nmutating = true\n",
+        )
+        .unwrap();
         let orig = crate::registry::Registry::build(&proj.join("data"), &proj);
         save_manifest(&env.core, &id, &orig.to_manifest());
         fs::remove_dir_all(proj.join(".openmax/tools")).unwrap();
-        let reloaded = crate::registry::Registry::from_manifest(load_manifest(&env.core, &id).unwrap());
+        let reloaded =
+            crate::registry::Registry::from_manifest(load_manifest(&env.core, &id).unwrap());
         assert_eq!(reloaded.tool_names(), orig.tool_names());
         let mut future = orig.to_manifest();
         future.version = crate::registry::MANIFEST_VERSION + 1;
@@ -1520,20 +2401,44 @@ mod tests {
         let fast = env.session("/proj/fast");
         let mut hist = vec![ChatMessage::user("m0")];
         let mut persisted = 0;
-        assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
+        assert!(save_messages(
+            &env.core,
+            &fast,
+            &hist,
+            &mut persisted,
+            false
+        ));
         for i in 1..=5 {
             hist.push(ChatMessage::assistant(Some(format!("r{i}")), None));
-            assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
+            assert!(save_messages(
+                &env.core,
+                &fast,
+                &hist,
+                &mut persisted,
+                false
+            ));
             assert_eq!(persisted, hist.len());
         }
-        assert_eq!(load_messages(&env.core, &fast).unwrap().unwrap().len(), hist.len());
+        assert_eq!(
+            load_messages(&env.core, &fast).unwrap().unwrap().len(),
+            hist.len()
+        );
         let p = session_file(&env.core, &fast, "messages.json");
         let mut torn = fs::read(&p).unwrap();
         torn.extend_from_slice(b"{\"role\":\"user\",\"content\":\"cut");
         fs::write(&p, &torn).unwrap();
         hist.push(ChatMessage::user("after-torn"));
-        assert!(save_messages(&env.core, &fast, &hist, &mut persisted, false));
-        assert_eq!(load_messages(&env.core, &fast).unwrap().unwrap().len(), hist.len());
+        assert!(save_messages(
+            &env.core,
+            &fast,
+            &hist,
+            &mut persisted,
+            false
+        ));
+        assert_eq!(
+            load_messages(&env.core, &fast).unwrap().unwrap().len(),
+            hist.len()
+        );
     }
 
     #[test]
@@ -1543,7 +2448,10 @@ mod tests {
 
         // Compact JSON for index.json (no pretty newlines/indentation) while remaining valid JSON.
         let idx_raw = fs::read_to_string(index_path(&env.core)).unwrap();
-        assert!(!idx_raw.contains("\n  "), "index.json should use compact JSON: {idx_raw}");
+        assert!(
+            !idx_raw.contains("\n  "),
+            "index.json should use compact JSON: {idx_raw}"
+        );
         assert_eq!(list(&env.core, "/proj/hft").unwrap().len(), 1);
 
         // Turn 1 (atomic whole write), Turn 2 (opens persistent transcript handle), Turns 3-6 (reuses open handle).
@@ -1553,27 +2461,78 @@ mod tests {
         for i in 1..=5 {
             msgs.push(ChatMessage::assistant(Some(format!("reply {i}")), None));
             assert!(save_messages(&env.core, &id, &msgs, &mut persisted, false));
-            assert!(env.core.sessions_lock.lock().unwrap().transcripts.get(&id).is_some_and(|t| t.file.is_some()));
-            assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), msgs.len());
+            assert!(env
+                .core
+                .sessions_lock
+                .lock()
+                .unwrap()
+                .transcripts
+                .get(&id)
+                .is_some_and(|t| t.file.is_some()));
+            assert_eq!(
+                load_messages(&env.core, &id).unwrap().unwrap().len(),
+                msgs.len()
+            );
         }
 
         // Persistent usage.jsonl handle writes immediately readable records.
         for i in 1..=4u64 {
-            append_usage(&env.core, &id, &TokenUsage { ts: i, prompt_tokens: 100 * i, completion_tokens: 10 * i, cached_tokens: Some(50 * i), cache_write_tokens: None });
-            assert!(env.core.sessions_lock.lock().unwrap().usage.contains_key(&id));
+            append_usage(
+                &env.core,
+                &id,
+                &TokenUsage {
+                    ts: i,
+                    prompt_tokens: 100 * i,
+                    completion_tokens: 10 * i,
+                    cached_tokens: Some(50 * i),
+                    cache_write_tokens: None,
+                },
+            );
+            assert!(env
+                .core
+                .sessions_lock
+                .lock()
+                .unwrap()
+                .usage
+                .contains_key(&id));
         }
         let loaded_usage = load_usage(&env.core, &id);
         assert_eq!(loaded_usage.len(), 4);
         assert_eq!(cache_hit_totals(&loaded_usage), Some((500, 1000)));
 
         // commit_compaction drops stale transcript handle and subsequent appends reopen cleanly.
-        let compact_msgs = vec![ChatMessage::user("summary"), ChatMessage::assistant(Some("ok".into()), None)];
-        commit_compaction(&env.core, &id, &compact_msgs, &msgs[..2], None, msgs.len(), 1).unwrap();
-        assert!(env.core.sessions_lock.lock().unwrap().transcripts.get(&id).is_some_and(|t| t.file.is_none()));
+        let compact_msgs = vec![
+            ChatMessage::user("summary"),
+            ChatMessage::assistant(Some("ok".into()), None),
+        ];
+        commit_compaction(
+            &env.core,
+            &id,
+            &compact_msgs,
+            &msgs[..2],
+            None,
+            msgs.len(),
+            1,
+        )
+        .unwrap();
+        assert!(env
+            .core
+            .sessions_lock
+            .lock()
+            .unwrap()
+            .transcripts
+            .get(&id)
+            .is_some_and(|t| t.file.is_none()));
         let mut msgs2 = compact_msgs;
         let mut persisted2 = msgs2.len();
         msgs2.push(ChatMessage::user("post-compact"));
-        assert!(save_messages(&env.core, &id, &msgs2, &mut persisted2, false));
+        assert!(save_messages(
+            &env.core,
+            &id,
+            &msgs2,
+            &mut persisted2,
+            false
+        ));
         assert_eq!(load_messages(&env.core, &id).unwrap().unwrap().len(), 3);
 
         // detach releases all cached file handles cleanly.
@@ -1590,19 +2549,44 @@ mod tests {
         let log = events_path(&env.core, &id);
 
         // Prime cached FD for events.jsonl.
-        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev1".into() }]);
-        assert!(env.core.event_log.lock().unwrap().pending.get(&id).is_some_and(|b| b.file.is_some()));
+        record_receipts(
+            &env.core,
+            &id,
+            vec![AgentEvent::Token { text: "ev1".into() }],
+        );
+        assert!(env
+            .core
+            .event_log
+            .lock()
+            .unwrap()
+            .pending
+            .get(&id)
+            .is_some_and(|b| b.file.is_some()));
 
         // Buffer ev2, then flush [ev2, ev3] with a simulated ENOSPC mid-batch after all of ev2 + 10 bytes of ev3.
-        let ev2_line = AgentEventEnvelope { session_id: id.clone(), event: AgentEvent::Token { text: "ev2".into() } }.to_json_line().unwrap();
-        env.core.send_agent(&id, AgentEvent::Token { text: "ev2".into() });
+        let ev2_line = AgentEventEnvelope {
+            session_id: id.clone(),
+            event: AgentEvent::Token { text: "ev2".into() },
+        }
+        .to_json_line()
+        .unwrap();
+        env.core
+            .send_agent(&id, AgentEvent::Token { text: "ev2".into() });
         FAIL_APPEND_AFTER.with(|f| f.set(Some(ev2_line.len() + 1 + 10)));
-        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev3".into() }]);
+        record_receipts(
+            &env.core,
+            &id,
+            vec![AgentEvent::Token { text: "ev3".into() }],
+        );
 
         let raw = fs::read_to_string(&log).unwrap();
         assert_eq!(raw.matches(EVENTS_HEADER).count(), 1);
         assert_eq!(raw.matches("\"ev1\"").count(), 1);
-        assert_eq!(raw.matches("\"ev2\"").count(), 1, "ev2 must not duplicate after partial cached-FD write: {raw}");
+        assert_eq!(
+            raw.matches("\"ev2\"").count(),
+            1,
+            "ev2 must not duplicate after partial cached-FD write: {raw}"
+        );
         assert_eq!(raw.matches("\"ev3\"").count(), 1);
         let mut replayed = Vec::new();
         replay_events(&log, &mut replayed).unwrap();
@@ -1610,20 +2594,43 @@ mod tests {
 
         // External file replacement invalidates cached events FD cleanly.
         fs::remove_file(&log).unwrap();
-        record_receipts(&env.core, &id, vec![AgentEvent::Token { text: "ev4".into() }]);
+        record_receipts(
+            &env.core,
+            &id,
+            vec![AgentEvent::Token { text: "ev4".into() }],
+        );
         let replaced = fs::read_to_string(&log).unwrap();
-        assert!(replaced.starts_with(EVENTS_HEADER) && replaced.contains("\"ev4\"") && !replaced.contains("\"ev1\""));
+        assert!(
+            replaced.starts_with(EVENTS_HEADER)
+                && replaced.contains("\"ev4\"")
+                && !replaced.contains("\"ev1\"")
+        );
 
         // Prime cached FD for usage.jsonl, then simulate partial mid-record write failure on cached FD.
-        let u = |ts, p| TokenUsage { ts, prompt_tokens: p, completion_tokens: 5, cached_tokens: Some(p / 2), cache_write_tokens: None };
+        let u = |ts, p| TokenUsage {
+            ts,
+            prompt_tokens: p,
+            completion_tokens: 5,
+            cached_tokens: Some(p / 2),
+            cache_write_tokens: None,
+        };
         let (u1, u2, u3) = (u(1, 100), u(2, 200), u(3, 300));
         append_usage(&env.core, &id, &u1);
-        assert!(env.core.sessions_lock.lock().unwrap().usage.contains_key(&id));
+        assert!(env
+            .core
+            .sessions_lock
+            .lock()
+            .unwrap()
+            .usage
+            .contains_key(&id));
         FAIL_APPEND_AFTER.with(|f| f.set(Some(10)));
         append_usage(&env.core, &id, &u2);
         let usage_raw = fs::read_to_string(session_file(&env.core, &id, "usage.jsonl")).unwrap();
         for line in usage_raw.lines() {
-            assert!(serde_json::from_str::<TokenUsage>(line).is_ok(), "torn usage line left behind: {line:?}");
+            assert!(
+                serde_json::from_str::<TokenUsage>(line).is_ok(),
+                "torn usage line left behind: {line:?}"
+            );
         }
         assert_eq!(load_usage(&env.core, &id), vec![u1, u2]);
 
@@ -1640,7 +2647,11 @@ mod tests {
             let s = format!("\"{}building café … ✓ ❯ 修复 🦀 end\"", "a".repeat(pad));
             assert_eq!(scan_json_str(s.as_bytes(), 1), Some(s.len()), "pad={pad}");
             let obj = format!("{{\"session_id\":\"s1\",\"type\":\"token\",\"text\":{s}}}\n");
-            assert_eq!(fast_json(obj.as_bytes(), 0, 0), Some(obj.len() - 1), "fast_json pad={pad}");
+            assert_eq!(
+                fast_json(obj.as_bytes(), 0, 0),
+                Some(obj.len() - 1),
+                "fast_json pad={pad}"
+            );
         }
         // Raw control bytes 0x00..=0x1F MUST fail scan_json_str at every alignment (including after space & UTF-8).
         for ctrl in 0x00u8..=0x1Fu8 {
@@ -1649,11 +2660,20 @@ mod tests {
                 buf.extend_from_slice(prefix);
                 buf.push(ctrl);
                 buf.extend_from_slice(b"tail\"");
-                assert_eq!(scan_json_str(&buf, 1), None, "ctrl={ctrl:#x} prefix={prefix:?}");
+                assert_eq!(
+                    scan_json_str(&buf, 1),
+                    None,
+                    "ctrl={ctrl:#x} prefix={prefix:?}"
+                );
             }
         }
         // Invalid UTF-8 sequences MUST fail scan_json_str & replay_events.
-        for bad in [&b"\"bad \xff\xfe\""[..], b"\"aaaaaaaa\xc3\x28tail\"", b"\"trunc\xe2\x80\"", b"\"surr\xed\xa0\x80\""] {
+        for bad in [
+            &b"\"bad \xff\xfe\""[..],
+            b"\"aaaaaaaa\xc3\x28tail\"",
+            b"\"trunc\xe2\x80\"",
+            b"\"surr\xed\xa0\x80\"",
+        ] {
             assert_eq!(scan_json_str(bad, 1), None, "bad={bad:?}");
         }
         // DEL (0x7F) and valid escapes pass; \uXXXX and invalid \z return None so replay_events falls back to serde_json.
@@ -1664,7 +2684,14 @@ mod tests {
         // replay_events handles valid UTF-8 fast-path, \uXXXX slow-path, and rejects invalid UTF-8 / malformed JSON.
         let env = TestEnv::new("swar-replay");
         let log = env.dir.join("events.jsonl");
-        let l1 = AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Token { text: "ok … ✓ ❯ café".into() } }.to_json_line().unwrap();
+        let l1 = AgentEventEnvelope {
+            session_id: "s1".into(),
+            event: AgentEvent::Token {
+                text: "ok … ✓ ❯ café".into(),
+            },
+        }
+        .to_json_line()
+        .unwrap();
         let l2 = "{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"ansi\\u001b[0m\"}";
         fs::write(&log, format!("{EVENTS_HEADER}{l1}\n{l2}\n")).unwrap();
         let mut out = Vec::new();
@@ -1673,7 +2700,9 @@ mod tests {
 
         // Invalid UTF-8 on line 3 is rejected after flushing valid line 2.
         let mut bad_log = format!("{EVENTS_HEADER}{l1}\n").into_bytes();
-        bad_log.extend_from_slice(b"{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad \xff\xfe\"}\n");
+        bad_log.extend_from_slice(
+            b"{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad \xff\xfe\"}\n",
+        );
         fs::write(&log, &bad_log).unwrap();
         let mut partial = Vec::new();
         let err = replay_events(&log, &mut partial).unwrap_err();
@@ -1681,7 +2710,10 @@ mod tests {
         assert_eq!(String::from_utf8(partial).unwrap(), format!("{l1}\n"));
 
         // Malformed JSON & invalid escapes on line 3 are rejected.
-        for bad_line in ["{broken}", "{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad\\z\"}"] {
+        for bad_line in [
+            "{broken}",
+            "{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad\\z\"}",
+        ] {
             fs::write(&log, format!("{EVENTS_HEADER}{l1}\n{bad_line}\n")).unwrap();
             let err2 = replay_events(&log, &mut io::sink()).unwrap_err();
             assert!(err2.contains("damaged at line 3"), "{bad_line}: {err2}");
@@ -1695,35 +2727,115 @@ mod tests {
         let id = env.session("/proj/ce3a");
         let orig: Vec<ChatMessage> = (0..6).map(|i| ChatMessage::user(format!("m{i}"))).collect();
         assert!(save_messages(&env.core, &id, &orig, &mut 0, true));
-        let cand = vec![orig[0].clone(), ChatMessage::user("digest"), orig[5].clone()];
+        let cand = vec![
+            orig[0].clone(),
+            ChatMessage::user("digest"),
+            orig[5].clone(),
+        ];
 
         // 1) Failure when archive.jsonl / compaction.jsonl did not exist leaves zero records behind.
         FAIL_COMPACTION_INDEX_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(1, 4, "phantom-idx")), orig.len(), 1).is_err());
-        assert!(load_archive(&env.core, &id).is_empty(), "archive must roll back on Step 3 failure");
-        assert!(last_compaction(&env.core, &id).is_none(), "compaction.jsonl must roll back on Step 3 failure");
+        assert!(commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[1..5],
+            Some(&comp_rec(1, 4, "phantom-idx")),
+            orig.len(),
+            1
+        )
+        .is_err());
+        assert!(
+            load_archive(&env.core, &id).is_empty(),
+            "archive must roll back on Step 3 failure"
+        );
+        assert!(
+            last_compaction(&env.core, &id).is_none(),
+            "compaction.jsonl must roll back on Step 3 failure"
+        );
 
         FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(2, 4, "phantom-tx")), orig.len(), 1).is_err());
-        assert!(load_archive(&env.core, &id).is_empty(), "archive must roll back on Step 4 failure");
-        assert!(last_compaction(&env.core, &id).is_none(), "compaction.jsonl must roll back on Step 4 failure");
+        assert!(commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[1..5],
+            Some(&comp_rec(2, 4, "phantom-tx")),
+            orig.len(),
+            1
+        )
+        .is_err());
+        assert!(
+            load_archive(&env.core, &id).is_empty(),
+            "archive must roll back on Step 4 failure"
+        );
+        assert!(
+            last_compaction(&env.core, &id).is_none(),
+            "compaction.jsonl must roll back on Step 4 failure"
+        );
 
         // 2) Failure with pre-existing archive & compaction records restores exact pre-append state without duplicates.
-        assert!(append_archive(&env.core, &id, &[ChatMessage::user("pre-existing")]));
+        assert!(append_archive(
+            &env.core,
+            &id,
+            &[ChatMessage::user("pre-existing")]
+        ));
         append_compaction(&env.core, &id, &comp_rec(10, 1, "d0"));
         FAIL_COMPACTION_INDEX_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(11, 4, "d-fail-idx")), orig.len(), 1).is_err());
-        assert_eq!(load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect::<Vec<_>>(), vec!["pre-existing"]);
+        assert!(commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[1..5],
+            Some(&comp_rec(11, 4, "d-fail-idx")),
+            orig.len(),
+            1
+        )
+        .is_err());
+        assert_eq!(
+            load_archive(&env.core, &id)
+                .into_iter()
+                .filter_map(|m| m.content)
+                .collect::<Vec<_>>(),
+            vec!["pre-existing"]
+        );
         assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d0");
 
         FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.set(true));
-        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(12, 4, "d-fail-tx")), orig.len(), 1).is_err());
-        assert_eq!(load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect::<Vec<_>>(), vec!["pre-existing"]);
+        assert!(commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[1..5],
+            Some(&comp_rec(12, 4, "d-fail-tx")),
+            orig.len(),
+            1
+        )
+        .is_err());
+        assert_eq!(
+            load_archive(&env.core, &id)
+                .into_iter()
+                .filter_map(|m| m.content)
+                .collect::<Vec<_>>(),
+            vec!["pre-existing"]
+        );
         assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d0");
 
         // Final commit succeeds with zero duplicates.
-        commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(13, 4, "d-ok")), orig.len(), 1).unwrap();
-        let archived: Vec<String> = load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect();
+        commit_compaction(
+            &env.core,
+            &id,
+            &cand,
+            &orig[1..5],
+            Some(&comp_rec(13, 4, "d-ok")),
+            orig.len(),
+            1,
+        )
+        .unwrap();
+        let archived: Vec<String> = load_archive(&env.core, &id)
+            .into_iter()
+            .filter_map(|m| m.content)
+            .collect();
         assert_eq!(archived, vec!["pre-existing", "m1", "m2", "m3", "m4"]);
         assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d-ok");
 
@@ -1733,11 +2845,27 @@ mod tests {
         let mut f = OpenOptions::new().append(true).read(true).open(&p).unwrap();
         FAIL_APPEND_META.with(|m| m.set(true));
         assert!(write_append_rollback(&mut f, 6, b"uncommitted-line2\n").is_err());
-        assert_eq!(fs::read(&p).unwrap(), b"line1\n", "failed post-write metadata must roll back appended bytes");
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            b"line1\n",
+            "failed post-write metadata must roll back appended bytes"
+        );
 
         // Also verify append_usage rolls back & retries cleanly without duplicating records.
-        let u1 = TokenUsage { ts: 1, prompt_tokens: 100, completion_tokens: 10, cached_tokens: None, cache_write_tokens: None };
-        let u2 = TokenUsage { ts: 2, prompt_tokens: 200, completion_tokens: 20, cached_tokens: None, cache_write_tokens: None };
+        let u1 = TokenUsage {
+            ts: 1,
+            prompt_tokens: 100,
+            completion_tokens: 10,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        };
+        let u2 = TokenUsage {
+            ts: 2,
+            prompt_tokens: 200,
+            completion_tokens: 20,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        };
         append_usage(&env.core, &id, &u1);
         FAIL_APPEND_META.with(|m| m.set(true));
         append_usage(&env.core, &id, &u2);
@@ -1747,12 +2875,25 @@ mod tests {
         #[cfg(unix)]
         {
             let target = env.dir.join("ce3c.dat");
-            for ok_err in [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM, libc::EROFS] {
+            for ok_err in [
+                libc::EINVAL,
+                libc::EBADF,
+                libc::ENOTSUP,
+                libc::EOPNOTSUPP,
+                libc::EPERM,
+                libc::EROFS,
+            ] {
                 FAIL_DIR_SYNC.with(|s| s.set(Some(ok_err)));
-                assert!(write_atomic(&target, b"ok").is_ok(), "errno={ok_err} should be tolerated");
+                assert!(
+                    write_atomic(&target, b"ok").is_ok(),
+                    "errno={ok_err} should be tolerated"
+                );
             }
             FAIL_DIR_SYNC.with(|s| s.set(Some(libc::EIO)));
-            assert!(write_atomic(&target, b"fail").is_err(), "EIO from sync_dir must propagate");
+            assert!(
+                write_atomic(&target, b"fail").is_err(),
+                "EIO from sync_dir must propagate"
+            );
             FAIL_DIR_SYNC.with(|s| s.set(None));
         }
     }
@@ -1760,9 +2901,26 @@ mod tests {
     #[test]
     fn push_event_and_serialize_jsonl_presize_parity() {
         let envs = [
-            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Token { text: "tok … ✓ ❯".into() } },
-            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Usage { prompt_tokens: 42, completion_tokens: 7, cached_tokens: None } },
-            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Done { stop_reason: "stop".into() } },
+            AgentEventEnvelope {
+                session_id: "s1".into(),
+                event: AgentEvent::Token {
+                    text: "tok … ✓ ❯".into(),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "s1".into(),
+                event: AgentEvent::Usage {
+                    prompt_tokens: 42,
+                    completion_tokens: 7,
+                    cached_tokens: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "s1".into(),
+                event: AgentEvent::Done {
+                    stop_reason: "stop".into(),
+                },
+            },
         ];
         let mut eb = EventBuf::default();
         let mut expected = String::new();
@@ -1773,25 +2931,45 @@ mod tests {
         }
         assert_eq!(String::from_utf8(eb.lines).unwrap(), expected);
 
-        let rd = serde_json::value::RawValue::from_string(format!(r#"[{{"type":"reasoning","encrypted_content":"{}"}}]"#, "B".repeat(4_096))).unwrap();
-        let msgs: Vec<ChatMessage> = (0..16).map(|i| {
-            let mut m = ChatMessage::assistant(
-                Some(format!("turn {i}: {}", "fn step(x: usize) -> usize { x + 1 }\n".repeat(40))),
-                Some(vec![crate::types::ToolCall {
-                    id: format!("call_{i}"),
-                    kind: "function".into(),
-                    function: crate::types::ToolCallFunction { name: "edit_file".into(), arguments: format!(r#"{{"path":"src/m{i}.rs","old":"a","new":"b"}}"#) },
-                    extra_content: None,
-                }]),
-            );
-            m.reasoning_content = Some("step reasoning ".repeat(30));
-            m.reasoning_details = Some(rd.clone());
-            m
-        }).collect();
+        let rd = serde_json::value::RawValue::from_string(format!(
+            r#"[{{"type":"reasoning","encrypted_content":"{}"}}]"#,
+            "B".repeat(4_096)
+        ))
+        .unwrap();
+        let msgs: Vec<ChatMessage> = (0..16)
+            .map(|i| {
+                let mut m = ChatMessage::assistant(
+                    Some(format!(
+                        "turn {i}: {}",
+                        "fn step(x: usize) -> usize { x + 1 }\n".repeat(40)
+                    )),
+                    Some(vec![crate::types::ToolCall {
+                        id: format!("call_{i}"),
+                        kind: "function".into(),
+                        function: crate::types::ToolCallFunction {
+                            name: "edit_file".into(),
+                            arguments: format!(r#"{{"path":"src/m{i}.rs","old":"a","new":"b"}}"#),
+                        },
+                        extra_content: None,
+                    }]),
+                );
+                m.reasoning_content = Some("step reasoning ".repeat(30));
+                m.reasoning_details = Some(rd.clone());
+                m
+            })
+            .collect();
         let est = estimate_jsonl_bytes(&msgs);
         let bytes = serialize_jsonl(&msgs).unwrap();
-        assert!(est >= bytes.len(), "pre-size estimate {est} < actual {}", bytes.len());
-        let decoded: Vec<ChatMessage> = std::str::from_utf8(&bytes).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(
+            est >= bytes.len(),
+            "pre-size estimate {est} < actual {}",
+            bytes.len()
+        );
+        let decoded: Vec<ChatMessage> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(decoded.len(), msgs.len());
         assert_eq!(decoded[0].content, msgs[0].content);
         assert_eq!(decoded[0].reasoning_content, msgs[0].reasoning_content);
