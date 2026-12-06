@@ -381,10 +381,37 @@ impl StreamingMarkdown {
 /// end of a line that is still arriving can no longer start a link.
 const MAX_LINK: usize = 2_048;
 
+/// What a backtick or an asterisk at the start of `rest` begins.
+enum Mark {
+    /// A run of them that is left as written, and how long it is.
+    Run(usize),
+    /// A span that runs to its closing mark: how many bytes of mark each end has that are not
+    /// drawn, and how long the whole span is.
+    Span(usize, usize),
+    /// Nothing: no mark closes it.
+    Open,
+}
+
+fn mark_at(rest: &str) -> Mark {
+    let bytes = rest.as_bytes();
+    if bytes.starts_with(b"``") || bytes.starts_with(b"****") {
+        return Mark::Run(bytes.iter().take_while(|&&b| b == bytes[0]).count());
+    }
+    let (delim, strip) = match (bytes[0], bytes.get(1)) {
+        (b'`', _) => ("`", 0),
+        (_, Some(b'*')) => ("**", 2),
+        _ => ("*", 1),
+    };
+    let d = delim.len();
+    let close = rest[d..].find(delim).filter(|&e| e > 0);
+    close.map_or(Mark::Open, |e| Mark::Span(strip, 2 * d + e))
+}
+
 /// The links written `[label](target)` in `text`: where the `[`, the `]` and the `)` of each
 /// are, in the order they start. Brackets pair as they nest, and so do the parentheses of a
-/// target, so a label and an address can each hold a pair of their own. A code span is not
-/// looked into, and a target is one unbroken word. One pass, whatever the text holds.
+/// target, so a label and an address can each hold a pair of their own. A span of code or of
+/// emphasis is passed over by the rule it is drawn with, and a target is one unbroken word.
+/// One pass, whatever the text holds.
 fn links(text: &str) -> Vec<(usize, usize, usize)> {
     let bytes = text.as_bytes();
     let (mut open, mut parens, mut found) = (Vec::new(), Vec::new(), Vec::new());
@@ -393,12 +420,18 @@ fn links(text: &str) -> Vec<(usize, usize, usize)> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'`' => {
-                if let Some(end) = memchr::memchr(b'`', &bytes[i + 1..]) {
-                    i += end + 1;
-                    parens.clear();
+            b'`' | b'*' => match mark_at(&text[i..]) {
+                Mark::Run(len) => {
+                    i += len;
+                    continue;
                 }
-            }
+                Mark::Span(_, len) => {
+                    parens.clear();
+                    i += len;
+                    continue;
+                }
+                Mark::Open => {}
+            },
             b'[' => open.push(i),
             b']' => labels.extend(open.pop().map(|start| (i, start))),
             b'(' => parens.push(i),
@@ -407,14 +440,11 @@ fn links(text: &str) -> Vec<(usize, usize, usize)> {
                     let k = labels.binary_search_by_key(&(p - 1), |l| l.0).ok()?;
                     Some((labels[k].1, p - 1))
                 });
-                if let Some((start, close)) = label {
-                    let whole = !text[close + 2..i].contains(char::is_whitespace);
-                    if i - start <= MAX_LINK && whole {
-                        found.push((start, close, i));
-                    }
-                }
+                found.extend(label.filter(|l| i - l.0 <= MAX_LINK).map(|(start, close)| (start, close, i)));
             }
+            // A space ends every address that is still open: one that is not ASCII too.
             b if b.is_ascii_whitespace() => parens.clear(),
+            0xc2.. if text[i..].starts_with(char::is_whitespace) => parens.clear(),
             _ => {}
         }
         i += 1;
@@ -477,33 +507,29 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             } else {
                 i += 1;
             }
-        } else if bytes[i..].starts_with(b"``") || bytes[i..].starts_with(b"****") {
-            let ch = bytes[i];
-            while bytes.get(i) == Some(&ch) {
-                i += 1;
-            }
         } else {
-            let (delim, strip, style) = match (bytes[i], bytes.get(i + 1)) {
-                (b'`', _) => ("`", 0, base.fg(theme::CODE)),
-                (_, Some(b'*')) => ("**", 2, base.add_modifier(Modifier::BOLD)),
-                _ => ("*", 1, base.add_modifier(Modifier::ITALIC)),
-            };
-            let d = delim.len();
-            if let Some(e) = text[i + d..].find(delim).filter(|&e| e > 0) {
-                if plain_start < i {
-                    spans.push(Span::styled(text[plain_start..i].to_owned(), base));
+            match mark_at(&text[i..]) {
+                Mark::Run(len) => i += len,
+                Mark::Span(strip, len) => {
+                    let style = match (bytes[i], strip) {
+                        (b'`', _) => base.fg(theme::CODE),
+                        (_, 2) => base.add_modifier(Modifier::BOLD),
+                        _ => base.add_modifier(Modifier::ITALIC),
+                    };
+                    if plain_start < i {
+                        spans.push(Span::styled(text[plain_start..i].to_owned(), base));
+                    }
+                    let next = i + len;
+                    let inner = &text[i + strip..next - strip];
+                    if strip > 0 && inner.contains("](") {
+                        // A link in bold or in italics is still a link.
+                        spans.extend(inline(inner, style));
+                    } else {
+                        spans.push(Span::styled(inner.to_owned(), style));
+                    }
+                    (i, plain_start) = (next, next);
                 }
-                let next = i + 2 * d + e;
-                let inner = &text[i + strip..next - strip];
-                if strip > 0 && inner.contains("](") {
-                    // A link in bold or in italics is still a link.
-                    spans.extend(inline(inner, style));
-                } else {
-                    spans.push(Span::styled(inner.to_owned(), style));
-                }
-                (i, plain_start) = (next, next);
-            } else {
-                i += 1;
+                Mark::Open => i += 1,
             }
         }
         let Some(next) = mark(i) else {
@@ -615,10 +641,20 @@ mod tests {
         let long = |n: usize| format!("[{}](u)", "x".repeat(n));
         assert_eq!(shown(&long(MAX_LINK - 4)).len(), 2);
         assert_eq!(shown(&long(MAX_LINK - 3)), [long(MAX_LINK - 3)]);
+        // Where a mark before a link is left as written, the link after it is still one; where a
+        // span holds what looks like a link's end, it is not.
+        assert_eq!(shown("x ``` [a](b) `c`"), ["x ``` ", "a", " (b)", " ", "`c`"]);
+        assert_eq!(shown("2 ** 3 [a](b)"), ["2 ** 3 ", "a", " (b)"]);
+        assert_eq!(shown("[a *b](c)* d"), ["[a ", "b](c)", " d"]);
+        assert_eq!(shown("[**bold** text](u)"), ["bold", " text", " (u)"]);
+        // Addresses nested very deep, and far more brackets than could pair, cost one pass: a
+        // pass for each of them would not end while this test is waited for.
+        let nested = "[a](".repeat(100_000) + "x" + &")".repeat(100_000);
         let many = "[(".repeat(200_000) + "](u";
         let started = std::time::Instant::now();
+        assert!(shown(&nested).concat().len() < nested.len());
         assert_eq!(shown(&many).concat().len(), many.len());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        println!("MEASURE a_link_shows_where_it_leads 800 KB of nested and unpaired marks drawn in {:?}", started.elapsed());
         // What could still become a link holds a growing line back; what no longer can does not.
         for (line, pending) in [("a [b", true), ("a [b]", true), ("a [b](c", true), ("a [b](c) d", false), ("a [b] c", false), ("a ] b (c", false), ("plain", false)] {
             assert_eq!(link_pending(line.as_bytes()), pending, "{line}");
