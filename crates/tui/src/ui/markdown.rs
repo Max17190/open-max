@@ -77,10 +77,26 @@ fn ruled(row: &[String]) -> Option<Vec<Align>> {
         .collect()
 }
 
-/// Whether `raw` can be the head of a table: a row of cells that is not another kind of block.
-fn heads(raw: &str) -> Option<Vec<String>> {
+/// The most columns a table is set in, the widest a column is made for its cells, the longest a
+/// row can be, and how many rows are kept to be lined up again. Past them text is drawn as it is
+/// written or runs over its column, so what a table holds in memory and costs to draw is bounded
+/// by what the reply wrote.
+const MAX_COLUMNS: usize = 32;
+const MAX_COLUMN_WIDTH: usize = 64;
+const MAX_ROW_BYTES: usize = 4_096;
+const ALIGNED_ROWS: usize = 256;
+
+/// The cells of `raw` when it can be a row of a table: it has a `|` in it, and it is not the
+/// start of another kind of block. A line that begins with `|` is a row whatever follows.
+fn row_cells(raw: &str) -> Option<Vec<String>> {
     let t = raw.trim_start();
-    (t.starts_with('|') || !t.starts_with(['#', '>', '-', '*', '`'])).then(|| cells(raw))?
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    let heading = (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ');
+    let block = heading || ["```", "> ", "- ", "* "].iter().any(|p| t.starts_with(p));
+    if raw.len() > MAX_ROW_BYTES || (block && !t.starts_with('|')) {
+        return None;
+    }
+    cells(raw).filter(|row| row.len() <= MAX_COLUMNS)
 }
 
 fn cell_width(cell: &str) -> usize {
@@ -91,16 +107,28 @@ fn cell_width(cell: &str) -> usize {
 }
 
 impl Table {
-    /// Takes a row in, and says whether the rows before it must be drawn again to line up with it.
-    fn add(&mut self, row: Vec<String>) -> bool {
-        let before = self.widths.clone();
-        self.widths.resize(self.widths.len().max(row.len()), 0);
-        self.align.resize(self.widths.len(), Align::Left);
-        for (w, cell) in self.widths.iter_mut().zip(&row) {
-            *w = (*w).max(cell_width(cell));
+    /// The width of each column once `row` is in the table.
+    fn widths_with(&self, row: &[String]) -> Vec<usize> {
+        let mut widths = self.widths.clone();
+        widths.resize(widths.len().max(row.len()), 0);
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell_width(cell).min(MAX_COLUMN_WIDTH));
         }
-        self.rows.push(row);
-        before != self.widths
+        widths
+    }
+
+    /// Takes a row in, and says whether the rows before it must be drawn again to line up with it.
+    /// A row past the ones kept is set in the columns there are and widens none.
+    fn add(&mut self, row: &[String]) -> bool {
+        if self.rows.len() >= ALIGNED_ROWS {
+            return false;
+        }
+        let widths = self.widths_with(row);
+        let widened = widths != self.widths;
+        self.align.resize(widths.len(), Align::Left);
+        self.widths = widths;
+        self.rows.push(row.to_vec());
+        widened
     }
 
     fn row(&self, row: &[String], widths: &[usize], head: bool) -> Line<'static> {
@@ -160,13 +188,8 @@ impl LineState {
     /// The line `raw` draws as while it is still being written, and whether it is a table's row.
     /// Nothing drawn before it changes: a row wider than its columns lines up once it ends.
     pub fn preview(&self, raw: &str) -> (Option<Line<'static>>, bool) {
-        if let (false, Some(table), Some(row)) = (self.in_fence, &self.table, cells(raw)) {
-            let mut widths = table.widths.clone();
-            widths.resize(widths.len().max(row.len()), 0);
-            for (w, cell) in widths.iter_mut().zip(&row) {
-                *w = (*w).max(cell_width(cell));
-            }
-            return (Some(table.row(&row, &widths, false)), true);
+        if let (false, Some(table), Some(row)) = (self.in_fence, &self.table, row_cells(raw)) {
+            return (Some(table.row(&row, &table.widths_with(&row), false)), true);
         }
         let mut alone = LineState {
             in_fence: self.in_fence,
@@ -180,16 +203,15 @@ impl LineState {
 /// or an earlier one: a row that widens a column of its table has the table's rows drawn again.
 pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) -> usize {
     let at = out.len();
-    let row = if st.in_fence { None } else { cells(raw) };
+    let row = if st.in_fence { None } else { row_cells(raw) };
     match (&mut st.table, row) {
         (Some(table), Some(row)) => {
-            let widened = table.add(row);
             out.push(Line::default());
-            if widened {
+            if table.add(&row) {
                 table.redraw(out);
                 return table.first;
             }
-            out[at] = table.row(&table.rows[table.rows.len() - 1], &table.widths, false);
+            out[at] = table.row(&row, &table.widths_with(&row), false);
             return at;
         }
         (None, Some(row)) => {
@@ -201,7 +223,7 @@ pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) ->
                     rows: Vec::new(),
                     widths: Vec::new(),
                 };
-                table.add(head);
+                table.add(&head);
                 out.push(Line::default());
                 table.redraw(out);
                 st.table = Some(table);
@@ -213,7 +235,7 @@ pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) ->
     (st.table, st.head) = (None, None);
     let fenced = st.in_fence;
     if let Some(line) = render_line(raw, st) {
-        st.head = (!fenced && !st.in_fence).then(|| heads(raw)).flatten();
+        st.head = (!fenced && !st.in_fence).then(|| row_cells(raw)).flatten();
         out.push(line);
     }
     at
@@ -717,6 +739,26 @@ mod tests {
         assert_eq!(plain(&render("a | b\n---\n")), ["a | b", &"─".repeat(24)]);
         assert_eq!(plain(&render("a | b\n|---|\n")), ["a | b", "|---|"]);
         assert_eq!(plain(&render("- a | b\n|---|---|\n")), ["• a | b", "|---|---|"]);
+        // A head whose first cell is bold, italic or code is a head, with or without the outer pipes.
+        assert_eq!(plain(&render("**Case** | `b`\n--- | ---\n*x* | 1\n")), ["Case │ `b`", "─────┼────", "x    │ 1"]);
+        // A table ends where another block starts, even one with a pipe in it.
+        assert_eq!(
+            plain(&render("| a | b |\n|---|---|\n| 1 | 2 |\n# Compare a | b\n```sh | x\necho 1 | wc\n```\nafter\n")),
+            ["a │ b", "──┼──", "1 │ 2", "Compare a | b", "│ sh", "│ echo 1 | wc", "after"]
+        );
+        // What a table costs is bounded by what was written: a huge cell pads no other row past a
+        // column's most, a row with too many cells or too long is not set in columns, and rows
+        // past the ones kept widen nothing.
+        let huge = format!("| h | t |\n|---|---|\n| {} | 1 |\n| s | 2 |\n", "w".repeat(300));
+        let drawn = plain(&render(&huge));
+        assert_eq!(drawn[2..], [format!("{} │ 1", "w".repeat(300)), format!("s{} │ 2", " ".repeat(MAX_COLUMN_WIDTH - 1))]);
+        let long = format!("| h | t |\n|---|---|\n| {} | 1 |\n| s | 2 |\n", "w".repeat(MAX_ROW_BYTES));
+        assert_eq!(plain(&render(&long))[3..], ["| s | 2 |"]);
+        let wide = format!("| a | b |\n|---|---|\n{}\n| 1 | 2 |\n", "| x ".repeat(MAX_COLUMNS + 1));
+        assert_eq!(plain(&render(&wide))[2..], ["| x ".repeat(MAX_COLUMNS + 1), "| 1 | 2 |".to_owned()]);
+        let many: String = std::iter::once("| a | b |\n|---|---|\n".to_owned()).chain((0..ALIGNED_ROWS + 3).map(|n| format!("| {} | y |\n", "x".repeat(1 + n / ALIGNED_ROWS * 9)))).collect();
+        let drawn = plain(&render(&many));
+        assert_eq!((drawn[2].as_str(), drawn[ALIGNED_ROWS + 3].as_str()), ("x │ y", "xxxxxxxxxx │ y"));
         assert_eq!(plain(&render("```\n| a |\n|---|\n```\n")), ["│ | a |", "│ |---|"]);
         // The row being written is set in the columns there are; it widens them when it ends.
         let mut sm = StreamingMarkdown::default();
