@@ -302,11 +302,11 @@ impl CleanSkipAudit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BashEffect {
-    mutated: bool,
-    verified_after_last_mutation: bool,
-    substantive_verification: bool,
-    passive_lookup: bool,
+pub(crate) struct BashEffect {
+    pub(crate) mutated: bool,
+    pub(crate) verified_after_last_mutation: bool,
+    pub(crate) substantive_verification: bool,
+    pub(crate) passive_lookup: bool,
 }
 impl BashEffect {
     const fn unverified(mutated: bool) -> Self {
@@ -361,7 +361,7 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'+')
 }
 
-fn strip_shell_literals(cmd: &str) -> Option<String> {
+pub(crate) fn strip_shell_literals(cmd: &str) -> Option<String> {
     let b = cmd.as_bytes();
     let (mut out, mut pending) = (
         String::with_capacity(cmd.len()),
@@ -949,7 +949,7 @@ fn apply_set_options(args: &[&str], errexit: &mut bool, pipefail: &mut bool) {
     }
 }
 
-fn analyze_bash_command(cmd: &str) -> BashEffect {
+pub(crate) fn analyze_bash_command(cmd: &str) -> BashEffect {
     const NON_VERIFY: &str =
         "rm mkdir touch tee set export unset ulimit umask shopt alias unalias :";
     const QUIET_LONG: &str = "--quiet --silent --files-with-matches --files-without-match";
@@ -1144,7 +1144,7 @@ fn is_mutating_bash(cmd: &str) -> bool {
 }
 
 #[cfg(test)]
-fn is_unmasked_verification_bash(cmd: &str) -> bool {
+pub(crate) fn is_unmasked_verification_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).verified_after_last_mutation
 }
 
@@ -1319,7 +1319,7 @@ fn git_status_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
     git_status_map_with(root, false)
 }
 
-type Stamp = (u64, u32, Option<SystemTime>);
+pub(crate) type Stamp = (u64, u32, Option<SystemTime>);
 fn file_hash(path: &Path) -> Option<u64> {
     let bytes = fs::read(path).ok()?;
     Some(bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
@@ -1341,7 +1341,7 @@ fn canon_location(abs: &Path) -> PathBuf {
     }
 }
 
-fn canonical_skips(skip: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn canonical_skips(skip: &[PathBuf]) -> Vec<PathBuf> {
     skip.iter()
         .flat_map(|s| {
             [
@@ -1352,7 +1352,7 @@ fn canonical_skips(skip: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bool) -> bool {
+pub(crate) fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bool) -> bool {
     let hit = |a: &Path, b: &Path| {
         if contains {
             b.starts_with(a)
@@ -1363,13 +1363,13 @@ fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bo
     skip.iter().any(|s| hit(abs, s)) || cskip.iter().any(|s| hit(&canon_location(abs), s))
 }
 
-type TreeScan = (BTreeMap<PathBuf, Stamp>, BTreeMap<PathBuf, u32>, bool, bool);
+pub(crate) type TreeScan = (BTreeMap<PathBuf, Stamp>, BTreeMap<PathBuf, u32>, bool, bool);
 
 fn scan_tree(root: &Path, skip: &[PathBuf]) -> TreeScan {
     scan_tree_limited(root, skip, MAX_FILES)
 }
 
-fn scan_tree_limited(root: &Path, skip: &[PathBuf], limit: usize) -> TreeScan {
+pub(crate) fn scan_tree_limited(root: &Path, skip: &[PathBuf], limit: usize) -> TreeScan {
     let cskip = canonical_skips(skip);
     let (mut files, mut dirs, mut stack) = (BTreeMap::new(), BTreeMap::new(), vec![PathBuf::new()]);
     let (mut trunc_f, mut trunc_d) = (false, false);

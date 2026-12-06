@@ -1180,6 +1180,12 @@ impl Transcript {
     }
 
     #[cfg(test)]
+    pub(crate) fn block_id_at(&self, idx: usize) -> Option<u64> {
+        let (bi, _) = self.locate(idx)?;
+        Some(self.blocks[bi].id)
+    }
+
+    #[cfg(test)]
     pub fn wrap_all(&mut self) {
         for bi in 0..self.blocks.len() {
             self.wrap_block(bi);

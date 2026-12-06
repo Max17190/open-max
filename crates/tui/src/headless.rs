@@ -459,7 +459,7 @@ impl OutputSpool {
         })
     }
 
-    fn write_fmt(&mut self, args: std::fmt::Arguments) {
+    pub(crate) fn write_fmt(&mut self, args: std::fmt::Arguments) {
         if self.write_error.is_none() {
             if let Err(e) = self.writer.write_fmt(args) {
                 self.write_error = Some(e.to_string());

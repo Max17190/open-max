@@ -27,7 +27,7 @@ use crate::ui::text::{clip, width as cells};
 use crate::ui::tool_card;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     /// What runs, where, or with what.
     Runs,
     /// A file's name over its changes.
@@ -42,7 +42,7 @@ type Row = (Kind, String);
 
 /// The call a card asks about, and how much of it has been shown.
 #[derive(Default)]
-pub(super) struct Call {
+pub(crate) struct Call {
     rows: Vec<Row>,
     /// The rows as a card `.0` cells wide wraps them.
     wrapped: (usize, Vec<Row>),
@@ -54,12 +54,12 @@ pub(super) struct Call {
     /// How many wrapped rows, from the first, a frame has drawn.
     seen: usize,
     /// Whether every held row has been drawn on the card.
-    pub(super) read: bool,
+    pub(crate) read: bool,
 }
 
 /// The request's detail as it is made from a call's arguments: the same
 /// keys in the same order, each shortened the same way.
-fn detail_of(args: &Value) -> String {
+pub(crate) fn detail_of(args: &Value) -> String {
     const KEYS: [&str; 10] = ["path", "files", "command", "verify", "old_string", "new_string", "edits", "content", "pattern", "glob"];
     if let Some(fields) = args.as_object() {
         let parts: Vec<String> = KEYS
@@ -132,7 +132,7 @@ fn fields(rows: &mut Vec<Row>, unit: &Value, taken: impl Fn(&str, &Value) -> boo
     for (key, value) in named {
         if !taken(key, value) {
             let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            push(rows, Kind::Runs, &format!("{key}: "), "  ", &text);
+            push(rows, Kind::Runs, &format!("{}: ", drawn(key)), "  ", &text);
         }
     }
 }
@@ -246,7 +246,7 @@ impl Call {
     /// of the call that began last: they are this call's when they give the
     /// request's summary and its detail. `on_disk` says what a write to a
     /// path would replace.
-    pub(super) fn of(name: &str, summary: &str, detail: &str, started: Option<&Value>, on_disk: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn of(name: &str, summary: &str, detail: &str, started: Option<&Value>, on_disk: &dyn Fn(&str) -> Option<String>) -> Self {
         let args = started.filter(|args| registry::summarize_call(name, args) == summary && detail_of(args) == detail);
         let (mut rows, mut hold_all) = (Vec::new(), false);
         match (name, args) {
@@ -286,7 +286,7 @@ impl Call {
     /// forwarded variables, on a screen `screen` rows tall. The call gets up
     /// to two thirds of the screen less the card's own rows, and no more
     /// than leaves the end of the conversation in view above the card.
-    pub(super) fn height(&mut self, granted: usize, width: u16, screen: u16) -> u16 {
+    pub(crate) fn height(&mut self, granted: usize, width: u16, screen: u16) -> u16 {
         let total = self.wrapped(width as usize).len();
         let screen = usize::from(screen);
         let room = (screen * 2 / 3).saturating_sub(4).min(screen.saturating_sub(granted + 8)).max(2);
@@ -296,7 +296,7 @@ impl Call {
     /// The card's lines for the `inner` rows it has inside its border: the
     /// tool, the `granted` lines, the rows of the call in view with where
     /// they are in it, the hint where there is room for it, and the choices.
-    pub(super) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, inner: u16) -> Vec<Line<'static>> {
+    pub(crate) fn lines(&mut self, step: approval_keys::Step, name: &str, granted: Vec<Line<'static>>, width: u16, inner: u16) -> Vec<Line<'static>> {
         let (read, hold_all) = (self.read, self.hold_all);
         let total = self.wrapped(width as usize).len();
         // The call has the rows the tool, the variables and the choices leave; the hint gives its row up to it.
@@ -306,7 +306,7 @@ impl Call {
         let shown = if total <= left { total } else { left.saturating_sub(1) };
         (self.top, self.page) = (self.top.min(total - shown), shown);
         let (top, rows) = (self.top, &self.wrapped.1);
-        let mut lines = vec![Line::from(Span::styled(tool_card::human_name(name), theme::WARN_BOLD))];
+        let mut lines = vec![Line::from(Span::styled(drawn(&tool_card::human_name(name)), theme::WARN_BOLD))];
         lines.extend(granted);
         lines.extend(rows[top..top + shown].iter().map(|(kind, row)| Line::from(Span::styled(row.clone(), style(*kind)))));
         if shown < total && left > 0 {
@@ -329,7 +329,10 @@ impl Call {
 
     /// A frame drew the rows in view, whole. The call is read once every
     /// held row has been drawn, in order from the first.
-    pub(super) fn drew(&mut self) {
+    pub(crate) fn drew(&mut self) {
+        if self.wrapped.0 == 0 && !self.rows.is_empty() {
+            return;
+        }
         let (top, end) = (self.top, self.top + self.page);
         let rows = &self.wrapped.1;
         // A row the card cannot hold whole is not one it has shown.
@@ -342,7 +345,7 @@ impl Call {
     }
 
     /// A frame drew only `line` of the call, whole, as a card with no room for more does.
-    pub(super) fn drew_line(&mut self, line: &str) {
+    pub(crate) fn drew_line(&mut self, line: &str) {
         self.read |= matches!(self.rows.as_slice(), [(Kind::Runs, row)] if row == line);
     }
 
@@ -350,7 +353,7 @@ impl Call {
     /// the last row a frame has drawn, and says whether the card has rows to
     /// move through. Keys that arrive between two frames therefore stop at
     /// the first row not yet shown, and the next frame shows it.
-    pub(super) fn scroll(&mut self, by: isize) -> bool {
+    pub(crate) fn scroll(&mut self, by: isize) -> bool {
         let total = self.wrapped.1.len();
         if self.page == 0 || total <= self.page {
             return false;
@@ -361,8 +364,19 @@ impl Call {
     }
 
     /// A page of the card, for the keys that move by one.
-    pub(super) fn page(&self) -> isize {
+    pub(crate) fn page(&self) -> isize {
         self.page.max(1) as isize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn review_state(&self) -> (usize, usize, usize, usize, bool, usize) {
+        let required_end = self
+            .wrapped
+            .1
+            .iter()
+            .rposition(|(kind, _)| self.hold_all || *kind == Kind::Runs)
+            .map_or(0, |i| i + 1);
+        (self.wrapped.1.len(), self.top, self.page, self.seen, self.hold_all, required_end)
     }
 }
 

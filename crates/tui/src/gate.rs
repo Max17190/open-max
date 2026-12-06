@@ -9,7 +9,7 @@ use crate::theme;
 pub const NAME: &str = "done-gate";
 const MANIFEST: &str = ".openmax/hooks/done-gate.toml";
 const SCRIPT_PATH: &str = ".openmax/hooks/done-gate.sh";
-const SCRIPT: &str = include_str!("../assets/done-gate/done-gate.sh");
+pub(crate) const SCRIPT: &str = include_str!("../assets/done-gate/done-gate.sh");
 const EXAMPLE: &str = include_str!("../assets/done-gate/done-gate.toml");
 const EXAMPLE_ARGS: &str = "args = [\".openmax/hooks/done-gate.sh\", \"cargo test\"]";
 const ARGS: &str = "args = [\".openmax/hooks/done-gate.sh\", ";
@@ -41,7 +41,7 @@ pub fn manifest(check: &str) -> String {
     )
 }
 
-fn check_of(text: &str) -> Option<String> {
+pub(crate) fn check_of(text: &str) -> Option<String> {
     let line = text.lines().find(|line| line.starts_with(ARGS))?;
     let check: String = serde_json::from_str(line.strip_prefix(ARGS)?.strip_suffix(']')?).ok()?;
     (manifest(&check) == text).then_some(check)

@@ -32,7 +32,7 @@ fn paste_marker(index: usize, text: &str) -> String {
     }
 }
 
-type Point = (usize, usize);
+pub(crate) type Point = (usize, usize);
 
 pub enum ComposerAction {
     None,
@@ -801,7 +801,7 @@ impl Composer {
         self.selection.take().is_some()
     }
 
-    fn selection_bounds(&self) -> Option<(Point, Point)> {
+    pub(crate) fn selection_bounds(&self) -> Option<(Point, Point)> {
         self.selection?.bounds()
     }
 

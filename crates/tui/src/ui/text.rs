@@ -43,7 +43,12 @@ pub fn push_stripped(out: &mut String, text: &str) {
                 at = esc + len;
                 kept = at;
             }
-            None => at = esc + 1,
+            None => {
+                out.push_str(&text[kept..esc]);
+                out.push(' ');
+                at = esc + 1;
+                kept = at;
+            }
         }
     }
     out.push_str(&text[kept..]);

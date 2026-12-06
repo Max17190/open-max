@@ -34,8 +34,8 @@ use crate::ui::tool_card::{self, DiffText};
 use crate::ui::transcript::{wrap_lines, FileChange, RowRef, Term, Transcript};
 use crate::ui::{context, extensions, markdown, model_picker, setup_panel, usage};
 
-mod approval_call;
-mod approval_keys;
+pub(crate) mod approval_call;
+pub(crate) mod approval_keys;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {

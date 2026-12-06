@@ -22,11 +22,11 @@ use crate::theme;
 
 /// How long a card is on screen, and how long after the last letter, before
 /// a letter answers it.
-pub(super) const SETTLE: Duration = Duration::from_millis(300);
+pub(crate) const SETTLE: Duration = Duration::from_millis(300);
 
 /// What the card is asking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Step {
+pub(crate) enum Step {
     /// Allow once, auto for the project, or deny.
     #[default]
     Choose,
@@ -36,7 +36,7 @@ pub(super) enum Step {
 
 /// What a key or a click on the card does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Answer {
+pub(crate) enum Answer {
     AllowOnce,
     /// Ask to confirm auto for the project.
     AskAuto,
@@ -49,43 +49,43 @@ pub(super) enum Answer {
 
 impl Answer {
     /// Whether it allows the call, now or one step on.
-    pub(super) fn affirmative(self) -> bool {
+    pub(crate) fn affirmative(self) -> bool {
         matches!(self, Answer::AllowOnce | Answer::AskAuto | Answer::ConfirmAuto)
     }
 }
 
 /// When the card was shown and when the latest letter arrived.
 #[derive(Debug, Default)]
-pub(super) struct ApprovalKeys {
+pub(crate) struct ApprovalKeys {
     shown: Option<Instant>,
     last_letter: Option<Instant>,
     step: Step,
 }
 
 impl ApprovalKeys {
-    pub(super) fn step(&self) -> Step {
+    pub(crate) fn step(&self) -> Step {
         self.step
     }
 
     /// Put `step` up. No key answers it until a frame has shown it.
-    pub(super) fn show(&mut self, step: Step) {
+    pub(crate) fn show(&mut self, step: Step) {
         self.step = step;
         self.shown = None;
     }
 
     /// A frame showed the card at `now`; the first one counts.
-    pub(super) fn drawn(&mut self, now: Instant) {
+    pub(crate) fn drawn(&mut self, now: Instant) {
         self.shown.get_or_insert(now);
     }
 
     /// Whether the card has been on screen for [`SETTLE`].
-    pub(super) fn settled(&self, now: Instant) -> bool {
+    pub(crate) fn settled(&self, now: Instant) -> bool {
         self.shown.is_some_and(|at| now.saturating_duration_since(at) >= SETTLE)
     }
 
     /// Record a letter arriving at `now`, wherever it goes, and say whether
     /// it may answer the card: only after a pause, on a settled card.
-    pub(super) fn letter(&mut self, now: Instant) -> bool {
+    pub(crate) fn letter(&mut self, now: Instant) -> bool {
         let paused = self.last_letter.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE);
         self.last_letter = Some(now);
         paused && self.settled(now)
@@ -94,26 +94,26 @@ impl ApprovalKeys {
     /// Put the card on screen for the settle time already, with no letter
     /// since, as a person looking at it before they answer.
     #[cfg(test)]
-    pub(super) fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         self.shown = Some(Instant::now() - 2 * SETTLE);
         self.last_letter = None;
     }
 }
 
 /// Whether the key types a character into the draft.
-pub(super) fn is_letter(key: &KeyEvent) -> bool {
+pub(crate) fn is_letter(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char(_)) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// Whether the key edits the draft within its line, as a correction to text
 /// typed ahead of the card does: those go to the draft too.
-pub(super) fn edits_draft(key: &KeyEvent) -> bool {
+pub(crate) fn edits_draft(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End)
         && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// The answer `key` gives at `step`, if any.
-pub(super) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
+pub(crate) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
     let KeyCode::Char(c) = key.code else {
         return match (step, key.code) {
             (Step::Choose, KeyCode::Esc) => Some(Answer::Deny),

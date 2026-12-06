@@ -16,6 +16,7 @@ mod subagent;
 mod theme;
 mod ui;
 mod update;
+#[cfg(test)] mod bug_props_tui;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};

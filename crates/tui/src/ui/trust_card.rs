@@ -132,7 +132,17 @@ fn tail(text: &str, width: usize) -> String {
 /// The card's rows at `width`, as much of them as `fit` keeps.
 fn rows(project: &Path, selected: usize, width: usize, fit: Fit) -> Vec<Line<'static>> {
     let dim = Style::new().fg(theme::DIM);
-    let shown: String = open_max_core::text::one_line(&project.display().to_string()).chars().filter(|c| !c.is_control()).collect();
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+            )
+    };
+    let shown: String = open_max_core::text::one_line(&super::text::strip_escapes(&project.display().to_string()))
+        .chars()
+        .filter(|c| !hidden(*c))
+        .collect();
     let mut lines = vec![Line::from(Span::styled(tail(&shown, width), Style::new().add_modifier(Modifier::BOLD)))];
     if matches!(fit, Fit::Full | Fit::Brief) {
         for part in wrap("Open Max can execute repository code with your user authority.", width) {
@@ -166,6 +176,16 @@ fn rows(project: &Path, selected: usize, width: usize, fit: Fit) -> Vec<Line<'st
     let keys = "↑/↓ or y/a/r/n choose · enter confirm · esc quit";
     lines.push(Line::from(Span::styled(if keys.width() <= width { keys } else { "y/a/r/n · enter confirm" }, dim)));
     lines
+}
+
+#[cfg(test)]
+pub(crate) fn test_render(frame: &mut Frame, project: &Path, selected: usize) {
+    render(frame, project, selected);
+}
+
+#[cfg(test)]
+pub(crate) fn test_rows(project: &Path, selected: usize, width: usize) -> Vec<Line<'static>> {
+    rows(project, selected, width, Fit::Full)
 }
 
 #[cfg(test)]
