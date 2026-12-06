@@ -62,16 +62,59 @@ fn record_refs(refs: &mut Option<&mut HashSet<PathBuf>>, root: &Path, cmd: &str,
 fn ext_candidates(dirs: &[PathBuf], rev_rank: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in dirs {
-        let mut ps = sorted_dir_entries(dir);
-        ps.retain(|p| p.is_file() && registry::is_tool_candidate(p));
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        let mut ps: Vec<PathBuf> = rd.flatten().filter_map(|e| {
+            let p = e.path();
+            if !registry::is_tool_candidate(&p) { return None; }
+            let is_file = e.file_type().ok().map_or_else(|| p.is_file(), |ft| ft.is_file() || (ft.is_symlink() && p.is_file()));
+            is_file.then_some(p)
+        }).collect();
+        ps.sort();
         ps.sort_by_key(|p| if rev_rank { 2 - hooks::hook_ext_rank(p) } else { hooks::hook_ext_rank(p) });
         out.extend(ps);
     }
     out
 }
+struct PathCache {
+    dirs: Vec<PathBuf>,
+    found: HashMap<String, bool>,
+}
+impl PathCache {
+    fn new() -> Self {
+        let dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        Self { dirs, found: HashMap::new() }
+    }
+    fn has_cmd(&mut self, cmd: &str) -> bool {
+        if let Some(&hit) = self.found.get(cmd) { return hit; }
+        let ok = self.dirs.iter().any(|d| d.join(cmd).is_file());
+        self.found.insert(cmd.to_string(), ok);
+        ok
+    }
+    fn missing_command(&mut self, command: &str, root: &Path) -> Option<(String, String)> {
+        let cmd = command.trim();
+        if cmd.is_empty() { return None; }
+        let shown = one_line(cmd);
+        if cmd.contains('/') {
+            let path = root.join(cmd);
+            if !path.is_file() { return Some(("create it".into(), format!("command '{shown}' does not exist from the project root"))); }
+            if !fs::metadata(&path).is_ok_and(|m| registry::is_exec(&m)) {
+                return Some((format!("run `chmod +x {}`", shell_quote(Path::new(cmd))), format!("command '{shown}' exists but is not executable")));
+            }
+            return None;
+        }
+        (!self.has_cmd(cmd)).then(|| ("install it".into(), format!("command '{shown}' is not on PATH")))
+    }
+    fn missing_target(&mut self, command: &str, args: &[String], root: &Path) -> Option<(String, String)> {
+        self.missing_command(command, root).or_else(|| {
+            let s = hooks::missing_interpreter_script_in(command, args, root, &self.dirs)?;
+            Some(("create it".into(), format!("command '{}' runs '{}', which does not exist from the project root", one_line(command.trim()), one_line(s))))
+        })
+    }
+}
 fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<ApprovalMode>, mut refs: Option<&mut HashSet<PathBuf>>) -> Vec<Finding> {
     let shown = |p: &Path| if for_report { report_path(p, root) } else { p.to_path_buf() };
     let mut findings = Vec::new();
+    let mut pcache = PathCache::new();
     let mode = mode_ov.unwrap_or_else(|| {
         let def = config::load(data).map_or(ApprovalMode::Ask, |s| s.approval_mode);
         trust::approval_mode(data, root, def).unwrap_or_else(|r| { findings.push(ferr("trust", data.join("trust.json"), r)); ApprovalMode::Ask })
@@ -80,18 +123,17 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
     for path in ext_candidates(&registry::external_tool_dirs(data, root), true) {
         let Some(read) = read_ext_candidate(&path) else { continue };
         let mut id = None;
-        let st = match read.and_then(|t| registry::parse_tool_source(&path, &t).map(|s| (t, s))) {
-            Ok((_, s)) if tools::TOOL_NAMES.contains(&s.name.as_str()) => Status::Err(format!("'{}' shadows a built-in tool and is ignored", s.name)),
-            Ok((text, s)) => {
+        let st = match read.and_then(|t| registry::parse_tool_source_with_meta(&path, &t)) {
+            Ok((s, _, _)) if tools::TOOL_NAMES.contains(&s.name.as_str()) => Status::Err(format!("'{}' shadows a built-in tool and is ignored", s.name)),
+            Ok((s, raw_d, raw_to)) => {
                 id = Some(s.name.clone());
                 tmeta.push((s.name.clone(), path.clone()));
-                let (i, val) = (tf.len(), registry::raw_manifest_value(&text));
-                let raw_d = val.as_ref().and_then(|v| v.get("description")?.as_str()).map(|d| one_line(d.trim()));
-                tclamps.extend(clamped(val.as_ref(), "timeout_secs", "tool", registry::MIN_TIMEOUT_SECS, registry::MAX_TIMEOUT_SECS).into_iter().chain(desc_issue(raw_d.as_deref(), &s.name, 0)).map(|r| (i, r)));
+                let i = tf.len();
+                tclamps.extend(clamped_num(raw_to, "timeout_secs", "tool", registry::MIN_TIMEOUT_SECS, registry::MAX_TIMEOUT_SECS).into_iter().chain(desc_issue(raw_d.as_deref(), &s.name, 0)).map(|r| (i, r)));
                 let miss = match &s.kind {
                     ToolKind::External(e) => {
                         if registry::is_tool_manifest(&path) { record_refs(&mut refs, root, &e.command, &e.args); }
-                        missing_target_reason(&e.command, &e.args, root)
+                        pcache.missing_target(&e.command, &e.args, root)
                     }
                     ToolKind::Builtin => None,
                 };
@@ -111,7 +153,7 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
     for (f, id) in &tf { if !matches!(f.status, Status::Err(_)) { known.extend(id.clone()); } }
     let tex: Vec<_> = tclamps.into_iter().filter(|(i, _)| !tshad.contains(i) && !tcap.contains(i)).map(|(i, r)| fwarn("tool", tf[i].0.path.clone(), r)).collect();
     findings.extend(tf.into_iter().map(|(f, _)| f).chain(tex));
-    let (mut sf, mut smeta, mut snotes) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
+    let (mut sf, mut smeta, mut snotes, mut sk_by_name) = (Vec::<Entry>::new(), Vec::new(), Vec::new(), HashMap::<String, skills::SkillSpec>::new());
     for dir in skills::skill_dirs(data, root) {
         for e in sorted_dir_entries(&dir) {
             if e.is_file() {
@@ -145,7 +187,9 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
                             else { format!("'{}' loads from {f} because this filesystem folds case; a case-sensitive checkout drops the skill silently, so rename it SKILL.md", s.name) };
                         snotes.push((i, m));
                     }
-                    Status::Ok(format!("skill '{}'", s.name))
+                    let label = format!("skill '{}'", s.name);
+                    sk_by_name.insert(s.name.clone(), s);
+                    Status::Ok(label)
                 }
                 Err(r) => Status::Err(r),
             };
@@ -154,7 +198,10 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
     }
     let sshad = mark_shadowed(&mut sf, false, &shown);
     mark_beyond_cap(&mut sf, skills::MAX_SKILLS, &sshad, |_| true, "skill cap");
-    for (name, c) in prompt::skill_index_costs(root, &skills::discover(data, root)) {
+    let mut sk_live: Vec<_> = sk_by_name.into_values().collect();
+    sk_live.sort_by(|a, b| a.name.cmp(&b.name));
+    sk_live.truncate(skills::MAX_SKILLS);
+    for (name, c) in prompt::skill_index_costs(root, &sk_live) {
         if c != 0 { continue; }
         for (f, id) in &mut sf {
             if id.as_deref() == Some(name.as_str()) && matches!(f.status, Status::Ok(_)) {
@@ -184,34 +231,40 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
     mark_shadowed(&mut tplf, false, &shown);
     for (i, r) in tplnotes { if matches!(tplf[i].0.status, Status::Ok(_)) { tplf[i].0.status = Status::Warn(r); } }
     findings.extend(tplf.into_iter().map(|(f, _)| f));
-    let (mut hf, mut hev, mut hex, mut hcl) = (Vec::<Entry>::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut hf, mut hev, mut hex, mut hcl, mut hparsed) = (Vec::<Entry>::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for path in ext_candidates(&hooks::hook_dirs(data, root), false) {
         let Some(read) = read_ext_candidate(&path) else { continue };
         let id = registry::stem_str(&path).map(str::to_string);
-        let st = match read.and_then(|t| hooks::parse_hook_source(&path, &t).map(|h| (t, h))) {
-            Ok((text, h)) => {
+        let st = match read.and_then(|t| hooks::parse_hook_source_with_meta(&path, &t)) {
+            Ok((h, raw_to, raw_mr)) => {
                 for f in h.tool_filters() {
                     if let Some(r) = unknown_tool_reason(f, &known, &path, root, "this hook never runs", false) { hex.push(fwarn("hook", path.clone(), r)); }
                 }
-                let (i, val, mt) = (hf.len(), registry::raw_manifest_value(&text), hooks::max_timeout_secs(h.event, h.blocking));
-                if let Some(mut r) = clamped(val.as_ref(), "timeout_secs", "hook", hooks::MIN_TIMEOUT_SECS, mt) {
+                let (i, mt) = (hf.len(), hooks::max_timeout_secs(h.event, h.blocking));
+                if let Some(mut r) = clamped_num(raw_to, "timeout_secs", "hook", hooks::MIN_TIMEOUT_SECS, mt) {
                     if h.gates() { r.push_str("; a gate that times out blocks"); }
                     else if h.event == HookEvent::TurnEnd { r.push_str(&format!("; with `blocking = true`, a completion gate may set up to {}", tools::BASH_MAX_TIMEOUT_SECS)); }
                     hcl.push((i, r));
                 }
-                if let Some(r) = clamped(val.as_ref(), "max_refusals", "gate's max_refusals", 1, hooks::MAX_TURN_END_CONTINUATIONS as u64) { hcl.push((i, r)); }
+                if let Some(r) = clamped_num(raw_mr, "max_refusals", "gate's max_refusals", 1, hooks::MAX_TURN_END_CONTINUATIONS as u64) { hcl.push((i, r)); }
                 hev.push(Some(h.event.as_str()));
-                if h.is_declarative() { Status::Ok(format!("declarative hook on {}", h.event.as_str())) }
+                let st = if h.is_declarative() { Status::Ok(format!("declarative hook on {}", h.event.as_str())) }
                 else {
                     if registry::is_tool_manifest(&path) { record_refs(&mut refs, root, &h.command, &h.args); }
-                    match missing_target_reason(&h.command, &h.args, root) {
+                    match pcache.missing_target(&h.command, &h.args, root) {
                         Some((rep, r)) => Status::Warn(format!("{r}; {rep}")),
                         None if h.event == HookEvent::TurnEnd && !h.blocking => Status::Ok("hook on turn_end (observer: exit status is ignored; `blocking = true` gates completion)".into()),
                         None => Status::Ok(format!("hook on {}", hooks::shape_name(h.event.as_str(), h.blocking))),
                     }
-                }
+                };
+                hparsed.push((path.clone(), Ok(h)));
+                st
             }
-            Err(r) => { hev.push(None); Status::Err(r) }
+            Err(r) => {
+                hev.push(None);
+                hparsed.push((path.clone(), Err(r.clone())));
+                Status::Err(r)
+            }
         };
         hf.push((fnd("hook", path, st), id));
     }
@@ -221,7 +274,7 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
         let (ev, lbl) = (e.as_str(), format!("{} hook cap", e.as_str()));
         hcap.extend(mark_beyond_cap(&mut hf, hooks::MAX_HOOKS_PER_EVENT, &hshad, |i| hev.get(i).copied().flatten() == Some(ev), &lbl));
     }
-    if let Some(r) = hooks::Hooks::discover_for_mode(root, data, mode).fail_closed_reason() { hex.push(ferr("hook", root.join(".openmax/hooks"), r)); }
+    if let Some(r) = hooks::Hooks::from_parsed(hparsed).fail_closed_reason() { hex.push(ferr("hook", root.join(".openmax/hooks"), r)); }
     for (i, r) in hcl { if !hshad.contains(&i) && !hcap.contains(&i) { hex.push(fwarn("hook", hf[i].0.path.clone(), r)); } }
     findings.extend(hf.into_iter().map(|(f, _)| f).chain(hex));
     for path in permissions::permission_files(data, root) {
@@ -242,6 +295,12 @@ fn check_with(root: &Path, data: &Path, for_report: bool, mode_ov: Option<Approv
                 findings.push(fnd("permissions", path, Status::Ok(format!("{} rules{tail}", rtools.len()))));
             }
             Err(r) => findings.push(ferr("permissions", path, r)),
+        }
+    }
+    for dir in [root.join(".openmax"), data.to_path_buf()] {
+        let (toml_p, json_p) = (dir.join("permissions.toml"), dir.join("permissions.json"));
+        if fs::symlink_metadata(&toml_p).is_ok() && fs::symlink_metadata(&json_p).is_ok() {
+            findings.push(fwarn("permissions", json_p, format!("shadowed by {}, which takes precedence over permissions.json in the same directory", shown(&toml_p).display())));
         }
     }
     if mode_ov.is_some() {
@@ -434,7 +493,11 @@ fn hygiene_findings(root: &Path, data: &Path, tools: &[(String, PathBuf)], skill
 }
 fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, root: &Path, cons: &str, wild: bool) -> Option<String> {
     if (wild && tool == "*") || !path.starts_with(root) || known.iter().any(|k| k == tool) { return None; }
-    let hint = known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
+    let hint = if !wild && tool == "*" {
+        " (omit tool/tools to match all tools)".into()
+    } else {
+        known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"))
+    };
     Some(format!("no tool named '{}' exists in this project, so {cons}{hint}", one_line(tool)))
 }
 pub(crate) fn missing_command_reason(command: &str, root: &Path) -> Option<(String, String)> {
@@ -452,15 +515,8 @@ pub(crate) fn missing_command_reason(command: &str, root: &Path) -> Option<(Stri
     let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()));
     (!found).then(|| ("install it".into(), format!("command '{shown}' is not on PATH")))
 }
-fn missing_target_reason(command: &str, args: &[String], root: &Path) -> Option<(String, String)> {
-    missing_command_reason(command, root).or_else(|| {
-        let s = hooks::missing_interpreter_script(command, args, root)?;
-        Some(("create it".into(), format!("command '{}' runs '{}', which does not exist from the project root", one_line(command.trim()), one_line(s))))
-    })
-}
-fn clamped(val: Option<&serde_json::Value>, key: &str, what: &str, min: u64, max: u64) -> Option<String> {
-    let v = val?;
-    let w = v.get(key).or_else(|| (key == "timeout_secs").then(|| v.get("timeout")).flatten())?.as_i64()?;
+fn clamped_num(raw: Option<i64>, key: &str, what: &str, min: u64, max: u64) -> Option<String> {
+    let w = raw?;
     let eff = w.clamp(min as i64, max as i64);
     let unit = if key == "timeout_secs" { " seconds" } else { "" };
     (w != eff).then(|| format!("{key} = {w} is outside the documented {min}..{max} range, so this {what} is clamped to {eff}{unit}, not {w}"))
@@ -512,9 +568,26 @@ fn push_wrong_ext(out: &mut Vec<Finding>, dir: &Path, child: &str, label: &str) 
         "prompts" => ("md", ".md"),
         _ => return,
     };
-    for p in sorted_dir_entries(dir) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<(PathBuf, bool, bool)> = rd.flatten().map(|e| {
+        let p = e.path();
+        let (is_dir, is_file) = match e.file_type() {
+            Ok(ft) if ft.is_dir() => (true, false),
+            Ok(ft) if ft.is_file() => (false, true),
+            _ => (p.is_dir(), p.is_file()),
+        };
+        (p, is_dir, is_file)
+    }).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, is_dir, is_file) in entries {
+        if is_dir {
+            if registry::name_str(&p).is_some_and(|n| !n.starts_with('.') && n != "__pycache__") {
+                out.push(fwarn("path", p, format!("{label} is flat: subdirectories are not scanned; move files directly into {label}")));
+            }
+            continue;
+        }
         let e = registry::ext_str(&p);
-        if p.is_file() && !e.is_empty() && !has_tok(ok, e) && (has_tok(CONFIG_EXTS, e) || ok.split('|').any(|w| near(e, w))) {
+        if is_file && !e.is_empty() && !has_tok(ok, e) && (has_tok(CONFIG_EXTS, e) || ok.split('|').any(|w| near(e, w))) {
             out.push(fwarn("path", p, format!("not read; {label} is read as {fmt} only")));
         }
     }
@@ -565,7 +638,7 @@ pub fn validate_written_paths(paths: &[String], root: &Path, data_dir: &Path, mo
             if !matches!(f.status, Status::Ok(_)) && hit { out.push(format!("{rel}: {}", f.status.summary())); }
         }
         let no_hdr = out.len() == before && abs.is_file() && is_ext_rel(rel) && registry::is_script_ext(abs)
-            && fs::read_to_string(abs).ok().is_some_and(|t| matches!(registry::extract_openmax_header(&t), Ok(None)));
+            && registry::read_script_if_marked(abs).is_none();
         if no_hdr && !refs.contains(abs) && !refs.contains(&crate::state::canonical_root(abs)) {
             out.push(format!("{rel}: script has no '@openmax' header in first 32 lines (add `# @openmax {{...}}` or reference it from a manifest)"));
         }
@@ -595,12 +668,13 @@ pub(crate) fn near(a: &str, b: &str) -> bool {
     long[i + 1..] == short[i + 1..] || (i + 1 < long.len() && long[i] == short[i + 1] && long[i + 1] == short[i] && long[i + 2..] == short[i + 2..])
 }
 fn read_ext_candidate(path: &Path) -> Option<Result<String, String>> {
-    match registry::read_utf8_text(path) {
-        Ok(t) if registry::is_script_ext(path) && matches!(registry::extract_openmax_header(&t), Ok(None)) => None,
-        Ok(t) => Some(Ok(t)),
-        Err(_) if registry::is_script_ext(path) => None,
-        Err(e) => Some(Err(e)),
+    if registry::is_script_ext(path) {
+        return match registry::read_script_if_marked(path)? {
+            Ok(b) => Some(String::from_utf8(b).map_err(|_| "not valid UTF-8".into())),
+            Err(_) => None,
+        };
     }
+    Some(registry::read_utf8_text(path))
 }
 pub(crate) fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
     let mut ps: Vec<_> = fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -856,5 +930,44 @@ mod tests {
         write(root.join(".openmax/tools/z.json"), r#"{"name":"same","description":"json","command":"/bin/sh","args":["-c","echo j"]}"#);
         let fs2 = check(root.path(), data.path());
         assert!(fs2.iter().any(|f| f.path.ends_with("z.json") && matches!(&f.status, Status::Warn(w) if w.contains("a.toml"))), "{fs2:?}");
+    }
+
+    #[test]
+    fn self_ext_100x_doctor_diagnostics_and_single_pass_speed() {
+        let (root, data) = (TempDir::new(), TempDir::new());
+        write(root.join(".openmax/tools/nested/tool.toml"), &tool_toml("nested"));
+        write(root.join(".openmax/hooks/nested/hk.toml"), "event = \"pre_tool_use\"\ncommand = \"/bin/true\"\n");
+        write(root.join(".agents/prompts/nested/p.md"), "Body\n");
+        write(root.join(".openmax/tools/__pycache__/cached.pyc"), "bin");
+        write(root.join(".openmax/permissions.toml"), "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n");
+        write(root.join(".openmax/permissions.json"), r#"{"rules":[{"effect":"allow","tool":"bash"}]}"#);
+        write(root.join(".openmax/hooks/wild.toml"), "event = \"pre_tool_use\"\ntool = \"*\"\ncommand = \"/bin/true\"\n");
+
+        let fs = check(root.path(), data.path());
+        assert!(has_warn(&fs, ".openmax/tools/nested", "subdirectories are not scanned"), "{fs:?}");
+        assert!(has_warn(&fs, ".openmax/hooks/nested", "subdirectories are not scanned"), "{fs:?}");
+        assert!(has_warn(&fs, ".agents/prompts/nested", "subdirectories are not scanned"), "{fs:?}");
+        assert!(!fs.iter().any(|f| f.path.to_string_lossy().contains("__pycache__")), "__pycache__ must not warn: {fs:?}");
+        assert!(has_warn(&fs, "permissions.json", "shadowed by"), "{fs:?}");
+        assert!(has_warn(&fs, "wild.toml", "(omit tool/tools to match all tools)"), "{fs:?}");
+
+        // Single-pass benchmark: 105 extensions + 240 KiB unmarked helper script.
+        let (broot, bdata) = (TempDir::new(), TempDir::new());
+        for i in 0..40 {
+            write(broot.join(format!(".openmax/tools/t-{i:03}.toml")), &format!("name = \"t-{i:03}\"\ndescription = \"tool {i}\"\ncommand = \"sh\"\n"));
+        }
+        for i in 0..35 {
+            write(broot.join(format!(".agents/skills/s-{i:03}/SKILL.md")), &format!("---\nname: s-{i:03}\ndescription: skill {i}\n---\nBody\n"));
+        }
+        for i in 0..30 {
+            write(broot.join(format!(".openmax/hooks/h-{i:03}.toml")), "event = \"post_tool_use\"\ncommand = \"sh\"\n");
+        }
+        write(broot.join(".openmax/tools/vendor_lib.py"), &"x = 1\n".repeat(40_000));
+        let _ = check(broot.path(), bdata.path()); // warm OS dcache
+        let t0 = std::time::Instant::now();
+        let bf = check(broot.path(), bdata.path());
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[bench 100x] doctor::check on 105 extensions + 240KB unmarked helper: {ms:.2} ms ({} findings)", bf.len());
+        assert!(bf.len() >= 105);
     }
 }

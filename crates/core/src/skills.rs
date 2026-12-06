@@ -52,6 +52,7 @@ pub(crate) fn parse_skill_md(path: &Path) -> Result<SkillSpec, String> {
 }
 
 pub(crate) fn parse_skill_source(path: &Path, text: &str) -> Result<SkillSpec, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = text
         .strip_prefix("---")
         .ok_or("missing `---` frontmatter block at the top")?;
@@ -73,6 +74,7 @@ pub(crate) fn parse_skill_source(path: &Path, text: &str) -> Result<SkillSpec, S
 }
 
 pub(crate) fn raw_description(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = text.strip_prefix("---")?;
     let end = body.find("\n---")?;
     frontmatter_descriptions(&body[..end]).pop()
@@ -216,5 +218,14 @@ mod tests {
         for d in [global, project, cap_root] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn bom_prefixed_skill_frontmatter_parses_cleanly() {
+        let raw = "\u{feff}---\nname: bom-skill\ndescription: Handles UTF-8 BOM\n---\nBody.\n";
+        let spec = parse_skill_source(Path::new("SKILL.md"), raw).unwrap();
+        assert_eq!(spec.name, "bom-skill");
+        assert_eq!(spec.description, "Handles UTF-8 BOM");
+        assert_eq!(raw_description(raw).as_deref(), Some("Handles UTF-8 BOM"));
     }
 }
