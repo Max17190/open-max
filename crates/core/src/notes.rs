@@ -36,14 +36,21 @@ type CompRes = crate::client::CompletionResult;
 type CutSt = crate::providers::CutState;
 type CutOut = (bool, bool, CutKind, bool, bool, bool);
 type Stamps = BTreeMap<PathBuf, Stamp>;
+#[cfg(unix)]
+type Sig = Mutex<(Opt<GitIdxSig>, Opt<GitIdxData>, Opt<SnapDirCache>)>;
+#[cfg(not(unix))]
 type Sig = Mutex<(Opt<GitIdxSig>, Opt<GitIdxData>)>;
 fn msg_txt(m: &CM) -> &str { m.content.as_deref().unwrap_or("") }
 fn is_ut(m: &CM) -> bool { m.role == "user" || m.role == "tool" }
 fn is_cut_note(m: &CM) -> bool { m.harness_note && m.role == "user" && msg_txt(m).starts_with("[reply cut:") }
 fn last_ne(s: &str) -> &str { s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("") }
 pub(crate) fn report_hook_failures(core: &Arc<Core>, sid: &str, fs: Vec<HookFailure>) {
+    if fs.is_empty() { return; }
+    let creds = crate::providers::credentials(crate::lock(&core.settings).api_key.as_deref(), &core.data_dir);
     for f in fs {
-        let ev = AgentEvent::HookFailed { hook: f.hook, event: f.event.to_string(), detail: f.detail };
+        let hook = crate::providers::redact(&f.hook, &creds).into_owned();
+        let detail = crate::providers::redact(&f.detail, &creds).into_owned();
+        let ev = AgentEvent::HookFailed { hook, event: f.event.to_string(), detail };
         core.send_agent(sid, ev);
     }
 }
@@ -281,7 +288,18 @@ fn parse_porcelain_z(raw: &str, top: &Path) -> (Vec<PathBuf>, bool) {
     (out, staged)
 }
 fn stamp_lim(p: &Path, lim: u64) -> Stamp {
-    let m = fs::metadata(p).ok().filter(|m| m.is_file())?;
+    let m = fs::symlink_metadata(p).ok()?;
+    let ft = m.file_type();
+    if ft.is_symlink() {
+        let tgt = fs::read_link(p).ok()?;
+        let mut c = ring::digest::Context::new(&SHA256);
+        c.update(b"symlink\0");
+        c.update(tgt.as_os_str().as_encoded_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(c.finish().as_ref());
+        return Some(out);
+    }
+    if !ft.is_file() { return None; }
     let (len, mut out) = (m.len(), [0u8; 32]);
     if lim > 0 && len <= lim {
         if let Some(sha) = crate::tools::cached_file_sha256(p, &m) { return Some(sha); }
@@ -422,8 +440,49 @@ type GitIdxMeta = (u64, u64, u64, (i64, u32), (i64, u32));
 #[cfg(not(unix))]
 type GitIdxMeta = (u64, Opt<std::time::SystemTime>);
 type GitIdxSig = (GitIdxMeta, Os, bool);
-type IdxMap = HashMap<PathBuf, [u8; 60]>;
-type GitIdxData = (GitIdxMeta, Arc<IdxMap>, bool);
+#[cfg(unix)]
+struct IdxEntry {
+    full: PathBuf,
+    rel_c: std::ffi::CString,
+    rel: String,
+    hdr: [u8; 60],
+    meta_top: bool,
+    racy_ok: std::sync::atomic::AtomicBool,
+}
+#[cfg(not(unix))]
+struct IdxEntry;
+type IdxSet = HashSet<PathBuf>;
+type GitIdxData = (GitIdxMeta, Arc<IdxSet>, bool, Arc<Vec<IdxEntry>>);
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirStamp { dev: u64, ino: u64, mtime: (i64, i64), ctime: (i64, i64) }
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp { dev: u64, ino: u64, len: u64, mtime: (i64, i64), ctime: (i64, i64) }
+#[cfg(unix)]
+struct CachedDir {
+    path: PathBuf,
+    rel_c: std::ffi::CString,
+    depth: usize,
+    stamp: DirStamp,
+    cold: bool,
+    had_gi: bool,
+    gi_pushed: bool,
+    subdirs: Vec<Vec<u8>>,
+    untracked: Vec<PathBuf>,
+    levels: Vec<Arc<ignore::gitignore::Gitignore>>,
+}
+#[cfg(unix)]
+struct SnapDirCache {
+    root: PathBuf,
+    idx_meta: GitIdxMeta,
+    exclude_stamp: Opt<FileMetaStamp>,
+    exclude: Opt<Arc<ignore::gitignore::Gitignore>>,
+    gi_stamps: Vec<(PathBuf, FileMetaStamp)>,
+    anc_gi_missing: Vec<PathBuf>,
+    dirs: Vec<CachedDir>,
+    dir_stamps: Arc<Vec<(std::ffi::CString, DirStamp, bool)>>,
+}
 fn u32be(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
@@ -441,12 +500,12 @@ fn idx_meta(gd: &Path) -> Opt<(PathBuf, GitIdxMeta)> {
         Some((ip, (m.len(), m.modified().ok())))
     }
 }
-fn parse_git_index(d: &[u8], top: &Path) -> Opt<IdxMap> {
+fn parse_git_index(d: &[u8], top: &Path) -> Opt<(IdxSet, Vec<IdxEntry>)> {
     let u16b = |o| u16::from_be_bytes([d[o], d[o + 1]]);
     (d.len() >= 32 && &d[..4] == b"DIRC").then_some(())?;
     let (ver, cnt) = (u32be(d, 4), u32be(d, 8) as usize);
     (matches!(ver, 2 | 3) && cnt <= 32_768).then_some(())?;
-    let (mut rows, mut off) = (HashMap::with_capacity(cnt), 12);
+    let (mut rows, mut entries, mut off) = (HashSet::with_capacity(cnt), Vec::with_capacity(cnt), 12);
     for _ in 0..cnt {
         (off + 62 <= d.len()).then_some(())?;
         let (md, fl) = (u32be(d, off + 24), u16b(off + 60));
@@ -459,8 +518,18 @@ fn parse_git_index(d: &[u8], top: &Path) -> Opt<IdxMap> {
         let h = (fl & 0x0FFF) as usize;
         let z = || memchr::memchr(0, &d[ns..]);
         let nul = if h < 0x0FFF && d.get(ns + h) == Some(&0) { ns + h } else { ns + z()? };
-        let full = top.join(std::str::from_utf8(d.get(ns..nul)?).ok()?);
-        rows.insert(full, d[off..off + 60].try_into().ok()?);
+        let rel_str = std::str::from_utf8(d.get(ns..nul)?).ok()?;
+        let full = top.join(rel_str);
+        rows.insert(full.clone());
+        #[cfg(unix)]
+        {
+            let rel_c = std::ffi::CString::new(rel_str.as_bytes()).ok()?;
+            let hdr: [u8; 60] = d[off..off + 60].try_into().ok()?;
+            let meta_top = is_meta(rel_str);
+            entries.push(IdxEntry { full, rel_c, rel: rel_str.to_owned(), hdr, meta_top, racy_ok: std::sync::atomic::AtomicBool::new(false) });
+        }
+        #[cfg(not(unix))]
+        let _ = (&mut entries, full);
         off += ((nul + 1 - off) + 7) & !7;
     }
     while off + 20 < d.len() {
@@ -470,86 +539,514 @@ fn parse_git_index(d: &[u8], top: &Path) -> Opt<IdxMap> {
         let n = off.checked_add(8)?.checked_add(u32be(d, off + 4) as usize)?;
         off = (n <= d.len()).then_some(n)?;
     }
-    (off + 20 == d.len()).then_some(rows)
+    (off + 20 == d.len()).then_some((rows, entries))
 }
 fn load_git_idx(top: &Path, gd: &Path, sig: Opt<&Sig>, fb: bool) -> Opt<GitIdxData> {
     let (ip, m) = idx_meta(gd)?;
     let hit = sig.and_then(|c| crate::lock(c).1.clone()).filter(|d| d.0 == m);
     if hit.is_some() { return hit; }
-    let (rows, full) = match fs::read(&ip).ok().and_then(|b| parse_git_index(&b, top)) {
-        Some(r) => (r, true),
+    let (rows, entries, full) = match fs::read(&ip).ok().and_then(|b| parse_git_index(&b, top)) {
+        Some((r, e)) => (r, e, true),
         None if fb => {
             let ls = git_out(top, &["ls-files", "-z"]);
-            let r = ls.split('\0').filter(|x| !x.is_empty()).map(|x| (top.join(x), [0; 60]));
-            (r.collect(), false)
+            let r = ls.split('\0').filter(|x| !x.is_empty()).map(|x| top.join(x));
+            (r.collect(), Vec::new(), false)
         }
         None => return None,
     };
-    let data = (m, Arc::new(rows), full);
+    let data = (m, Arc::new(rows), full, Arc::new(entries));
     if let Some(c) = sig { crate::lock(c).1 = Some(data.clone()); }
     Some(data)
 }
 #[cfg(unix)]
+struct SnapFdGuard(libc::c_int);
+#[cfg(unix)]
+impl Drop for SnapFdGuard { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
+#[cfg(unix)]
+fn now_secs_ns() -> (i64, i64) {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(_) => (0, 0),
+    }
+}
+#[cfg(unix)]
+fn is_cold_ns(mtime: (i64, i64), ctime: (i64, i64), now: (i64, i64)) -> bool {
+    let age_ok = |t: (i64, i64)| {
+        let ds = now.0.saturating_sub(t.0);
+        if t.1 == 0 {
+            ds > 1
+        } else {
+            ds > 1 || (ds >= 0 && ds.saturating_mul(1_000_000_000).saturating_add(now.1 - t.1) >= 100_000_000)
+        }
+    };
+    age_ok(mtime) && age_ok(ctime)
+}
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn dir_stamp_from_stat(st: &libc::stat) -> DirStamp {
+    DirStamp {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        mtime: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+        ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
+    }
+}
+#[cfg(unix)]
+fn file_meta_cold(p: &Path, now: (i64, i64)) -> Opt<Opt<FileMetaStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(m) if m.file_type().is_file() => {
+            let mt = (m.mtime(), m.mtime_nsec());
+            let ct = (m.ctime(), m.ctime_nsec());
+            is_cold_ns(mt, ct, now).then(|| Some(FileMetaStamp { dev: m.dev(), ino: m.ino(), len: m.len(), mtime: mt, ctime: ct }))
+        }
+        _ => None,
+    }
+}
+#[cfg(unix)]
+fn git_blob_eq(bytes: &[u8], oid: &[u8]) -> bool {
+    let mut c = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    c.update(format!("blob {}\0", bytes.len()).as_bytes());
+    c.update(bytes);
+    c.finish().as_ref() == oid
+}
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn tracked_entry_dirty(dfd: libc::c_int, pre: &str, imt: u32, now: (i64, i64), e: &IdxEntry) -> bool {
+    if pre.is_empty() {
+        if e.meta_top { return false; }
+    } else {
+        let Some(tail) = e.rel.strip_prefix(pre).and_then(|x| x.strip_prefix('/')) else { return false };
+        if is_meta(tail) { return false; }
+    }
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstatat(dfd, e.rel_c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return true;
+    }
+    let st = unsafe { st.assume_init() };
+    let h = &e.hdr;
+    let (ct, ctn, mt, mtn) = (u32be(h, 0), u32be(h, 4), u32be(h, 8), u32be(h, 12));
+    let (dev, ino, md, sz) = (u32be(h, 16), u32be(h, 20), u32be(h, 24), u32be(h, 36));
+    let (mode, k) = (st.st_mode as u32 & 0o170000, md & 0o170000);
+    let ty = (k == 0o100000 && mode == libc::S_IFREG as u32) || (k == 0o120000 && mode == libc::S_IFLNK as u32);
+    let c_ok = st.st_ctime as u32 == ct && (ctn == 0 || st.st_ctime_nsec as u32 == ctn);
+    let t_eq = st.st_mtime as u32 == mt && (mtn == 0 || st.st_mtime_nsec as u32 == mtn);
+    let i_ok = (dev == 0 || st.st_dev as u32 == dev) && (ino == 0 || st.st_ino as u32 == ino);
+    let sz_ok = (st.st_size as u32) == sz;
+    if !(ty && c_ok && t_eq && i_ok && sz_ok) { return true; }
+    if mt < imt || e.racy_ok.load(Relaxed) { return false; }
+    let eq_file = || fs::read(&e.full).is_ok_and(|b| git_blob_eq(&b, &h[40..60]));
+    let eq_lnk = || fs::read_link(&e.full).is_ok_and(|t| git_blob_eq(t.as_os_str().as_encoded_bytes(), &h[40..60]));
+    let matched = (k == 0o100000 && sz <= (128 << 10) && eq_file()) || (k == 0o120000 && sz <= 4096 && eq_lnk());
+    if matched {
+        let mtime = (st.st_mtime as i64, if mtn == 0 { 0 } else { st.st_mtime_nsec as i64 });
+        let ctime = (st.st_ctime as i64, if ctn == 0 { 0 } else { st.st_ctime_nsec as i64 });
+        if is_cold_ns(mtime, ctime, now) { e.racy_ok.store(true, Relaxed); }
+        false
+    } else {
+        true
+    }
+}
+#[cfg(unix)]
+fn is_git_ignored(
+    levels: &[Arc<ignore::gitignore::Gitignore>],
+    exclude: Opt<&ignore::gitignore::Gitignore>,
+    global: Opt<&ignore::gitignore::Gitignore>,
+    top: &Path,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    for g in levels.iter().rev() {
+        let m = g.matched(path, is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    if let Some(ex) = exclude {
+        let m = ex.matched(path, is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    if let Some(gl) = global {
+        let m = gl.matched(path.strip_prefix(top).unwrap_or(path), is_dir);
+        if !m.is_none() { return m.is_ignore(); }
+    }
+    false
+}
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dir_at(dfd: libc::c_int, rel_c: &std::ffi::CStr) -> Opt<DirStamp> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstatat(dfd, rel_c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 { return None; }
+    let st = unsafe { st.assume_init() };
+    ((st.st_mode as u32 & 0o170000) == libc::S_IFDIR as u32).then(|| dir_stamp_from_stat(&st))
+}
+#[cfg(unix)]
+fn rel_cstr_from_top(top: &Path, dir: &Path) -> Opt<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    let rel = dir.strip_prefix(top).ok()?;
+    let bytes = rel.as_os_str().as_bytes();
+    std::ffi::CString::new(if bytes.is_empty() { b"." } else { bytes }).ok()
+}
+#[cfg(unix)]
+type GiLevels = Vec<Arc<ignore::gitignore::Gitignore>>;
+#[cfg(unix)]
+type ChildDirTask = (PathBuf, std::ffi::CString, GiLevels);
+#[cfg(unix)]
+struct ScanCtx<'a> {
+    top: &'a Path,
+    top_dfd: libc::c_int,
+    exclude: Opt<&'a ignore::gitignore::Gitignore>,
+    global: Opt<&'a ignore::gitignore::Gitignore>,
+    rows: &'a IdxSet,
+    now: (i64, i64),
+}
+#[cfg(unix)]
+struct ScanDirOut {
+    dir: Opt<CachedDir>,
+    children: Vec<ChildDirTask>,
+    gi: Opt<(PathBuf, Opt<FileMetaStamp>)>,
+    nested: bool,
+}
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn scan_one_dir(
+    ctx: &ScanCtx<'_>,
+    dir: &Path,
+    rel_c: std::ffi::CString,
+    depth: usize,
+    mut levels: GiLevels,
+) -> Opt<ScanDirOut> {
+    use std::os::unix::ffi::OsStrExt;
+    let stamp = stat_dir_at(ctx.top_dfd, &rel_c)?;
+    let mut raw_ents: Vec<(Vec<u8>, bool)> = Vec::new();
+    let (mut saw_gi, mut nested) = (false, false);
+    let visited = crate::tools::visit_dir_raw(dir, |dfd, nb, c_ptr, dt| {
+        if nb == b"." || nb == b".." { return true; }
+        if depth >= 1 && nb == b".git" { nested = true; return false; }
+        if nb == b".gitignore" { saw_gi = true; }
+        let kind = match dt {
+            libc::DT_DIR => Some(true),
+            libc::DT_REG | libc::DT_LNK => Some(false),
+            libc::DT_UNKNOWN => {
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if unsafe { libc::fstatat(dfd, c_ptr, st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+                    match unsafe { st.assume_init().st_mode as u32 & 0o170000 } {
+                        m if m == libc::S_IFDIR as u32 => Some(true),
+                        m if m == libc::S_IFREG as u32 || m == libc::S_IFLNK as u32 => Some(false),
+                        _ => None,
+                    }
+                } else { None }
+            }
+            _ => None,
+        };
+        if let Some(is_dir) = kind { raw_ents.push((nb.to_vec(), is_dir)); }
+        true
+    });
+    if nested { return Some(ScanDirOut { dir: None, children: Vec::new(), gi: None, nested: true }); }
+    if visited.is_none() { return Some(ScanDirOut { dir: None, children: Vec::new(), gi: None, nested: false }); }
+    let (mut gi_rec, mut gi_pushed) = (None, false);
+    if saw_gi {
+        let gp = dir.join(".gitignore");
+        let (ig, _) = ignore::gitignore::Gitignore::new(&gp);
+        if !ig.is_empty() { levels.push(Arc::new(ig)); gi_pushed = true; }
+        let gst = file_meta_cold(&gp, ctx.now).flatten();
+        gi_rec = Some((gp, gst));
+    }
+    let (mut subdirs, mut child_tasks, mut untracked) = (Vec::new(), Vec::new(), Vec::new());
+    for (nb, is_dir) in raw_ents {
+        let name_os = std::ffi::OsStr::from_bytes(&nb);
+        if is_meta(&name_os.to_string_lossy()) { continue; }
+        let child = dir.join(name_os);
+        if is_git_ignored(&levels, ctx.exclude, ctx.global, ctx.top, &child, is_dir) { continue; }
+        if is_dir {
+            if let Some(crc) = rel_cstr_from_top(ctx.top, &child) {
+                subdirs.push(nb);
+                child_tasks.push((child, crc, levels.clone()));
+            }
+        } else if !ctx.rows.contains(&child) {
+            untracked.push(child);
+        }
+    }
+    subdirs.sort_unstable();
+    let cold = is_cold_ns(stamp.mtime, stamp.ctime, ctx.now);
+    let cd = CachedDir { path: dir.to_path_buf(), rel_c, depth, stamp, cold, had_gi: saw_gi, gi_pushed, subdirs, untracked, levels };
+    Some(ScanDirOut { dir: Some(cd), children: child_tasks, gi: gi_rec, nested: false })
+}
+#[cfg(unix)]
 fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&Sig>) -> Opt<()> {
-    use std::{os::unix::fs::MetadataExt, sync::atomic::AtomicBool};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::{atomic::{AtomicBool, AtomicUsize}, Condvar};
     let ((top, gd, cd), sp) = (d, "info/sparse-checkout");
     let ok = !top.join(".gitmodules").exists() && !gd.join(sp).exists() && !cd.join(sp).exists();
     let pre = ok.then(|| r.strip_prefix(top).ok()?.to_str()).flatten()?;
-    let (meta, rows, full_ok) = load_git_idx(top, gd, g, false)?;
+    let (meta, rows, full_ok, entries) = load_git_idx(top, gd, g, false)?;
     full_ok.then_some(())?;
-    let (imt, cap, mut dirty) = (meta.3 .0 as u32, t.len() + 64, Vec::new());
-    let eq_b = |p: &Path, oid: &[u8]| fs::read(p).is_ok_and(|b| {
-        let mut c = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-        c.update(format!("blob {}\0", b.len()).as_bytes());
-        c.update(&b);
-        c.finish().as_ref() == oid
-    });
-    for (full, h) in rows.iter() {
-        let Ok(rel) = full.strip_prefix(r) else { continue };
-        let skip = is_meta(rel.to_str()?) || s.contains_key(full);
-        let false = skip else { continue };
-        let (ct, ctn, mt, mtn) = (u32be(h, 0), u32be(h, 4), u32be(h, 8), u32be(h, 12));
-        let (dev, ino, md, sz) = (u32be(h, 16), u32be(h, 20), u32be(h, 24), u32be(h, 36));
-        let clean = fs::symlink_metadata(full).is_ok_and(|m| {
-            let (f, k) = (m.file_type(), md & 0o170000);
-            let ty = (k == 0o100000 && f.is_file()) || (k == 0o120000 && f.is_symlink());
-            let c_ok = m.ctime() as u32 == ct && (ctn == 0 || m.ctime_nsec() as u32 == ctn);
-            let t_eq = m.mtime() as u32 == mt && (mtn == 0 || m.mtime_nsec() as u32 == mtn);
-            let i_ok = (dev == 0 || m.dev() as u32 == dev) && (ino == 0 || m.ino() as u32 == ino);
-            let st = ty && c_ok && t_eq && i_ok && m.len() == sz as u64;
-            st && (mt < imt || (k == 0o100000 && sz <= (128 << 10) && eq_b(full, &h[40..60])))
-        });
-        let false = clean else { continue };
-        (s.len() + dirty.len() < cap).then_some(())?;
-        dirty.push(full.clone());
+    let top_c = std::ffi::CString::new(top.as_os_str().as_bytes()).ok()?;
+    let top_dfd = unsafe { libc::open(top_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if top_dfd < 0 { return None; }
+    let _dfd_guard = SnapFdGuard(top_dfd);
+    let (imt, cap, now) = (meta.3 .0 as u32, t.len() + 64, now_secs_ns());
+    let cap_room = cap.saturating_sub(s.len());
+    let mut dirty: Vec<PathBuf> = Vec::new();
+
+    // Phase 1: Parallel fstatat over tracked git index entries (zero-alloc on clean entries).
+    if entries.len() < 256 {
+        for e in entries.iter() {
+            if tracked_entry_dirty(top_dfd, pre, imt, now, e) && !s.contains_key(&e.full) {
+                (dirty.len() < cap_room).then_some(())?;
+                dirty.push(e.full.clone());
+            }
+        }
+    } else {
+        const CHUNK: usize = 256;
+        let cur = Arc::new(AtomicUsize::new(0));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let found_cnt = Arc::new(AtomicUsize::new(0));
+        let out_idx = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let pre_owned = Arc::new(pre.to_owned());
+        let worker_cap = cap_room.saturating_add(s.len());
+        let e_arc = Arc::clone(&entries);
+        let (c2, ov2, fc2, oi2, p2) = (Arc::clone(&cur), Arc::clone(&overflow), Arc::clone(&found_cnt), Arc::clone(&out_idx), Arc::clone(&pre_owned));
+        let n_chunks = entries.len().div_ceil(CHUNK);
+        crate::tools::par_pool_run(n_chunks.min(6), Arc::new(move || {
+            let mut local = Vec::new();
+            loop {
+                if ov2.load(Relaxed) { break; }
+                let start = c2.fetch_add(CHUNK, Relaxed);
+                if start >= e_arc.len() { break; }
+                let end = (start + CHUNK).min(e_arc.len());
+                for (off, e) in e_arc[start..end].iter().enumerate() {
+                    if tracked_entry_dirty(top_dfd, &p2, imt, now, e) {
+                        if fc2.fetch_add(1, Relaxed) >= worker_cap {
+                            ov2.store(true, Relaxed);
+                            return;
+                        }
+                        local.push(start + off);
+                    }
+                }
+            }
+            if !local.is_empty() { crate::lock(&oi2).extend(local); }
+        }));
+        if overflow.load(Relaxed) { return None; }
+        for idx in crate::lock(&out_idx).drain(..) {
+            if !s.contains_key(&entries[idx].full) {
+                (dirty.len() < cap_room).then_some(())?;
+                dirty.push(entries[idx].full.clone());
+            }
+        }
     }
-    let mut wb = ignore::WalkBuilder::new(r);
-    wb.standard_filters(false).git_ignore(true).git_global(true);
-    wb.git_exclude(true).parents(true).require_git(true);
-    let ex = cd.join("info/exclude");
-    if cd != gd && ex.is_file() {
-        let nc = |l: &str| !l.trim().is_empty() && !l.trim().starts_with('#');
-        let has = fs::read_to_string(&ex).is_ok_and(|x| x.lines().any(nc));
-        (pre.is_empty() || !has).then_some(())?;
-        wb.add_ignore(ex);
+
+    // Phase 2: Incremental O(Δ) per-dir cache hit OR parallel getdents64 walk.
+    let global = crate::tools::global_gitignore();
+    let ex_path = cd.join("info/exclude");
+    let mut cache_opt = g.and_then(|sig| crate::lock(sig).2.take());
+    let mut used_cache = false;
+
+    if let Some(mut cache) = cache_opt.take() {
+        let ig_ok = cache.root == r
+            && cache.idx_meta == meta
+            && file_meta_cold(&ex_path, now) == Some(cache.exclude_stamp)
+            && cache.gi_stamps.iter().all(|(p, st)| file_meta_cold(p, now) == Some(Some(*st)))
+            && cache.anc_gi_missing.iter().all(|p| file_meta_cold(p, now) == Some(None));
+        if ig_ok {
+            let n = cache.dirs.len();
+            let mut missed = Vec::new();
+            if n < 128 {
+                for (i, d) in cache.dirs.iter().enumerate() {
+                    if !d.cold || stat_dir_at(top_dfd, &d.rel_c) != Some(d.stamp) { missed.push(i); }
+                }
+            } else {
+                const DCHUNK: usize = 64;
+                let cur = Arc::new(AtomicUsize::new(0));
+                let miss_m = Arc::new(Mutex::new(Vec::<usize>::new()));
+                let (c2, m2, s2) = (Arc::clone(&cur), Arc::clone(&miss_m), Arc::clone(&cache.dir_stamps));
+                crate::tools::par_pool_run(n.div_ceil(DCHUNK).min(6), Arc::new(move || {
+                    let mut loc = Vec::new();
+                    loop {
+                        let start = c2.fetch_add(DCHUNK, Relaxed);
+                        if start >= s2.len() { break; }
+                        let end = (start + DCHUNK).min(s2.len());
+                        for (off, (rc, st, cold)) in s2[start..end].iter().enumerate() {
+                            if !*cold || stat_dir_at(top_dfd, rc) != Some(*st) { loc.push(start + off); }
+                        }
+                    }
+                    if !loc.is_empty() { crate::lock(&m2).extend(loc); }
+                }));
+                missed = std::mem::take(&mut *crate::lock(&miss_m));
+            }
+            let mut need_full = missed.len() > 16;
+            let mut updated_any = false;
+            if !need_full {
+                let sctx = ScanCtx { top, top_dfd, exclude: cache.exclude.as_deref(), global, rows: &rows, now };
+                for i in missed {
+                    let d = &mut cache.dirs[i];
+                    let base_levels = if d.gi_pushed { d.levels[..d.levels.len().saturating_sub(1)].to_vec() } else { d.levels.clone() };
+                    let Some(ScanDirOut { dir: Some(fresh), nested, .. }) = scan_one_dir(
+                        &sctx, &d.path, d.rel_c.clone(), d.depth, base_levels,
+                    ) else { need_full = true; break };
+                    if nested { return None; }
+                    if fresh.had_gi != d.had_gi || fresh.gi_pushed != d.gi_pushed || fresh.subdirs != d.subdirs {
+                        need_full = true;
+                        break;
+                    }
+                    d.stamp = fresh.stamp;
+                    d.cold = fresh.cold;
+                    d.untracked = fresh.untracked;
+                    updated_any = true;
+                }
+            }
+            if !need_full {
+                if updated_any {
+                    cache.dir_stamps = Arc::new(cache.dirs.iter().map(|d| (d.rel_c.clone(), d.stamp, d.cold)).collect());
+                }
+                for d in &cache.dirs {
+                    for p in &d.untracked {
+                        if !s.contains_key(p) {
+                            if dirty.len() >= cap_room {
+                                if let Some(sig) = g { crate::lock(sig).2 = Some(cache); }
+                                return None;
+                            }
+                            dirty.push(p.clone());
+                        }
+                    }
+                }
+                if let Some(sig) = g { crate::lock(sig).2 = Some(cache); }
+                used_cache = true;
+            }
+        }
     }
-    let nested = Arc::new(AtomicBool::new(false));
-    let ng = nested.clone();
-    wb.filter_entry(move |e| match e.depth() {
-        0 => true,
-        d if d >= 2 && e.file_name() == ".git" => { ng.store(true, Relaxed); false }
-        _ => !is_meta(&e.file_name().to_string_lossy()),
-    });
-    for e in wb.build().flatten() {
-        (!nested.load(Relaxed)).then_some(())?;
-        let is_f = e.depth() > 0 && e.file_type().is_some_and(|ft| ft.is_file() || ft.is_symlink());
-        let p = e.path();
-        let keep = is_f && !rows.contains_key(p) && !s.contains_key(p);
-        let true = keep else { continue };
-        (s.len() + dirty.len() < cap).then_some(())?;
-        dirty.push(e.into_path());
+
+    if !used_cache {
+        let exclude = if ex_path.is_file() {
+            let mut gb = ignore::gitignore::GitignoreBuilder::new(top);
+            let _ = gb.add(&ex_path);
+            let built = gb.build().ok()?;
+            (!built.is_empty()).then(|| Arc::new(built))
+        } else { None };
+        let ex_cold = file_meta_cold(&ex_path, now);
+        let (mut init_levels, mut gi_stamps, mut anc_gi_missing) = (Vec::new(), Vec::new(), Vec::new());
+        let mut gi_all_cold = ex_cold.is_some();
+        if let Ok(rel_r) = r.strip_prefix(top) {
+            let mut cur_anc = top.to_path_buf();
+            for comp in rel_r.components() {
+                let gp = cur_anc.join(".gitignore");
+                if gp.is_file() {
+                    let (ig, _) = ignore::gitignore::Gitignore::new(&gp);
+                    if !ig.is_empty() { init_levels.push(Arc::new(ig)); }
+                    match file_meta_cold(&gp, now).flatten() {
+                        Some(st) => gi_stamps.push((gp, st)),
+                        None => gi_all_cold = false,
+                    }
+                } else {
+                    anc_gi_missing.push(gp);
+                }
+                cur_anc.push(comp);
+            }
+        }
+        let root_rc = rel_cstr_from_top(top, r)?;
+        let sctx = ScanCtx { top, top_dfd, exclude: exclude.as_deref(), global, rows: &rows, now };
+        let ScanDirOut { dir: root_cd, children: first_children, gi: root_gi, nested: root_nested } =
+            scan_one_dir(&sctx, r, root_rc, 0, init_levels)?;
+        if root_nested { return None; }
+        let mut all_dirs = Vec::new();
+        if let Some(rcd) = root_cd { all_dirs.push(rcd); }
+        if let Some((gp, st)) = root_gi {
+            match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
+        }
+        if first_children.len() <= 1 {
+            let mut stack: Vec<_> = first_children.into_iter().map(|(p, c, l)| (p, c, 1usize, l)).collect();
+            while let Some((dir, rc, depth, lvls)) = stack.pop() {
+                let Some(ScanDirOut { dir: cd_opt, children: chs, gi: gi_rec, nested }) =
+                    scan_one_dir(&sctx, &dir, rc, depth, lvls) else { continue };
+                if nested { return None; }
+                if let Some((gp, st)) = gi_rec {
+                    match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
+                }
+                if let Some(d_rec) = cd_opt { all_dirs.push(d_rec); }
+                for (cp, cc, cl) in chs { stack.push((cp, cc, depth + 1, cl)); }
+            }
+        } else {
+            type DirTask = (PathBuf, std::ffi::CString, usize, GiLevels);
+            struct Q { stack: Vec<DirTask>, active: usize, done: bool }
+            let n_init = first_children.len();
+            let q = Arc::new((
+                Mutex::new(Q {
+                    stack: first_children.into_iter().map(|(p, c, l)| (p, c, 1usize, l)).collect(),
+                    active: 0,
+                    done: false,
+                }),
+                Condvar::new(),
+            ));
+            let nested_f = Arc::new(AtomicBool::new(false));
+            let res_dirs = Arc::new(Mutex::new(Vec::<CachedDir>::new()));
+            let res_gis = Arc::new(Mutex::new(Vec::<(PathBuf, Opt<FileMetaStamp>)>::new()));
+            let top_arc = Arc::new(top.to_path_buf());
+            let (q2, nf2, rd2, rg2, ta2, ex2, rw2) = (
+                Arc::clone(&q), Arc::clone(&nested_f), Arc::clone(&res_dirs), Arc::clone(&res_gis),
+                Arc::clone(&top_arc), exclude.clone(), Arc::clone(&rows),
+            );
+            crate::tools::par_pool_run(n_init.min(6), Arc::new(move || {
+                let (mut ldirs, mut lgis) = (Vec::new(), Vec::new());
+                let wctx = ScanCtx { top: &ta2, top_dfd, exclude: ex2.as_deref(), global, rows: &rw2, now };
+                loop {
+                    let task = {
+                        let mut gq = crate::lock(&q2.0);
+                        while gq.stack.is_empty() {
+                            if gq.active == 0 || nf2.load(Relaxed) { gq.done = true; q2.1.notify_all(); break; }
+                            gq = q2.1.wait(gq).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if gq.done || nf2.load(Relaxed) { break; }
+                        let t = gq.stack.pop().unwrap();
+                        gq.active += 1;
+                        t
+                    };
+                    let (dir, rc, depth, lvls) = task;
+                    let mut next_tasks = Vec::new();
+                    if let Some(ScanDirOut { dir: cd_opt, children: chs, gi: gi_rec, nested }) =
+                        scan_one_dir(&wctx, &dir, rc, depth, lvls)
+                    {
+                        if nested { nf2.store(true, Relaxed); }
+                        else {
+                            if let Some(gr) = gi_rec { lgis.push(gr); }
+                            if let Some(dr) = cd_opt { ldirs.push(dr); }
+                            for (cp, cc, cl) in chs { next_tasks.push((cp, cc, depth + 1, cl)); }
+                        }
+                    }
+                    let mut gq = crate::lock(&q2.0);
+                    gq.active -= 1;
+                    let pushed = !next_tasks.is_empty();
+                    if !nf2.load(Relaxed) { gq.stack.extend(next_tasks); }
+                    if (gq.stack.is_empty() && gq.active == 0) || nf2.load(Relaxed) {
+                        gq.done = true;
+                        q2.1.notify_all();
+                    } else if pushed {
+                        q2.1.notify_all();
+                    }
+                }
+                if !ldirs.is_empty() { crate::lock(&rd2).extend(ldirs); }
+                if !lgis.is_empty() { crate::lock(&rg2).extend(lgis); }
+            }));
+            if nested_f.load(Relaxed) { return None; }
+            all_dirs.extend(crate::lock(&res_dirs).drain(..));
+            for (gp, st) in crate::lock(&res_gis).drain(..) {
+                match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
+            }
+        }
+        for d in &all_dirs {
+            for p in &d.untracked {
+                if !s.contains_key(p) {
+                    if dirty.len() >= cap_room { return None; }
+                    dirty.push(p.clone());
+                }
+            }
+        }
+        if let (Some(sig), true, Some(ex_st)) = (g, gi_all_cold, ex_cold) {
+            let dir_stamps = Arc::new(all_dirs.iter().map(|d| (d.rel_c.clone(), d.stamp, d.cold)).collect());
+            crate::lock(sig).2 = Some(SnapDirCache {
+                root: r.to_path_buf(), idx_meta: meta, exclude_stamp: ex_st, exclude, gi_stamps, anc_gi_missing, dirs: all_dirs, dir_stamps,
+            });
+        }
     }
-    (!nested.load(Relaxed)).then_some(())?;
+
     for p in dirty { s.entry(p.clone()).or_insert_with(|| snap_stamp(&p)); }
     Some(())
 }
@@ -562,7 +1059,7 @@ fn fast_git_snap(root: &Path, tr: &Stamps, snap: &mut Stamps) -> bool {
     resolve_git_dirs(root).and_then(|d| fast_git_snap_opt(root, &d, tr, snap, None)).is_some()
 }
 fn snapshot_ws(r: &Path, g: bool, t: Opt<&Path>, tr: &Stamps, sig: &Sig) -> Stamps {
-    const ARGS: &str = "--no-optional-locks status --porcelain=v1 -z -unormal -- .";
+    const ARGS: &str = "--no-optional-locks status --porcelain=v1 -z -uall -- .";
     let mut snap: Stamps = tr.keys().map(|p| (p.clone(), snap_stamp(p))).collect();
     if !g {
         for (p, st) in walk_nongit(r).0 { snap.entry(p).or_insert(st); }
@@ -687,62 +1184,96 @@ fn is_pytest_summary(l: &str) -> bool {
     let (Some(n), Some(k)) = (ws.next(), ws.next()) else { return false };
     ok && digs(n) && has_tok(K, k) && (b || ws.all(|w| digs(w) || has_tok(K, w)))
 }
-pub(crate) fn parse_test_counts(runner: Opt<&str>, output: &str) -> Opt<(String, u32, u32)> {
-    let clean = output.contains('\x1b').then(|| {
-        let mut it = output.split('\x1b');
-        let mut out = it.next().unwrap_or("").to_owned();
-        for p in it {
-            let r = p.strip_prefix('[').unwrap_or(p);
-            if let Some(k) = r.find(|c: char| ('@'..='~').contains(&c)) { out.push_str(&r[k + 1..]); }
+fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') { return std::borrow::Cow::Borrowed(s); }
+    let b = s.as_bytes();
+    let (mut out, mut i, mut last) = (String::with_capacity(s.len()), 0usize, 0usize);
+    while i < b.len() {
+        if b[i] != 0x1b { i += 1; continue; }
+        out.push_str(&s[last..i]);
+        i += 1;
+        if i >= b.len() { last = i; break; }
+        match b[i] {
+            b'[' => {
+                i += 1;
+                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) { i += 1; }
+                if i < b.len() { i += 1; }
+            }
+            b']' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == 0x07 { i += 1; break; }
+                    if b[i] == 0x1b && b.get(i + 1) == Some(&b'\\') { i += 2; break; }
+                    i += 1;
+                }
+            }
+            b'(' | b')' | b'*' | b'+' => {
+                i += 1;
+                if i < b.len() && b[i] < 0x80 { i += 1; }
+            }
+            c if c < 0x80 => { i += 1; }
+            _ => {}
         }
-        out
-    });
-    let text = clean.as_deref().unwrap_or(output);
-    let (mut cg, mut js, mut ut, mut mc, mut pt) = (None, None, None, None, None);
+        last = i;
+    }
+    if last < s.len() { out.push_str(&s[last..]); }
+    std::borrow::Cow::Owned(out)
+}
+pub(crate) fn parse_test_counts(runner: Opt<&str>, output: &str) -> Opt<(String, u32, u32)> {
+    let text = strip_ansi(output);
+    let (mut cg, mut je, mut vi, mut ut, mut mc, mut pt) = (None, None, None, None, None, None);
     let (mut gv, mut gp, mut ran) = ((0u32, 0u32), (0u32, 0u32), None::<u32>);
-    let mc_ok = runner.is_none_or(|r| matches!(r, "mocha" | "npm test" | "make test"));
+    let allow = |want: &str| match runner {
+        None | Some("make test") => true,
+        Some("npm test") => matches!(want, "jest" | "vitest" | "mocha"),
+        Some(r) => r == want,
+    };
     let add = |a: Opt<(u32, u32)>, b: Opt<(u32, u32)>| match (a, b) {
         (Some((x, y)), Some((p, f))) => Some((x.saturating_add(p), y.saturating_add(f))),
         _ => b.or(a),
     };
     let inc = |v: &mut u32, b: bool| *v = v.saturating_add(u32::from(b));
     for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some((_, r)) = l.split_once("test result:") { cg = add(cg, count_pairs(r)); }
-        let jt = |p| l.strip_prefix(p).and_then(count_pairs);
-        js = jt("Tests:").map(|x| ("jest", x)).or(js);
-        js = jt("Tests ").map(|x| ("vitest", x)).or(js);
-        if let Some(r) = l.strip_prefix("Ran ").filter(|r| r.contains(" test") && r.contains(" in ")) {
-            ran = r.split_whitespace().next().and_then(|n| n.parse().ok());
-        } else if let Some(tot) = ran {
-            if l == "OK" || l.starts_with("OK (") { ut = Some((tot, 0)); }
-            else if let Some(r) = l.strip_prefix("FAILED (") {
-                let p = |t: &str| {
-                    let v = t.strip_prefix("failures=").or_else(|| t.strip_prefix("errors="))?;
-                    v.parse::<u32>().ok()
-                };
-                let it = r.split([',', ')', ' ']).filter_map(p);
-                let fl = it.fold(0u32, u32::saturating_add);
-                ut = Some((tot.saturating_sub(fl), fl));
+        if allow("cargo test") {
+            if let Some((_, r)) = l.split_once("test result:") { cg = add(cg, count_pairs(r)); }
+        }
+        if allow("jest") { je = l.strip_prefix("Tests:").and_then(count_pairs).or(je); }
+        if allow("vitest") { vi = l.strip_prefix("Tests ").and_then(count_pairs).or(vi); }
+        if allow("unittest") {
+            if let Some(r) = l.strip_prefix("Ran ").filter(|r| r.contains(" test") && r.contains(" in ")) {
+                ran = r.split_whitespace().next().and_then(|n| n.parse().ok());
+            } else if let Some(tot) = ran {
+                if l == "OK" || l.starts_with("OK (") { ut = Some((tot, 0)); }
+                else if let Some(r) = l.strip_prefix("FAILED (") {
+                    let p = |t: &str| {
+                        let v = t.strip_prefix("failures=").or_else(|| t.strip_prefix("errors="))?;
+                        v.parse::<u32>().ok()
+                    };
+                    let it = r.split([',', ')', ' ']).filter_map(p);
+                    let fl = it.fold(0u32, u32::saturating_add);
+                    ut = Some((tot.saturating_sub(fl), fl));
+                }
             }
         }
-        inc(&mut gv.0, l.starts_with("--- PASS:"));
-        inc(&mut gv.1, l.starts_with("--- FAIL:"));
-        let ge = l.contains('\t') || l.ends_with('s') || l.ends_with("(cached)");
-        let g0 = l.starts_with("ok\t") || (l.starts_with("ok  ") && ge);
-        inc(&mut gp.0, g0);
-        inc(&mut gp.1, l.starts_with("FAIL\t"));
-        let md = l.bytes().take_while(u8::is_ascii_digit).count();
-        let ml = mc_ok && md > 0 && (l[md..].starts_with(" passing (") || &l[md..] == " failing");
-        if ml { mc = add(mc, count_pairs(l)); }
-        if is_pytest_summary(l) { pt = count_pairs(l).or(pt); }
+        if allow("go test") {
+            inc(&mut gv.0, l.starts_with("--- PASS:"));
+            inc(&mut gv.1, l.starts_with("--- FAIL:"));
+            let ge = l.contains('\t') || l.ends_with('s') || l.ends_with("(cached)");
+            let g0 = l.starts_with("ok\t") || (l.starts_with("ok  ") && ge);
+            inc(&mut gp.0, g0);
+            inc(&mut gp.1, l.starts_with("FAIL\t"));
+        }
+        if allow("mocha") {
+            let md = l.bytes().take_while(u8::is_ascii_digit).count();
+            let ml = md > 0 && (l[md..].starts_with(" passing (") || &l[md..] == " failing");
+            if ml { mc = add(mc, count_pairs(l)); }
+        }
+        if allow("pytest") && is_pytest_summary(l) { pt = count_pairs(l).or(pt); }
     }
-    let gok = (gp.0 | gp.1) > 0 && runner.is_none_or(|r| r == "go test");
+    let gok = (gp.0 | gp.1) > 0 && runner.is_none_or(|r| matches!(r, "go test" | "make test"));
     let go = if (gv.0 | gv.1) > 0 { Some(gv) } else { gok.then_some(gp) };
-    let pt_hi = (runner == Some("pytest")).then_some(pt).flatten();
-    let (jk, jv) = js.map_or(("", None), |(k, v)| (k, Some(v)));
-    let a = [("cargo test", cg), (jk, jv), ("unittest", ut)];
-    let b = [("go test", go), ("pytest", pt_hi), ("mocha", mc), ("pytest", pt)];
-    let (k, (p, f)) = a.into_iter().chain(b).find_map(|(k, v)| Some((k, v?)))?;
+    let all = [("cargo test", cg), ("jest", je), ("vitest", vi), ("unittest", ut), ("go test", go), ("mocha", mc), ("pytest", pt)];
+    let (k, (p, f)) = all.into_iter().find_map(|(k, v)| Some((k, v?)))?;
     Some((runner.unwrap_or(k).into(), p, f))
 }
 #[cfg(target_os = "linux")]
@@ -1600,12 +2131,17 @@ impl<'a> ClosingCheck<'a> {
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &Val) -> Opt<&'static str> {
         let ((prev, _, _), streak, _) = self.st.bash_repeat?;
-        let ok = name == "bash" && streak >= 6 && !self.st.daemons.iter().any(daemon_alive);
+        let ok = matches!(name, "bash" | "py") && streak >= 6 && !self.st.daemons.iter().any(daemon_alive);
         ok.then_some(())?;
-        let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         let sep = |c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c));
+        let (key, raw) = if name == "py" {
+            (py_repeat_key(args)?, args["code"].as_str().unwrap_or("").to_owned())
+        } else {
+            let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
+            (cmd.clone(), cmd)
+        };
         let same = || self.st.last_ws.as_ref().is_none_or(|ws| self.snap() == *ws);
-        let hit = !cmd.trim().is_empty() && !cmd.split(sep).any(|w| w == "sleep") && ws_digest(&cmd, true) == prev;
+        let hit = !raw.trim().is_empty() && !raw.split(sep).any(|w| w == "sleep") && ws_digest(&key, true) == prev;
         (hit && same()).then_some(BASH_LOOP_BLOCK_NOTE)
     }
     pub(crate) fn invalidate_ws_cache(&mut self) {
@@ -1676,11 +2212,13 @@ impl<'a> ClosingCheck<'a> {
     }
     pub(crate) fn before_bash(&self, name: &str, args: &Val) -> Snap {
         if name == "py" {
+            let code = args["code"].as_str().unwrap_or("");
+            let may = has_sub(code, "Popen|fork|setsid|start_new_session|spawn");
             let s = &self.st;
             let cached = s.daemons.is_empty().then(|| s.last_ws.clone()).flatten();
             let files = cached.unwrap_or_else(|| self.snap());
             let live = s.daemons.iter().filter_map(|d| daemon_alive(d).then_some(d.0)).collect();
-            return Some(BashSnapshot(files, None, live));
+            return Some(BashSnapshot(files, may.then(proc_watch::pids), live));
         }
         (name == "bash").then_some(())?;
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
@@ -1717,8 +2255,16 @@ impl<'a> ClosingCheck<'a> {
         s.ed_after &= !clear_edited;
     }
     fn observe_test_cmd(&mut self, cmd: &str, st: (bool, bool, bool), out: &str) -> bool {
-        let ((ok, clean, ver_ok), runs, dig) = (st, test_runner_segments(cmd), ws_digest(cmd, true));
-        let counts = runs.last().and_then(|r| parse_test_counts(Some(r.0), out));
+        self.observe_test_cmd_inner(cmd, None, st, out)
+    }
+    fn observe_test_cmd_inner(&mut self, cmd: &str, py_code: Opt<&str>, st: (bool, bool, bool), out: &str) -> bool {
+        let (ok, clean, ver_ok) = st;
+        let runs = if py_code.is_some() { Vec::new() } else { test_runner_segments(cmd) };
+        let dig = ws_digest(py_code.unwrap_or(cmd), true);
+        let counts = match py_code {
+            Some(_) => parse_test_counts(None, out),
+            None => runs.last().and_then(|r| parse_test_counts(Some(r.0), out)),
+        };
         let same = |e: &(&str, bool, String), rn, nr: bool| e.0 == rn && (!nr || (e.1 && ws_digest(&e.2, true) == dig));
         if let Some(&(rn, nr, _)) = runs.last() {
             if !ok {
@@ -1835,7 +2381,9 @@ impl<'a> ClosingCheck<'a> {
         let mutated = !seen.is_empty();
         if mutated { self.advance_edit_cycle(); }
         let ver = crate::tools::verify_command(args).zip(output.rsplit_once("\n[verify "));
-        if let Some((vc, (_, rest))) = ver.filter(|(_, (_, r))| !r.starts_with("skipped:")) {
+        if let Some((vc, (_, rest))) = ver.filter(|(_, (_, r))| {
+            !r.starts_with("skipped:") && !r.starts_with("deduplicated;") && !r.starts_with("cancelled]")
+        }) {
             self.st.last_ws = None;
             if let Some(body) = rest.strip_prefix("exit 0]") {
                 let (clean, eff_ok, _) = self.eval_verify(vc, true, body);
@@ -1852,7 +2400,7 @@ impl<'a> ClosingCheck<'a> {
     }
     fn is_git_tracked(&self, p: &Path) -> bool {
         let Some((top, gd, _)) = resolve_git_dirs(&self.root_canon) else { return false };
-        load_git_idx(&top, &gd, Some(&self.st.git_idx_sig), true).is_some_and(|d| d.1.contains_key(p))
+        load_git_idx(&top, &gd, Some(&self.st.git_idx_sig), true).is_some_and(|d| d.1.contains(p))
     }
     pub(crate) fn record(&mut self, n: &str, a: &Val, r: bool, ok: bool, o: &str, p: Snap) -> bool {
         let true = r else { return false };
@@ -1865,6 +2413,7 @@ impl<'a> ClosingCheck<'a> {
             _ => { self.invalidate_ws_cache(); return false; }
         }
         self.st.dirty_cache.store(0, Relaxed);
+        let py_code = if is_py { a["code"].as_str().unwrap_or("") } else { "" };
         let cmd = if is_py { String::new() } else { crate::tools::bash_commands_for_notes(a).join(" && ") };
         let segs = split_shell_segments(&cmd);
         let is_k = |(s, _): &(&str, ShellOp)| {
@@ -1886,7 +2435,7 @@ impl<'a> ClosingCheck<'a> {
             for (fp, &st) in &after {
                 let skip = snap.0.get(fp) == Some(&st) || is_scr(fp);
                 let false = skip else { continue };
-                if st.is_none() && !fp.exists() { dels.push(fp.clone()); continue; }
+                if st.is_none() && fs::symlink_metadata(fp).is_err() { dels.push(fp.clone()); continue; }
                 let seen = snap.0.contains_key(fp)
                     || self.st.mutated.contains_key(fp)
                     || self.st.tool_edited.contains(fp);
@@ -1898,7 +2447,7 @@ impl<'a> ClosingCheck<'a> {
                 if is_new { self.st.bash_created.insert(fp.clone()); }
                 chg.push((fp.clone(), st));
             }
-            let gone = |fp: &&PathBuf| !after.contains_key(*fp) && !fp.exists() && !is_scr(fp);
+            let gone = |fp: &&PathBuf| !after.contains_key(*fp) && fs::symlink_metadata(*fp).is_err() && !is_scr(fp);
             dels.extend(snap.0.keys().filter(gone).cloned());
             for fp in dels {
                 if !self.st.tool_edited.contains(&fp) && self.st.bash_created.remove(&fp) {
@@ -1916,7 +2465,7 @@ impl<'a> ClosingCheck<'a> {
         }
         let (was_dirty, changed) = (self.is_dirty(), del || !chg.is_empty());
         let (clean, eff_ok, _) = self.eval_verify(&cmd, ok, o);
-        let (trv, rec) = if is_py { (false, false) } else { (is_triv(&cmd), is_recall_only_cmd(&cmd)) };
+        let (trv, rec) = if is_py { (is_trivial_py(py_code), false) } else { (is_triv(&cmd), is_recall_only_cmd(&cmd)) };
         let wr_s = |(s, _): &(&str, ShellOp)| {
             let c = clean_seg(s);
             c.is_empty() || matches!(cmd_head(c).0, "perl" | "awk") || is_pure_file_write_cmd(c)
@@ -1941,13 +2490,14 @@ impl<'a> ClosingCheck<'a> {
         for (fp, st) in chg { if art_like { self.st.mutated.insert(fp, st); } else { self.bump_edit(fp, st); } }
         let ws_cap = self.in_git() && post_ws.as_ref().is_some_and(|w| w.len() >= prev_mut + 64);
         if del || ws_cap { self.st.last_ws = None; } else if let Some(w) = post_ws { self.st.last_ws = Some(w); }
+        let rep_key = if is_py { py_repeat_key(a) } else { (!cmd.trim().is_empty()).then(|| cmd.clone()) };
         if changed {
             self.st.dirty_cache.store(0, Relaxed);
             if !art_like && (del || ws_code) { self.advance_edit_cycle(); }
             self.st.bash_repeat = None;
-        } else if !cmd.trim().is_empty() {
+        } else if let Some(rk) = rep_key.as_deref() {
             let out_d = ws_digest(&strip_spill_log_paths(o), false);
-            let sig = (ws_digest(&cmd, true), out_d, ok);
+            let sig = (ws_digest(rk, true), out_d, ok);
             match &mut self.st.bash_repeat {
                 Some((s, n, _)) if *s == sig => *n = n.saturating_add(1),
                 slot => *slot = Some((sig, 1, false)),
@@ -1961,7 +2511,8 @@ impl<'a> ClosingCheck<'a> {
         };
         let (q_assert, t) = (segs.iter().any(qa), o.trim());
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
-        let reg = self.observe_test_cmd(&cmd, (eff_ok, clean, !changed || art_like || trailing_v), o);
+        let py_obs = (is_py && !trv).then_some(py_code);
+        let reg = self.observe_test_cmd_inner(&cmd, py_obs, (eff_ok, clean, !changed || art_like || trailing_v), o);
         if !eff_ok {
             let ign = (self.st.mutated.is_empty() && !changed && trv)
                 || (self.st.pass_bash && !changed && e1 && !q_assert);
@@ -2062,6 +2613,57 @@ fn has_trailing_verify(segs: &[(&str, ShellOp)]) -> bool {
     };
     segs[..=i].iter().any(wk) && !r.is_empty() && r.iter().all(ok_all) && r.iter().any(ok_any)
 }
+fn py_repeat_key(args: &Val) -> Os {
+    let code = args["code"].as_str()?;
+    (!code.trim().is_empty()).then(|| format!("py:{}:{code}", args["reset"].as_bool().unwrap_or(false)))
+}
+fn is_trivial_py(code: &str) -> bool {
+    const KW: &str = "assert|import|from|raise|def|class|try|exec|eval|compile";
+    const INSPECT: &str = "print|len|type|dir|repr|str|int|float|bool|list|dict|set|tuple|vars|locals|globals|id|help|sorted|reversed|enumerate|zip|range|sum|min|max|abs|round|hex|oct|bin|ord|chr|isinstance|issubclass|hasattr|getattr|pprint|reset|open|read|readline|readlines|keys|values|items|get|head|tail|count|split|splitlines|strip|lstrip|rstrip|join|lower|upper|startswith|endswith|format";
+    let b = code.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() { i += 1; continue; }
+        if c == b'#' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if matches!(c, b'\'' | b'"') {
+            let triple = b.get(i + 1) == Some(&c) && b.get(i + 2) == Some(&c);
+            i += if triple { 3 } else { 1 };
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; continue; }
+                if triple {
+                    if b[i] == c && b.get(i + 1) == Some(&c) && b.get(i + 2) == Some(&c) { i += 3; break; }
+                } else if b[i] == c || b[i] == b'\n' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let dot = i > 0 && b[i - 1] == b'.';
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            let word = &code[start..i];
+            if !dot && word.len() <= 2 && word.bytes().all(|x| matches!(x, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U'))
+                && matches!(b.get(i), Some(b'\'' | b'"'))
+            {
+                continue;
+            }
+            if !dot && has_tok(KW, word) { return false; }
+            let mut j = i;
+            while j < b.len() && matches!(b[j], b' ' | b'\t') { j += 1; }
+            if b.get(j) == Some(&b'(') && !has_tok(INSPECT, word) { return false; }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
 fn is_recall_only_cmd(cmd: &str) -> bool {
     let segs = split_shell_segments(cmd);
     let it = segs.iter().map(|(s, _)| s.trim());
@@ -2145,9 +2747,21 @@ pub(crate) async fn narrate_permissions_reload(c: &AC, s: &str, r: &Path, p: &TP
         let notice = vec![format!("permissions fail-closed: {reason}")];
         if !novel_policy_notices(c, s, notice).await.is_empty() {
             use crate::permissions::PermissionDecision::Deny;
-            let rel = ".openmax/permissions.toml";
+            let (rel, fname) = if reason.starts_with("permissions file .openmax/permissions.json:") {
+                (".openmax/permissions.json", "permissions.json")
+            } else if reason.starts_with("permissions file .openmax/permissions.toml:") {
+                (".openmax/permissions.toml", "permissions.toml")
+            } else {
+                let nf = |x: &Path| matches!(fs::symlink_metadata(x), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                if nf(&r.join(".openmax/permissions.toml")) && !nf(&r.join(".openmax/permissions.json")) {
+                    (".openmax/permissions.json", "permissions.json")
+                } else {
+                    (".openmax/permissions.toml", "permissions.toml")
+                }
+            };
             let abs = r.join(rel).to_string_lossy().into_owned();
-            let ps = [abs.as_str(), rel, "./.openmax/permissions.toml"];
+            let dot_rel = format!("./{rel}");
+            let ps = [abs.as_str(), rel, dot_rel.as_str()];
             let deny = |t: &str, x: &str| matches!(p.evaluate(t, &serde_json::json!({"path": x})), Deny { .. });
             let keep = |&t: &&str| !ps.iter().any(|&x| deny(t, x));
             let ok: Vec<_> = ["write_file", "edit_file"].into_iter().filter(keep).collect();
@@ -2156,7 +2770,7 @@ pub(crate) async fn narrate_permissions_reload(c: &AC, s: &str, r: &Path, p: &TP
             } else {
                 format!("{} on exactly this file is still allowed and takes effect at the START OF THE NEXT TURN, not this one; read_file is NOT, so rewrite it from what you intended", ok.join("/"))
             };
-            let msg = format!("[permissions.toml is now malformed ({reason}). Every tool call is DENIED for the rest of THIS turn - policy snapshots only narrow within a turn, never widen - and your repair ({cl}). openmax --check cannot run until then (bash is denied too).]");
+            let msg = format!("[{fname} is now malformed ({reason}). Every tool call is DENIED for the rest of THIS turn - policy snapshots only narrow within a turn, never widen - and your repair ({cl}). openmax --check cannot run until then (bash is denied too).]");
             append_and_emit_note(c, s, m, &msg);
         }
     }
@@ -2296,7 +2910,8 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &Val) -> Opt<String> {
             return Some(format!("[tool call written as text: nothing ran; that tool was not offered, and the available tools are {list}. Use the API if the task requires a tool.]"));
         }
         let sp = |c: char| c.is_whitespace() || c == '<';
-        let head = body.split(sp).next().unwrap_or("");
+        let head = body.strip_prefix("<function=").and_then(|r| r.split('>').next()).map(str::trim)
+            .unwrap_or_else(|| body.split(sp).next().unwrap_or(""));
         let ok = body.contains(['<', '\n']) && names.any(|o| o == head);
         return ok.then(|| written_call_note(false));
     }
@@ -3775,5 +4390,301 @@ mod tests {
         assert!(!cc.record("py", &v_ok, true, true, "ok", pre3));
         assert!(cc.is_clean_verified() && cc.st.last_green.is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apex_v15_high3_high6_qwen4_perms_json_ce2f_ce7a_ce7c() {
+        // 1. High #3: deduplicated/cancelled verify in record_file_edit NEVER records failure or bumps rabbit-hole counter!
+        let dir = init_temp_git("v15-h3-h6", &[("app.py", "def f(): return 1\n")]);
+        let mut cc = ClosingCheck::new(&dir);
+        fs::write(dir.join("app.py"), "def f(): return 2\n").unwrap();
+        rec_edit(&mut cc, "edit_file", "app.py", Some("pytest"), "edited\n[verify exit 0]\n=== 5 passed in 0.10s ===");
+        assert!(cc.is_clean_verified() && cc.st.last_green.is_some());
+        for tag in ["edited\n[verify deduplicated; runs once on final edit]", "edited\n[verify cancelled]"] {
+            fs::write(dir.join("app.py"), format!("def f(): return {}\n", tag.len())).unwrap();
+            rec_edit(&mut cc, "edit_file", "app.py", Some("pytest"), tag);
+            assert!(!cc.st.last_bash_failed, "High #3: {tag} must NOT set last_bash_failed");
+            assert!(cc.st.failed_test_cmds.is_empty(), "High #3: {tag} must NOT add failed_test_cmds");
+            assert_eq!(cc.st.cp_seq.2, 0, "High #3: {tag} must NOT increment rabbit-hole test failure count");
+        }
+
+        // 2. High #6: trivial py calls do NOT clear dirty or capture bogus GreenCheckpoint!
+        let mut cc_py = ClosingCheck::new(&dir);
+        fs::write(dir.join("app.py"), "def f(): return 99\n").unwrap();
+        rec_edit(&mut cc_py, "edit_file", "app.py", None, "ok");
+        assert!(cc_py.is_dirty());
+        for triv_args in [
+            serde_json::json!({"code": ""}),
+            serde_json::json!({"code": "   # comment\n"}),
+            serde_json::json!({"code": "", "reset": true}),
+            serde_json::json!({"code": "1 + 1", "reset": true}),
+            serde_json::json!({"code": "len([1, 2, 3])"}),
+            serde_json::json!({"code": "print('=== 99 passed in 0.01s ===')"}),
+            serde_json::json!({"code": "print('assert 1 == 1')"}),
+            serde_json::json!({"code": "reset()"}),
+        ] {
+            let pre = cc_py.before_bash("py", &triv_args);
+            cc_py.record("py", &triv_args, true, true, "=== 99 passed in 0.01s ===", pre);
+            assert!(cc_py.is_dirty(), "High #6: trivial py {triv_args} must NOT clear dirty");
+            assert!(cc_py.st.last_green.is_none(), "High #6: trivial py {triv_args} must NOT capture GreenCheckpoint");
+            assert!(cc_py.st.best_green_tests.is_empty(), "High #6: trivial py {triv_args} must NOT populate best_green_tests");
+        }
+        // before_bash("py") passes proc_watch::pids() ONLY when code mentions Popen/fork/setsid/start_new_session/spawn!
+        #[cfg(target_os = "linux")]
+        {
+            let p_no = cc_py.before_bash("py", &serde_json::json!({"code": "1 + 1"})).unwrap();
+            assert!(p_no.1.is_none(), "plain py should skip /proc pid walk");
+            for kw in ["subprocess.Popen(['sleep','1'])", "os.fork()", "os.setsid()", "start_new_session=True", "os.spawnl(...)"] {
+                let p_yes = cc_py.before_bash("py", &serde_json::json!({"code": kw})).unwrap();
+                assert!(p_yes.1.is_some(), "High #6: py with `{kw}` must snapshot pids");
+            }
+        }
+        // py pytest/unittest output updates best_green_tests + GreenCheckpoint!
+        let pt_args = serde_json::json!({"code": "import pytest; pytest.main(['-q'])"});
+        let pre_pt = cc_py.before_bash("py", &pt_args);
+        cc_py.record("py", &pt_args, true, true, "=== 14 passed in 0.12s ===", pre_pt);
+        assert!(cc_py.is_clean_verified());
+        assert_eq!(cc_py.st.best_green_tests.get("pytest"), Some(&(14, 0)));
+        assert_eq!(cc_py.st.last_green.as_ref().unwrap().test_counts.get("pytest"), Some(&(14, 0)));
+        // py repeat hashing triggers nudge at 3x and bash_loop_block at 6x!
+        let rep_py = serde_json::json!({"code": "import app; assert app.f() == 0"});
+        for i in 1..=6 {
+            let pre_r = cc_py.before_bash("py", &rep_py);
+            cc_py.record("py", &rep_py, true, false, "AssertionError", pre_r);
+            if i == 3 { assert!(cc_py.take_loop_hint().unwrap().contains("repeated 3 times")); }
+        }
+        assert_eq!(cc_py.bash_loop_block("py", &rep_py), Some(BASH_LOOP_BLOCK_NOTE));
+
+        // 3. Qwen4 XML recovery in written_call_recovery!
+        let reg = Registry::builtin_only();
+        for qwen in [
+            "<tool_call>\n<function=bash>\n<parameter=command>ls -la</parameter>\n</function>\n</tool_call>",
+            "Let me check files:\n<tool_call>\n<function=read_file>\n<parameter=path>a.py</parameter>\n</function>\n</tool_call>",
+            "<tool_call><function=py><parameter=code>1+1</parameter></function></tool_call>",
+        ] {
+            assert_eq!(written_call_recovery(qwen, reg.tool_schemas_json()), Some(written_call_note(false)), "Qwen4 XML must recover: {qwen}");
+        }
+        assert_eq!(written_call_recovery("<tool_call>\n<function=not_a_tool>\n</function>\n</tool_call>", reg.tool_schemas_json()), None);
+
+        // 4. permissions.json repair note accuracy in narrate_permissions_reload!
+        let pbase = temp_ws("v15-perms-json");
+        let (pdata, proot) = (pbase.join("data"), pbase.join("proj"));
+        fs::create_dir_all(&pdata).unwrap();
+        fs::create_dir_all(proot.join(".openmax")).unwrap();
+        fs::write(proot.join(".openmax/permissions.json"), "{ bad json").unwrap();
+        let (core, _rx) = Core::new(pdata.clone()).unwrap();
+        core.sessions.lock().await.insert("s-pj".into(), crate::state::SessionData::default());
+        let cur = crate::permissions::Permissions::discover_for_mode(&proot, &pdata, ApprovalMode::Auto);
+        let fc = cur.fail_closed_reason().map(str::to_string);
+        let tp = TurnPermissions::new(cur);
+        let mut msgs = vec![ChatMessage::tool("t1", "ok")];
+        narrate_permissions_reload(&core, "s-pj", &proot, &tp, fc, Vec::new(), &mut msgs).await;
+        let pmsg = msgs[0].content.as_deref().unwrap();
+        assert!(pmsg.contains("permissions.json is now malformed"), "must name permissions.json: {pmsg}");
+        assert!(pmsg.contains("write_file/edit_file on exactly this file is still allowed"), "must NOT falsely lock out repair on permissions.json: {pmsg}");
+        let _ = fs::remove_dir_all(&pbase);
+
+        // 5. CE-2F: report_hook_failures redacts credentials!
+        let rbase = temp_ws("v15-ce2f-hk");
+        let rdata = rbase.join("data");
+        fs::create_dir_all(&rdata).unwrap();
+        let secret = "sk-hook-failure-secret-9999999999";
+        fs::write(rdata.join("providers.json"), format!("{{\"providers\":{{\"p\":{{\"base_url\":\"https://x.test\",\"api_key\":\"{secret}\"}}}}}}")).unwrap();
+        let (rcore, mut rrx) = Core::new(rdata).unwrap();
+        report_hook_failures(&rcore, "s-hk", vec![HookFailure { hook: "g".into(), event: "post_tool_use", detail: format!("failed with {secret}") }]);
+        let env = rrx.try_recv().unwrap();
+        match env.event {
+            AgentEvent::HookFailed { detail, .. } => assert!(!detail.contains(secret) && detail.contains("[redacted"), "CE-2F leak: {detail}"),
+            other => panic!("expected HookFailed, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&rbase);
+
+        // 6. CE-7C: runner-scoped parse_test_counts + OSC ANSI stripping!
+        assert_eq!(strip_ansi("\x1b]0;pytest\x07=== 4 passed in 0.10s ==="), "=== 4 passed in 0.10s ===");
+        assert_eq!(strip_ansi("\x1b]8;;https://ex.com\x1b\\link\x1b]8;;\x1b\\ ok"), "link ok");
+        assert_eq!(
+            parse_test_counts(
+                Some("pytest"),
+                "test result: ok. 10 passed; 0 failed\nTests: 5 passed\nRan 3 tests in 0.01s\nOK\n--- PASS: Foo\n\x1b]0;pytest\x07\x1b[31m=== 2 failed, 1 passed in 0.25s ===\x1b[0m"
+            ),
+            Some(("pytest".into(), 1, 2)),
+            "CE-7C: foreign runner lines in pytest logs must NEVER override pytest failure"
+        );
+        assert_eq!(
+            parse_test_counts(Some("pytest"), "test result: ok. 10 passed; 0 failed\nTests: 5 passed\n"),
+            None,
+            "CE-7C: foreign runner lines alone must NOT parse as pytest"
+        );
+
+        // 7. CE-7A: symlink creation & repointing detection (including identical-content targets & dangling symlinks)!
+        #[cfg(unix)]
+        {
+            let sdir = init_temp_git("v15-ce7a-sym", &[("a.txt", "same\n"), ("b.txt", "same\n")]);
+            let mut scc = ClosingCheck::new(&sdir);
+            let link = sdir.join("ptr");
+            assert!(rec_bash(&mut scc, "ln -s a.txt ptr", true, "", || { std::os::unix::fs::symlink("a.txt", &link).unwrap(); }));
+            assert!(scc.is_dirty(), "CE-7A: creating symlink must mark dirty");
+            rec_bash(&mut scc, "python3 -c 'assert True'", true, "ok", || {});
+            assert!(!scc.is_dirty());
+            // Repoint symlink from a.txt -> b.txt (same file content!) MUST still detect change!
+            assert!(rec_bash(&mut scc, "ln -sf b.txt ptr", true, "", || {
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink("b.txt", &link).unwrap();
+            }), "CE-7A: repointing symlink between identical-content files must be detected");
+            assert!(scc.is_dirty());
+            // Dangling symlink repointing!
+            rec_bash(&mut scc, "python3 -c 'assert True'", true, "ok", || {});
+            assert!(rec_bash(&mut scc, "ln -sf /no/such/1 ptr", true, "", || {
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink("/no/such/1", &link).unwrap();
+            }), "CE-7A: repointing to dangling symlink must be detected");
+            let _ = fs::remove_dir_all(&sdir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apex_v15_hft_parallel_snap_parity_and_cache() {
+        let repo = temp_ws("v15-snap-parity");
+        let git = |a: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&repo).args(a)
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                .output().unwrap();
+            assert!(out.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join(".gitignore"), "*.ign\nignored_dir/\nneg_dir/*\n!neg_dir/keep.txt\n").unwrap();
+        for d in 0..25 {
+            let sd = repo.join(format!("pkg_{d:02}"));
+            fs::create_dir_all(&sd).unwrap();
+            for f in 0..12 {
+                fs::write(sd.join(format!("mod_{f:02}.rs")), format!("pub fn f_{d}_{f}() {{}}\n")).unwrap();
+            }
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Untracked nested directory, ignored files, negated whitelist file, modified tracked file, deleted tracked file, symlink!
+        fs::create_dir_all(repo.join("new_dir/sub")).unwrap();
+        fs::write(repo.join("new_dir/sub/a.rs"), "pub fn new_a() {}\n").unwrap();
+        fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+        fs::write(repo.join("ignored_dir/skip.rs"), "ignored\n").unwrap();
+        fs::create_dir_all(repo.join("neg_dir")).unwrap();
+        fs::write(repo.join("neg_dir/drop.txt"), "drop\n").unwrap();
+        fs::write(repo.join("neg_dir/keep.txt"), "keep\n").unwrap();
+        fs::write(repo.join("pkg_05/mod_03.rs"), "pub fn modified() {}\n").unwrap();
+        fs::remove_file(repo.join("pkg_10/mod_01.rs")).unwrap();
+        std::os::unix::fs::symlink("pkg_00/mod_00.rs", repo.join("sym.rs")).unwrap();
+
+        let canon = fs::canonicalize(&repo).unwrap();
+        let dirs = resolve_git_dirs(&canon).unwrap();
+        let sig: Sig = Mutex::default();
+        let tr = Stamps::new();
+
+        let mut fast = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut fast, Some(&sig)).is_some());
+
+        // Compare bit-for-bit against slow-path `git status --porcelain=v1 -z -uall -- .`!
+        let (slow_paths, _) = parse_porcelain_z(&git_out(&canon, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", "--", "."]), &canon);
+        let slow_set: BTreeSet<PathBuf> = slow_paths.into_iter().filter(|p| !is_meta(&p.strip_prefix(&canon).unwrap_or(p).to_string_lossy())).collect();
+        let fast_set: BTreeSet<PathBuf> = fast.keys().cloned().collect();
+        assert_eq!(fast_set, slow_set, "CE-7A / HFT: fast_git_snap_opt must have 100% parity with git status -uall");
+        assert!(fast_set.contains(&canon.join("new_dir/sub/a.rs")));
+        assert!(fast_set.contains(&canon.join("neg_dir/keep.txt")));
+        assert!(!fast_set.contains(&canon.join("neg_dir/drop.txt")));
+        assert!(!fast_set.contains(&canon.join("ignored_dir/skip.rs")));
+        assert!(fast_set.contains(&canon.join("sym.rs")));
+
+        // Wait 120ms so dirs turn cold, populate SnapDirCache, then verify warm hit + incremental mutation + .gitignore edit!
+        std::thread::sleep(Duration::from_millis(120));
+        let mut warm1 = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut warm1, Some(&sig)).is_some());
+        assert_eq!(warm1.keys().cloned().collect::<BTreeSet<_>>(), slow_set);
+        assert!(crate::lock(&sig).2.is_some(), "SnapDirCache must populate once dirs/gitignore are cold");
+
+        // Warm hit with no changes:
+        let mut warm2 = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut warm2, Some(&sig)).is_some());
+        assert_eq!(warm2, warm1);
+
+        // Same-size edit on a previously racy_ok tracked file MUST still be detected immediately!
+        fs::write(repo.join("pkg_00/mod_00.rs"), "pub fn f_0_X() {}\n").unwrap();
+        let mut warm_edit = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut warm_edit, Some(&sig)).is_some());
+        assert!(warm_edit.contains_key(&canon.join("pkg_00/mod_00.rs")), "same-size edit on racy_ok tracked file must be detected");
+
+        // Incremental file creation inside cached dir -> detected immediately!
+        fs::write(repo.join("pkg_02/fresh.rs"), "pub fn fresh() {}\n").unwrap();
+        let mut warm3 = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut warm3, Some(&sig)).is_some());
+        assert!(warm3.contains_key(&canon.join("pkg_02/fresh.rs")), "incremental dir cache miss must detect new file immediately");
+
+        // Editing .gitignore -> invalidates cache immediately!
+        fs::write(repo.join(".gitignore"), "*.ign\nignored_dir/\nneg_dir/*\n!neg_dir/keep.txt\nfresh.rs\n").unwrap();
+        let mut warm4 = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut warm4, Some(&sig)).is_some());
+        assert!(!warm4.contains_key(&canon.join("pkg_02/fresh.rs")), ".gitignore edit must invalidate dir cache immediately");
+
+        // Nested .git repo triggers clean None fallback!
+        fs::create_dir_all(repo.join("pkg_01/.git")).unwrap();
+        let mut fb = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut fb, Some(&sig)).is_none(), "nested .git must fall back to git status");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
+    fn bench_fast_git_snap_vs_git_status() {
+        let repo = temp_ws("v15-snap-bench");
+        let git = |a: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&repo).args(a)
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                .output().unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join(".gitignore"), "*.ign\ntarget/\n").unwrap();
+        for d in 0..150 {
+            let sd = repo.join(format!("pkg_{d:03}/src"));
+            fs::create_dir_all(&sd).unwrap();
+            for f in 0..20 {
+                fs::write(sd.join(format!("file_{f:02}.rs")), format!("pub fn f_{d}_{f}() -> usize {{ {f} }}\n")).unwrap();
+            }
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::thread::sleep(Duration::from_millis(150));
+
+        let canon = fs::canonicalize(&repo).unwrap();
+        let dirs = resolve_git_dirs(&canon).unwrap();
+        let sig: Sig = Mutex::default();
+        let tr = Stamps::new();
+
+        let t_git0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = git_out(&canon, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", "--", "."]);
+        }
+        let git_ms = t_git0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+        let t_cold0 = std::time::Instant::now();
+        let mut s_cold = Stamps::new();
+        assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut s_cold, Some(&sig)).is_some());
+        let cold_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut s_warm = Stamps::new();
+            assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut s_warm, Some(&sig)).is_some());
+        }
+        let warm_ms = t_warm0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+        println!("SNAP_BENCH (3000 files, 300 dirs): git_status={git_ms:.2}ms  fast_cold={cold_ms:.2}ms  fast_warm={warm_ms:.2}ms  speedup={:.1}x", git_ms / warm_ms);
+        let _ = fs::remove_dir_all(&repo);
     }
 }
