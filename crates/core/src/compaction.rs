@@ -38,6 +38,9 @@ const OBS_PRUNE_ANTI_ROT_MIN_SAVED: usize = 24_000;
 const OBS_PRUNE_COLD_READ_MIN_TOKENS: usize = 1_200;
 const OBS_PRUNE_CLIFF_PRUNE_MARGIN: usize = 42_000;
 const OBS_PRUNE_CLIFF_EMERGENCY_MARGIN: usize = 24_000;
+const OBS_PRUNE_CLIFF_KEEP_TURNS: usize = 6;
+const OBS_PRUNE_CLIFF_TARGET_HEADROOM: usize = 60_000;
+const CLIFF_NO_LLM_MARGIN: usize = 2_048;
 const MAX_FALLBACK_MILESTONES: usize = 2;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 8;
 pub(crate) const EPOCH_KEEP_MIN_TOKENS: usize = 20_000;
@@ -409,6 +412,13 @@ async fn flush_resume(ctx: &Ctx<'_>, msgs: &[Msg]) -> Res<()> {
 pub(crate) async fn compact_messages(
     ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, trig: usize, budget: usize, st: usize, force: bool, spend: &mut RequestSpend,
 ) -> Res {
+    compact_messages_inner(ctx, msgs, trig, budget, st, force, spend, false).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn compact_messages_inner(
+    ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, trig: usize, budget: usize, st: usize, force: bool,
+    spend: &mut RequestSpend, skip_llm_notes: bool,
+) -> Res {
     let (core, sid, est) = (ctx.core, ctx.session_id, ctx.estimate);
     let total = st + sum_tok(msgs, est);
     if (!force && total <= trig) || schemas_exceed_budget(trig, st) { return Ok(0); }
@@ -431,8 +441,8 @@ pub(crate) async fn compact_messages(
     flush_resume(ctx, msgs).await?;
     let mut first = !ctx.waited && total <= budget;
     let end = if total <= budget { msgs.len() } else { slot + d.message_count };
-    let sum = ask_notes(ctx, &msgs[..end], &mut first, spend, None).await;
-    if sum.is_none() && !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
+    let sum = if skip_llm_notes { None } else { ask_notes(ctx, &msgs[..end], &mut first, spend, None).await };
+    if sum.is_none() && !force && !skip_llm_notes && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
     prior.as_ref().into_iter().for_each(|p| d.absorb_prior(p));
     let (ps, om) = d.shown_prompts();
     let pr = usize::from(!ps.is_empty()) * (PROMPTS_LABEL.len() + omitted_clause(om).len() + prompts_bytes(&ps));
@@ -460,6 +470,25 @@ pub(crate) fn epoch_tail(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
 }
 pub(crate) fn epoch_tail_min(ms: &[Msg], t1: usize, keep_min: usize, f: f64, est: Est<'_>) -> usize {
     tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, keep_min, f, est)
+}
+fn emergency_cliff_tail(
+    ms: &[Msg], t1: usize, keep_min: usize, cl: usize, st: usize, f: f64, est: Est<'_>,
+) -> usize {
+    let t1 = t1.min(ms.len());
+    let prefix_tok = st + sum_tok(&ms[..t1], est);
+    let safe_real = cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN);
+    let em_keep = keep_min.min(EPOCH_KEEP_MIN_TOKENS);
+    let mut best = t1;
+    for (k, m) in [(2usize, em_keep), (2, 0), (1, 0)] {
+        let at = tier2_tail_start(ms, t1, k, m, f, est);
+        if at <= t1 { continue; }
+        best = at;
+        let after_real = to_real(prefix_tok + sum_tok(&ms[at..], est), f).saturating_add(4_096);
+        if after_real < safe_real {
+            return at;
+        }
+    }
+    best
 }
 pub(crate) fn tier2_tail_start(ms: &[Msg], t1: usize, k: usize, m: usize, f: f64, e: Est<'_>) -> usize {
     if k == 0 { return ms.len(); }
@@ -533,6 +562,7 @@ pub(crate) struct EpochPlan {
     keep_min: usize,
     total: usize,
     pub(crate) fold: bool,
+    emergency_cliff: bool,
     prune: Opt<(usize, usize, usize, usize, usize, u32)>,
 }
 impl EpochController {
@@ -617,18 +647,31 @@ impl EpochController {
         let lim = s.compaction_max_resets.unwrap_or(MAX_AUTO_FOLDS);
         let ep_turns = self.epoch_turns(ms, t1);
         let p_turns = [ep_turns, self.turns_since_prune][usize::from(self.prunes > 0)];
-        let (cliff, pr_ok) = (ep.tariff_cliff_tokens(), elig && ep.context_tokens >= 128_000);
-        let cliff_emergency = cliff.is_some_and(|cl| total_real >= cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN));
-        let can_fold = elig && total <= trig && ep.context_tokens > EPOCH_FRONTIER_WINDOW && self.soft_spent.is_none() && self.folds < lim && (ep_turns >= cd || cliff_emergency);
+        let cliff = ep.tariff_cliff_tokens();
+        let cliff_imminent = cliff.is_some_and(|cl| total_real.saturating_add(CLIFF_NO_LLM_MARGIN) >= cl);
+        let cliff_emergency = cliff.is_some_and(|cl| total_real >= cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN))
+            && (self.turns_since_fold > 0 || self.folds > 0 || cliff_imminent);
+        let pr_ok = elig && ep.context_tokens >= 128_000;
+        let can_fold = elig && total <= trig && ep.context_tokens > EPOCH_FRONTIER_WINDOW && self.soft_spent.is_none() && self.folds < lim && ep_turns >= cd;
         let can_prune = pr_ok && p_turns >= obs_prune_cooldown(ep);
-        let cliff_prune = pr_ok && is_near_tariff_cliff(ep, total_real) && p_turns >= OBS_PRUNE_CLIFF_COOLDOWN_TURNS;
-        let (mut fold, mut prune) = (false, None);
-        if can_fold || can_prune || cliff_prune {
+        let near_cliff = is_near_tariff_cliff(ep, total_real);
+        let cliff_prune = pr_ok && near_cliff && p_turns >= OBS_PRUNE_CLIFF_COOLDOWN_TURNS;
+        let (mut fold, mut emergency_cliff, mut prune) = (false, false, None);
+        if can_fold || can_prune || cliff_prune || cliff_emergency {
             let rd = self.tier2_read_cached(ms, t1, f, est);
             let (tail, act, t_tok, c, cap) = self.metrics_with_rd(ep, (to_real(b, f), ed, keep_min), ms, f, est, (t1, rd));
             let c_eff = if self.verified_clean && !cliff_emergency { c.saturating_add(c / 2).min(cap) } else { c };
             let c_eff = cliff.map_or(c_eff, |cl| c_eff.min(cl.saturating_sub(16_385)));
-            fold = can_fold && (act >= c_eff || cliff_emergency) && tail > t1 && act > 0 && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
+            let normal_fold = can_fold && (act >= c_eff || cliff_emergency) && tail > t1 && act > 0 && t_tok <= tail_cap_tokens(act, keep_min) && act.saturating_sub(t_tok) * 2 >= act;
+            emergency_cliff = cliff_emergency && (!normal_fold || cliff_imminent);
+            fold = normal_fold;
+            let mut em_tail = t1;
+            if emergency_cliff && act > 0 {
+                if let Some(cl) = cliff {
+                    em_tail = emergency_cliff_tail(ms, t1, keep_min, cl, st, f, est);
+                    if em_tail > t1 { fold = true; }
+                }
+            }
             let floor = obs_prune_floor(ep);
             let anti_rot_wake = if self.verified_clean {
                 OBS_PRUNE_ANTI_ROT_ACT.saturating_add(OBS_PRUNE_ANTI_ROT_ACT / 2)
@@ -636,15 +679,27 @@ impl EpochController {
                 OBS_PRUNE_ANTI_ROT_ACT
             };
             let wake = fold || (!self.verified_clean && act >= floor) || act >= anti_rot_wake;
-            let prune_beats_fold = !fold || cliff_prune || p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
-            if ((can_prune && wake) || cliff_prune) && prune_beats_fold {
-                let pt = tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est);
-                if let Some(ptail) = (pt > t1).then_some(pt).or(fold.then_some(tail)) {
+            let prune_beats_fold = !fold || cliff_prune || emergency_cliff || p_turns >= OBS_PRUNE_COOLDOWN_TURNS;
+            if ((can_prune && wake) || cliff_prune || emergency_cliff) && prune_beats_fold {
+                let pt = if emergency_cliff {
+                    [(4usize, OBS_PRUNE_KEEP_MIN_TOKENS.min(EPOCH_KEEP_MIN_TOKENS)), (2, EPOCH_KEEP_MIN_TOKENS), (2, 0), (1, 0)]
+                        .into_iter()
+                        .map(|(k, m)| tier2_tail_start(ms, t1, k, m, f, est))
+                        .find(|&p| p > t1)
+                        .unwrap_or(t1)
+                } else if near_cliff {
+                    let p6 = tier2_tail_start(ms, t1, OBS_PRUNE_CLIFF_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS.min(EPOCH_KEEP_MIN_TOKENS), f, est);
+                    if p6 > t1 { p6 } else { tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est) }
+                } else {
+                    tier2_tail_start(ms, t1, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, f, est)
+                };
+                let fold_tail = if emergency_cliff && em_tail > t1 { em_tail } else { tail };
+                if let Some(ptail) = (pt > t1).then_some(pt).or(fold.then_some(fold_tail).filter(|&p| p > t1)) {
                     prune = Some((t1, ptail, act, total_real, c_eff, ep_turns));
                 }
             }
         }
-        EpochPlan { trig, keep, keep_min, total, fold, prune }
+        EpochPlan { trig, keep, keep_min, total, fold, emergency_cliff, prune }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn step(
@@ -654,14 +709,36 @@ impl EpochController {
     ) -> Res<(usize, usize)> {
         let (is_f, tok) = (forced.is_some(), |m: &[Msg]| st + sum_tok(m, ctx.estimate));
         let p = self.plan(ep, s, b, st, ctx.factor, r, ed, is_f, ms, ctx.estimate);
+        let cliff = ep.tariff_cliff_tokens();
         let (mut fold, before, mut pruned) = (p.fold, is_f.then_some(p.total), 0);
         if let Some((t1, tail, act, total_real, c_eff, ep_turns)) = p.prune {
-            let pp = plan_stale_observations_with_total(ctx.project_root, ep, ms, (t1, tail), (total_real, ep_turns, true, !fold), ctx.factor, ctx.estimate);
-            let cliff = ep.tariff_cliff_tokens();
             let still_needs_fold = |sv: usize| {
                 act.saturating_sub(sv) >= c_eff
                     || cliff.is_some_and(|cl| total_real.saturating_sub(sv) >= cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN))
             };
+            let try_prune = |ptail: usize, allow_cold: bool| {
+                plan_stale_observations_with_total(
+                    ctx.project_root, ep, ms, (t1, ptail),
+                    (total_real, ep_turns, true, allow_cold),
+                    ctx.factor, ctx.estimate,
+                )
+            };
+            let allow_cold = !fold || p.emergency_cliff;
+            let mut pp = try_prune(tail, allow_cold);
+            if p.emergency_cliff && pp.as_ref().is_none_or(|(_, sv)| still_needs_fold(*sv)) {
+                for (keep_t, keep_m) in [(4usize, OBS_PRUNE_KEEP_MIN_TOKENS.min(EPOCH_KEEP_MIN_TOKENS)), (2, EPOCH_KEEP_MIN_TOKENS), (2, 0), (1, 0)] {
+                    let pt = tier2_tail_start(ms, t1, keep_t, keep_m, ctx.factor, ctx.estimate);
+                    if pt <= t1 { continue; }
+                    let cand_pp = try_prune(pt, true);
+                    if cand_pp.as_ref().is_some_and(|(_, sv)| !still_needs_fold(*sv)) {
+                        pp = cand_pp;
+                        break;
+                    }
+                    if pp.as_ref().is_none_or(|(_, old_sv)| cand_pp.as_ref().is_some_and(|(_, new_sv)| *new_sv > *old_sv)) {
+                        pp = cand_pp;
+                    }
+                }
+            }
             if let Some((picks, sv)) = pp.filter(|(_, sv)| !fold || !still_needs_fold(*sv)) {
                 let tb = to_real(p.total, ctx.factor);
                 let (cnt, _) = apply_stale_observations(ctx.project_root, ms, t1, picks, read_cache);
@@ -670,22 +747,27 @@ impl EpochController {
                     self.prev_tier2_tok = Some(real_tok(&ms[t1..], ctx.factor, ctx.estimate));
                     if let Some(d) = ctx.core.sessions.lock().await.get_mut(ctx.session_id) { d.persisted_count = sessions::PERSISTED_STALE; }
                     let used_a = tok(ms);
-                    emit_compacted(ctx, tb, to_real(used_a, ctx.factor), pruned);
-                    fold &= still_needs_fold(sv);
+                    let used_a_real = to_real(used_a, ctx.factor);
+                    emit_compacted(ctx, tb, used_a_real, pruned);
+                    fold &= still_needs_fold(sv) || cliff.is_some_and(|cl| used_a_real >= cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN));
                     if !fold && used_a <= p.trig { return Ok((pruned, used_a)); }
                 }
             }
         }
+        let cur_real = to_real(tok(ms), ctx.factor);
+        let em_cliff = cliff.filter(|&cl| p.emergency_cliff && cur_real >= cl.saturating_sub(OBS_PRUNE_CLIFF_EMERGENCY_MARGIN));
+        let skip_llm_notes = cliff.is_some_and(|cl| cur_real.saturating_add(CLIFF_NO_LLM_MARGIN) >= cl);
         let rc = CompactionCtx { keep: if fold { p.keep_min } else { p.keep }, waited: self.soft_spent.is_some(), ..*ctx };
         let (res, tail_keep) = if fold {
             let snap = read_cache.outline_snapshot();
             let ro = tokio::task::spawn_blocking(move || snap.summarize(3_200)).await.unwrap_or_default();
-            match fold_core_keep(&rc, ms, (st, self.next_epoch_num(ms), &ro, None), self.semantic_handoff.then_some(sp)).await {
+            let fold_spend = (self.semantic_handoff && !skip_llm_notes).then_some(sp);
+            match fold_core_keep_with(&rc, ms, (st, self.next_epoch_num(ms), &ro, None), fold_spend, em_cliff).await {
                 Ok((d, kp)) => (Ok(d), kp),
                 Err(e) => (Err(e), HashSet::new()),
             }
         } else {
-            (compact_messages(&rc, ms, p.trig, b, st, is_f, sp).await, HashSet::new())
+            (compact_messages_inner(&rc, ms, p.trig, b, st, is_f, sp, skip_llm_notes).await, HashSet::new())
         };
         let dropped = match res {
             Ok(d) if d > 0 || !is_f => d,
@@ -924,16 +1006,42 @@ fn select_prune_suffix(
     cands.sort_unstable_by_key(|c| c.0);
     let h_rem = obs_prune_horizon(ep_turns);
     let (min_total, near_cliff) = (obs_prune_min_total(ep, total_real), is_near_tariff_cliff(ep, total_real));
-    let (mut acc, mut best, mut anti) = (0usize, None::<(usize, f64, usize)>, None);
+    let cliff_target_drop = ep
+        .tariff_cliff_tokens()
+        .filter(|_| near_cliff)
+        .map(|cl| total_real.saturating_sub(cl.saturating_sub(OBS_PRUNE_CLIFF_TARGET_HEADROOM)).max(min_total));
+    let (mut acc, mut best, mut anti, mut cliff_hit, mut cliff_max) = (
+        0usize,
+        None::<(usize, f64, usize)>,
+        None::<(usize, f64, usize)>,
+        None::<(usize, f64, usize)>,
+        None::<(usize, f64, usize)>,
+    );
     let upd = |slot: &mut Opt<(usize, f64, usize)>, k, sv, a| if slot.is_none_or(|(_, b, _)| sv > b) { *slot = Some((k, sv, a)); };
     for k in (0..cands.len()).rev() {
         acc = acc.saturating_add(cands[k].1);
-        let sv = rent_or_buy_savings_with_horizon(ep, acc, to_real(suf[cands[k].0], f).saturating_sub(acc), h_rem, act);
+        let rewrite = to_real(suf[cands[k].0], f).saturating_sub(acc);
+        let sv = rent_or_buy_savings_with_horizon(ep, acc, rewrite, h_rem, act);
+        if let Some(target_drop) = cliff_target_drop {
+            if anti_rot || sv > 0.0 {
+                if acc >= target_drop { upd(&mut cliff_hit, k, sv, acc); }
+                if acc >= min_total && cliff_max.is_none_or(|(_, b, ba)| acc > ba || (acc == ba && sv > b)) {
+                    cliff_max = Some((k, sv, acc));
+                }
+            }
+            continue;
+        }
         if sv > 0.0 && (acc >= min_total || acc * 100 >= act.max(1) * 30) { upd(&mut best, k, sv, acc); }
-        let anti_ok = (near_cliff && acc >= min_total) || (act >= OBS_PRUNE_ANTI_ROT_ACT && acc >= OBS_PRUNE_ANTI_ROT_MIN_SAVED);
+        let ev_ok = sv >= -(rewrite as f64) * 0.15
+            || (acc * 100 >= act.max(1) * 20 && sv >= -(rewrite as f64) * 0.66);
+        let anti_ok = act >= OBS_PRUNE_ANTI_ROT_ACT && acc >= OBS_PRUNE_ANTI_ROT_MIN_SAVED && ev_ok;
         if anti_rot && anti_ok { upd(&mut anti, k, sv, acc); }
     }
-    let (best_k, _, saved_tok) = best.or(anti)?;
+    let (best_k, _, saved_tok) = if cliff_target_drop.is_some() {
+        cliff_hit.or(cliff_max)?
+    } else {
+        best.or(anti)?
+    };
     Some((best_k, saved_tok))
 }
 #[cfg(test)]
@@ -1023,8 +1131,16 @@ fn plan_stale_observations_with_total(
                     let stale = !ps.is_empty() && ps.iter().all(|p| last_touch.get(p).is_some_and(|&l| l > idx));
                     let full = clean && !body.starts_with("Error: ") && !body.contains("\n--- outline (lines ") && matches!(crate::tools::parse_read_span(body), Some((1, _, true, false)));
                     if full { for p in ps { last_touch.entry(p).or_insert(idx); } }
-                    if !stale { continue; }
-                    ("read_file", rps.first().map_or_else(|| "?".into(), |p| clip_one_line(p, 64)), false, true)
+                    let lbl = rps.first().map_or_else(|| "?".into(), |p| clip_one_line(p, 64));
+                    if !stale {
+                        if allow_cold_reads && mtok >= OBS_PRUNE_COLD_READ_MIN_TOKENS && !body.starts_with("Error: ") {
+                            let stub = obs_prune_stub("read_file", &lbl, body, false);
+                            let sv = mtok.saturating_sub(to_real(estimate_tokens(stub.len()) + 8, f));
+                            if sv > 0 { cold_reads.push((ti, sv, stub, true)); }
+                        }
+                        continue;
+                    }
+                    ("read_file", lbl, false, true)
                 } else {
                     let fams: Vec<String> = cmds.iter().map(|c| {
                         crate::notes::split_shell_segments(c).into_iter().find_map(|(s, _)| {
@@ -1066,18 +1182,40 @@ fn plan_stale_observations_with_total(
     }
     let act = to_real(suf[t1], f);
     let total_r = total_real.max(act);
-    if let Some((best_k, saved_tok)) = select_prune_suffix(ep, &mut cands, &suf, (act, total_r, ep_turns, anti_rot), f) {
-        cands.drain(..best_k);
-        return Some((cands, saved_tok));
+    let near_cliff = is_near_tariff_cliff(ep, total_r);
+    let cliff_headroom_ok = |saved: usize| {
+        ep.tariff_cliff_tokens()
+            .filter(|_| near_cliff)
+            .is_none_or(|cl| total_r.saturating_sub(saved) <= cl.saturating_sub(OBS_PRUNE_CLIFF_TARGET_HEADROOM))
+    };
+    let first_pick = select_prune_suffix(ep, &mut cands, &suf, (act, total_r, ep_turns, anti_rot), f);
+    if let Some((best_k, saved_tok)) = first_pick {
+        if !(allow_cold_reads && near_cliff && !cold_reads.is_empty() && !cliff_headroom_ok(saved_tok)) {
+            cands.drain(..best_k);
+            return Some((cands, saved_tok));
+        }
     }
     let cold_ok = allow_cold_reads
         && !cold_reads.is_empty()
-        && (is_near_tariff_cliff(ep, total_r) || (anti_rot && act >= OBS_PRUNE_ANTI_ROT_ACT));
-    if !cold_ok { return None; }
-    cands.extend(cold_reads);
-    let (best_k, saved_tok) = select_prune_suffix(ep, &mut cands, &suf, (act, total_r, ep_turns, anti_rot), f)?;
-    cands.drain(..best_k);
-    Some((cands, saved_tok))
+        && (near_cliff || (anti_rot && act >= OBS_PRUNE_ANTI_ROT_ACT));
+    if !cold_ok {
+        return first_pick.map(|(best_k, saved_tok)| {
+            cands.drain(..best_k);
+            (cands, saved_tok)
+        });
+    }
+    let mut with_cold = cands.clone();
+    with_cold.extend(cold_reads);
+    if let Some((best_k, saved_tok)) = select_prune_suffix(ep, &mut with_cold, &suf, (act, total_r, ep_turns, anti_rot), f) {
+        if first_pick.is_none_or(|(_, s0)| saved_tok > s0) {
+            with_cold.drain(..best_k);
+            return Some((with_cold, saved_tok));
+        }
+    }
+    first_pick.map(|(best_k, saved_tok)| {
+        cands.drain(..best_k);
+        (cands, saved_tok)
+    })
 }
 fn apply_stale_observations(root: &Path, ms: &mut [Msg], t1: usize, picks: Vec<PrunePick>, read_cache: &mut crate::tools::ReadCache) -> (usize, bool) {
     let (n, mut inv_cache) = (picks.len(), false);
@@ -1589,14 +1727,24 @@ pub(crate) async fn fold_core(
     fold_core_keep(ctx, msgs, (st, num, outlines, handoff), spend).await.map(|(n, _)| n)
 }
 type FoldArgs<'a> = (usize, u32, &'a str, Opt<&'a str>);
+#[cfg(test)]
 async fn fold_core_keep(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, a: FoldArgs<'_>, spend: Opt<&mut Spend>) -> Res<(usize, Paths)> {
+    fold_core_keep_with(ctx, msgs, a, spend, None).await
+}
+async fn fold_core_keep_with(
+    ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, a: FoldArgs<'_>, spend: Opt<&mut Spend>, em_cliff: Opt<usize>,
+) -> Res<(usize, Paths)> {
     let (st, num, outlines, handoff) = a;
     if ctx.cancelled.is_cancelled() { return Ok(Default::default()); }
     if let Some(r) = sessions::index_diagnostic(ctx.core) { return Err(format!("compaction refused: {r}")); }
     let head = pinned_head(msgs).min(msgs.len());
     let t1_at = tier1_end(msgs, head);
     let keep_min = if ctx.keep > 0 { ctx.keep } else { EPOCH_KEEP_MIN_TOKENS };
-    let tail_at = epoch_tail_min(msgs, t1_at, keep_min, ctx.factor, ctx.estimate);
+    let tail_at = if let Some(cl) = em_cliff {
+        emergency_cliff_tail(msgs, t1_at, keep_min, cl, st, ctx.factor, ctx.estimate)
+    } else {
+        epoch_tail_min(msgs, t1_at, keep_min, ctx.factor, ctx.estimate)
+    };
     if tail_at <= t1_at { return Ok(Default::default()); }
     flush_resume(ctx, msgs).await?;
     let kept_ex = msgs[tail_at..].iter().filter(|m| m.role == "assistant").count();
@@ -3359,6 +3507,200 @@ pub(crate) mod tests {
         let hft_res = plan_stale_observations_with_total(&project, &glm, &hft_ms, (2, hft_tail), (real_tok(&hft_ms, 1.0, est), 40, true, false), 1.0, est);
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(hft_res.is_some() && elapsed_ms < 500, "HFT plan_stale_observations took {elapsed_ms}ms");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v15_bc5_272k_cliff_unbreakable_under_few_turns_heavy_tail_and_max_folds() {
+        let base = std::env::temp_dir().join(format!("omx-v15-bc5-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+        let mut gpt6 = frontier_endpoint(1_000_000, None);
+        gpt6.model = "gpt-6-luna".into();
+        let hooks = Hooks::default();
+        let cancel = Arc::new(CancelToken::default());
+        let st = 500usize;
+        let cliff = 272_000usize;
+
+        // Helper to create an isolated session + ctx with a scripted server.
+        let mk_env = |tag: &str, url: String| {
+            let (core, _rx) = Core::new(base.join(tag)).unwrap();
+            let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+            let client = ChatClient::new(url, None, "gpt-6-luna".into(), None, 4_096);
+            (core, sid, client)
+        };
+
+        // 1a. 6-turn 260k spike of cold unique read_files -> zero-LLM obs_prune strips cold reads FIRST (< 272k, 0 LLM calls!).
+        let (url_1a, served_1a) = crate::client::tests::spawn_sse_sequence(vec![]);
+        let (core_1a, sid_1a, client_1a) = mk_env("d1a", url_1a);
+        let mut ms_1a = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..6 {
+            ms_1a.extend(tool_exchange(
+                &format!("r6_{i}"),
+                "read_file",
+                &format!(r#"{{"path":"src/big_{i}.rs"}}"#),
+                &format!("1 {}\n", "a".repeat(173_000)),
+            ));
+        }
+        assert!(sessions::save_messages(&core_1a, &sid_1a, &ms_1a, &mut 0, true));
+        let pre_1a = st + sum_tok(&ms_1a, est);
+        assert!((255_000..268_000).contains(&pre_1a), "pre_1a={pre_1a}");
+        let ctx_1a = CompactionCtx { core: &core_1a, session_id: &sid_1a, project_root: &project, client: &client_1a, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+        let mut ctrl_1a = EpochController { turns_since_fold: 6, turns_since_prune: 6, semantic_handoff: true, ..Default::default() };
+        let mut sp_1a = RequestSpend::new(None);
+        let mut rc_1a = crate::tools::ReadCache::new(&project);
+        let (dropped_1a, used_1a) = ctrl_1a.step(&ctx_1a, &gpt6, &settings, 980_000, st, None, true, None, &mut ms_1a, &mut sp_1a, &mut rc_1a).await.unwrap();
+        assert!(dropped_1a > 0 && used_1a < 248_000 && used_1a < cliff, "1a: dropped={dropped_1a} used={used_1a}");
+        assert_eq!(*served_1a.lock().unwrap(), 0, "1a: cold-read obs_prune must run with 0 LLM calls");
+        assert!(ms_1a.iter().any(is_obs_prune_stub), "1a: expected cold-read prune stubs");
+
+        // 1b. 6-turn 260k spike of UNPRUNABLE write_files -> emergency cliff fold (keep_exchanges = 2) drops strictly < 272k!
+        let (url_1b, _) = serve_in_order(vec![reply("Goal: keep work.\nNext Steps: verify.", false)]);
+        let (core_1b, sid_1b, client_1b) = mk_env("d1b", url_1b);
+        let mut ms_1b = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..6 {
+            ms_1b.extend(tool_exchange(
+                &format!("w6_{i}"),
+                "write_file",
+                &format!(r#"{{"path":"src/gen_{i}.rs","content":"{}"}}"#, "w".repeat(173_000)),
+                &format!("wrote src/gen_{i}.rs"),
+            ));
+        }
+        assert!(sessions::save_messages(&core_1b, &sid_1b, &ms_1b, &mut 0, true));
+        let ctx_1b = CompactionCtx { core: &core_1b, session_id: &sid_1b, project_root: &project, client: &client_1b, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+        let mut ctrl_1b = EpochController { turns_since_fold: 6, turns_since_prune: 6, semantic_handoff: true, ..Default::default() };
+        let mut sp_1b = RequestSpend::new(None);
+        let mut rc_1b = crate::tools::ReadCache::new(&project);
+        let (dropped_1b, used_1b) = ctrl_1b.step(&ctx_1b, &gpt6, &settings, 980_000, st, None, true, None, &mut ms_1b, &mut sp_1b, &mut rc_1b).await.unwrap();
+        assert!(dropped_1b > 0 && used_1b < 248_000 && used_1b < cliff, "1b: dropped={dropped_1b} used={used_1b}");
+        assert!(ms_1b.iter().any(is_milestone_message), "1b: expected emergency cliff milestone");
+
+        // 2. Heavy tail (>50% of Tier-2 tokens in last 8 turns, unprunable) -> bypasses tail_cap_tokens & 50% guard!
+        let (url_2, _) = serve_in_order(vec![reply("Goal: heavy tail folded.", false)]);
+        let (core_2, sid_2, client_2) = mk_env("d2", url_2);
+        let mut ms_2 = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..8 {
+            ms_2.extend(tool_exchange(&format!("ht_old_{i}"), "write_file", &format!(r#"{{"path":"old_{i}.rs","content":"{}"}}"#, "o".repeat(40_000)), "wrote"));
+        }
+        for i in 0..8 {
+            ms_2.extend(tool_exchange(&format!("ht_new_{i}"), "write_file", &format!(r#"{{"path":"new_{i}.rs","content":"{}"}}"#, "n".repeat(90_000)), "wrote"));
+        }
+        assert!(sessions::save_messages(&core_2, &sid_2, &ms_2, &mut 0, true));
+        let pre_2 = st + sum_tok(&ms_2, est);
+        assert!((255_000..268_000).contains(&pre_2), "pre_2={pre_2}");
+        let ctx_2 = CompactionCtx { core: &core_2, session_id: &sid_2, project_root: &project, client: &client_2, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+        let mut ctrl_2 = EpochController { turns_since_fold: 16, turns_since_prune: 16, semantic_handoff: true, ..Default::default() };
+        let mut sp_2 = RequestSpend::new(None);
+        let mut rc_2 = crate::tools::ReadCache::new(&project);
+        let (dropped_2, used_2) = ctrl_2.step(&ctx_2, &gpt6, &settings, 980_000, st, None, true, None, &mut ms_2, &mut sp_2, &mut rc_2).await.unwrap();
+        assert!(dropped_2 > 0 && used_2 < 248_000 && used_2 < cliff, "2: dropped={dropped_2} used={used_2}");
+
+        // 3. folds >= MAX_AUTO_FOLDS (10), settings.compaction_tokens = Some(300k), AND trailing [reply cut:...] ALL shield < 272k!
+        for (case_tag, folds, comp_tok, add_cut) in [
+            ("max_folds", MAX_AUTO_FOLDS, None, false),
+            ("explicit_ct", 0, Some(300_000), false),
+            ("reply_cut", 0, None, true),
+        ] {
+            let (url_3, _) = serve_in_order(vec![reply("Goal: emergency cliff.", false)]);
+            let (core_3, sid_3, client_3) = mk_env(case_tag, url_3);
+            let mut ms_3 = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+            for i in 0..13 {
+                ms_3.extend(tool_exchange(&format!("c3_{i}"), "write_file", &format!(r#"{{"path":"f_{i}.rs","content":"{}"}}"#, "x".repeat(80_000)), "wrote"));
+            }
+            if add_cut {
+                ms_3.push(ChatMessage::note("[reply cut: hit output cap; continue]"));
+            }
+            assert!(sessions::save_messages(&core_3, &sid_3, &ms_3, &mut 0, true));
+            let mut s3 = settings.clone();
+            s3.compaction_tokens = comp_tok;
+            let ctx_3 = CompactionCtx { core: &core_3, session_id: &sid_3, project_root: &project, client: &client_3, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+            let mut ctrl_3 = EpochController { folds, turns_since_fold: 2, turns_since_prune: 2, semantic_handoff: true, ..Default::default() };
+            let mut sp_3 = RequestSpend::new(None);
+            let mut rc_3 = crate::tools::ReadCache::new(&project);
+            let (dropped_3, used_3) = ctrl_3.step(&ctx_3, &gpt6, &s3, 980_000, st, None, true, None, &mut ms_3, &mut sp_3, &mut rc_3).await.unwrap();
+            assert!(dropped_3 > 0 && used_3 < 248_000 && used_3 < cliff, "{case_tag}: dropped={dropped_3} used={used_3}");
+            if add_cut {
+                assert!(ms_3.last().and_then(|m| m.content.as_deref()).is_some_and(|c| c.starts_with("[reply cut:")));
+            }
+        }
+
+        // 4. total_real == 271k (>= 272k - 2048): MUST skip LLM ask_notes completely (0 LLM calls!) and fold deterministically < 272k!
+        let (url_4, served_4) = crate::client::tests::spawn_sse_sequence(vec![]);
+        let (core_4, sid_4, client_4) = mk_env("d4", url_4);
+        let mut ms_4 = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..10 {
+            ms_4.extend(tool_exchange(&format!("c4_{i}"), "write_file", &format!(r#"{{"path":"k_{i}.rs","content":"{}"}}"#, "k".repeat(108_000)), "wrote"));
+        }
+        assert!(sessions::save_messages(&core_4, &sid_4, &ms_4, &mut 0, true));
+        let pre_4 = st + sum_tok(&ms_4, est);
+        assert!((270_000..272_000).contains(&pre_4), "pre_4={pre_4} must be in 270k..272k");
+        let ctx_4 = CompactionCtx { core: &core_4, session_id: &sid_4, project_root: &project, client: &client_4, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+        let mut ctrl_4 = EpochController { turns_since_fold: 10, turns_since_prune: 10, semantic_handoff: true, ..Default::default() };
+        let mut sp_4 = RequestSpend::new(None);
+        let mut rc_4 = crate::tools::ReadCache::new(&project);
+        let (dropped_4, used_4) = ctrl_4.step(&ctx_4, &gpt6, &settings, 980_000, st, None, true, None, &mut ms_4, &mut sp_4, &mut rc_4).await.unwrap();
+        assert!(dropped_4 > 0 && used_4 < 248_000 && used_4 < cliff, "4: dropped={dropped_4} used={used_4}");
+        assert_eq!(*served_4.lock().unwrap(), 0, "4: total_real >= 272k-2048 must skip LLM ask_notes completely!");
+        assert!(ms_4.iter().any(is_milestone_message), "4: must commit deterministic WorkspaceProjection milestone");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v15_bc16_negative_ev_rewrite_guard_and_cliff_headroom_no_churn() {
+        let base = std::env::temp_dir().join(format!("omx-v15-bc16-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+
+        // 1. Strongly negative-EV tiny 24k drop in front of a 120k+ unprunable prefix on 33:1 DeepSeek is rejected!
+        let ds33 = frontier_endpoint(
+            1_000_000,
+            Some(crate::providers::Prices { input: 0.27, cached_input: 0.008, output: 1.1, cache_write: None, long_above: None, long_multiplier: None }),
+        );
+        let mut neg_ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..6 {
+            neg_ms.extend(tool_exchange(&format!("nb{i}"), "bash", r#"{"command":"cargo test"}"#, &"b".repeat(16_000)));
+        }
+        for i in 0..16 {
+            neg_ms.extend(tool_exchange(&format!("nr{i}"), "read_file", &format!(r#"{{"path":"keep_{i}.rs"}}"#), &"r".repeat(30_000)));
+        }
+        let neg_tail = tier2_tail_start(&neg_ms, 2, OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS, 1.0, est);
+        let neg_act = real_tok(&neg_ms[2..], 1.0, est);
+        assert!(neg_act >= 140_000, "neg_act={neg_act}");
+        assert!(
+            plan_stale_observations_with_total(&project, &ds33, &neg_ms, (2, neg_tail), (neg_act, 28, true, false), 1.0, est).is_none(),
+            "33:1 DeepSeek must reject strongly negative-EV 24k drop behind 120k+ unprunable suffix"
+        );
+
+        // 2. Near-cliff prune on gpt-6-luna (236k) uses allow_cold_reads + keep_turns=6 + target cliff-60k (<=212k) in ONE prune!
+        let mut gpt6 = frontier_endpoint(1_000_000, None);
+        gpt6.model = "gpt-6-luna".into();
+        let (url, served) = crate::client::tests::spawn_sse_sequence(vec![]);
+        let (core, _rx) = Core::new(base.join("data")).unwrap();
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let client = ChatClient::new(url, None, "gpt-6-luna".into(), None, 4_096);
+        let hooks = Hooks::default();
+        let cancel = Arc::new(CancelToken::default());
+        let ctx = CompactionCtx { core: &core, session_id: &sid, project_root: &project, client: &client, estimate: est, hooks: &hooks, cancelled: &cancel, schemas: SCHEMAS, factor: 1.0, keep: 0, waited: false };
+        let mut cm = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        // 18 unique cold reads (~10k each = 180k) + 6 recent reads (~9.5k each = 57k) => total ~237k (in 230k..248k cliff_prune band!)
+        for i in 0..24 {
+            cm.extend(tool_exchange(&format!("cr_{i}"), "read_file", &format!(r#"{{"path":"mod_{i}.rs"}}"#), &format!("1 {}\n", "c".repeat(39_000))));
+        }
+        assert!(sessions::save_messages(&core, &sid, &cm, &mut 0, true));
+        let pre = 500 + sum_tok(&cm, est);
+        assert!((230_000..248_000).contains(&pre), "pre={pre}");
+        let mut ctrl = EpochController { turns_since_fold: 10, prunes: 1, turns_since_prune: 4, semantic_handoff: true, ..Default::default() };
+        let mut sp = RequestSpend::new(None);
+        let mut rc = crate::tools::ReadCache::new(&project);
+        let (dropped, used) = ctrl.step(&ctx, &gpt6, &settings, 980_000, 500, None, true, None, &mut cm, &mut sp, &mut rc).await.unwrap();
+        assert!(dropped > 0 && used <= 272_000 - 60_000, "single cliff prune must clear >=60k headroom (<=212k), got used={used} (pre={pre})");
+        assert_eq!(*served.lock().unwrap(), 0, "cliff_prune must use 0 LLM calls");
 
         let _ = std::fs::remove_dir_all(&base);
     }

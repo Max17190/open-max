@@ -992,21 +992,45 @@ enum FastChatPending<'a> {
 #[inline]
 fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<FastChatDelta<'a>> {
     let mut s = data.strip_prefix(b"{")?;
+    let mut top_seen = 0u8;
     while s.strip_prefix(b"\"choices\":[{").is_none() {
         let (k, r) = fast_plain_str(s.strip_prefix(b"\"")?)?;
-        if !matches!(k, "id" | "object" | "created" | "model" | "system_fingerprint" | "service_tier" | "provider") { return None; }
+        let tbit = match k {
+            "id" => 1u8 << 0,
+            "object" => 1u8 << 1,
+            "created" => 1u8 << 2,
+            "model" => 1u8 << 3,
+            "system_fingerprint" => 1u8 << 4,
+            "service_tier" => 1u8 << 5,
+            "provider" => 1u8 << 6,
+            _ => return None,
+        };
+        if top_seen & tbit != 0 { return None; }
+        top_seen |= tbit;
         let r = r.strip_prefix(b":")?;
         s = (if let Some(v) = r.strip_prefix(b"\"") { fast_plain_str(v)?.1 } else if let Some(v) = r.strip_prefix(b"null") { v } else { fast_uint(r)? }).strip_prefix(b",")?;
     }
     s = s.strip_prefix(b"\"choices\":[{")?;
-    if let Some(r) = s.strip_prefix(b"\"index\":") { s = fast_uint(r)?.strip_prefix(b",")?; }
+    let mut choice_seen = 0u8;
+    if let Some(r) = s.strip_prefix(b"\"index\":") { choice_seen |= 1u8 << 0; s = fast_uint(r)?.strip_prefix(b",")?; }
     s = s.strip_prefix(b"\"delta\":{")?;
     let mut out: Option<FastChatPending<'a>> = None;
+    let mut delta_seen = 0u8;
     let mut first = true;
     while !s.starts_with(b"}") {
         if !first { s = s.strip_prefix(b",")?; }
         first = false;
         let (k, r) = fast_plain_str(s.strip_prefix(b"\"")?)?;
+        let dbit = match k {
+            "role" => 1u8 << 0,
+            "content" => 1u8 << 1,
+            "reasoning_content" => 1u8 << 2,
+            "reasoning" => 1u8 << 3,
+            "tool_calls" => 1u8 << 4,
+            _ => return None,
+        };
+        if delta_seen & dbit != 0 { return None; }
+        delta_seen |= dbit;
         let r = r.strip_prefix(b":")?;
         match k {
             "role" => { s = fast_plain_str(r.strip_prefix(b"\"")?)?.1; }
@@ -1042,21 +1066,30 @@ fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<Fa
                 if let Some(rest) = r.strip_prefix(b"null") { s = rest; continue; }
                 if out.is_some() { return None; }
                 let mut tc = r.strip_prefix(b"[{")?;
-                let (mut idx, mut args, mut tc_first) = (None::<u64>, None::<Result<&'a str, usize>>, true);
+                let (mut idx, mut args, mut tc_first, mut tc_seen) = (None::<u64>, None::<Result<&'a str, usize>>, true, 0u8);
                 while !tc.starts_with(b"}") {
                     if !tc_first { tc = tc.strip_prefix(b",")?; }
                     tc_first = false;
                     let (tk, tr) = fast_plain_str(tc.strip_prefix(b"\"")?)?;
+                    let tcbit = match tk {
+                        "index" => 1u8 << 0,
+                        "id" => 1u8 << 1,
+                        "type" => 1u8 << 2,
+                        "function" => 1u8 << 3,
+                        _ => return None,
+                    };
+                    if tc_seen & tcbit != 0 { return None; }
+                    tc_seen |= tcbit;
                     let tr = tr.strip_prefix(b":")?;
                     match tk {
-                        "index" if idx.is_none() => {
+                        "index" => {
                             let (n, rest) = parse_fast_u64(tr)?;
                             idx = Some(n);
                             tc = rest;
                         }
                         "id" => { tc = tr.strip_prefix(b"null")?; }
                         "type" => { tc = tr.strip_prefix(b"\"function\"").or_else(|| tr.strip_prefix(b"null"))?; }
-                        "function" if args.is_none() => {
+                        "function" => {
                             let fr = tr.strip_prefix(b"{\"arguments\":\"")?;
                             let (a, frest) = fast_json_str_into(fr, scratch)?;
                             tc = frest.strip_prefix(b"}")?;
@@ -1072,11 +1105,20 @@ fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<Fa
         }
     }
     let mut tail = s.strip_prefix(b"}")?;
-    let mut fin = false;
     while let Some(r) = tail.strip_prefix(b",") {
-        tail = if let Some(x) = r.strip_prefix(b"\"logprobs\":null") { x }
-            else if let Some(x) = r.strip_prefix(b"\"finish_reason\":null") { if fin { return None; } fin = true; x }
-            else { fast_uint(r.strip_prefix(b"\"index\":")?)? };
+        tail = if let Some(x) = r.strip_prefix(b"\"logprobs\":null") {
+            if choice_seen & (1u8 << 1) != 0 { return None; }
+            choice_seen |= 1u8 << 1;
+            x
+        } else if let Some(x) = r.strip_prefix(b"\"finish_reason\":null") {
+            if choice_seen & (1u8 << 2) != 0 { return None; }
+            choice_seen |= 1u8 << 2;
+            x
+        } else {
+            if choice_seen & (1u8 << 0) != 0 { return None; }
+            choice_seen |= 1u8 << 0;
+            fast_uint(r.strip_prefix(b"\"index\":")?)?
+        };
     }
     if !matches!(tail.strip_prefix(b"}]")?, b"}" | b",\"usage\":null}") {
         return None;
@@ -1327,9 +1369,25 @@ type OpenDetails = HashMap<(u64, &'static str), usize>;
 fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part: Value) {
     if !part.is_object() { return; }
     let tk = match part["type"].as_str() { Some("reasoning.text") => "text", Some("reasoning.summary") => "summary", _ => { details.push(part); return; } };
-    let idx = part["index"].as_u64().unwrap_or(0);
-    let cont = open.get(&(idx, tk)).map(|&at| &mut details[at]).filter(|e| e["id"].is_null() || part["id"].is_null() || e["id"] == part["id"]);
-    let Some(Value::Object(entry)) = cont else { open.insert((idx, tk), details.len()); details.push(part); return; };
+    let unset = |v: &Value| v.is_null() || v.as_str() == Some("");
+    let compat = |e: &Value, indexless: bool| {
+        e["type"] == part["type"]
+            && (unset(&e["id"]) || unset(&part["id"]) || e["id"] == part["id"])
+            && (unset(&e["signature"]) || unset(&part["signature"]) || e["signature"] == part["signature"])
+            && !(indexless && !unset(&e["signature"]) && unset(&part["signature"]) && part[tk].as_str().is_some_and(|s| !s.is_empty()))
+    };
+    let cont = if part["index"].is_null() {
+        details.last_mut().filter(|e| e["index"].is_null() && compat(e, true))
+    } else if let Some(idx) = part["index"].as_u64() {
+        open.get(&(idx, tk)).and_then(|&at| details.get_mut(at)).filter(|e| compat(e, false))
+    } else {
+        None
+    };
+    let Some(Value::Object(entry)) = cont else {
+        if let Some(idx) = part["index"].as_u64() { open.insert((idx, tk), details.len()); }
+        details.push(part);
+        return;
+    };
     let Value::Object(part) = part else { return };
     for (k, v) in part {
         match entry.get_mut(&k) {
@@ -2532,5 +2590,74 @@ pub(crate) mod tests {
         msgs[1].content = Some("mutated turn 0".into());
         let b2_mut = serialize_chat_request_body_clean(&c_orig, &msgs, 64, "[]", 0).unwrap();
         assert!(String::from_utf8_lossy(&b2_mut).contains("mutated turn 0"));
+    }
+
+    #[test]
+    fn v15_bc13_bc17b_merge_reasoning_signature_integrity_and_fast_delta_dup_keys() {
+        // 1. Indexless OpenRouter chunks still coalesce into 1 object (with trailing signature captured).
+        let (mut d1, mut o1) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d1, &mut o1, json!({"type": "reasoning.text", "text": "part1 "}));
+        merge_reasoning_detail(&mut d1, &mut o1, json!({"type": "reasoning.text", "text": "part2"}));
+        merge_reasoning_detail(&mut d1, &mut o1, json!({"type": "reasoning.text", "text": "", "signature": "sig_one"}));
+        assert_eq!(d1.len(), 1);
+        assert_eq!((d1[0]["text"].as_str(), d1[0]["signature"].as_str()), (Some("part1 part2"), Some("sig_one")));
+
+        // 2. Two indexless blocks with distinct signatures remain separate with BOTH signatures preserved.
+        let (mut d2, mut o2) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d2, &mut o2, json!({"type": "reasoning.text", "text": "first ", "signature": "sigA"}));
+        merge_reasoning_detail(&mut d2, &mut o2, json!({"type": "reasoning.text", "text": "second", "signature": "sigB"}));
+        assert_eq!(d2.len(), 2, "distinct signatures must never merge: {d2:?}");
+        assert_eq!((d2[0]["text"].as_str(), d2[0]["signature"].as_str()), (Some("first "), Some("sigA")));
+        assert_eq!((d2[1]["text"].as_str(), d2[1]["signature"].as_str()), (Some("second"), Some("sigB")));
+
+        // Multi-chunk signed block 1 followed by unsigned start of block 2 then sigB stays cleanly split!
+        let (mut d2b, mut o2b) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d2b, &mut o2b, json!({"type": "reasoning.text", "text": "b1a "}));
+        merge_reasoning_detail(&mut d2b, &mut o2b, json!({"type": "reasoning.text", "text": "b1b", "signature": "sig1"}));
+        merge_reasoning_detail(&mut d2b, &mut o2b, json!({"type": "reasoning.text", "text": "b2a "}));
+        merge_reasoning_detail(&mut d2b, &mut o2b, json!({"type": "reasoning.text", "text": "b2b", "signature": "sig2"}));
+        assert_eq!(d2b.len(), 2, "signed block 1 must not absorb block 2: {d2b:?}");
+        assert_eq!((d2b[0]["text"].as_str(), d2b[0]["signature"].as_str()), (Some("b1a b1b"), Some("sig1")));
+        assert_eq!((d2b[1]["text"].as_str(), d2b[1]["signature"].as_str()), (Some("b2a b2b"), Some("sig2")));
+
+        // 3. Two indexless blocks separated by reasoning.encrypted MUST NOT merge across the encrypted block!
+        let (mut d3, mut o3) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d3, &mut o3, json!({"type": "reasoning.text", "text": "before", "signature": "sigX"}));
+        merge_reasoning_detail(&mut d3, &mut o3, json!({"type": "reasoning.encrypted", "data": "OPAQUE=="}));
+        merge_reasoning_detail(&mut d3, &mut o3, json!({"type": "reasoning.text", "text": "after", "signature": "sigY"}));
+        assert_eq!(d3.len(), 3, "intervening reasoning.encrypted must prevent merge: {d3:?}");
+        assert_eq!((d3[0]["signature"].as_str(), d3[1]["type"].as_str(), d3[2]["signature"].as_str()), (Some("sigX"), Some("reasoning.encrypted"), Some("sigY")));
+
+        // Even without signatures, indexless text blocks separated by reasoning.encrypted remain separate!
+        let (mut d3b, mut o3b) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d3b, &mut o3b, json!({"type": "reasoning.text", "text": "before"}));
+        merge_reasoning_detail(&mut d3b, &mut o3b, json!({"type": "reasoning.encrypted", "data": "OPAQUE=="}));
+        merge_reasoning_detail(&mut d3b, &mut o3b, json!({"type": "reasoning.text", "text": "after"}));
+        assert_eq!(d3b.len(), 3, "indexless blocks around reasoning.encrypted must remain separate: {d3b:?}");
+
+        // Indexed blocks with distinct signatures ALSO preserve both signatures.
+        let (mut d4, mut o4) = (Vec::new(), OpenDetails::new());
+        merge_reasoning_detail(&mut d4, &mut o4, json!({"type": "reasoning.text", "text": "idxA", "signature": "s1", "index": 0}));
+        merge_reasoning_detail(&mut d4, &mut o4, json!({"type": "reasoning.text", "text": "idxB", "signature": "s2", "index": 0}));
+        assert_eq!(d4.len(), 2);
+        assert_eq!((d4[0]["signature"].as_str(), d4[1]["signature"].as_str()), (Some("s1"), Some("s2")));
+
+        // 4. BC #17b: fast_chat_delta rejects duplicate keys via bitmask so serde_json handles last-key-wins parity!
+        let mut scratch = [0u8; 2048];
+        for dup in [
+            br#"{"choices":[{"delta":{"content":"a","content":null}}]}"#.as_slice(),
+            br#"{"choices":[{"delta":{"content":null,"content":"a"}}]}"#,
+            br#"{"choices":[{"delta":{"role":"assistant","role":"user","content":"a"}}]}"#,
+            br#"{"choices":[{"delta":{"reasoning":"a","reasoning":null}}]}"#,
+            br#"{"choices":[{"delta":{"reasoning_content":"a","reasoning_content":null}}]}"#,
+            br#"{"choices":[{"delta":{"tool_calls":null,"tool_calls":null}}]}"#,
+            br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"id":null,"function":{"arguments":"a"}}]}}]}"#,
+            br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"type":null,"type":"function","function":{"arguments":"a"}}]}}]}"#,
+            br#"{"id":"1","id":"2","choices":[{"delta":{"content":"a"}}]}"#,
+            br#"{"choices":[{"index":0,"delta":{"content":"a"},"index":0}]}"#,
+            br#"{"choices":[{"delta":{"content":"a"},"logprobs":null,"logprobs":null}]}"#,
+        ] {
+            assert_eq!(fast_chat_delta(dup, &mut scratch), None, "must reject duplicate key: {}", String::from_utf8_lossy(dup));
+        }
     }
 }
