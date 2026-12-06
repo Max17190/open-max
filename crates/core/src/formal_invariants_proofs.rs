@@ -1504,6 +1504,7 @@ async fn proof_inv4_execution_supervision_proc_and_spam_watch() {
     }
 
     // 4C. CE-4C: SpamWatch 1024 B accumulated plain-line floor + genuine flood detection + unique-line safety.
+    tokio::time::pause();
     let now = tokio::time::Instant::now();
     // 1) Tiny plain-line status pollers (< 1024 B total across >= 20 lines) MUST NEVER trigger SpamWatch!
     for (line_len, reps) in [(4usize, 25usize), (15, 25), (30, 25), (39, 25), (49, 20)] {
@@ -1589,6 +1590,7 @@ async fn proof_inv4_execution_supervision_proc_and_spam_watch() {
             "INV4 CE-4C counterexample: unique training log lines falsely triggered SpamWatch"
         );
     }
+    tokio::time::resume();
 
     // 4D. StreamCapture circular ring exact parity vs reference slice across arbitrary write chunking.
     let cases: Vec<(usize, usize, usize)> = (0..20)
