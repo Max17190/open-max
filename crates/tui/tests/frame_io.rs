@@ -1145,6 +1145,23 @@ fn a_streamed_reply_paints_at_most_120_frames_a_second() {
 }
 
 #[test]
+fn a_link_in_a_reply_shows_its_address_and_a_long_quote_keeps_its_bar() {
+    let reply = "See [the spec](https://example.com/spec) first.\n\n> Note that the wire format is unchanged by this, and that every reader of the old one still reads the new one.\n\nDone reading.";
+    let srv = Server::json(&[("200 OK", &said(reply))]);
+    let mut s = Session::spawn("links-quote", 60, 24, Some(&srv.url));
+    s.boot();
+    s.write(b"go\r");
+    let shown = s.see_settled("Done reading.");
+    // The link reads as its label with where it leads after it, not as its markup.
+    assert!(shown.contains("See the spec (https://example.com/spec) first.") && !shown.contains("[the spec]"), "{shown}");
+    // The quote runs over more than one row, and each of them starts with the bar.
+    let quote: Vec<&str> = shown.lines().skip_while(|row| !row.starts_with('▎')).take_while(|row| !row.trim().is_empty()).collect();
+    assert!(quote.len() >= 2 && quote.iter().all(|row| row.starts_with('▎')), "{shown}");
+    assert!(quote.join(" ").replace('▎', "").split_whitespace().eq(reply.lines().nth(2).unwrap()[2..].split_whitespace()), "{shown}");
+    s.quit();
+}
+
+#[test]
 fn help_scroll_and_resume_picker_filter_and_delete() {
     let mut s = Session::spawn("help-top", 60, 20, None);
     s.ready();

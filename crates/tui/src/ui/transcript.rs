@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::theme;
 use crate::ui::text::{
     ascii_wrap_cut, cell_width, char_to_byte, col_to_pos, greedy_cut, indent_cells, indent_span,
-    is_printable_ascii, paint_line, push_indent_spans, push_stripped, str_chars, strip_escapes,
+    is_printable_ascii, paint_line, push_indent_spans, push_stripped, rail_of, str_chars, strip_escapes,
     Selection, SPACES_128, TAB_WIDTH,
 };
 
@@ -2076,7 +2076,7 @@ fn wrap_lines_into(
             continue;
         }
         let indent = hanging_indent(plain, width);
-        let rail = is_rail_line(line);
+        let rail = rail_of(line);
         let mut cursor = (0usize, 0usize);
         let mut emit = |fc, tc, fb, tb, first: bool, single: Option<Style>| {
             let ri = if first { 0 } else { indent };
@@ -2163,6 +2163,8 @@ pub(crate) fn hanging_indent(text: &str, width: usize) -> usize {
     let mut cs = rest.chars();
     let marker = match (cs.next(), cs.next()) {
         (Some('•' | '-' | '*'), Some(' ')) => 2,
+        // A quote's bar: the rows its line wraps onto start under the text, behind a bar of their own.
+        (Some('▎'), _) => 1,
         (Some('│'), Some(' ')) => {
             let s = cs.as_str();
             let code = indent_cells(&s[..s.len() - s.trim_start_matches([' ', '\t']).len()]);
@@ -2214,7 +2216,7 @@ fn rebuild(
     to: usize,
     cursor: &mut (usize, usize),
     indent: usize,
-    rail: bool,
+    rail: Option<super::text::Rail>,
 ) -> Line<'static> {
     while src
         .get(cursor.0)
@@ -2225,7 +2227,7 @@ fn rebuild(
     }
     let cap = usize::from(indent > 0) * 2 + src.len().saturating_sub(cursor.0).clamp(1, 4);
     let mut spans = Vec::with_capacity(cap);
-    push_indent_spans(&mut spans, indent, rail.then(|| src[0].style));
+    push_indent_spans(&mut spans, indent, rail);
     let (mut buf, mut style, mut span_start) = (String::new(), None::<Style>, cursor.1);
     for span in &src[cursor.0.min(src.len())..] {
         if span_start >= to {
@@ -2280,13 +2282,18 @@ mod tests {
         "かな", "e\u{301}", "\u{308}", "漢\u{301}", "\u{200d}", "🦀", "👩\u{200d}💻", "👍\u{1f3fd}",
         "❤\u{fe0f}", "🇺🇸", "🇫", "\u{1100}\u{1161}\u{11a8}", "\u{600}1", "\u{915}\u{94d}\u{937}",
         "\u{903}", "\r", "\n", "\r\n", "\u{1b}", "\u{0}", "\u{7f}", "\u{a0}", "\u{85}", "\u{3000}",
-        "path/to/file.rs:214",
+        "path/to/file.rs:214", "▎",
     ];
 
     fn rand_line(rng: &mut Rng) -> Line<'static> {
         let st = [Style::default(), Style::default().fg(theme::DIM), Style::default().fg(theme::CODE), Style::default().add_modifier(Modifier::BOLD)];
         let mut spans = Vec::new();
-        if rng.below(6) == 0 { spans.push(Span::styled("│ ", st[1])); }
+        // A line in a code block starts with its rail, and a quoted one with its bar.
+        match rng.below(8) {
+            0 => spans.push(Span::styled("│ ", st[1])),
+            1 => spans.push(Span::styled("▎", st[1])),
+            _ => {}
+        }
         for _ in 0..rng.below(4) {
             let mut s = String::new();
             for _ in 0..rng.below(24) { s.push_str(PIECES[rng.below(PIECES.len())]); }

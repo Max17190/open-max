@@ -92,6 +92,9 @@ pub(super) fn wrap_lines_mapped(
                 if rail && indent >= 2 {
                     row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
                     row.spans.insert(0, Span::styled("│ ", line.spans[0].style));
+                } else if line.spans.len() >= 2 && line.spans[0].content == "▎" {
+                    row.spans.insert(0, Span::raw(" ".repeat(indent - 1)));
+                    row.spans.insert(0, Span::styled("▎", line.spans[0].style));
                 } else {
                     row.spans.insert(0, Span::raw(" ".repeat(indent)));
                 }
@@ -120,6 +123,7 @@ fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
     let next = |k: usize| chars.get(k).map(|c| c.0);
     let marker = match next(i) {
         Some('•' | '-' | '*') if next(i + 1) == Some(' ') => 2,
+        Some('▎') => 1,
         Some('│') if next(i + 1) == Some(' ') => {
             let code: usize = chars[i + 2..]
                 .iter()
