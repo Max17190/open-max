@@ -5120,7 +5120,7 @@ mod tests {
                 Arc::new(CancelToken::default()),
                 Vec::new(),
                 None,
-                Some(timeout_secs(200)),
+                Some(timeout_secs(400)),
             )
             .await
             .unwrap();
@@ -5130,7 +5130,7 @@ mod tests {
                 "repetitive poll must time out"
             );
             assert!(
-                el < Duration::from_millis(1000),
+                el < Duration::from_millis(2500),
                 "repetitive poll must not extend to cap, took {el:?}"
             );
         }

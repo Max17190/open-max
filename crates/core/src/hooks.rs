@@ -1159,7 +1159,7 @@ pub(crate) async fn dry_run_hook(hk: &HookSpec, r: &Path, c: &Arc<Ct>) -> Option
     let dp = dry_dir.path().unwrap();
     let _ = db.create(dp.join(".openmax"));
     let mut dh = HookSpec {
-        timeout_secs: 1,
+        timeout_secs: 3,
         protocol: ToolProtocol::Oneshot,
         isolate: true,
         ..hk.clone()
