@@ -1492,7 +1492,7 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     let command = format!("cd /tmp && for f in $(find . -name '*.log' -newer marker -size +10k); do echo \"$f\"; done; {tail}\nprintf 'second line\\tof the script\\n'");
     let long: String = (1..=40).map(|n| format!("echo step-{n:02}\n")).collect();
     let written = format!("noted\n{}", (1..=30).map(|n| format!("row {n:02}\n")).collect::<String>());
-    let edit = json!({"path":"note.txt","old_string":"noted","new_string":"noted twice\nand again"});
+    let edit = json!({"path":"note.txt","old_string":"noted\nrow 01","new_string":"noted twice\nand again\nrow 01"});
     let srv = Server::json(&[
         ("200 OK", &json_call("c1", "bash", json!({"command": command}))),
         ("200 OK", &json_call("c2", "write_file", json!({"path":"note.txt","content": written}))),
@@ -1525,9 +1525,10 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     assert!(card.contains("rows 1-15 of 32 · pgup/pgdn scroll"), "{card}");
     s.pump_ms(400);
     s.write(b"y");
-    // An edit shows the lines it removes and the lines it adds.
+    // An edit shows the lines it removes and the lines it adds, and a line it keeps once, as kept.
     let card = s.screen_when(10, |t| t.contains("Allow once") && t.contains("- noted"));
     assert!(card.contains("- noted") && card.contains("+ noted twice") && card.contains("+ and again") && !card.contains("old_string="), "{card}");
+    assert!(card.contains("│  row 01") && !card.contains("- row 01") && !card.contains("+ row 01"), "{card}");
     // The call that was declined shows no time: it did not run.
     let row = card.lines().position(|row| row.contains("✗ Shell")).expect("the declined call is in view");
     assert!(!card.lines().skip(row).take(2).any(|row| row.trim_end().ends_with("ms") || row.trim_end().ends_with('s')), "{card}");
