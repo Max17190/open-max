@@ -193,7 +193,7 @@ async fn refresh_approval_policy(
 }
 fn reload_approval_policy(
     core: &Arc<Core>, sid: &str, root: &Path, canon: &Path, mode: &mut ApprovalMode, hooks: &mut Hooks, permissions: &mut TurnPermissions,
-) {
+) -> bool {
     core.refresh_saved_approval_modes();
     let cur = core.approval_mode_canonical(canon);
     if cur != *mode {
@@ -201,7 +201,9 @@ fn reload_approval_policy(
         *hooks = Hooks::discover_for_mode(root, &core.data_dir, cur);
         permissions.reload(Permissions::discover_for_mode(root, &core.data_dir, cur));
         report_hook_failures(core, sid, hooks.notices());
+        return true;
     }
+    false
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_approval_policy_canonical(
@@ -341,13 +343,24 @@ async fn run_loop(
             roomy.map_or(ep.raised_limit(used_real, cs.raise), |r| r.min(ep.reply_room(used_real)).max(ep.raised_limit(used_real, cs.raise)))
         };
         limit = spend.cap_reply(limit);
+        let iter_caps = caps.scaled_for_prompt(used_real);
+        let pre_policy = hooks.is_empty().then(|| (crate::hooks::hooks_fingerprint(&core.data_dir, root), crate::batch::perms_files_stamp(&core.data_dir, root)));
+        let eager = Arc::new(StdMutex::new(crate::batch::EagerPool::new(settings.max_parallel_tools)));
         let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), sid.to_string())));
         let msgs = guard.messages().as_slice();
         sent_len = msgs.len();
         core.set_sent_len(sid, sent_len);
         let stream = |lim, clean_pfx| {
-            let b = batcher.clone();
-            client.stream_chat_with_clean_prefix(msgs, lim, &schemas_wire, clean_pfx, cancelled.clone(), move |d| crate::lock(&b).push(d))
+            crate::lock(&eager).abort_all();
+            let (b, eg) = (batcher.clone(), eager.clone());
+            let (hooks_ok, p_ref, c_ref, rc_ref, can) = (pre_policy.is_some(), &perms, canon.as_path(), &read_cache, &cancelled);
+            client.stream_chat_with_clean_prefix(msgs, lim, &schemas_wire, clean_pfx, cancelled.clone(), move |d| match d {
+                crate::client::StreamDelta::ToolCallReady(tc) => {
+                    if hooks_ok { crate::lock(&eg).on_tool_call_ready(tc, p_ref, mode, root, c_ref, rc_ref, iter_caps, can); }
+                }
+                crate::client::StreamDelta::Retry { .. } => { crate::lock(&eg).abort_all(); crate::lock(&b).push(d); }
+                other => crate::lock(&b).push(other),
+            })
         };
         let flusher = spawn_stale_flusher(&batcher);
         let mut result = stream(limit, clean_prefix_len).await;
@@ -383,6 +396,7 @@ async fn run_loop(
                 r
             }
             Err(message) => {
+                crate::lock(&eager).abort_all();
                 let flags = (crate::lock(&batcher).thought_refused, iter + 1 < max_iterations, roomy.is_some());
                 let nums = [limit, used, used_real, to_real(st, factor), budget, window_budget];
                 match recover_request_error((core, sid, guard.messages(), &mut ep, &mut client, &mut cs, &mut rs), message, &origin, flags, nums).await {
@@ -396,13 +410,19 @@ async fn run_loop(
                 }
             }
         };
-        reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
+        let policy_changed = reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms)
+            || !hooks.is_empty()
+            || pre_policy.is_some_and(|(hf, ps)| crate::hooks::hooks_fingerprint(&core.data_dir, root) != hf || crate::batch::perms_files_stamp(&core.data_dir, root) != ps);
         spend.record(core, sid, retry.map_or(used_real, |(i, _)| i), &result);
         let mut content = result.content.clone();
         let tool_calls = result.tool_calls.clone();
         if let Some(clean) = crate::client::strip_leading_think(&content) { content = clean; }
         send(AgentEvent::MessageDone { text: content.clone() });
         let (silent, capped, kind, cut_thought, thought_loop, kept) = notes::classify_cut(&ep, &result, &content, limit, closing.st.executed_rounds, &mut stops, &mut cs);
+        let mut eager = std::mem::take(&mut *crate::lock(&eager));
+        if policy_changed || cancelled.is_cancelled() || result.finish_reason == TRUNCATED || capped || tool_calls.is_empty() {
+            eager.abort_all();
+        }
         let mut gc_rewrote = false;
         let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
         let m = guard.messages();
@@ -538,12 +558,12 @@ async fn run_loop(
         let mem_seen = turn_usage.memory.len();
         let mut creds = core.redactor().credentials_vec();
         let Some((ed, rn, ext_touched)) = ToolRoundCtx {
-            core, sid, reg: &registry, root, canon: &canon, caps, cancel: &cancelled,
+            core, sid, reg: &registry, root, canon: &canon, caps: iter_caps, cancel: &cancelled,
             hooks: &mut hooks, perms: &mut perms, mode: &mut mode, par: settings.max_parallel_tools,
             usage: &mut turn_usage, rc: &mut read_cache, cl: &mut closing, chg: &mut changes,
             creds: &mut creds, cut: (capped && !result.calls_complete).then_some((limit, call_room)),
             msgs: guard.messages(),
-        }.execute(&tool_calls, edited, ran).await else {
+        }.execute_with_eager(&tool_calls, edited, ran, eager).await else {
             stop_reason = "cancelled".into();
             break 'turns;
         };

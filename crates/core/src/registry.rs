@@ -143,6 +143,10 @@ pub(crate) fn shell_script_target<'a>(command: &str, args: &'a [String]) -> Opti
     let t = (name_str(Path::new(command.trim())) == Some("sh") && args.len() == 1).then(|| args[0].trim())?;
     (!t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']) && ext_str(Path::new(t)) == "sh").then_some(t)
 }
+pub(crate) fn bash_script_target<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
+    let t = (name_str(Path::new(command.trim())) == Some("bash") && args.len() == 1).then(|| args[0].trim())?;
+    (!t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']) && matches!(ext_str(Path::new(t)), "sh" | "bash")).then_some(t)
+}
 fn param_exp_is_posix(b: &[u8], start: usize) -> bool {
     let has_len = b.get(start + 2) == Some(&b'#');
     let mut j = start + 2 + usize::from(has_len);
@@ -265,6 +269,21 @@ pub(crate) fn shell_src_is_warm_safe(src: &str) -> bool {
 fn shell_src_is_warm_safe_hook(src: &str) -> bool {
     !src.contains(">&2") && !src.contains(">& 2") && shell_src_is_warm_safe(src)
 }
+pub(crate) fn bash_src_is_warm_safe(src: &str) -> bool {
+    if let Some(sb) = src.lines().next().and_then(|l| l.strip_prefix("#!")) {
+        let ts: Vec<&str> = sb.split_whitespace().collect();
+        if !matches!(
+            ts.as_slice(),
+            ["/bin/sh" | "/usr/bin/sh" | "/bin/bash" | "/usr/bin/bash"] | ["/usr/bin/env" | "/bin/env", "sh" | "bash"]
+        ) {
+            return false;
+        }
+    }
+    scan_shell(src, 0, false, 0).is_some()
+}
+fn bash_src_is_warm_safe_hook(src: &str) -> bool {
+    !src.contains(">&2") && !src.contains(">& 2") && bash_src_is_warm_safe(src)
+}
 #[cfg(target_os = "linux")]
 mod inotify_script_cache {
     use super::*;
@@ -348,7 +367,7 @@ mod inotify_script_cache {
                             }).filter(|s| !s.is_empty());
                             if let Some(f) = fname {
                                 let target = dir.join(f);
-                                for tag in 0..3u8 { self.entries.remove(&(target.clone(), tag)); }
+                                for tag in 0..5u8 { self.entries.remove(&(target.clone(), tag)); }
                             } else {
                                 self.entries.retain(|(p, _), _| p.parent() != Some(dir.as_path()));
                             }
@@ -471,10 +490,18 @@ pub(crate) fn resolve_warm_worker<'a>(
         }
         #[cfg(unix)]
         ShellScript => {
-            let p = (payload_len <= 32 * 1024).then(|| shell_script_target(command, args)).flatten()?;
-            let (tag, check): (u8, fn(&str) -> bool) = if is_tool { (1, shell_src_is_warm_safe) } else { (2, shell_src_is_warm_safe_hook) };
+            if payload_len > 32 * 1024 { return None; }
+            let (kind, p, tag, check): (WorkerKind, &str, u8, fn(&str) -> bool) =
+                if let Some(p) = shell_script_target(command, args) {
+                    if is_tool { (WorkerKind::Shell, p, 1, shell_src_is_warm_safe) }
+                    else { (WorkerKind::Shell, p, 2, shell_src_is_warm_safe_hook) }
+                } else {
+                    let p = bash_script_target(command, args)?;
+                    if is_tool { (WorkerKind::Bash, p, 3, bash_src_is_warm_safe) }
+                    else { (WorkerKind::Bash, p, 4, bash_src_is_warm_safe_hook) }
+                };
             let meta = script_warm_safe_meta(cwd, p, tag, check)?;
-            Some((WorkerKind::Shell, Path::new(p), None, Some(meta)))
+            Some((kind, Path::new(p), None, Some(meta)))
         }
         Node => Some((WorkerKind::Node, tgt(), None, None)),
         Ndjson => Some((WorkerKind::Ndjson(command.into(), args.to_vec()), source, None, None)),
@@ -1459,9 +1486,9 @@ pub(crate) fn resolve_ext_protocol(ext: &str, implicit_cmd: bool, cmd: &str, arg
     let def_p = match (implicit_cmd, ext) {
         (true, "py") => Python,
         (true, "js" | "mjs") => Node,
-        (true, "sh") => ShellScript,
+        (true, "sh" | "bash") => ShellScript,
         (false, _) if python_script_target(cmd, args).is_some() => PythonScript,
-        (false, _) if shell_script_target(cmd, args).is_some() => ShellScript,
+        (false, _) if shell_script_target(cmd, args).is_some() || bash_script_target(cmd, args).is_some() => ShellScript,
         _ => Oneshot,
     };
     match explicit {
@@ -1897,7 +1924,8 @@ mod tests {
         ] {
             assert_eq!(shell_script_target(cmd, &[arg.into()]), None, "must reject ({cmd}, {arg})");
         }
-        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, false), ToolProtocol::Oneshot);
+        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, false), ToolProtocol::ShellScript);
+        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, true), ToolProtocol::Oneshot);
         assert_eq!(resolve_ext_protocol("sh", true, "", &[], None, false), ToolProtocol::ShellScript);
         assert_eq!(resolve_ext_protocol("py", false, "/bin/echo", &["hi".into()], None, false), ToolProtocol::Oneshot);
 
@@ -2132,6 +2160,149 @@ mod tests {
             let hdr = "# @openmax {\"description\":\"big\"}\n";
             std::fs::write(&big_marked, format!("{hdr}{body}")).unwrap();
             assert_eq!(read_script_if_marked(&big_marked).unwrap().unwrap().len(), body.len() + hdr.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_bash_warm_worker_dispatch_hot_reload_and_fallbacks() {
+        assert_eq!(bash_script_target("bash", &["scripts/tool.sh".into()]), Some("scripts/tool.sh"));
+        assert_eq!(bash_script_target("/bin/bash", &["tool.bash".into()]), Some("tool.bash"));
+        assert_eq!(bash_script_target("/usr/bin/bash", &["a.sh".into()]), Some("a.sh"));
+        for (cmd, args) in [
+            ("sh", vec!["a.sh".into()]),
+            ("/bin/sh", vec!["a.bash".into()]),
+            ("bash", vec![]),
+            ("bash", vec!["-c".into(), "echo hi".into()]),
+            ("bash", vec!["a.sh".into(), "extra".into()]),
+            ("bash", vec!["a.py".into()]),
+            ("bash", vec!["-a.sh".into()]),
+            ("bash", vec!["a\nb.sh".into()]),
+            ("bash", vec!["a\rb.sh".into()]),
+        ] {
+            assert_eq!(bash_script_target(cmd, &args), None, "must reject ({cmd}, {args:?})");
+        }
+        assert_eq!(resolve_ext_protocol("", false, "bash", &["scripts/tool.sh".into()], None, false), ToolProtocol::ShellScript);
+        assert_eq!(resolve_ext_protocol("", false, "bash", &["scripts/tool.sh".into()], None, true), ToolProtocol::Oneshot);
+        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, false), ToolProtocol::ShellScript);
+        assert_eq!(resolve_ext_protocol("bash", true, "", &[], None, true), ToolProtocol::Oneshot);
+        assert!(bash_src_is_warm_safe("#!/usr/bin/env bash\nIFS= read -r l\nprintf '%s\\n' \"$l\"\n"));
+        assert!(bash_src_is_warm_safe("#!/bin/bash\necho ok\n"));
+        assert!(!bash_src_is_warm_safe("#!/bin/bash -e\necho ok\n"));
+        assert!(!bash_src_is_warm_safe("#!/usr/bin/env bash\neval 'echo pwn'\n"));
+        assert!(bash_src_is_warm_safe_hook("#!/usr/bin/env bash\necho ok\nexit 0\n"));
+        assert!(!bash_src_is_warm_safe_hook("#!/usr/bin/env bash\necho err >&2\nexit 1\n"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let root = TempDir::new("v15-bash-warm");
+            let (data, proj) = (root.join("data"), root.join("proj"));
+            std::fs::create_dir_all(proj.join("scripts")).unwrap();
+            std::fs::create_dir_all(proj.join(".openmax/tools")).unwrap();
+            let my_pid = std::process::id().to_string();
+
+            // 1. Manifest `bash scripts/tool.sh` with `#!/usr/bin/env bash` -> warm WorkerKind::Bash.
+            let tool_sh = proj.join("scripts/tool.sh");
+            write_file(
+                tool_sh.clone(),
+                "#!/usr/bin/env bash\nIFS= read -r line\nread -r pid _ _ ppid _ < /proc/self/stat\nprintf 'v1|%s|%s|%s\\n' \"$ppid\" \"$pid\" \"$line\"\n",
+            );
+            write_file(
+                proj.join(".openmax/tools/bash_tool.toml"),
+                "description = \"warm bash tool\"\ncommand = \"bash\"\nargs = [\"scripts/tool.sh\"]\n",
+            );
+            // 2. Executable (0755) local script with `#!/usr/bin/env bash` -> warm WorkerKind::Bash.
+            let exec_sh = write_script(
+                &proj.join("scripts"),
+                "exec_bash.sh",
+                "#!/usr/bin/env bash\nIFS= read -r line\nread -r pid _ _ ppid _ < /proc/self/stat\nprintf 'ex|%s|%s|%s\\n' \"$ppid\" \"$pid\" \"$line\"\n",
+            );
+            write_file(
+                proj.join(".openmax/tools/exec_bash.toml"),
+                &format!("description = \"exec bash\"\ncommand = \"{}\"\n", exec_sh.display()),
+            );
+            // 3. Single-file `.bash` tool -> warm WorkerKind::Bash.
+            write_file(
+                proj.join(".openmax/tools/single_b.bash"),
+                "# @openmax {\"description\":\"single bash warm\"}\nIFS= read -r line\nread -r pid _ _ ppid _ < /proc/self/stat\nprintf 'sb|%s|%s|%s\\n' \"$ppid\" \"$pid\" \"$line\"\n",
+            );
+            // 4. Isolated fallback (`isolate = true`).
+            write_file(
+                proj.join(".openmax/tools/bash_iso.toml"),
+                "description = \"iso bash tool\"\ncommand = \"bash\"\nargs = [\"scripts/tool.sh\"]\nisolate = true\n",
+            );
+            // 5. Unsafe bash syntax fallback (pipefail + array + eval -> cold oneshot /bin/bash).
+            write_file(
+                proj.join("scripts/unsafe_bash.sh"),
+                "#!/usr/bin/env bash\nset -o pipefail\narr=(zero fallback_ok)\neval 'ans=42'\nprintf '%s:%s\\n' \"${arr[1]}\" \"$ans\"\n",
+            );
+            write_file(
+                proj.join(".openmax/tools/bash_unsafe.toml"),
+                "description = \"unsafe bash\"\ncommand = \"bash\"\nargs = [\"scripts/unsafe_bash.sh\"]\n",
+            );
+
+            let reg = Registry::build(&data, &proj);
+            let caps = tools::OutputCaps::default();
+
+            // Verify warm PID reuse on `bash scripts/tool.sh`.
+            let o1 = reg.execute("bash_tool", &json!({"n": 1}), &data, &proj, caps, no_cancel()).await;
+            let o2 = reg.execute("bash_tool", &json!({"n": 2}), &data, &proj, caps, no_cancel()).await;
+            assert!(o1.ok && o2.ok, "o1={}:{} o2={}:{}", o1.ok, o1.output, o2.ok, o2.output);
+            let p1: Vec<&str> = o1.output.trim().split('|').collect();
+            let p2: Vec<&str> = o2.output.trim().split('|').collect();
+            assert_eq!(p1[0], "v1");
+            assert_eq!(p1[1], p2[1], "WorkerKind::Bash must reuse warm bash worker PID: {p1:?} vs {p2:?}");
+            assert_ne!(p1[1], my_pid, "warm bash worker PID must differ from parent Rust PID");
+
+            // Measure warm latency (< 1 ms/call warm in release, fast in debug too).
+            let t0 = std::time::Instant::now();
+            for i in 0..20 {
+                let r = reg.execute("bash_tool", &json!({"i": i}), &data, &proj, caps, no_cancel()).await;
+                assert!(r.ok);
+            }
+            let avg_ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+            eprintln!("[bench v15] warm WorkerKind::Bash avg: {avg_ms:.3} ms/call");
+            assert!(avg_ms < 5.0, "warm WorkerKind::Bash unexpectedly slow: {avg_ms:.3} ms/call");
+
+            // Hot-reload on edit while reusing the exact same warm WorkerKind::Bash PID!
+            write_file(
+                tool_sh,
+                "#!/usr/bin/env bash\nIFS= read -r line\nread -r pid _ _ ppid _ < /proc/self/stat\nprintf 'v2|%s|%s|%s\\n' \"$ppid\" \"$pid\" \"$line\"\n",
+            );
+            let o3 = reg.execute("bash_tool", &json!({"n": 3}), &data, &proj, caps, no_cancel()).await;
+            assert!(o3.ok, "o3 failed: {}", o3.output);
+            let p3: Vec<&str> = o3.output.trim().split('|').collect();
+            assert_eq!(p3[0], "v2", "edited bash script must hot-reload immediately: {}", o3.output);
+            assert_eq!(p3[1], p1[1], "hot-reload must reuse the same warm bash worker PID");
+
+            // Executable `#!/usr/bin/env bash` & single-file `.bash` also share the warm WorkerKind::Bash worker!
+            let e1 = reg.execute("exec_bash", &json!({"k": "a"}), &data, &proj, caps, no_cancel()).await;
+            let e2 = reg.execute("exec_bash", &json!({"k": "b"}), &data, &proj, caps, no_cancel()).await;
+            assert!(e1.ok && e2.ok);
+            let ep1: Vec<&str> = e1.output.trim().split('|').collect();
+            let ep2: Vec<&str> = e2.output.trim().split('|').collect();
+            assert_eq!(ep1[1], ep2[1], "exec #!/usr/bin/env bash must run warm");
+            assert_ne!(ep1[1], my_pid);
+
+            let s1 = reg.execute("single_b", &json!({"k": "x"}), &data, &proj, caps, no_cancel()).await;
+            let s2 = reg.execute("single_b", &json!({"k": "y"}), &data, &proj, caps, no_cancel()).await;
+            assert!(s1.ok && s2.ok);
+            let sp1: Vec<&str> = s1.output.trim().split('|').collect();
+            let sp2: Vec<&str> = s2.output.trim().split('|').collect();
+            assert_eq!(sp1[1], sp2[1], "single-file .bash must run warm");
+            assert_ne!(sp1[1], my_pid);
+
+            // `isolate = true` falls back to cold oneshot (distinct PIDs, parent == Rust process).
+            let i1 = reg.execute("bash_iso", &json!({}), &data, &proj, caps, no_cancel()).await;
+            let i2 = reg.execute("bash_iso", &json!({}), &data, &proj, caps, no_cancel()).await;
+            assert!(i1.ok && i2.ok);
+            let ip1: Vec<&str> = i1.output.trim().split('|').collect();
+            let ip2: Vec<&str> = i2.output.trim().split('|').collect();
+            assert_eq!(ip1[1], my_pid, "isolate=true bash must spawn cold child directly under Rust PID: {ip1:?}");
+            assert_ne!(ip1[2], ip2[2], "isolate=true bash must get fresh PIDs");
+
+            // Unsafe syntax falls back cleanly to cold oneshot `/bin/bash`.
+            let u1 = reg.execute("bash_unsafe", &json!({}), &data, &proj, caps, no_cancel()).await;
+            assert!(u1.ok && u1.output.trim() == "fallback_ok:42", "unsafe bash fallback failed: ok={} out={:?}", u1.ok, u1.output);
         }
     }
 }

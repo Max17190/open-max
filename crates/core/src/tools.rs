@@ -70,6 +70,7 @@ pub struct OutputCaps {
     pub command_bytes: usize,
     pub(crate) explicit_output_bytes: Option<usize>,
     pub(crate) large_window: bool,
+    pub(crate) prompt_scaled: bool,
     pub(crate) allow_outside_root: bool,
     pub images: bool,
     pub idle_watch: IdleWatch,
@@ -78,7 +79,7 @@ impl Default for OutputCaps {
     fn default() -> Self {
         Self {
             command_bytes: MAX_OUTPUT_BYTES, explicit_output_bytes: None, large_window: false,
-            allow_outside_root: false, images: false,
+            prompt_scaled: false, allow_outside_root: false, images: false,
             idle_watch: IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
         }
     }
@@ -97,7 +98,18 @@ impl OutputCaps {
             Some(0) => IdleWatch::Off,
             Some(s) => IdleWatch::AfterIdle(Duration::from_secs(s.max(MIN_STUCK_SECS))),
         };
-        Self { command_bytes, explicit_output_bytes, large_window, allow_outside_root: false, images: settings.image_input == Some(true), idle_watch }
+        Self { command_bytes, explicit_output_bytes, large_window, prompt_scaled: false, allow_outside_root: false, images: settings.image_input == Some(true), idle_watch }
+    }
+    pub(crate) fn scaled_for_prompt(self, used_real: usize) -> Self {
+        if self.explicit_output_bytes.is_some() { return self; }
+        let cap = match used_real {
+            ..40_000 => return self,
+            40_000..80_000 => 12_288,
+            80_000..140_000 => 8_192,
+            140_000..200_000 => 6_144,
+            _ => 4_096,
+        };
+        Self { command_bytes: self.command_bytes.min(cap), prompt_scaled: true, ..self }
     }
     fn cap_pair(self, big: usize, small: usize) -> usize {
         let cap = if self.large_window { big } else { small };
@@ -113,7 +125,7 @@ impl OutputCaps {
     pub(crate) fn bash_output_bytes(self) -> usize {
         match self.explicit_output_bytes {
             Some(b) => b,
-            None if self.large_window => LARGE_WINDOW_BASH_OUTPUT_BYTES.max(self.command_bytes),
+            None if self.large_window && !self.prompt_scaled => LARGE_WINDOW_BASH_OUTPUT_BYTES.max(self.command_bytes),
             None => self.command_bytes,
         }
     }
@@ -1696,6 +1708,12 @@ impl ReadCache {
         Some((stamps, ToolOutcome::ok(parts.join("\n"))))
     }
     pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> { self.lookup_stamped_all(name, args).map(|(_, o)| o) }
+    pub(crate) fn has_cached_read_target(&self, args: &Value) -> bool {
+        if self.entries.is_empty() { return false; }
+        read_target_paths(args).into_iter().any(|rel| {
+            self.resolve_read(&rel).ok().is_some_and(|c| self.entries.get(&c).is_some_and(|e| e.in_context))
+        })
+    }
     #[cfg(test)]
     pub(crate) async fn run(&self, r: &Registry, n: &str, a: &Value, c: &Core, caps: OutputCaps, k: &Tok) -> Out {
         self.run_checked(r, n, a, c, caps, k, None, false).await
@@ -1990,6 +2008,21 @@ pub(crate) struct SessionBackground {
 }
 pub async fn execute(n: &str, a: &Value, d: &Path, r: &Path, c: OutputCaps, k: Tok) -> Out {
     execute_in_session(n, a, d, r, c, k, &SessionBackground::default()).await
+}
+pub(crate) async fn execute_readonly(name: String, args: Value, root: PathBuf, caps: OutputCaps, cancel: Tok) -> Out {
+    if cancel.is_cancelled() { return Out::err("tool cancelled by user"); }
+    let tc = cancel.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _guard = BlockingToolGuard(IN_BLOCKING_TOOL.with(|c| c.replace(true)));
+        match name.as_str() {
+            "list_dir" => list_dir(&root, &args),
+            "read_file" => read_file(&root, &args, caps, &tc),
+            "glob" => glob_tool(&root, &args),
+            "grep" => grep_tool(&root, &args),
+            other => Out::err(format!("not a readonly builtin tool: {other}")),
+        }
+    });
+    finish_file_task(task, false, cancel).await
 }
 thread_local! {
     static IN_BLOCKING_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -10292,6 +10325,84 @@ E   + and   expected = 99
             cache_stat(&PathBuf::from(format!("/__test_stat_cache_evict_{i}")), None, fake_sha);
         }
 
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v15_adaptive_output_caps_scaled_for_prompt() {
+        let lw = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
+        assert_eq!(lw.command_bytes, 24 * 1024);
+        assert_eq!(lw.bash_output_bytes(), 32 * 1024);
+
+        // Exact scaling breakpoints on large-window caps + 4_096 floor.
+        for (used, exp_cmd, exp_bash) in [
+            (0usize, 24 * 1024, 32 * 1024),
+            (39_999, 24 * 1024, 32 * 1024),
+            (40_000, 12_288, 12_288),
+            (79_999, 12_288, 12_288),
+            (80_000, 8_192, 8_192),
+            (139_999, 8_192, 8_192),
+            (140_000, 6_144, 6_144),
+            (199_999, 6_144, 6_144),
+            (200_000, 4_096, 4_096),
+            (1_000_000, 4_096, 4_096),
+        ] {
+            let s = lw.scaled_for_prompt(used);
+            assert_eq!(s.command_bytes, exp_cmd, "used={used} command_bytes");
+            assert_eq!(s.bash_output_bytes(), exp_bash, "used={used} bash_output_bytes");
+            assert_eq!(s.explicit_output_bytes, None);
+        }
+
+        // Small-window caps never grow and scale smoothly down to 4_096 floor.
+        let sm = OutputCaps::from_settings(&crate::config::Settings::default(), Some(24_000));
+        assert_eq!(sm.command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(39_999).command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(40_000).command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(80_000).command_bytes, 8_192);
+        assert_eq!(sm.scaled_for_prompt(140_000).command_bytes, 6_144);
+        assert_eq!(sm.scaled_for_prompt(200_000).command_bytes, 4_096);
+
+        // Explicit user max_output_bytes is NEVER overridden.
+        for explicit in [2_048usize, 20_000, 65_536] {
+            let settings = crate::config::Settings { max_output_bytes: Some(explicit), ..Default::default() };
+            let exp_caps = OutputCaps::from_settings(&settings, Some(200_000));
+            for used in [0, 40_000, 80_000, 140_000, 200_000, 500_000] {
+                let s = exp_caps.scaled_for_prompt(used);
+                assert_eq!(s.command_bytes, explicit, "explicit={explicit} used={used}");
+                assert_eq!(s.explicit_output_bytes, Some(explicit));
+                assert_eq!(s.bash_output_bytes(), explicit);
+            }
+        }
+
+        // Scaled bash output truncates at 4_096 floor AND still writes a readable spill log on disk!
+        let tag = uuid::Uuid::new_v4();
+        let (data, root) = (
+            std::env::temp_dir().join(format!("omx-v15-caps-d-{tag}")),
+            std::env::temp_dir().join(format!("omx-v15-caps-r-{tag}")),
+        );
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let bg = SessionBackground::default();
+        let cancel = Arc::new(CancelToken::default());
+        let tight = lw.scaled_for_prompt(220_000);
+        assert_eq!(tight.command_bytes, 4_096);
+        assert_eq!(tight.bash_output_bytes(), 4_096);
+        let out = run_bash(
+            &data,
+            &root,
+            &json!({"command": "python3 -c 'for i in range(400): print(f\"line_{i:04}_\" + \"x\"*40)'"}),
+            tight,
+            cancel,
+            &bg,
+        )
+        .await;
+        assert!(out.ok && out.process_truncated, "expected truncated ok output: {}", out.output);
+        assert!(out.output.len() <= 4_800, "scaled bash output exceeded ~4KiB budget: len={}", out.output.len());
+        let spill = out.spill_log.as_deref().expect("spill log must be written on truncation");
+        assert!(spill.is_file(), "spill log missing on disk: {}", spill.display());
+        let spill_text = std::fs::read_to_string(spill).unwrap();
+        assert!(spill_text.contains("line_0399_"), "full tail must be inspectable on disk");
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
     }
