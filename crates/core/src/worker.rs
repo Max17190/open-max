@@ -1161,6 +1161,81 @@ pub(crate) async fn call_py(
         .then(|| timeout_secs(tools::BASH_MAX_TIMEOUT_SECS));
     call_py_with_grace(slot, args, grace, dirs, caps, c).await
 }
+fn is_python3_bin(p: &Path) -> bool {
+    std::process::Command::new(p)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|o| {
+            o.status.success()
+                && (o.stdout.starts_with(b"Python 3.") || o.stderr.starts_with(b"Python 3."))
+        })
+}
+fn resolve_py_repl_bin_in(
+    root: &Path,
+    venv: Option<&std::ffi::OsStr>,
+    conda: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    env_prefixes: &[&str],
+    sys_prefixes: &[&str],
+) -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::with_capacity(20);
+    for dir in [
+        Some(root.join(".venv/bin")),
+        Some(root.join("venv/bin")),
+        venv.map(|v| PathBuf::from(v).join("bin")),
+        conda.map(|v| PathBuf::from(v).join("bin")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        cands.push(dir.join("python3"));
+        cands.push(dir.join("python"));
+    }
+    if let Some(pe) = path_env {
+        for dir in env::split_paths(pe) {
+            cands.push(dir.join("python3"));
+        }
+    }
+    for prefix in env_prefixes {
+        let b = Path::new(prefix).join("bin");
+        cands.push(b.join("python3"));
+        cands.push(b.join("python"));
+    }
+    for prefix in sys_prefixes {
+        cands.push(Path::new(prefix).join("bin/python3"));
+    }
+    if let Some(p) = cands.into_iter().find(|p| tools::is_exec_file(p)) {
+        return Some(p);
+    }
+    let mut py_fallbacks: Vec<PathBuf> = path_env
+        .map(|pe| env::split_paths(pe).map(|d| d.join("python")).collect())
+        .unwrap_or_default();
+    for prefix in sys_prefixes {
+        py_fallbacks.push(Path::new(prefix).join("bin/python"));
+    }
+    py_fallbacks
+        .into_iter()
+        .find(|p| tools::is_exec_file(p) && is_python3_bin(p))
+}
+fn resolve_py_repl_bin(root: &Path) -> Option<PathBuf> {
+    const ENV_PREFIXES: &[&str] = &[
+        "/opt/venv",
+        "/opt/conda",
+        "/opt/miniconda3",
+        "/root/miniconda3",
+    ];
+    const SYS_PREFIXES: &[&str] = &["/usr/local", "/usr"];
+    resolve_py_repl_bin_in(
+        root,
+        env::var_os("VIRTUAL_ENV").as_deref(),
+        env::var_os("CONDA_PREFIX").as_deref(),
+        env::var_os("PATH").as_deref(),
+        ENV_PREFIXES,
+        SYS_PREFIXES,
+    )
+}
 fn acquire_py_worker(
     existing: Option<PyReplWorker>,
     dir: &Path,
@@ -1184,18 +1259,10 @@ fn acquire_py_worker(
         }
         return Ok((pw, false));
     }
+    let bin = resolve_py_repl_bin(root).ok_or_else(|| {
+        "py unavailable: no python3 interpreter found in project venv, PATH, or standard container locations; use bash instead.".to_string()
+    })?;
     let (cap_path, cap_file) = open_py_cap(dir)?;
-    let ve = env::var_os("VIRTUAL_ENV").map(|v| PathBuf::from(v).join("bin/python"));
-    let cands = [
-        Some(root.join(".venv/bin/python")),
-        Some(root.join("venv/bin/python")),
-        ve,
-    ];
-    let bin = cands
-        .into_iter()
-        .flatten()
-        .find(|p| tools::is_exec_file(p))
-        .unwrap_or_else(|| "python3".into());
     let key = pool_key(WorkerKind::PyRepl(bin), root, None);
     let w = spawn_worker(&key).inspect_err(|_| {
         let _ = fs::remove_file(&cap_path);
@@ -2786,6 +2853,83 @@ mod tests {
         }
 
         drop(slot);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_py_repl_bin_discovers_venv_conda_and_verifies_python3() {
+        use std::os::unix::fs::PermissionsExt;
+        let mk_exec = |p: &Path, body: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let dir = env::temp_dir().join(format!("omx-py-resolve-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("proj");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Nothing anywhere -> None (produces clean "py unavailable ... use bash instead." error)
+        assert_eq!(
+            resolve_py_repl_bin_in(&root, None, None, None, &[], &[]),
+            None
+        );
+
+        // 2. Python 2 bare `python` on PATH is rejected, Python 3 bare `python` is accepted
+        let p2_dir = dir.join("p2");
+        mk_exec(&p2_dir.join("python"), "#!/bin/sh\necho 'Python 2.7.18'\n");
+        let p3_dir = dir.join("p3");
+        mk_exec(&p3_dir.join("python"), "#!/bin/sh\necho 'Python 3.12.1'\n");
+        assert_eq!(
+            resolve_py_repl_bin_in(&root, None, None, Some(p2_dir.as_os_str()), &[], &[]),
+            None
+        );
+        let joined = env::join_paths([&p2_dir, &p3_dir]).unwrap();
+        assert_eq!(
+            resolve_py_repl_bin_in(&root, None, None, Some(joined.as_os_str()), &[], &[]),
+            Some(p3_dir.join("python"))
+        );
+
+        // 3. Container env prefix (/opt/conda-like) discovered even without PATH
+        let conda_prefix = dir.join("opt-conda");
+        mk_exec(&conda_prefix.join("bin/python"), "#!/bin/sh\n");
+        let cp = conda_prefix.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_py_repl_bin_in(&root, None, None, None, &[cp.as_str()], &[]),
+            Some(conda_prefix.join("bin/python"))
+        );
+
+        // 4. CONDA_PREFIX takes precedence over PATH python3
+        let env_conda = dir.join("active-conda");
+        mk_exec(&env_conda.join("bin/python3"), "#!/bin/sh\n");
+        let path_p3 = dir.join("usr-bin");
+        mk_exec(&path_p3.join("python3"), "#!/bin/sh\n");
+        assert_eq!(
+            resolve_py_repl_bin_in(
+                &root,
+                None,
+                Some(env_conda.as_os_str()),
+                Some(path_p3.as_os_str()),
+                &[],
+                &[],
+            ),
+            Some(env_conda.join("bin/python3"))
+        );
+
+        // 5. Project .venv/bin/python3 beats CONDA_PREFIX
+        mk_exec(&root.join(".venv/bin/python3"), "#!/bin/sh\n");
+        assert_eq!(
+            resolve_py_repl_bin_in(
+                &root,
+                None,
+                Some(env_conda.as_os_str()),
+                Some(path_p3.as_os_str()),
+                &[],
+                &[],
+            ),
+            Some(root.join(".venv/bin/python3"))
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

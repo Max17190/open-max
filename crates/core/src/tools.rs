@@ -1564,9 +1564,6 @@ pub(crate) struct ReadCache {
 fn read_line_limit(args: &Value, default_lines: usize) -> usize {
     arg_pos(args, "limit").map_or(default_lines, |l| l.min(MAX_READ_LINES as u64) as usize)
 }
-pub(crate) fn stat_stamp_any(m: &fs::Metadata) -> Option<StatStamp> {
-    StatStamp::from_any_metadata(m)
-}
 pub(crate) fn raw_fd_stamp(m: &fs::Metadata) -> Option<StatStamp> {
     #[cfg(unix)]
     {

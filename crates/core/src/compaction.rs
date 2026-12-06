@@ -3,7 +3,7 @@ use crate::hooks::Hooks;
 use crate::notes;
 use crate::providers::{ActiveEndpoint, DEFAULT_CACHE_RATIO, DEFAULT_OUTPUT_CACHE_RATIO};
 use crate::sessions::{self, CompactionRecord};
-pub(crate) use crate::shell::{git_subcommand, is_quiet_grep, is_trivial_inspect_bash};
+pub(crate) use crate::shell::is_trivial_inspect_bash;
 use crate::shell::{has_sub, has_tok, seg_cmd_slice, shell_words, split_shell_segments};
 use crate::state::{CancelToken, Core};
 use crate::tools;

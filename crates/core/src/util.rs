@@ -174,7 +174,10 @@ impl<T> StatCachedJson<T> {
     fn load_raw(&self, p: &Path, parse: impl FnOnce(&[u8]) -> Result<T, String>) -> CacheRes<T> {
         let io_err = |e| format!("cannot read {}: {e}", p.display());
         let ok = |m: &Metadata| -> Result<(), String> {
-            if !m.is_file() || m.len() > self.max_bytes {
+            if m.is_dir()
+                || (self.no_follow && !m.is_file())
+                || (m.is_file() && m.len() > self.max_bytes)
+            {
                 return Err(format!("{}: invalid or oversize", p.display()));
             }
             self.check_meta.map_or(Ok(()), |f| f(m))
@@ -205,7 +208,11 @@ impl<T> StatCachedJson<T> {
         let fmeta = file.metadata().map_err(io_err)?;
         ok(&fmeta)?;
         let pre = StatStamp::from_metadata(&fmeta);
-        let mut buf = Vec::with_capacity(fmeta.len() as usize);
+        let mut buf = Vec::with_capacity(if fmeta.is_file() {
+            fmeta.len() as usize
+        } else {
+            0
+        });
         let mut rd = file.take(self.max_bytes.saturating_add(1));
         rd.read_to_end(&mut buf).map_err(io_err)?;
         if buf.len() as u64 > self.max_bytes {
@@ -213,16 +220,20 @@ impl<T> StatCachedJson<T> {
         }
         let (sha, fm2) = (sha256_bytes(&buf), rd.into_inner().metadata().ok());
         let post = pre.filter(|&s| fm2.as_ref().and_then(StatStamp::from_metadata) == Some(s));
-        if let Some(slot) = lock(&self.entries).get_mut(p).filter(|e| e.1 == sha) {
-            slot.0 = post;
-            return Ok(Some((Arc::clone(&slot.2), sha)));
+        if post.is_some() {
+            if let Some(slot) = lock(&self.entries).get_mut(p).filter(|e| e.1 == sha) {
+                slot.0 = post;
+                return Ok(Some((Arc::clone(&slot.2), sha)));
+            }
         }
         let arc = Arc::new(parse(&buf)?);
-        let mut g = lock(&self.entries);
-        if g.len() >= self.max_entries && !g.contains_key(p) {
-            g.clear();
+        if post.is_some() {
+            let mut g = lock(&self.entries);
+            if g.len() >= self.max_entries && !g.contains_key(p) {
+                g.clear();
+            }
+            g.insert(p.to_path_buf(), (post, sha, Arc::clone(&arc)));
         }
-        g.insert(p.to_path_buf(), (post, sha, Arc::clone(&arc)));
         Ok(Some((arc, sha)))
     }
 }
