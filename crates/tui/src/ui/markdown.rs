@@ -148,7 +148,6 @@ impl Grow {
             t.bytes().take(3).any(|b| b != b'`')
         } else {
             !partial.contains(['`', '*'])
-                && !link_pending(partial.as_bytes())
                 && !t.bytes().all(|b| b == b'#')
                 && !matches!(t, "-" | "--" | "---" | ">")
         };
@@ -320,7 +319,10 @@ impl StreamingMarkdown {
             self.text_len - self.committed_bytes,
         );
         let added = &partial.as_bytes()[old_end..];
-        if !is_printable_ascii(added) || (!fence && memchr::memchr3(b'`', b'*', b'[', added).is_some()) {
+        if !is_printable_ascii(added) || (!fence && memchr::memchr2(b'`', b'*', added).is_some()) {
+            return false;
+        }
+        if !fence && link_may_have_ended(partial.as_bytes(), added.len()) {
             return false;
         }
         let railed = rail.is_some_and(|(mark, _)| indent >= mark.chars().count());
@@ -460,19 +462,13 @@ fn links(text: &str) -> Vec<(usize, usize, usize)> {
     found
 }
 
-/// Whether text still to come on the end of a line could turn what it already holds into a
-/// link: a `[` near its end that nothing has closed, a `]` that a `(` could follow, or an
-/// address that has not ended.
-fn link_pending(line: &[u8]) -> bool {
-    let tail = &line[line.len().saturating_sub(MAX_LINK)..];
-    let unclosed = tail.iter().fold(0usize, |depth, &b| match b {
-        b'[' => depth + 1,
-        b']' => depth.saturating_sub(1),
-        _ => depth,
-    });
-    let address = memchr::memmem::rfind(tail, b"](")
-        .is_some_and(|at| !tail[at + 2..].iter().any(u8::is_ascii_whitespace));
-    unclosed > 0 || tail.last() == Some(&b']') || address
+/// Whether the bytes just added to the end of `line` could have finished a link. A link ends at
+/// a `)` that follows its `](` by no more than a link can run, and until one ends, every bracket
+/// in the line is drawn as text; so a line that is still arriving is drawn again in full only
+/// when this says so, and otherwise grows by its last row.
+fn link_may_have_ended(line: &[u8], added: usize) -> bool {
+    let (new, from) = (line.len() - added, line.len().saturating_sub(added + MAX_LINK));
+    memchr::memchr(b')', &line[new..]).is_some() && memchr::memmem::find(&line[from..], b"](").is_some()
 }
 
 /// A link as it is read: its label underlined, then where it leads, in full, so that what is
@@ -666,11 +662,11 @@ mod tests {
         assert!(shown(&nested).concat().len() < nested.len());
         assert_eq!(shown(&many).concat().len(), many.len());
         println!("MEASURE a_link_shows_where_it_leads 800 KB of nested and unpaired marks drawn in {:?}", started.elapsed());
-        // What could still become a link holds a growing line back; what no longer can does not.
-        for (line, pending) in [("a [b", true), ("a [b]", true), ("a [b](c", true), ("a [b](c) d", false), ("a [b] c", false), ("a ] b (c", false), ("plain", false)] {
-            assert_eq!(link_pending(line.as_bytes()), pending, "{line}");
+        // A line that is still arriving is drawn again in full only when a link may just have ended.
+        for (line, added, ended) in [("a [b](c)", 1, true), ("a [b](c) d)", 3, true), ("a [b](c", 2, false), ("a (b) [c]", 9, false), ("a [b](c) and d", 5, false)] {
+            assert_eq!(link_may_have_ended(line.as_bytes(), added), ended, "{line}");
         }
-        assert!(!link_pending(format!("[{}", "x".repeat(MAX_LINK)).as_bytes()));
+        assert!(!link_may_have_ended(format!("]({})", "x".repeat(MAX_LINK)).as_bytes(), 1));
         // Fed in pieces, a line with brackets in it is drawn at every step as it is when whole:
         // a label too long to be one, a long line of arrays, and links that do and do not end.
         let cited = format!("[{}](u) tail words here", "x y ".repeat(600));
@@ -761,7 +757,12 @@ mod tests {
             let mut n = 0;
             move |s: &String| { n += s.len(); n <= BYTES }
         }).collect();
-        for (head, fence) in [("", false), ("- ", false), ("    ", true)] {
+        // The same line with arrays in it: its brackets are text until a link ends, so it grows the same way.
+        let arrays: String = (0..).map(|i| format!("{{\"id\":{i},\"tags\":[\"QUJD\",\"RUZH\"]}},")).take_while({
+            let mut n = 0;
+            move |s: &String| { n += s.len(); n <= BYTES }
+        }).collect();
+        for (head, fence, json) in [("", false, &json), ("- ", false, &json), ("    ", true, &json), ("", false, &arrays)] {
             let reply = format!("{}{head}{json}", if fence { "```json\n" } else { "" });
             let (mut sm, mut old) = (StreamingMarkdown::default(), OldStreamingMarkdown::default());
             let (mut most, mut grown, mut updates) = (0, GROWN.with(|n| n.get()), 0);
