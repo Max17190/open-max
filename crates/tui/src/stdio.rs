@@ -62,6 +62,7 @@ pub async fn run(
         if !continued {
             crate::discard_empty_session(&core, &session_id, &args.quit, stop_by).await;
         }
+        let _ = sessions::detach(&core, &session_id);
         return crate::quit_status();
     }
     let mut stdout = std::io::stdout();
@@ -95,9 +96,13 @@ fn open_session(
     };
     sessions::attach(core, &id).map_err(fail)?;
     let history = if continue_session {
-        sessions::load_messages(core, &id)
-            .map_err(fail)?
-            .unwrap_or_default()
+        match sessions::load_messages(core, &id) {
+            Ok(msgs) => msgs.unwrap_or_default(),
+            Err(e) => {
+                let _ = sessions::detach(core, &id);
+                return Err(fail(e));
+            }
+        }
     } else {
         Vec::new()
     };
@@ -195,21 +200,18 @@ async fn drive<W: Write>(
                         protocol_error(out, &format!("unknown approval mode '{mode}': auto|ask|readonly"));
                         continue;
                     };
-                    let save = tokio::task::spawn_blocking({
+                    let save = {
                         let (core, project) = (core.clone(), project.clone());
                         move || core.set_project_approval_mode(&project, parsed)
-                    });
-                    let saved = tokio::select! {
-                        biased;
-                        saved = save => saved.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())),
-                        _ = &mut notified, if stop_by.is_none() => {
-                            stop_by = Some(Instant::now() + crate::stop_settle());
-                            continue;
-                        }
                     };
-                    match saved {
-                        Ok(()) => emit_own(out, &StdioLine::ApprovalMode { mode: parsed.as_str() }),
-                        Err(e) => protocol_error(out, &format!("approval mode unchanged; persisting it failed: {e}")),
+                    match crate::until_stopped(&mut notified, &mut stop_by, save).await {
+                        Some(Ok(())) => emit_own(out, &StdioLine::ApprovalMode { mode: parsed.as_str() }),
+                        Some(Err(e)) => protocol_error(out, &format!("approval mode unchanged; persisting it failed: {e}")),
+                        None => {
+                            decline_all(&core, &mut open_approvals);
+                            core.cancel(&session_id);
+                            break crate::quit_status();
+                        }
                     }
                 }
                 Some(Ok(Command::Reload | Command::Fork | Command::Rewind { .. })) if running => {
@@ -306,6 +308,10 @@ async fn drive<W: Write>(
     };
     if fresh {
         crate::discard_empty_session(&core, &initial_id, quit, stop_by).await;
+    }
+    let _ = sessions::detach(&core, &session_id);
+    if session_id != initial_id {
+        let _ = sessions::detach(&core, &initial_id);
     }
     code
 }
@@ -717,6 +723,72 @@ mod tests {
         assert_eq!(child.forked_from.unwrap().message_index, 2);
         sessions::attach(&other, &parent).unwrap();
         assert!(sessions::attach(&other, &child.id).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clean_exit_detaches_session_and_quit_awaits_pending_approval_mode_write() {
+        // 1. Clean exit on a non-empty attached session must detach it so another Core can attach.
+        let dir = crate::test_temp_dir("openmax-stdio-detach");
+        let (core, rx) = Core::new(dir.clone()).unwrap();
+        let meta = sessions::create(&core, dir.display().to_string()).unwrap();
+        sessions::attach(&core, &meta.id).unwrap();
+        let seed = [ChatMessage::system("sys"), ChatMessage::user("hi")];
+        assert!(sessions::save_messages(&core, &meta.id, &seed, &mut 0, false));
+        let (other, _) = Core::new(dir.clone()).unwrap();
+        assert!(sessions::attach(&other, &meta.id).is_err());
+        let (tx, crx) = mpsc::channel(4);
+        tx.send(Ok(Command::Quit)).await.unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        let code = drive(core.clone(), rx, meta.id.clone(), dir.clone(), crx, &Notify::new(), &mut out, false).await;
+        assert_eq!(code, 0);
+        // `core` is still alive, yet `other` can now attach because `drive` detached on exit.
+        sessions::attach(&other, &meta.id).unwrap();
+        sessions::detach(&other, &meta.id).unwrap();
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Quit notification during an in-flight approval_mode write must await completion.
+        let dir = crate::test_temp_dir("openmax-stdio-save-quit");
+        let (core, rx) = Core::new(dir.clone()).unwrap();
+        open_max_core::trust::trust_project(&dir, &dir).unwrap();
+        let meta = sessions::create(&core, dir.display().to_string()).unwrap();
+        sessions::attach(&core, &meta.id).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("trust.lock"))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        let quit = Arc::new(Notify::new());
+        let quit_clone = quit.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            quit_clone.notify_one();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(lock_file);
+        });
+        let (tx, crx) = mpsc::channel(4);
+        tx.send(Ok(Command::ApprovalMode { mode: "auto".into() })).await.unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        let _code = drive(core.clone(), rx, meta.id, dir.clone(), crx, &quit, &mut out, true).await;
+        releaser.join().unwrap();
+        let lines: Vec<serde_json::Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|l| l["type"] == "approval_mode" && l["mode"] == "auto"),
+            "pending approval_mode write must complete before exiting: {lines:?}"
+        );
+        assert_eq!(
+            Core::new(dir.clone()).unwrap().0.approval_mode(&dir),
+            ApprovalMode::Auto
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use open_max_core::text::one_line;
@@ -139,6 +139,7 @@ struct Session {
     child: Child,
     writes: Option<mpsc::Sender<Vec<u8>>>,
     lines: mpsc::Receiver<Result<Vec<u8>, String>>,
+    pending: VecDeque<(Arc<str>, Value)>,
     timeout: Duration,
     next_id: u64,
 }
@@ -148,16 +149,20 @@ impl Session {
         let Some((program, args)) = server.split_first() else {
             return Err("no MCP server command was given after --".into());
         };
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                let p = one_line(&program.to_string_lossy());
-                format!("cannot start the MCP server {p}: {e}")
-            })?;
+            .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            let p = one_line(&program.to_string_lossy());
+            format!("cannot start the MCP server {p}: {e}")
+        })?;
         let lines = spawn_reader(child.stdout.take().expect("stdout is piped"));
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let (writes, rx) = mpsc::channel::<Vec<u8>>();
@@ -172,6 +177,7 @@ impl Session {
             child,
             writes: Some(writes),
             lines,
+            pending: VecDeque::new(),
             timeout,
             next_id: 1,
         };
@@ -232,6 +238,12 @@ impl Session {
             format!("the MCP server did not answer {method} within {secs}s (raise --mcp-timeout for a server that is slow to start)")
         };
         loop {
+            if let Some((text, msg)) = self.pending.pop_front() {
+                if let Some(outcome) = self.handle(method, id, &text, msg)? {
+                    return outcome;
+                }
+                continue;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(silent());
@@ -249,14 +261,14 @@ impl Session {
             }
             let value: Value = serde_json::from_str(text)
                 .map_err(|e| malformed(method, text, &format!("not JSON ({e})")))?;
-            let messages = match value {
-                Value::Array(batch) => batch,
-                single => vec![single],
-            };
-            for msg in messages {
-                if let Some(outcome) = self.handle(method, id, text, msg)? {
-                    return outcome;
+            let line_arc: Arc<str> = Arc::from(text);
+            match value {
+                Value::Array(batch) => {
+                    for msg in batch {
+                        self.pending.push_back((line_arc.clone(), msg));
+                    }
                 }
+                single => self.pending.push_back((line_arc, single)),
             }
         }
     }
@@ -343,16 +355,35 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         drop(self.writes.take());
+        #[cfg(unix)]
+        let pgid = libc::pid_t::try_from(self.child.id())
+            .ok()
+            .filter(|&p| p > 0);
         if self.exit_within(STOP_GRACE).is_some() {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                // SAFETY: pgid was created via process_group(0); if any grandchild remains
+                // in that group, the kernel reserves the pgid until every member exits.
+                if unsafe { libc::kill(-pgid, 0) } == 0 {
+                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                    let deadline = Instant::now() + STOP_GRACE;
+                    while Instant::now() < deadline && unsafe { libc::kill(-pgid, 0) } == 0 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+            }
             return;
         }
         #[cfg(unix)]
-        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
-            // SAFETY: pid belongs to this process's own unreaped child.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        if let Some(pgid) = pgid {
+            // SAFETY: pgid is the process group created with process_group(0) for this unreaped child.
+            unsafe { libc::kill(-pgid, libc::SIGTERM) };
             if self.exit_within(STOP_GRACE).is_some() {
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 return;
             }
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -650,5 +681,112 @@ mod tests {
             assert!(read.load(Ordering::SeqCst) <= taken + 1);
         }
         assert_eq!(lines.iter().filter(Result::is_ok).count() + 3, TOTAL);
+    }
+
+    #[test]
+    fn batch_replies_preserve_trailing_messages_and_server_requests() {
+        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let (line_tx, line_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+        let child = Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut session = Session {
+            child,
+            writes: Some(write_tx),
+            lines: line_rx,
+            pending: VecDeque::new(),
+            timeout: Duration::from_secs(2),
+            next_id: 1,
+        };
+        let batch = json!([
+            {"jsonrpc": "2.0", "id": 1, "result": {"step": 1}},
+            {"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "result": {"step": 2}},
+        ]);
+        line_tx
+            .send(Ok(format!("{batch}\n").into_bytes()))
+            .unwrap();
+
+        let r1 = session.request("first", json!({})).unwrap();
+        assert_eq!(r1, json!({"step": 1}));
+        // Second request must process the queued server ping AND return the trailing response.
+        let r2 = session.request("second", json!({})).unwrap();
+        assert_eq!(r2, json!({"step": 2}));
+
+        drop(session);
+        let sent: Vec<Value> = write_rx
+            .iter()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .collect();
+        assert!(
+            sent.iter()
+                .any(|m| m["id"] == "srv-ping" && m["result"] == json!({})),
+            "trailing server ping in batch must be answered: {sent:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_kills_process_group_grandchildren() {
+        let dir = crate::test_temp_dir("openmax-mcp-pgid");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: sh leader stalls after spawning a background sleep grandchild.
+        let pid_file_1 = dir.join("gc1.pid");
+        let script_1 = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; sleep 60",
+            pid_file_1.display()
+        );
+        let server_1: Vec<OsString> = ["sh", "-c", &script_1].into_iter().map(Into::into).collect();
+        let err = Session::connect(&server_1, Duration::from_millis(200)).err().unwrap();
+        assert!(err.contains("did not answer initialize"), "{err}");
+        let gc1: libc::pid_t = std::fs::read_to_string(&pid_file_1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let dead1 = (0..50).any(|_| {
+            if unsafe { libc::kill(gc1, 0) } != 0 {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(dead1, "grandchild {gc1} survived stalled leader Drop");
+
+        // Case 2: sh leader completes handshake & exits cleanly on stdin EOF while grandchild sleeps.
+        let pid_file_2 = dir.join("gc2.pid");
+        let init_reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}}
+        });
+        let script_2 = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; read -r _line; printf '%s\\n' '{}'; cat >/dev/null",
+            pid_file_2.display(),
+            init_reply
+        );
+        let server_2: Vec<OsString> = ["sh", "-c", &script_2].into_iter().map(Into::into).collect();
+        let (session, _init) = Session::connect(&server_2, Duration::from_secs(5)).unwrap();
+        drop(session);
+        let gc2: libc::pid_t = std::fs::read_to_string(&pid_file_2)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let dead2 = (0..50).any(|_| {
+            if unsafe { libc::kill(gc2, 0) } != 0 {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(dead2, "grandchild {gc2} survived clean leader exit Drop");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

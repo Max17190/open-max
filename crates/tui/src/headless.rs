@@ -374,8 +374,10 @@ async fn run_turn_events(
                 }
                 _ if json => {}
                 AgentEvent::Token { text } => {
-                    saw_tokens = true;
-                    lost |= !put_out(&mut out, capture, format_args!("{text}"));
+                    if !text.is_empty() {
+                        saw_tokens = true;
+                        lost |= !put_out(&mut out, capture, format_args!("{text}"));
+                    }
                 }
                 AgentEvent::MessageDone { text } if !text.is_empty() => {
                     let unprinted = if saw_tokens { "" } else { text.as_str() };
@@ -770,6 +772,33 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_secs(3600), &mut turn).await.is_err());
         core.send_agent("s", AgentEvent::Done { stop_reason: "stop".into() });
         assert_eq!(turn.await.0, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn empty_token_does_not_suppress_message_done_text() {
+        let dir = crate::test_temp_dir("openmax-headless-empty-tok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let args = test_args(dir.clone(), false);
+        core.send_agent("s", AgentEvent::Token { text: String::new() });
+        core.send_agent("s", AgentEvent::MessageDone { text: "final reply".into() });
+        core.send_agent("s", AgentEvent::Done { stop_reason: "stop".into() });
+        let mut spool = OutputSpool::create(dir.join("out.spool")).unwrap();
+        let (code, stop) = run_turn_events(
+            &core,
+            &mut rx,
+            "s",
+            &args,
+            &mut None,
+            &mut Some(&mut spool),
+            RunOptions::default(),
+        )
+        .await;
+        assert_eq!((code, stop.as_deref()), (0, Some("stop")));
+        let mut buf = Vec::new();
+        spool.flush_to(&mut buf).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "final reply\n\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
