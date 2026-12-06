@@ -16,7 +16,9 @@ use crate::tools::{self, OutputCaps, ToolOutcome};
 use crate::{lock, registry::hash_val, state::CancelToken};
 const MAX_RESP: usize = 16 * 1024 * 1024;
 const PY_CAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WARM_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESP_ERR: &str = "worker response exceeded 16 MiB limit";
+const WARM_CAP_ERR: &str = "shell worker output exceeded 4 MiB limit";
 const WORKER_EOF: &str = "worker exited unexpectedly (EOF)";
 pub(crate) const PY_HANDSHAKE_ERR: &str = "python worker handshake failed";
 pub(crate) const SH_HANDSHAKE_ERR: &str = "shell worker handshake failed";
@@ -24,7 +26,7 @@ pub(crate) const SH_FRAME_ERR: &str = "shell worker framing rejects CR/LF";
 const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
 const PY_REPL: &str = "\
-import ast,errno,importlib,json,math,os,pathlib,re,signal,subprocess,sys,traceback,types
+import ast,importlib,json,math,os,pathlib,re,reprlib,subprocess,sys,traceback,types
 try: import fcntl
 except ImportError: fcntl=None
 def _hfd(src,base=64):
@@ -32,7 +34,6 @@ def _hfd(src,base=64):
   try: return fcntl.fcntl(src,fcntl.F_DUPFD_CLOEXEC,base)
   except Exception: pass
  d=os.dup(src);os.set_inheritable(d,False);return d
-if hasattr(signal,'SIGXFSZ'): signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
 pfd,ifd=_hfd(1,64),_hfd(0,65)
 _dr=os.open(os.devnull,os.O_RDONLY);os.dup2(_dr,0);os.close(_dr)
 _dw=os.open(os.devnull,os.O_WRONLY);dnw=_hfd(_dw,66);os.close(_dw)
@@ -45,15 +46,59 @@ def _aft_fork():
    except OSError: pass
 if hasattr(os,'register_at_fork'): os.register_at_fork(after_in_child=_aft_fork)
 proto,pin=os.fdopen(pfd,'w',encoding='utf-8',buffering=1),os.fdopen(ifd,'r',encoding='utf-8')
-_so0=os.fdopen(1,'w',encoding='utf-8',buffering=1,closefd=False)
-_se0=os.fdopen(2,'w',encoding='utf-8',buffering=1,closefd=False)
+_CAP_MAX=16*1024*1024
+_cap_st=[0,False]
+class _CapHit(BaseException): pass
+class _CapBuf:
+ def __init__(self,b,fd): self._b=b;self._fd=fd
+ def write(self,d):
+  if self._b.closed: raise ValueError('I/O operation on closed file')
+  mv=memoryview(d).cast('B');n=len(mv)
+  if n==0: return 0
+  if _cap_st[1]: raise _CapHit()
+  rem=_CAP_MAX-_cap_st[0]
+  if n<=rem: _cap_st[0]+=n;return self._b.write(mv)
+  if rem>0: self._b.write(mv[:rem]);self._b.flush();_cap_st[0]=_CAP_MAX
+  _cap_st[1]=True;os.dup2(dnw,1);os.dup2(dnw,2)
+  raise _CapHit()
+ def flush(self):
+  if not self._b.closed: self._b.flush()
+ def fileno(self): return self._fd
+ def __getattr__(self,k): return getattr(self._b,k)
+class _CapStream:
+ def __init__(self,f,fd): self._f=f;self._fd=fd;self.buffer=_CapBuf(f.buffer,fd)
+ def write(self,s):
+  if self._f.closed: raise ValueError('I/O operation on closed file')
+  if not s: return 0
+  if _cap_st[1]: raise _CapHit()
+  if s.isascii():
+   n=len(s);rem=_CAP_MAX-_cap_st[0]
+   if n<=rem: _cap_st[0]+=n;return self._f.write(s)
+   if rem>0: self._f.write(s[:rem]);self._f.flush();_cap_st[0]=_CAP_MAX
+  else:
+   b=s.encode('utf-8','replace');n=len(b);rem=_CAP_MAX-_cap_st[0]
+   if n<=rem: _cap_st[0]+=n;self._f.write(s);return len(s)
+   if rem>0: self._f.flush();self._f.buffer.write(b[:rem]);self._f.buffer.flush();_cap_st[0]=_CAP_MAX
+  _cap_st[1]=True;os.dup2(dnw,1);os.dup2(dnw,2)
+  raise _CapHit()
+ def writelines(self,ls):
+  for s in ls: self.write(s)
+ def flush(self):
+  if not self._f.closed: self._f.flush()
+ def close(self): self._f.close()
+ @property
+ def closed(self): return self._f.closed
+ def fileno(self): return self._fd
+ def __getattr__(self,k): return getattr(self._f,k)
+_so0=_CapStream(os.fdopen(1,'w',encoding='utf-8',buffering=1,closefd=False),1)
+_se0=_CapStream(os.fdopen(2,'w',encoding='utf-8',buffering=1,closefd=False),2)
 sys.__stdout__,sys.__stderr__,sys.stdout,sys.stderr=_so0,_se0,_so0,_se0
 def _fix_std():
  global _so0,_se0
  if _so0 is None or getattr(_so0,'closed',True):
-  _so0=os.fdopen(1,'w',encoding='utf-8',buffering=1,closefd=False);sys.__stdout__=_so0
+  _so0=_CapStream(os.fdopen(1,'w',encoding='utf-8',buffering=1,closefd=False),1);sys.__stdout__=_so0
  if _se0 is None or getattr(_se0,'closed',True):
-  _se0=os.fdopen(2,'w',encoding='utf-8',buffering=1,closefd=False);sys.__stderr__=_se0
+  _se0=_CapStream(os.fdopen(2,'w',encoding='utf-8',buffering=1,closefd=False),2);sys.__stderr__=_se0
  sys.stdout,sys.stderr=_so0,_se0
 root=os.path.realpath(os.environ.pop('OPENMAX_PY_ROOT',os.getcwd()));rpfx=root.rstrip(os.sep)+os.sep
 if root not in sys.path: sys.path.insert(0,root)
@@ -117,11 +162,24 @@ def _snap():
   if rf:
    try: st=os.stat(rf);mt[k]=(rf,st.st_ino,st.st_mtime_ns,st.st_size)
    except OSError: pass
+class _R(reprlib.Repr):
+ def repr_str(self,x,l):
+  s=repr(x[:self.maxstring])
+  return s if len(x)<=self.maxstring and len(s)<=self.maxstring else s[:self.maxstring-3]+'...'
+ def repr_bytes(self,x,l):
+  s=repr(x[:self.maxstring])
+  return s if len(x)<=self.maxstring and len(s)<=self.maxstring else s[:self.maxstring-3]+'...'
+ def repr_bytearray(self,x,l):
+  s=repr(x[:self.maxstring])
+  return s if len(x)<=self.maxstring and len(s)<=self.maxstring else s[:self.maxstring-3]+'...'
+_rp=_R();_rp.maxother=_rp.maxstring=_rp.maxlong=4096;_rp.maxlist=_rp.maxtuple=_rp.maxdict=_rp.maxset=_rp.maxarray=_rp.maxdeque=_rp.maxfrozenset=64
 def _fmt(v):
- if hasattr(v,'shape') and hasattr(v,'dtype'):
-  n=v.numel() if callable(getattr(v,'numel',None)) else getattr(v,'size',0)
-  if isinstance(n,int) and n>64: return f'{type(v).__name__}(shape={tuple(v.shape)}, dtype={v.dtype})'
- r=repr(v);return r if len(r)<=4096 else r[:4093]+'...'
+ try:
+  if hasattr(v,'shape') and hasattr(v,'dtype'):
+   n=v.numel() if callable(getattr(v,'numel',None)) else getattr(v,'size',0)
+   if isinstance(n,int) and n>64: return f'{type(v).__name__}(shape={tuple(v.shape)}, dtype={v.dtype})'
+ except Exception: pass
+ r=_rp.repr(v);return r if len(r)<=4096 else r[:4093]+'...'
 proto.write('{\"ready\":1}\\n');proto.flush()
 for raw in pin:
  raw=raw.strip()
@@ -134,6 +192,7 @@ for raw in pin:
     try: os.close(cap_fd)
     except OSError: pass
    _c=os.open(cp,os.O_WRONLY|os.O_APPEND);cap_fd=_hfd(_c,67);os.close(_c);cap_p=cp
+  _cap_st[0]=0;_cap_st[1]=False
   os.dup2(cap_fd,1);os.dup2(cap_fd,2);_fix_std()
   img=req.get('image_dir')
   if img: os.makedirs(img,exist_ok=True);os.environ['OPENMAX_IMAGE_DIR']=img
@@ -148,24 +207,28 @@ for raw in pin:
     v=eval(compile(last,'<py>','eval'),ns)
     if v is not None: ns['_']=v;print(_fmt(v),flush=True)
    else: exec(compile(tr,'<py>','exec'),ns)
+ except _CapHit:
+  capped=True;ok=False
  except SystemExit as e:
   rc=0 if e.code is None else (int(e.code) if isinstance(e.code,int) else 1)
   if not (e.code is None or isinstance(e.code,int)):
    try: _fix_std();print(e.code,file=sys.stderr,flush=True)
-   except OSError: pass
+   except (OSError,_CapHit): pass
   ok=rc==0
- except BaseException as e:
-  if isinstance(e,OSError) and e.errno==errno.EFBIG: capped=True
+ except BaseException:
   ok=False
   try:
    if sys.stderr is None or getattr(sys.stderr,'closed',True): _fix_std()
    traceback.print_exc()
-  except OSError: pass
+  except (OSError,_CapHit): pass
  finally:
   _snap()
   if img: os.environ.pop('OPENMAX_IMAGE_DIR',None)
   try: sys.stdout.flush();sys.stderr.flush()
   except Exception: pass
+  try:
+   if not capped and (_cap_st[1] or (cap_fd is not None and os.fstat(cap_fd).st_size>_CAP_MAX)): capped=True
+  except OSError: pass
   os.dup2(dnw,1);os.dup2(dnw,2)
   try: sys.stdout.flush();sys.stderr.flush()
   except Exception: pass
@@ -599,14 +662,6 @@ fn spawn_worker(k: &PoolKey) -> StrRes<Worker> {
                 if is_py {
                     libc::signal(libc::SIGINT, libc::SIG_DFL);
                     libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-                    if libc::getrlimit(libc::RLIMIT_FSIZE, &mut rl) == 0 {
-                        let cap = PY_CAP_MAX_BYTES as libc::rlim_t;
-                        if rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur > cap {
-                            rl.rlim_cur = if rl.rlim_max == libc::RLIM_INFINITY { cap } else { cap.min(rl.rlim_max) };
-                            let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &rl);
-                        }
-                    }
                     #[cfg(target_os = "linux")]
                     if let Some(s) = oom {
                         let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -759,6 +814,12 @@ fn send_ndjson_obj_bytes(raw_obj: &[u8], img_dir: Option<&str>) -> StrRes<Vec<u8
 fn is_pooled_eof_err(e: &str) -> bool {
     e == WORKER_EOF || e.starts_with("worker write:") || e.starts_with("worker flush:") || e.starts_with("MCP exited on ")
 }
+async fn watch_cap_limit(cap_path: &Path, max_bytes: u64) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if fs::metadata(cap_path).is_ok_and(|m| m.len() > max_bytes) { return; }
+    }
+}
 type GuardRes = Result<Resp, (bool, String)>;
 async fn run_guarded(key: PoolKey, to: Duration, c: &CancelToken, op: Op, img: Option<&Path>) -> GuardRes {
     use WorkerKind::*;
@@ -773,7 +834,12 @@ async fn run_guarded(key: PoolKey, to: Duration, c: &CancelToken, op: Op, img: O
                 let mut w = v.pop()?;
                 match w.child.try_wait() {
                     Ok(None) => break Some(w),
-                    Ok(Some(_)) => { if let Some(p) = w.pid.take() { lock(&PGIDS).retain(|(x, _)| *x != p); } }
+                    Ok(Some(_)) => {
+                        if let Some(p) = w.pid.take() {
+                            kill_worker_tree(p, &w.tag);
+                            lock(&PGIDS).retain(|(x, _)| *x != p);
+                        }
+                    }
                     Err(_) => w.kill_now(),
                 }
             })
@@ -833,13 +899,19 @@ async fn run_guarded(key: PoolKey, to: Duration, c: &CancelToken, op: Op, img: O
                         send_raw(&mut w, format!("{nonce}\n{path}\n{image_dir}\n{cap_s}\n{stdin}\n").as_bytes()).await?;
                     }
                     let marker = format!("__OMX_DONE_{nonce}__ ");
-                    let line = read_line(&mut w.stdout).await?.ok_or(WORKER_EOF)?;
+                    let line = tokio::select! {
+                        biased;
+                        r = read_line(&mut w.stdout) => r?.ok_or(WORKER_EOF)?,
+                        () = watch_cap_limit(&cap.0, MAX_WARM_CAPTURE_BYTES) => {
+                            return Err(WARM_CAP_ERR.into());
+                        }
+                    };
                     let rest = line.strip_prefix(marker.as_bytes()).ok_or("shell worker protocol desync")?;
                     let rc = String::from_utf8_lossy(rest).trim().parse().unwrap_or(1);
                     let mut buf = Vec::new();
                     cap_f.seek(SeekFrom::Start(0)).map_err(|e| format!("shell capture seek: {e}"))?;
-                    (&mut cap_f).take(MAX_RESP as u64 + 1).read_to_end(&mut buf).map_err(|e| format!("shell capture read: {e}"))?;
-                    if buf.len() > MAX_RESP { return Err(MAX_RESP_ERR.into()); }
+                    (&mut cap_f).take(MAX_WARM_CAPTURE_BYTES + 1).read_to_end(&mut buf).map_err(|e| format!("shell capture read: {e}"))?;
+                    if buf.len() as u64 > MAX_WARM_CAPTURE_BYTES { return Err(WARM_CAP_ERR.into()); }
                     let has = img.is_some() && w.image_dir.as_deref().is_some_and(|d| fs::read_dir(d).map_or(true, |mut r| r.next().is_some()));
                     Ok(Resp::Ndjson(rc, String::from_utf8_lossy(&buf).into_owned(), String::new(), has.then(|| w.image_dir.take()).flatten()))
                 }
@@ -1073,7 +1145,7 @@ fn resolve_py_bin(root: &Path) -> PathBuf {
 }
 struct CapFile(PathBuf);
 impl Drop for CapFile { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
-fn save_py_spill(cap_file: &mut fs::File, dir: &Path, tot: u64) -> Option<PathBuf> {
+fn save_py_spill(cap_file: &mut fs::File, dir: &Path, capped_hit: bool) -> Option<PathBuf> {
     let _ = fs::create_dir_all(dir);
     let log = dir.join(format!("py-{}.log", uuid::Uuid::new_v4()));
     let mut dst = open_ephemeral_cap(&log).ok()?;
@@ -1084,7 +1156,7 @@ fn save_py_spill(cap_file: &mut fs::File, dir: &Path, tot: u64) -> Option<PathBu
         let _ = fs::remove_file(&log);
         return None;
     }
-    if tot > PY_CAP_MAX_BYTES {
+    if capped_hit {
         let _ = std::io::Write::write_all(&mut dst, b"\n[openmax: output capped at 16 MiB]\n");
     }
     drop(dst);
@@ -1110,7 +1182,7 @@ fn read_py_cap(cap_file: &mut fs::File, dir: &Path, lim: usize, ok: bool, capped
         if dist.len() <= lim && !capped_hit {
             return (dist.into_owned(), raw_tot, false, None);
         }
-        let saved = save_py_spill(cap_file, dir, raw_tot);
+        let saved = save_py_spill(cap_file, dir, capped_hit);
         let (sliced, _) = tools::slice_head_tail(&dist, lim, !ok);
         let cap_note = if capped_hit { " (capped at 16 MiB)" } else { "" };
         let hdr = saved.as_ref().map_or_else(
@@ -1119,7 +1191,7 @@ fn read_py_cap(cap_file: &mut fs::File, dir: &Path, lim: usize, ok: bool, capped
         );
         return (format!("{hdr}{sliced}"), raw_tot, true, saved);
     }
-    let saved = save_py_spill(cap_file, dir, raw_tot);
+    let saved = save_py_spill(cap_file, dir, capped_hit);
     let sample_side = (64 * 1024usize).min(eff_tot as usize / 2).max(lim);
     let (mut h, mut t) = (vec![0u8; sample_side], vec![0u8; sample_side]);
     let hn = cap_file.seek(SeekFrom::Start(0)).and_then(|_| cap_file.read(&mut h)).unwrap_or(0);
@@ -1250,19 +1322,22 @@ async fn call_py_with_grace(
         };
         tokio::select! {
             biased;
-            _ = c.cancelled() => Err("py cancelled by user".into()),
-            r = work => r,
+            _ = c.cancelled() => Err(("py cancelled by user".into(), false)),
+            r = work => r.map_err(|e| (e, false)),
+            () = watch_cap_limit(&cap_path_clone, PY_CAP_MAX_BYTES) => {
+                Err(("py output exceeded 16 MiB limit".into(), true))
+            }
             _ = wait_py_deadline(crate::execution::timeout_secs(secs), grace, pid, &cap_path_clone) => {
                 let shown = started.elapsed().as_secs().max(secs);
-                Err(format!("py timed out after {shown}s"))
+                Err((format!("py timed out after {shown}s"), false))
             }
         }
     };
     let (ok, hi, capped, err) = match res {
         Ok(v) => (v["ok"] == true, v["has_images"] == true, v["capped"] == true, None),
-        Err(m) => {
+        Err((m, cap_hit)) => {
             if let Some(pw) = inflight.0.as_mut() { pw.w.kill_now(); }
-            (false, false, false, Some(m))
+            (false, false, cap_hit, Some(m))
         }
     };
     let lim = (if ok { 6 * 1024 } else { 16 * 1024 }).min(caps.bash_output_bytes());
@@ -1738,6 +1813,140 @@ mod tests {
         assert_eq!(e1, e2);
         assert_ne!(e1, 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v15_blind_challenger_py_disk_write_cap_reprlib_warm_shm_and_pooled_exit_tree() {
+        let dir = std::env::temp_dir().join(format!("omx-bc3-w-{}", uuid::Uuid::new_v4()));
+        let (data, root) = (dir.join("data"), dir.join("proj"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let cancel = Arc::new(CancelToken::default());
+        let caps = OutputCaps::default();
+        let slot: PySlot = tokio::sync::Mutex::new(None);
+
+        // #6 Part A1: PyRepl MUST write >16 MiB (20 MiB) files to disk cleanly without EFBIG!
+        let big_file = root.join("artifact_20m.bin");
+        let w20 = call_py(
+            &slot,
+            ("with open('artifact_20m.bin', 'wb') as f:\n f.write(b'Z' * (20 * 1024 * 1024))\n'disk_ok'", false, 30),
+            (&data, &root), caps, cancel.clone(),
+        ).await;
+        assert!(w20.ok && w20.output.trim() == "'disk_ok'", "20 MiB disk write failed: {}", w20.output);
+        assert_eq!(fs::metadata(&big_file).unwrap().len(), 20 * 1024 * 1024);
+        let _ = fs::remove_file(&big_file);
+
+        // #6 Part A2: Printing 30 MiB to stdout caps cleanly at <=16 MiB with truncation notice, zero DoS, kernel survives!
+        let p30 = call_py(
+            &slot,
+            ("for _ in range(30): print('A' * 1_000_000)", false, 15),
+            (&data, &root), caps, cancel.clone(),
+        ).await;
+        assert!(!p30.ok && p30.output.contains("16 MiB"), "30 MiB print must cap cleanly: {}", p30.output);
+        let sp30 = p30.spill_log.as_ref().expect("30 MiB print must spill bounded log");
+        assert!(fs::metadata(sp30).unwrap().len() <= PY_CAP_MAX_BYTES + 64);
+        let warm_after = call_py(&slot, ("123 + 456", false, 15), (&data, &root), caps, cancel.clone()).await;
+        assert!(warm_after.ok && warm_after.output.trim() == "579", "kernel must survive stdout cap: {}", warm_after.output);
+
+        // #7: reprlib OOM guard on bytes(100_000_000) & broken .shape/.dtype returns cleanly in <50ms!
+        let _ = call_py(&slot, ("_big_b = bytes(100_000_000)", false, 15), (&data, &root), caps, cancel.clone()).await;
+        let t_repr = std::time::Instant::now();
+        let r_big = call_py(&slot, ("_big_b", false, 15), (&data, &root), caps, cancel.clone()).await;
+        let dt_repr = t_repr.elapsed();
+        assert!(r_big.ok && r_big.output.len() <= 4200 && r_big.output.trim().ends_with("..."), "r_big={}", r_big.output);
+        assert!(dt_repr < Duration::from_millis(50), "bytes(100M) repr took too long: {dt_repr:?}");
+        let r_bad_shape = call_py(
+            &slot,
+            ("class BrokenShape:\n @property\n def shape(self): raise RuntimeError('bad shape')\n @property\n def dtype(self): raise RuntimeError('bad dtype')\n def __repr__(self): return 'BrokenShapeOk()'\nBrokenShape()", false, 15),
+            (&data, &root), caps, cancel.clone(),
+        ).await;
+        assert!(r_bad_shape.ok && r_bad_shape.output.trim() == "BrokenShapeOk()", "r_bad_shape={}", r_bad_shape.output);
+        let r_bad_shape2 = call_py(
+            &slot,
+            ("class NonIterShape:\n shape = 42\n dtype = 'f32'\n size = 999\n def __repr__(self): return 'NonIterShapeOk()'\nNonIterShape()", false, 15),
+            (&data, &root), caps, cancel.clone(),
+        ).await;
+        assert!(r_bad_shape2.ok && r_bad_shape2.output.trim() == "NonIterShapeOk()", "r_bad_shape2={}", r_bad_shape2.output);
+
+        // #6 Part A3: Raw fd / subprocess flood (bypassing sys.stdout) capped by Rust watcher + kernel reset!
+        #[cfg(unix)]
+        {
+            let t_sub = std::time::Instant::now();
+            let r_sub = call_py(
+                &slot,
+                ("subprocess.run(['yes'])", false, 15),
+                (&data, &root), caps, cancel.clone(),
+            ).await;
+            assert!(!r_sub.ok && r_sub.output.contains("16 MiB") && t_sub.elapsed() < Duration::from_secs(5),
+                "subprocess yes must be capped quickly: elapsed={:?} out={}", t_sub.elapsed(), r_sub.output);
+            if let Some(sp) = r_sub.spill_log.as_ref() {
+                assert!(fs::metadata(sp).unwrap().len() <= PY_CAP_MAX_BYTES + 64);
+            }
+            let r_rec = call_py(&slot, ("'recovered'", false, 15), (&data, &root), caps, cancel.clone()).await;
+            assert!(r_rec.ok && r_rec.output.trim() == "'recovered'", "r_rec={}", r_rec.output);
+        }
+
+        // #6 Part B: Warm SH_RUNNER & BASH_RUNNER runaway `yes` killed quickly at <=4 MiB cap without filling /dev/shm!
+        #[cfg(unix)]
+        {
+            let sh_yes = root.join("flood.sh");
+            fs::write(&sh_yes, "yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n").unwrap();
+            for (kind, name) in [(WorkerKind::Shell, "sh_yes"), (WorkerKind::Bash, "bash_yes")] {
+                let t0 = std::time::Instant::now();
+                let r = call_tool(kind, name, &sh_yes, "y1", &json!({}), &[], &data, &root, 15, caps, cancel.clone(), None, None).await.unwrap();
+                assert!(!r.ok && r.output.contains("4 MiB") && t0.elapsed() < Duration::from_secs(5),
+                    "{name} must abort on 4 MiB cap quickly: elapsed={:?} out={}", t0.elapsed(), r.output);
+            }
+        }
+
+        // #17a: Pooled worker exiting on its own (`Ok(Some(_))`) still kills its detached descendant tree!
+        #[cfg(target_os = "linux")]
+        {
+            let pf = dir.join("pooled_orphan.pid");
+            let tag_key = format!("OPENMAX_WORKER_ID=bc17a-{}", uuid::Uuid::new_v4().simple());
+            let mut c = Command::new("python3");
+            c.args([
+                "-u", "-c",
+                &format!(
+                    "import subprocess, sys\np = subprocess.Popen(['sleep', '60'], start_new_session=True)\nopen({:?}, 'w').write(str(p.pid))\nsys.exit(0)\n",
+                    pf.to_str().unwrap()
+                ),
+            ])
+                .current_dir(&root)
+                .env("OPENMAX_WORKER_ID", tag_key.strip_prefix("OPENMAX_WORKER_ID=").unwrap())
+                .kill_on_drop(true)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut ch = c.spawn().unwrap();
+            let pid = ch.id();
+            let stdin = ch.stdin.take().unwrap();
+            let stdout = BufReader::new(ch.stdout.take().unwrap());
+            // Wait until the worker writes the detached child's PID and exits on its own.
+            let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while (!pf.exists() || fs::read_to_string(&pf).unwrap_or_default().trim().is_empty()) && tokio::time::Instant::now() < wait_dl {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let orphan_pid: libc::pid_t = fs::read_to_string(&pf).unwrap().trim().parse().unwrap();
+            assert_eq!(unsafe { libc::kill(orphan_pid, 0) }, 0, "detached child should be alive before pool pop");
+            // Give the parent worker a brief moment to become zombie so `try_wait()` returns `Ok(Some(_))`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let tag: WorkerTag = Some((tag_key, None));
+            let key = pool_key(WorkerKind::Python, &root, Some(Vec::new()));
+            if let Some(p) = pid { lock(&PGIDS).push((p, tag.clone())); }
+            lock(&POOL).entry(key).or_default().push(Worker { child: ch, pid, tag, stdin, stdout, next_id: 1, image_dir: None, sh_in: None });
+
+            let ok_py = root.join("pop_trigger.py");
+            fs::write(&ok_py, "def run(): return 'ok'\n").unwrap();
+            let r = call_tool(WorkerKind::Python, "pop_t", &ok_py, "pt1", &json!({}), &[], &data, &root, 15, caps, cancel.clone(), None, None).await.unwrap();
+            assert!(r.ok && r.output == "ok", "r={}", r.output);
+            let kill_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(orphan_pid, 0) == 0 } && tokio::time::Instant::now() < kill_dl {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_ne!(unsafe { libc::kill(orphan_pid, 0) }, 0, "#17a: detached child PID {orphan_pid} must be killed when exited pooled worker is reaped!");
+        }
+
+        drop(slot);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1732,7 +1732,7 @@ impl ReadCache {
                 }
             }
         }
-        let mut out = reg.execute(n, a, &c.data_dir, &self.root, caps, k.clone()).await;
+        let mut out = TURN_PERMS.scope(p.cloned(), reg.execute(n, a, &c.data_dir, &self.root, caps, k.clone())).await;
         let has_fail_sub = out.shell_sub_outcomes.iter().any(|(_, s)| !s.ok);
         if !skip && !k.is_cancelled() && ((matches!(n, "bash" | "py") && !out.ok) || has_fail_sub) {
             self.append_bash_error_context(&mut out, &c.data_dir, caps.large_window, p, k).await;
@@ -2024,6 +2024,9 @@ pub(crate) async fn execute_readonly(name: String, args: Value, root: PathBuf, c
     });
     finish_file_task(task, false, cancel).await
 }
+tokio::task_local! {
+    static TURN_PERMS: Option<TurnPermissions>;
+}
 thread_local! {
     static IN_BLOCKING_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2050,6 +2053,7 @@ pub(crate) async fn execute_in_session(n: &str, a: &Value, d: &Path, r: &Path, c
             })
         })
     };
+    let perms = TURN_PERMS.try_with(Clone::clone).ok().flatten();
     let (name_s, args_o, root_o, tc) = (n.to_string(), a.clone(), r.to_path_buf(), k.clone());
     let task = tokio::task::spawn_blocking(move || {
         let _guard = BlockingToolGuard(IN_BLOCKING_TOOL.with(|c| c.replace(true)));
@@ -2057,7 +2061,7 @@ pub(crate) async fn execute_in_session(n: &str, a: &Value, d: &Path, r: &Path, c
             "list_dir" => list_dir(&root_o, &args_o),
             "read_file" => read_file(&root_o, &args_o, caps, &tc),
             "write_file" => write_file_with_policy(&root_o, &args_o, caps.allow_outside_root),
-            "edit_file" => edit_file_with_policy(&root_o, &args_o, caps.allow_outside_root, &tc),
+            "edit_file" => edit_file_with_policy(&root_o, &args_o, caps.allow_outside_root, perms.as_ref(), &tc),
             "glob" => glob_tool(&root_o, &args_o),
             "grep" => grep_tool(&root_o, &args_o),
             other => Out::err(format!("unknown tool: {other}; the available tools are {}", TOOL_NAMES.join(", "))),
@@ -2739,6 +2743,13 @@ enum SymbolResolve {
     Ambiguous(Vec<(String, usize, usize)>),
     NotFound(Vec<(String, usize, usize)>),
 }
+fn suffix_on_boundary(hay: &str, needle: &str, allow_underscore: bool) -> bool {
+    let Some(pfx) = hay.strip_suffix(needle) else { return false };
+    pfx.is_empty()
+        || pfx.ends_with("::")
+        || pfx.ends_with('.')
+        || (allow_underscore && pfx.ends_with('_'))
+}
 fn resolve_symbol_in_lines(lines: &[&str], syms: &[SymbolSpan], query: &str) -> SymbolResolve {
     let q = query.trim().trim_end_matches("()");
     if q.is_empty() || syms.is_empty() { return SymbolResolve::NotFound(Vec::new()); }
@@ -2772,8 +2783,15 @@ fn resolve_symbol_in_lines(lines: &[&str], syms: &[SymbolSpan], query: &str) -> 
     };
     if hits.is_empty() && qn.len() >= 2 {
         hits = match qp {
-            Some(p) => metas.iter().enumerate().filter(|(_, m)| m.name == qn && m.parent.as_deref().is_some_and(|mp| mp.ends_with(p))).map(|(i, _)| i).collect(),
-            None => metas.iter().enumerate().filter(|(_, m)| !m.name.is_empty() && (m.name.ends_with(qn) || m.parent.as_deref().is_some_and(|mp| format!("{mp}.{}", m.name).ends_with(qn)))).map(|(i, _)| i).collect(),
+            Some(p) => {
+                let p_norm = p.replace("::", ".");
+                metas.iter().enumerate().filter(|(_, m)| {
+                    m.name == qn && m.parent.as_deref().is_some_and(|mp| {
+                        suffix_on_boundary(mp, p, false) || suffix_on_boundary(&mp.replace("::", "."), &p_norm, false)
+                    })
+                }).map(|(i, _)| i).collect()
+            }
+            None => metas.iter().enumerate().filter(|(_, m)| !m.name.is_empty() && suffix_on_boundary(&m.name, qn, true)).map(|(i, _)| i).collect(),
         };
     }
     match hits.as_slice() {
@@ -4553,19 +4571,107 @@ fn prepare_single_edit(r: &Path, a: &Value, (out, c): (bool, &CancelToken), prio
     t.total += total;
     Ok(fresh)
 }
+fn strip_sig_comment(line: &str, hash_lang: bool) -> &str {
+    let b = line.as_bytes();
+    let (mut i, mut q, mut esc) = (0usize, 0u8, false);
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if esc { esc = false; }
+            else if c == b'\\' { esc = true; }
+            else if c == q { q = 0; }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'`' || (hash_lang && c == b'\'') {
+            q = c;
+            i += 1;
+            continue;
+        }
+        if !hash_lang && c == b'\'' {
+            if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' { i += 3; continue; }
+            if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' { i += 4; continue; }
+            i += 1;
+            continue;
+        }
+        if hash_lang && c == b'#' { return &line[..i]; }
+        if !hash_lang && c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { return &line[..i]; }
+        i += 1;
+    }
+    line
+}
 fn symbol_signature_norm(lines: &[&str], sym: &SymbolSpan) -> String {
     let mut idx = sym.start.saturating_sub(1);
     let stop = sym.end.min(lines.len());
     while idx < stop && lines[idx].trim().starts_with('@') { idx += 1; }
+    if idx >= stop { return String::new(); }
+    let first_line = lines[idx];
+    let first_indent = first_line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let first_t = first_line.trim();
+    let hash_lang = first_t.starts_with("def ")
+        || first_t.starts_with("async def ")
+        || (first_t.starts_with("class ") && !first_t.contains('{'));
     let mut raw = String::new();
-    for line in &lines[idx..(idx + 4).min(stop)] {
-        let t = line.trim();
-        if t.is_empty() { break; }
-        if !raw.is_empty() { raw.push(' '); }
-        raw.push_str(t);
-        if t.contains('{') || t.ends_with(':') || t.ends_with(';') { break; }
+    let (mut depth, mut seen_eq) = (0usize, false);
+    for (off, line) in lines[idx..(idx + 8).min(stop)].iter().enumerate() {
+        let t = strip_sig_comment(line, hash_lang).trim();
+        if t.is_empty() {
+            if raw.is_empty() { continue; }
+            if depth == 0 { break; }
+            continue;
+        }
+        if off > 0 && hash_lang && depth == 0 {
+            let ind = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            if ind > first_indent && !t.starts_with("->") { break; }
+        }
+        let b = t.as_bytes();
+        let (mut i, mut q, mut esc, mut cut) = (0usize, 0u8, false, None::<usize>);
+        while i < b.len() {
+            let c = b[i];
+            if q != 0 {
+                if esc { esc = false; }
+                else if c == b'\\' { esc = true; }
+                else if c == q { q = 0; }
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'`' || (hash_lang && c == b'\'') { q = c; i += 1; continue; }
+            if !hash_lang && c == b'\'' {
+                if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' { i += 3; continue; }
+                if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' { i += 4; continue; }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' if !hash_lang && depth == 0 => { cut = Some(i); break; }
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b':' if hash_lang && depth == 0 => { cut = Some(i); break; }
+                b';' if !hash_lang && depth == 0 => { cut = Some(i); break; }
+                b'=' if !hash_lang && depth == 0 => {
+                    if i + 1 < b.len() && b[i + 1] == b'>' {
+                        if seen_eq { cut = Some(i); break; }
+                        i += 2;
+                        continue;
+                    }
+                    let prev_op = i > 0 && matches!(b[i - 1], b'=' | b'!' | b'<' | b'>');
+                    let next_eq = i + 1 < b.len() && b[i + 1] == b'=';
+                    if !prev_op && !next_eq { seen_eq = true; }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let seg = cut.map_or(t, |k| t[..k].trim_end());
+        if !seg.is_empty() {
+            if !raw.is_empty() { raw.push(' '); }
+            raw.push_str(seg);
+        }
+        if cut.is_some() { break; }
     }
-    let body = raw.split('{').next().unwrap_or(&raw).trim_end_matches([':', ';', ' ']);
+    let body = raw.trim_end_matches([':', ';', ' ']);
     let mut norm = String::with_capacity(body.len());
     let mut prev_ws = false;
     for ch in body.chars() {
@@ -4608,13 +4714,20 @@ fn changed_symbol_identifiers(old: &str, new: &str) -> Vec<String> {
     }
     changed
 }
-fn impact_radar_search(rc: &Path, skip_paths: &[PathBuf], ident: &str) -> Option<String> {
+fn is_dotenv_entry(name: &[u8]) -> bool {
+    name.len() >= 4 && name[..4].eq_ignore_ascii_case(b".env")
+}
+fn impact_radar_search(rc: &Path, skip_paths: &[PathBuf], ident: &str, perms: Option<&TurnPermissions>) -> Option<String> {
     let dl = Instant::now() + Duration::from_micros(2_500);
     let finder = memmem::Finder::new(ident.as_bytes());
     let gi = rc.join(".gitignore").is_file().then(|| {
         let (g, _) = Gitignore::new(rc.join(".gitignore"));
         (!g.is_empty()).then_some(g)
     }).flatten();
+    let allow_read = |rel: &str, full: &Path| perms.is_none_or(|pm| {
+        let ok = |p: &str| matches!(pm.evaluate("read_file", &json!({"path": p})), PermissionDecision::Allow | PermissionDecision::Default);
+        ok(rel) && ok(&full.to_string_lossy())
+    });
     let mut q = std::collections::VecDeque::from([(rc.to_path_buf(), 0usize)]);
     let (mut scanned, mut hits, mut buf) = (0usize, Vec::<(String, usize)>::new(), Vec::with_capacity(8192));
     let nlen = ident.len();
@@ -4634,7 +4747,7 @@ fn impact_radar_search(rc: &Path, skip_paths: &[PathBuf], ident: &str) -> Option
             use std::os::unix::ffi::OsStrExt;
             let _ = visit_dir_raw(&dir, |dfd, nb, np, dt| {
                 if scanned >= 1_000 || (scanned & 15 == 0 && Instant::now() >= dl) { return false; }
-                if nb == b"." || nb == b".." || is_skip_scan_dir(nb) { return true; }
+                if nb == b"." || nb == b".." || is_skip_scan_dir(nb) || is_dotenv_entry(nb) { return true; }
                 let is_dir = match dt {
                     libc::DT_DIR => true,
                     libc::DT_REG => false,
@@ -4653,14 +4766,17 @@ fn impact_radar_search(rc: &Path, skip_paths: &[PathBuf], ident: &str) -> Option
                     return true;
                 }
                 if skip_paths.iter().any(|sp| sp == &full) || is_lock_or_minified(&full) { return true; }
+                let rel = rel_display(rc, &full);
+                if !allow_read(&rel, &full) { return true; }
                 scanned += 1;
-                let fd = unsafe { libc::openat(dfd, np, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                let fd = unsafe { libc::openat(dfd, np, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
                 if fd < 0 { return true; }
                 let mut f = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+                if !f.metadata().is_ok_and(|m| m.is_file()) { return true; }
                 buf.clear();
                 if f.by_ref().take(262_144).read_to_end(&mut buf).is_ok() {
                     if let Some(ln) = find_ident_line(&buf) {
-                        hits.push((rel_display(rc, &full), ln));
+                        hits.push((rel, ln));
                     }
                 }
                 true
@@ -4671,17 +4787,19 @@ fn impact_radar_search(rc: &Path, skip_paths: &[PathBuf], ident: &str) -> Option
             for ent in rd.flatten() {
                 if scanned >= 1_000 || (scanned & 15 == 0 && Instant::now() >= dl) { break; }
                 let name = ent.file_name();
-                if is_skip_scan_dir(name.as_encoded_bytes()) { continue; }
+                if is_skip_scan_dir(name.as_encoded_bytes()) || is_dotenv_entry(name.as_encoded_bytes()) { continue; }
                 let full = ent.path();
                 let Ok(ft) = ent.file_type() else { continue };
                 if gi.as_ref().is_some_and(|g| g.matched(&full, ft.is_dir()).is_ignore()) { continue; }
                 if ft.is_dir() { if depth < 12 { q.push_back((full, depth + 1)); } continue; }
                 if !ft.is_file() || skip_paths.iter().any(|sp| sp == &full) || is_lock_or_minified(&full) { continue; }
+                let rel = rel_display(rc, &full);
+                if !allow_read(&rel, &full) { continue; }
                 scanned += 1;
                 if let Ok(mut f) = fs::File::open(&full) {
                     buf.clear();
                     if f.by_ref().take(262_144).read_to_end(&mut buf).is_ok() {
-                        if let Some(ln) = find_ident_line(&buf) { hits.push((rel_display(rc, &full), ln)); }
+                        if let Some(ln) = find_ident_line(&buf) { hits.push((rel, ln)); }
                     }
                 }
             }
@@ -4778,7 +4896,7 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit, skip_t1: bool, extra: 
     }
     o
 }
-fn commit_prepared_edits(root: &Path, prep: Vec<PreparedEdit>, out: bool, skip: bool) -> Res<Out> {
+fn commit_prepared_edits(root: &Path, prep: Vec<PreparedEdit>, out: bool, skip: bool, perms: Option<&TurnPermissions>) -> Res<Out> {
     let snap_for = |e: PreparedEdit| match e.kind {
         PreparedKind::Write => make_mutation_snapshot(e.path, e.new, true, None),
         PreparedKind::Edit if e.new.len() as u64 <= MAX_FILE_BYTES => {
@@ -4845,7 +4963,7 @@ fn commit_prepared_edits(root: &Path, prep: Vec<PreparedEdit>, out: bool, skip: 
                 }
                 if ext_is_any(&edit.path, "rs|py|ts|tsx|js|jsx|mjs|go|c|cc|cpp|h|hpp|java|rb|kt|swift") {
                     let changed = changed_symbol_identifiers(&edit.old, &edit.new);
-                    if let Some(imp) = changed.iter().find_map(|id| impact_radar_search(rc, &edited_paths, id)) {
+                    if let Some(imp) = changed.iter().find_map(|id| impact_radar_search(rc, &edited_paths, id, perms)) {
                         let _ = write!(s.output, "\n{imp}");
                     }
                 }
@@ -4866,8 +4984,8 @@ fn commit_prepared_edits(root: &Path, prep: Vec<PreparedEdit>, out: bool, skip: 
     Ok(Out { ok: true, output: lines.join("\n"), diff: Some(DiffInfo { path: format!("{nf} files"), diff: truncate(&dbuf, 40_000), added: add, removed: rem }), read_snapshots: snaps, ..Default::default() })
 }
 #[cfg(test)]
-pub(crate) fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> Out { edit_file_with_policy(root, args, false, cancel) }
-fn edit_file_with_policy(root: &Path, args: &Value, out: bool, cancel: &CancelToken) -> Out {
+pub(crate) fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> Out { edit_file_with_policy(root, args, false, None, cancel) }
+fn edit_file_with_policy(root: &Path, args: &Value, out: bool, perms: Option<&TurnPermissions>, cancel: &CancelToken) -> Out {
     let (skip, mut msnaps) = (verify_command(args).is_some(), Vec::new());
     let res = (|| -> Res<Out> {
         let entries = parse_edit_file_entries(args)?;
@@ -4901,7 +5019,7 @@ fn edit_file_with_policy(root: &Path, args: &Value, out: bool, cancel: &CancelTo
             }).collect();
             return Err(ls.join("\n---\n"));
         }
-        commit_prepared_edits(root, prep, out, skip)
+        commit_prepared_edits(root, prep, out, skip, perms)
     })();
     res.unwrap_or_else(|e| Out { ok: false, output: e, read_snapshots: msnaps, ..Default::default() })
 }
@@ -7679,7 +7797,7 @@ pub(crate) mod tests {
                     old: String::new(), old_bytes: None, old_stamp: None, new: "x".into(), normalized_any: false, noops: Vec::new(), total: 1,
                 },
             ];
-            assert!(commit_prepared_edits(&root, batch, false, false).is_err());
+            assert!(commit_prepared_edits(&root, batch, false, false, None).is_err());
             assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho old\n");
             assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
             assert!(!created.exists() && !root.join("src/new_dir").exists());
@@ -10403,6 +10521,99 @@ E   + and   expected = 99
         assert!(spill.is_file(), "spill log missing on disk: {}", spill.display());
         let spill_text = std::fs::read_to_string(spill).unwrap();
         assert!(spill_text.contains("line_0399_"), "full tail must be inspectable on disk");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v15_blind_challenger_b2_separator_suffix_and_b1_impact_hardening() {
+        use crate::permissions::{Permissions, TurnPermissions};
+        use crate::registry::Registry;
+        use crate::state::Core;
+
+        let root = temp_project();
+        let data = outside_dir();
+        let outside = outside_dir();
+        let cancel = Arc::new(CancelToken::default());
+        let caps = OutputCaps::default();
+
+        // #8 [B2]: read_file(symbol=...) MUST NOT match arbitrary non-boundary substrings!
+        std::fs::write(
+            root.join("src/budget.rs"),
+            "pub fn budget() -> i32 {\n    100\n}\npub fn main() {\n    let _ = budget();\n}\n",
+        ).unwrap();
+        let r_get = read_file_for_test(&root, &json!({"path": "src/budget.rs", "symbol": "get"}), caps, &cancel);
+        assert!(!r_get.ok && r_get.output.contains("not found"), "symbol='get' must NOT match fn budget(): {}", r_get.output);
+        let r_in = read_file_for_test(&root, &json!({"path": "src/budget.rs", "symbol": "in"}), caps, &cancel);
+        assert!(!r_in.ok && r_in.output.contains("not found"), "symbol='in' must NOT match fn main(): {}", r_in.output);
+
+        // Separator-bounded matches (`Class.method`, `Type::method`, underscore suffix) MUST still resolve!
+        std::fs::write(
+            root.join("src/cls.py"),
+            "class Service:\n    def handle(self):\n        return 1\n",
+        ).unwrap();
+        let r_py_cls = read_file_for_test(&root, &json!({"path": "src/cls.py", "symbol": "Service.handle"}), caps, &cancel);
+        assert!(r_py_cls.ok && r_py_cls.output.contains("def handle"), "Service.handle must resolve: {}", r_py_cls.output);
+        std::fs::write(
+            root.join("src/types.rs"),
+            "pub fn compute_total() -> i32 { 3 }\nimpl Client {\n    pub fn fetch(&self) -> i32 { 2 }\n}\n",
+        ).unwrap();
+        let r_rs_ty = read_file_for_test(&root, &json!({"path": "src/types.rs", "symbol": "Client::fetch"}), caps, &cancel);
+        assert!(r_rs_ty.ok && r_rs_ty.output.contains("pub fn fetch"), "Client::fetch must resolve: {}", r_rs_ty.output);
+        let r_us = read_file_for_test(&root, &json!({"path": "src/types.rs", "symbol": "total"}), caps, &cancel);
+        assert!(r_us.ok && r_us.output.contains("pub fn compute_total"), "underscore-bounded 'total' must resolve: {}", r_us.output);
+        let r_bad_par = read_file_for_test(&root, &json!({"path": "src/types.rs", "symbol": "nt::fetch"}), caps, &cancel);
+        assert!(!r_bad_par.ok && r_bad_par.output.contains("not found"), "non-boundary parent suffix 'nt::fetch' must NOT match Client::fetch: {}", r_bad_par.output);
+
+        // #14 [B1]: Comment / single-line body edits MUST NOT trigger false-positive `[impact: ...]`.
+        std::fs::write(root.join("src/price.py"), "def compute(x): # USD\n    return x + 1\n\ndef single_py(x): return x + 1\n").unwrap();
+        std::fs::write(root.join("src/arrow.js"), "const arrow_fn = (x) => x + 1;\n").unwrap();
+        std::fs::write(root.join("src/use_all.py"), "v1 = compute(1)\nv2 = single_py(2)\nv3 = arrow_fn(3)\n").unwrap();
+
+        let e_py_body = edit_file(&root, &json!({"path": "src/price.py", "old_string": "    return x + 1", "new_string": "    return x + 2"}));
+        assert!(e_py_body.ok && !e_py_body.output.contains("[impact:"), "body edit under `def compute(x): # USD` must emit ZERO [impact:]: {}", e_py_body.output);
+        let e_py_cmt = edit_file(&root, &json!({"path": "src/price.py", "old_string": "def compute(x): # USD", "new_string": "def compute(x): # EUR"}));
+        assert!(e_py_cmt.ok && !e_py_cmt.output.contains("[impact:"), "trailing # comment edit must emit ZERO [impact:]: {}", e_py_cmt.output);
+        let e_py_1l = edit_file(&root, &json!({"path": "src/price.py", "old_string": "def single_py(x): return x + 1", "new_string": "def single_py(x): return x + 2"}));
+        assert!(e_py_1l.ok && !e_py_1l.output.contains("[impact:"), "single-line Python body edit must emit ZERO [impact:]: {}", e_py_1l.output);
+        let e_js_1l = edit_file(&root, &json!({"path": "src/arrow.js", "old_string": "const arrow_fn = (x) => x + 1;", "new_string": "const arrow_fn = (x) => x + 2;"}));
+        assert!(e_js_1l.ok && !e_js_1l.output.contains("[impact:"), "single-line arrow body edit must emit ZERO [impact:]: {}", e_js_1l.output);
+
+        // #14 [B1]: `.env*`, symlink escapes, and `read_file`-denied files MUST NEVER leak into `[impact: ...]`!
+        std::fs::write(root.join(".env"), "SECRET_CALL=compute(1)\n").unwrap();
+        std::fs::write(root.join(".env.local"), "LOCAL_CALL=compute(2)\n").unwrap();
+        std::fs::write(root.join("src/denied_caller.py"), "x = compute(99)\n").unwrap();
+        std::fs::write(outside.join("outside_secret.py"), "y = compute(77)\n").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(outside.join("outside_secret.py"), root.join("src/escape_link.py"));
+        std::fs::create_dir_all(root.join(".openmax")).unwrap();
+        std::fs::write(
+            root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"read_file\"\narg_regex = \"denied_caller\\\\.py\"\n",
+        ).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        crate::trust::grant_trust(&data, &root, ApprovalMode::Auto).unwrap();
+        core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
+        let perms = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, ApprovalMode::Auto));
+        let reg = Registry::build(&data, &root);
+        let rc = ReadCache::new(&root);
+        let e_sig = rc.run_checked(
+            &reg,
+            "edit_file",
+            &json!({"path": "src/price.py", "old_string": "def compute(x): # EUR", "new_string": "def compute(x, cur): # EUR"}),
+            &core,
+            caps,
+            &cancel,
+            Some(&perms),
+            false,
+        ).await;
+        assert!(e_sig.ok, "e_sig failed: {}", e_sig.output);
+        assert!(e_sig.output.contains("[impact: compute ->") && e_sig.output.contains("src/use_all.py:L1"), "allowed caller must appear: {}", e_sig.output);
+        assert!(!e_sig.output.contains(".env"), ".env must NEVER leak into [impact:]: {}", e_sig.output);
+        assert!(!e_sig.output.contains("denied_caller.py"), "read_file-denied file must NEVER leak into [impact:]: {}", e_sig.output);
+        assert!(!e_sig.output.contains("escape_link.py") && !e_sig.output.contains("outside_secret.py"), "symlink escape must NEVER leak into [impact:]: {}", e_sig.output);
+
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
     }
