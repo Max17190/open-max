@@ -44,4 +44,6 @@ mod bug_properties_internal;
 #[cfg(test)]
 mod bug_props_wire_compaction;
 #[cfg(test)]
+mod bug_props_tools_exec_gates;
+#[cfg(test)]
 mod bug_props_sessions_ext_notes;

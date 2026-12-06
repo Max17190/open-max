@@ -18,7 +18,7 @@ pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 60;
 pub const MAX_HOOKS_PER_EVENT: usize = 32;
 pub const MAX_TURN_END_CONTINUATIONS: usize = 8;
-const MAX_REASON_CHARS: usize = 500;
+pub(crate) const MAX_REASON_CHARS: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 pub(crate) fn max_timeout_secs(event: HookEvent, blocking: bool) -> u64 {
     if event == HookEvent::TurnEnd && blocking { crate::tools::BASH_MAX_TIMEOUT_SECS } else { MAX_TIMEOUT_SECS }
@@ -71,7 +71,7 @@ pub(crate) fn hook_ext_rank(p: &Path) -> u8 {
     match registry::ext_str(p) { "toml" => 0, "json" => 1, _ => 2 }
 }
 #[cfg(test)]
-fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks { discover_and_fingerprint(dirs, None).0 }
+pub(crate) fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks { discover_and_fingerprint(dirs, None).0 }
 fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u64, WatchGuard) {
     let (mut by_stem, mut bad_stem, mut h, mut guard) = (BTreeMap::new(), BTreeMap::new(), DefaultHasher::new(), WatchGuard::new());
     for dir in dirs {
@@ -277,7 +277,7 @@ fn tool_payload(hk: &HookSpec, sid: &str, tool: &str, args: &Value, cwd: &Path, 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreToolResult { Allow, Block { reason: String }, Cancelled }
 impl HookSpec {
-    fn matches(&self, tool: &str) -> bool { self.tools_filter.is_empty() || self.tools_filter.iter().any(|n| n == tool) }
+    pub(crate) fn matches(&self, tool: &str) -> bool { self.tools_filter.is_empty() || self.tools_filter.iter().any(|n| n == tool) }
     pub(crate) fn is_declarative(&self) -> bool { self.matcher.is_some() }
     pub(crate) fn tool_filters(&self) -> &[String] { &self.tools_filter }
     pub(crate) fn gates(&self) -> bool { self.event.is_gate() || (self.event == HookEvent::TurnEnd && self.blocking) }
@@ -351,7 +351,7 @@ fn missing_interpreter_script_on<'a>(cmd: &str, args: &'a [String], cwd: &Path, 
 pub(crate) fn shape_name(event: &str, blocking: bool) -> String {
     if blocking { format!("blocking {event}") } else { event.into() }
 }
-enum HookRun { Allow, Block(String), Unstarted(String), Cancelled }
+pub(crate) enum HookRun { Allow, Block(String), Unstarted(String), Cancelled }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HookMatch { #[serde(default)] field: Option<String>, regex: String }
@@ -377,7 +377,7 @@ pub(crate) fn hooks_fingerprint(data: &Path, root: &Path) -> u64 { cached_discov
 fn match_val(re: &Regex, v: &Value) -> bool {
     match v { Value::String(s) => re.is_match(s), Value::Null => false, o => re.is_match(&o.to_string()) }
 }
-fn eval_matcher(m: &HookMatcher, ev: &str, sid: &str, cwd: &Path, pre: Option<(&str, &Value)>, text: Option<&str>) -> bool {
+pub(crate) fn eval_matcher(m: &HookMatcher, ev: &str, sid: &str, cwd: &Path, pre: Option<(&str, &Value)>, text: Option<&str>) -> bool {
     let Some(parts) = m.field.as_deref() else {
         return text.map_or_else(|| pre.is_some_and(|(_, a)| match_val(&m.regex, a)), |t| m.regex.is_match(t));
     };
@@ -443,7 +443,7 @@ fn unstartable_as_written(e: &std::io::Error) -> bool {
     #[cfg(unix)] { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENOEXEC)) }
     #[cfg(not(unix))] { e.kind() == std::io::ErrorKind::NotFound }
 }
-fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
+pub(crate) fn block_reason(hook: &HookSpec, code: i32, a: &str, b: &str) -> HookRun {
     let mut s = [a, b].into_iter().map(str::trim).find(|s| !s.is_empty()).map_or_else(|| format!("blocked by hook {} (exit {code})", hook.source_path.display()), str::to_string);
     let cs: Vec<char> = s.chars().collect();
     if cs.len() > MAX_REASON_CHARS {
