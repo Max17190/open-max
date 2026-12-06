@@ -2606,6 +2606,7 @@ async fn prop_t2_13_permissions_and_hooks_fail_closed_cache_shadowing_dotpath() 
         matcher: None,
         protocol: ToolProtocol::Oneshot,
         source_sha256: String::new(),
+        isolate: false,
     };
     for case in 0..100usize {
         let code = (case as i32 % 127) + 1;

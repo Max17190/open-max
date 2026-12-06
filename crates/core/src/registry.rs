@@ -492,7 +492,7 @@ fn read_shebang(abs: &Path) -> Option<(String, Vec<String>)> {
     let n = std::io::Read::read(&mut fs::File::open(abs).ok()?, &mut head).ok()?;
     let first = head[..n].split(|&b| b == b'\n').next().unwrap_or(&head[..n]);
     let first = first.strip_suffix(b"\r").unwrap_or(first);
-    let rest = std::str::from_utf8(first).ok()?.strip_prefix("#!")?;
+    let rest = first.utf8_chunks().next()?.valid().strip_prefix("#!")?;
     let mut ts = rest.split_whitespace();
     let mut p0 = ts.next()?;
     if Path::new(p0).file_name().is_some_and(|f| f == "env") {
@@ -1653,7 +1653,7 @@ impl ExtensionSnapshot {
 }
 #[cfg(test)]
 pub(crate) fn resolve_nonexec_local_script_for_test(root: &Path, command: &str) -> Option<(String, Vec<String>)> {
-    resolve_nonexec_local_script(root, command)
+    resolve_local_script(root, command).and_then(|(p0, args, exec)| (!exec).then_some((p0, args)))
 }
 #[cfg(test)]
 pub(crate) fn validate_properties_for_test(map: &Map<String, Value>, path: &str) -> Result<(), String> {
