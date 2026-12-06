@@ -2,7 +2,7 @@
 // kept verbatim as the reference the differential tests hold the current one to.
 use ratatui::text::Line;
 
-use super::{render_line, LineState};
+use super::{push_line, LineState};
 use crate::ui::transcript::wrap_lines;
 
 #[derive(Default)]
@@ -32,9 +32,9 @@ impl OldStreamingMarkdown {
         }
         let width_changed = width != self.width;
         self.width = width;
-        self.commit_complete_lines(text);
+        let redrawn = self.commit_complete_lines(text);
 
-        if width_changed {
+        if width_changed || redrawn < self.wrapped_md {
             self.complete_wrapped = wrap_lines(&self.complete_md, width);
             self.wrapped_md = self.complete_md.len();
         } else if self.wrapped_md < self.complete_md.len() {
@@ -46,30 +46,28 @@ impl OldStreamingMarkdown {
         self.partial_wrapped.clear();
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
-            let mut tmp = LineState {
-                in_fence: self.state.in_fence,
-            };
-            if let Some(line) = render_line(partial, &mut tmp) {
+            if let Some(line) = self.state.preview(partial).0 {
                 self.partial_wrapped = wrap_lines(&[line], width);
             }
         }
         self.text_len = text.len();
     }
 
-    fn commit_complete_lines(&mut self, text: &str) {
+    /// Gives the first line drawn before this call that it drew again: a table's rows, when one widens.
+    fn commit_complete_lines(&mut self, text: &str) -> usize {
+        let mut redrawn = usize::MAX;
         let Some(last_nl) = text[self.committed_bytes..].rfind('\n') else {
-            return;
+            return redrawn;
         };
         let commit_end = self.committed_bytes + last_nl + 1;
         for raw in text[self.committed_bytes..commit_end].split_inclusive('\n') {
             let line = raw
                 .strip_suffix('\n')
                 .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
-            if let Some(rendered) = render_line(line, &mut self.state) {
-                self.complete_md.push(rendered);
-            }
+            redrawn = redrawn.min(push_line(line, &mut self.state, &mut self.complete_md));
         }
         self.committed_bytes = commit_end;
+        redrawn
     }
 
     pub fn sync_into(&self, out: &mut Vec<Line<'static>>, stable_complete: usize) -> usize {
@@ -90,9 +88,7 @@ impl OldStreamingMarkdown {
         self.commit_complete_lines(text);
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
-            if let Some(line) = render_line(partial, &mut self.state) {
-                self.complete_md.push(line);
-            }
+            push_line(partial, &mut self.state, &mut self.complete_md);
         }
         let finished = std::mem::take(&mut self.complete_md);
         self.clear();

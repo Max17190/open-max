@@ -1092,6 +1092,53 @@ fn a_context_refusal_keeps_the_server_error_and_names_the_next_step() {
     s.see_settled("fixture reply");
 }
 
+/// A table in a reply is set in columns as wide as their widest cell: while
+/// its rows arrive, and again when a later row is wider than the ones drawn.
+#[test]
+fn a_table_in_a_reply_is_set_in_columns_as_it_streams() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = read_http(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        let mut say = |pieces: &[&str]| {
+            for piece in pieces {
+                let c = json!({"choices":[{"index":0,"delta":{"content":piece}}]});
+                let _ = stream.write_all(format!("data: {c}\n\n").as_bytes());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        say(&["Results:\n\n| Case | Be", "fore |\n|---|", "---|\n| empty buffer | panic |\n| sho", "rt"]);
+        let _ = go_rx.recv();
+        say(&[" | `None` |\n| a row wider than the rest | ok |\n", "\nend of table\n"]);
+        let fin = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":40}}"#;
+        let _ = stream.write_all(format!("data: {fin}\n\ndata: [DONE]\n\n").as_bytes());
+    });
+    let mut s = Session::spawn("table", 100, 30, Some(&base));
+    s.ready();
+    s.write(b"go\r");
+    // The rows that have ended are in columns, and the row being written is set in them.
+    let mid = s.screen_when(10, |t| t.contains("short"));
+    for row in ["Case         │ Before", "─────────────┼───────", "empty buffer │ panic", "short        │"] {
+        assert!(mid.contains(row), "{row:?} in {mid}");
+    }
+    go.send(()).unwrap();
+    // A wider row moves the column for every row above it, and the table's own marks are not drawn.
+    let done = s.see_settled("end of table");
+    for row in ["Case                      │ Before", "empty buffer              │ panic", "short                     │ `None`", "a row wider than the rest │ ok"] {
+        assert!(done.contains(row), "{row:?} in {done}");
+    }
+    assert!(!done.contains("|---|") && !done.contains("| Case"), "{done}");
+    server.join().unwrap();
+    s.quit();
+}
+
 #[test]
 fn a_streamed_reply_paints_at_most_120_frames_a_second() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
