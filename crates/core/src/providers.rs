@@ -160,7 +160,22 @@ pub(crate) fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> 
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
-fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validated: bool) -> (usize, usize, usize, usize) {
+fn reasoning_step_down_floor_for(
+    context_tokens: usize,
+    model: &str,
+    effort: Option<crate::config::ReasoningEffort>,
+    prefer_reasoning_details: bool,
+) -> usize {
+    if context_tokens < 128_000 { return 0; }
+    let m = model.to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or("");
+    const PFX: &str = "gpt-5|gpt-6|glm-5|glm-4.5|glm-z|deepseek-r|deepseek-v3.2|deepseek-v4|claude-opus-4|claude-opus-5|claude-sonnet-4|claude-sonnet-5|claude-haiku-5|claude-fable|claude-mythos|grok-4|grok-3-mini|qwen3|qwen4|qwq|kimi-k2|gemini-2.5|gemini-3|gemini-4|o1-|o3-|o4-";
+    let r = is_soft_effort(effort) || prefer_reasoning_details
+        || PFX.split('|').any(|p| m.starts_with(p))
+        || matches!(m, "o1" | "o3" | "o4") || m.contains("reasoner") || m.contains("thinking");
+    usize::from(r) * 16_384
+}
+fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validated: bool, reasoning_floor: usize) -> (usize, usize, usize, usize) {
     let default = Settings::default().max_tokens;
     let pinned = settings.max_tokens != default;
     let (base_ask, reserve) = reply_limits(context, settings.max_tokens.min(entry.unwrap_or(settings.max_tokens)));
@@ -173,6 +188,8 @@ fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validat
     };
     let ask = if !pinned && soft {
         if entry.is_some() { ceiling } else { ceiling.min(65_536) }
+    } else if !pinned && settings.reasoning_effort.is_none() && reasoning_floor >= 16_384 {
+        base_ask.max(16_384).min(ceiling)
     } else {
         base_ask
     };
@@ -204,14 +221,12 @@ impl ActiveEndpoint {
         lo.or_else(|| self.model.to_ascii_lowercase().contains("gpt-6").then_some(272_000))
     }
     pub(crate) fn reasoning_step_down_floor(&self) -> usize {
-        if self.context_tokens < 128_000 { return 0; }
-        let m = self.model.to_ascii_lowercase();
-        let m = m.rsplit('/').next().unwrap_or("");
-        const PFX: &str = "gpt-5|gpt-6|glm-5|glm-4.5|glm-z|deepseek-r|deepseek-v3.2|deepseek-v4|claude-opus-4|claude-opus-5|claude-sonnet-4|claude-sonnet-5|claude-haiku-5|claude-fable|claude-mythos|grok-4|grok-3-mini|qwen3|qwq|kimi-k2|gemini-2.5|gemini-3|gemini-4|o1-|o3-|o4-";
-        let r = is_soft_effort(self.reasoning_effort) || self.compat.prefer_reasoning_details
-            || PFX.split('|').any(|p| m.starts_with(p))
-            || matches!(m, "o1" | "o3" | "o4") || m.contains("reasoner") || m.contains("thinking");
-        usize::from(r) * 16_384
+        reasoning_step_down_floor_for(
+            self.context_tokens,
+            &self.model,
+            self.reasoning_effort,
+            self.compat.prefer_reasoning_details,
+        )
     }
     pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
@@ -226,9 +241,12 @@ impl ActiveEndpoint {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
     pub(crate) fn step_down_half(&mut self, limit: usize, bound: &mut usize) -> bool {
-        let floor = self.reply_reserve.max(self.reasoning_step_down_floor());
-        if limit < 16_384 || limit <= floor { return false; }
-        let half = (limit / 2).max(floor);
+        let rfloor = self.reasoning_step_down_floor();
+        let soft_floor = self.reply_reserve.max(rfloor);
+        let hard_floor = self.reply_reserve.max(rfloor.min(8_192));
+        if limit < 16_384 || limit <= hard_floor { return false; }
+        let half = if limit > soft_floor { (limit / 2).max(soft_floor) } else { (limit / 2).max(hard_floor) };
+        if half >= limit { return false; }
         (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
         remember_ceiling(&self.base_url, &self.model, half);
         true
@@ -559,7 +577,8 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
     let me = me.as_ref();
     let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
     let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
-    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
+    let rfloor = reasoning_step_down_floor_for(context_tokens, model, settings.reasoning_effort, compat.prefer_reasoning_details);
+    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts, rfloor);
     let mut ep = ActiveEndpoint {
         wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
         context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
@@ -570,7 +589,8 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
         prices: me.and_then(|m| m.prices),
     };
     if let Some(cap) = remembered_ceiling(&ep.base_url, &ep.model) {
-        let cap = cap.max(ep.reply_reserve.max(ep.reasoning_step_down_floor()));
+        let floor = ep.reply_reserve.max(ep.reasoning_step_down_floor().min(8_192));
+        let cap = cap.max(floor);
         (ep.max_tokens, ep.reply_room, ep.reply_ceiling) = (ep.max_tokens.min(cap), ep.reply_room.min(cap), ep.reply_ceiling.min(cap));
     }
     Ok(ep)
@@ -670,20 +690,79 @@ pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Ve
 }
 fn secret_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
-    "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD".split('|').any(|e| up.ends_with(e))
+    matches!(up.as_str(), "PASSWORD" | "TOKEN" | "SECRET")
+        || "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|PGPASSWORD|_TOKEN|_SECRET|_PASSWORD"
+            .split('|')
+            .any(|e| up.ends_with(e))
 }
+pub(crate) struct Redactor {
+    raw: Vec<(String, String)>,
+    entries: Vec<(String, String)>,
+    regex: Option<regex::bytes::Regex>,
+}
+impl Redactor {
+    pub(crate) fn new(raw: Vec<(String, String)>) -> Self {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for (l, v) in &raw {
+            let w = v.trim();
+            if w.len() >= 12 { pairs.push((l.as_str(), w)); }
+            for p in v.split(['\n', '\r']).map(str::trim) {
+                if p != w && p.len() >= 12 { pairs.push((l.as_str(), p)); }
+            }
+        }
+        pairs.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
+        let mut seen = std::collections::HashSet::with_capacity(pairs.len());
+        let entries: Vec<(String, String)> = pairs
+            .into_iter()
+            .filter(|(_, p)| seen.insert(*p))
+            .map(|(l, p)| (p.to_owned(), format!("[redacted {}]", crate::text::one_line(l))))
+            .collect();
+        let regex = if entries.is_empty() {
+            None
+        } else {
+            let mut pat = String::with_capacity(entries.iter().map(|(s, _)| s.len() + 4).sum());
+            for (i, (s, _)) in entries.iter().enumerate() {
+                if i > 0 { pat.push('|'); }
+                pat.push_str(&regex::escape(s));
+            }
+            regex::bytes::RegexBuilder::new(&pat).unicode(false).build().ok()
+        };
+        Self { raw, entries, regex }
+    }
+    pub(crate) fn credentials_vec(&self) -> Vec<(String, String)> { self.raw.clone() }
+    pub(crate) fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.entries.is_empty() || text.len() < 12 { return text.into(); }
+        if let Some(re) = &self.regex {
+            if !re.is_match(text.as_bytes()) { return text.into(); }
+        }
+        let mut out: Option<String> = None;
+        for (secret, repl) in &self.entries {
+            let cur = out.as_deref().unwrap_or(text);
+            if cur.contains(secret.as_str()) {
+                out = Some(cur.replace(secret.as_str(), repl));
+            }
+        }
+        match out {
+            Some(s) => s.into(),
+            None => text.into(),
+        }
+    }
+}
+static REDACTOR_CACHE: OnceLock<Mutex<Vec<Arc<Redactor>>>> = OnceLock::new();
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
     if found.is_empty() || text.len() < 12 { return text.into(); }
-    let mut hits: Vec<_> = found.iter().flat_map(|(l, v)| {
-        let w = v.trim();
-        std::iter::once(w).chain(v.split(['\n', '\r']).map(str::trim).filter(move |&p| p != w))
-            .filter(|p| p.len() >= 12 && text.contains(p)).map(move |p| (l.as_str(), p))
-    }).collect();
-    if hits.is_empty() { return text.into(); }
-    hits.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let mut out = text.to_owned();
-    for (l, v) in hits { if out.contains(v) { out = out.replace(v, &format!("[redacted {}]", crate::text::one_line(l))); } }
-    out.into()
+    let redactor = {
+        let mut cache = REDACTOR_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.iter().find(|r| r.raw.as_slice() == found) {
+            Arc::clone(hit)
+        } else {
+            let r = Arc::new(Redactor::new(found.to_vec()));
+            if cache.len() >= 4 { cache.remove(0); }
+            cache.push(Arc::clone(&r));
+            r
+        }
+    };
+    redactor.redact(text)
 }
 pub(crate) fn same_server(a: &str, b: &str) -> bool {
     let srv = |u: &str| { let u = reqwest::Url::parse(u.trim()).ok()?; Some((u.scheme().to_string(), u.host_str()?.to_string(), u.port_or_known_default()?)) };
@@ -939,19 +1018,24 @@ mod tests {
         assert_eq!(mk("https://api.example/v1", "zai-org/GLM-5.3", 200_000, None).tariff_cliff_tokens(), None);
         assert_eq!(mk("https://api.example/v1", "deepseek-v4.1", 1_000_000, None).tariff_cliff_tokens(), None);
 
-        // 2. Reasoning models with context_tokens >= 128_000 never step down below 16_384 on step_down_half or CutState::step_down.
+        // 2. Reasoning models with context_tokens >= 128_000 keep 16_384 floor on CutState::step_down,
+        //    and on explicit limit-400 refusal at 16_384 (step_down_half) step down ONCE to 8_192 and remember it (Blind Challenger #14).
         let mut glm = mk("http://v14b-glm-floor.invalid/v1", "zai-org/GLM-5.3", 200_000, Some(ReasoningEffort::High));
         assert_eq!(glm.reasoning_step_down_floor(), 16_384);
         let mut bnd = glm.reply_ceiling;
         assert!(glm.step_down_half(65_536, &mut bnd) && glm.max_tokens == 32_768 && bnd == 32_768);
         assert!(glm.step_down_half(24_000, &mut bnd) && glm.max_tokens == 16_384 && bnd == 16_384);
-        assert!(!glm.step_down_half(16_384, &mut bnd), "must never step below 16_384 floor");
-        assert_eq!((glm.max_tokens, glm.reply_ceiling, glm.reply_room, bnd), (16_384, 16_384, 16_384, 16_384));
+        assert!(glm.step_down_half(16_384, &mut bnd), "explicit 400 at 16_384 steps down once to 8_192");
+        assert_eq!((glm.max_tokens, glm.reply_ceiling, glm.reply_room, bnd), (8_192, 8_192, 8_192, 8_192));
+        assert!(!glm.step_down_half(8_192, &mut bnd), "must never step below 8_192 hard floor on reasoning >=128k");
         let re = mk("http://v14b-glm-floor.invalid/v1", "zai-org/GLM-5.3", 200_000, Some(ReasoningEffort::High));
-        assert_eq!((re.max_tokens, re.reply_ceiling), (16_384, 16_384));
+        assert_eq!((re.max_tokens, re.reply_ceiling), (8_192, 8_192));
 
-        // Always-on open-weight reasoning model (reasoning_effort == None, >=128k) also keeps >=16_384 floor in CutState::step_down.
+        // Always-on open-weight reasoning model (reasoning_effort == None, >=128k) starts at 16_384 ask
+        // and keeps >=16_384 floor in CutState::step_down even when user pinned max_tokens = 4_096.
         let mut glm_auto = mk("http://v14b-glm-cut.invalid/v1", "zai-org/GLM-5.3", 128_000, None);
+        assert_eq!(glm_auto.max_tokens, 16_384);
+        glm_auto.max_tokens = 4_096;
         glm_auto.reply_ceiling = 65_536;
         let mut cs = CutState { raise: 3, base_raise: 3, ..Default::default() };
         assert_eq!(cs.step_down(&mut glm_auto, 1_000, 32_768, 4_096), Some(16_384));
@@ -961,5 +1045,50 @@ mod tests {
         // Small context (<128k) or non-reasoning routes keep floor = 0.
         assert_eq!(mk("http://v14b-sm.invalid/v1", "zai-org/GLM-5.3", 64_000, Some(ReasoningEffort::High)).reasoning_step_down_floor(), 0);
         assert_eq!(mk("http://v14b-nr.invalid/v1", "llama-3-8b", 200_000, None).reasoning_step_down_floor(), 0);
+    }
+
+    #[test]
+    fn v15_qwen4_default_ask_ce2f_secret_names_and_redactor_simd() {
+        let dir = TempDir::new();
+        let mk = |url: &str, model: &str, ctx: usize, eff: Option<ReasoningEffort>, max_tok: usize| {
+            resolve(&Settings { base_url: url.into(), model: model.into(), context_tokens: Some(ctx), reasoning_effort: eff, max_tokens: max_tok, ..Default::default() }, &dir.path().join("none")).unwrap()
+        };
+
+        // 1. qwen4 added to reasoning_step_down_floor() and thinking-by-default models floor initial ask at 16_384.
+        for model in ["Qwen/Qwen4-72B", "qwen4-coder", "zai-org/GLM-5.3", "deepseek-v4"] {
+            let ep = mk("http://v15-qwen4.invalid/v1", model, 256_000, None, Settings::default().max_tokens);
+            assert_eq!(ep.reasoning_step_down_floor(), 16_384, "{model}");
+            assert_eq!(ep.max_tokens, 16_384, "{model} unpinned default ask should start at 16_384");
+        }
+        // User-pinned max_tokens or explicit ReasoningEffort::None is respected.
+        let pinned = mk("http://v15-qwen4-pin.invalid/v1", "qwen4-max", 256_000, None, 6_000);
+        assert_eq!(pinned.max_tokens, 6_000);
+        let eff_none = mk("http://v15-qwen4-none.invalid/v1", "qwen4-max", 256_000, Some(ReasoningEffort::None), Settings::default().max_tokens);
+        assert_eq!(eff_none.max_tokens, 4_096);
+        // Non-thinking model stays at default 4096.
+        let llama = mk("http://v15-llama.invalid/v1", "llama-3-70b", 256_000, None, Settings::default().max_tokens);
+        assert_eq!(llama.max_tokens, 4_096);
+
+        // 2. CE-2F: exact PASSWORD/TOKEN/SECRET and PGPASSWORD suffix match; ordinary env vars do not.
+        for secret in ["PASSWORD", "TOKEN", "SECRET", "PGPASSWORD", "APP_PGPASSWORD", "DB_PASSWORD", "AUTH_TOKEN"] {
+            assert!(secret_name(secret), "expected secret_name({secret}) == true");
+        }
+        for plain in ["PATH", "HOME", "SHELL", "CARGO_HOME", "RUST_LOG", "TOKENIZER_MODE", "SECRETARY_PATH"] {
+            assert!(!secret_name(plain), "expected secret_name({plain}) == false");
+        }
+
+        // 3. Compiled Redactor (Teddy SIMD single-pass): exact parity on metachars, longest-first, and zero-copy miss.
+        let creds = vec![
+            ("SHORT".to_string(), "short-secret-val".to_string()),
+            ("LONG".to_string(), "short-secret-val-longer+regex*[a](b)?".to_string()),
+            ("PGPASSWORD".to_string(), "pgpass-super-secret-99".to_string()),
+        ];
+        let red = Redactor::new(creds.clone());
+        assert!(matches!(red.redact("clean output without secrets"), std::borrow::Cow::Borrowed(_)));
+        let dirty = "url=short-secret-val-longer+regex*[a](b)? and short-secret-val and pgpass-super-secret-99";
+        let got = red.redact(dirty);
+        assert_eq!(got, "url=[redacted LONG] and [redacted SHORT] and [redacted PGPASSWORD]");
+        assert_eq!(redact(dirty, &creds), got);
+        assert!(matches!(redact("clean", &creds), std::borrow::Cow::Borrowed(_)));
     }
 }

@@ -24,56 +24,236 @@ fn parse_tools(tools: &str) -> Result<Arc<ParsedRespTools>, String> {
         Ok(Some((t, a)))
     })
 }
-pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
-    let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
-    let mut cache = client.responses_prefix.lock().unwrap_or_else(|e| e.into_inner());
-    let start = cache.prepare(&origin, u8::from(client.images), messages, &changes);
-    let mut input = Vec::new();
-    for (i, m) in messages.iter().enumerate().skip(start) {
-        let content = m.content.as_deref().unwrap_or_default();
-        if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
-            input.push(json!({"type":"configuration_update","reasoning":{"effort":level}}));
+#[derive(Serialize)]
+struct ReasoningEffortObj {
+    effort: ReasoningEffort,
+}
+#[derive(Serialize)]
+struct ConfigUpdate {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    reasoning: ReasoningEffortObj,
+}
+#[derive(Serialize)]
+struct RespRoleMsg<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+#[derive(Serialize)]
+struct RespFnCall<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    call_id: &'a str,
+    name: &'a str,
+    arguments: &'a str,
+}
+#[derive(Serialize)]
+struct RespFnOutputStr<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    call_id: Option<&'a str>,
+    output: &'a str,
+}
+#[derive(Serialize)]
+struct RespFnOutputVal<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    call_id: Option<&'a str>,
+    output: Value,
+}
+#[derive(Serialize)]
+struct RespTextVerbosity {
+    verbosity: &'static str,
+}
+#[derive(Serialize)]
+struct RespRequestBody<'a> {
+    model: &'a str,
+    store: bool,
+    stream: bool,
+    include: [&'static str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningEffortObj>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<RespTextVerbosity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+}
+fn opt_cow_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Cow<'de, str>>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("any json value") }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> { Ok(Some(Cow::Borrowed(v))) }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(Cow::Owned(v.to_owned()))) }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(Some(Cow::Owned(v))) }
+        fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
         }
-        let mut replayed = false;
-        if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref()) {
-            if let Some(raw) = &m.reasoning_details {
-                let items: Vec<Value> = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Responses reasoning")?;
-                let (mut t, mut cs, mut ok) = (String::new(), Vec::new(), true);
-                for it in &items {
-                    match it["type"].as_str() {
-                        Some("message") => match it["content"].as_array().filter(|_| it["role"] == "assistant") {
-                            Some(ps) => t.push_str(&message_text(ps).0),
-                            None => ok = false,
-                        },
-                        Some("function_call") => cs.push(it),
-                        Some("reasoning") => {}
-                        _ => return Err("invalid Responses reasoning item".into()),
-                    }
-                }
-                let exp = m.tool_calls.as_deref().unwrap_or(&[]);
-                replayed = ok && t == content && cs.len() == exp.len()
-                    && cs.iter().zip(exp).all(|(it, c)| it["call_id"] == c.id && it["name"] == c.function.name && it["arguments"] == c.function.arguments);
-                if replayed { input.extend(items); } else { input.extend(items.into_iter().filter(|it| it["type"] == "reasoning")); }
-            }
-        }
-        if m.role == "tool" {
-            let output = match m.images.as_deref().filter(|_| client.images) {
-                Some(imgs) => image_content_parts(content, "input_text", imgs, |img| json!({"type":"input_image","image_url":img.data_url()})),
-                None => json!(content),
-            };
-            input.push(json!({"type":"function_call_output","call_id":m.tool_call_id,"output":output}));
-        } else if !replayed {
-            if !content.is_empty() {
-                input.push(json!({"role":if m.role == "system" { "developer" } else { &m.role },"content":content}));
-            }
-            for call in m.tool_calls.iter().flatten() {
-                input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
-            }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
         }
     }
-    for it in &input {
-        let dst = if cache.head.is_empty() && cache.bytes.is_empty() && it["role"] == "developer" { &mut cache.head } else { &mut cache.bytes };
-        push_json_elem(dst, &serde_json::to_vec(it).map_err(|_| "cannot serialize Responses request")?);
+    d.deserialize_any(V)
+}
+#[derive(Deserialize)]
+struct RespReplayItem<'a> {
+    #[serde(rename = "type", default, deserialize_with = "opt_cow_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "opt_cow_str")]
+    role: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "opt_cow_str")]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "opt_cow_str")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "opt_cow_str")]
+    arguments: Option<Cow<'a, str>>,
+}
+#[derive(Deserialize)]
+struct RespMsgPart<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "opt_cow_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow_str")]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow_str")]
+    refusal: Option<Cow<'a, str>>,
+}
+fn push_wire_item<T: Serialize>(cache: &mut WirePrefix, is_dev: bool, val: &T) -> Result<(), String> {
+    let dst = if cache.head.is_empty() && cache.bytes.is_empty() && is_dev { &mut cache.head } else { &mut cache.bytes };
+    if !dst.is_empty() { dst.push(b','); }
+    serde_json::to_writer(dst, val).map_err(|_| "cannot serialize Responses request".into())
+}
+#[cfg(test)]
+pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
+    serialize_clean(client, messages, limit, tools, 0)
+}
+pub(super) fn serialize_clean(
+    client: &ChatClient,
+    messages: &[ChatMessage],
+    limit: usize,
+    tools: &str,
+    clean_prefix_len: usize,
+) -> Result<Vec<u8>, String> {
+    let (origin, (effort, changes)) = (client.origin_arc(), client.effort_plan(messages));
+    let mut cache = client.responses_prefix.lock().unwrap_or_else(|e| e.into_inner());
+    let start = cache.prepare_with_clean_prefix(&origin, u8::from(client.images), messages, &changes, clean_prefix_len);
+    let (saved_head, saved_bytes) = (cache.head.len(), cache.bytes.len());
+    let appended: Result<(), String> = (|| {
+        for (i, m) in messages.iter().enumerate().skip(start) {
+            let content = m.content.as_deref().unwrap_or_default();
+            if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
+                push_wire_item(&mut cache, false, &ConfigUpdate {
+                    kind: "configuration_update",
+                    reasoning: ReasoningEffortObj { effort: *level },
+                })?;
+            }
+            let mut replayed = false;
+            if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(origin.as_ref()) {
+                if let Some(raw) = &m.reasoning_details {
+                    let raw_items: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Responses reasoning")?;
+                    let mut parsed = Vec::with_capacity(raw_items.len());
+                    let (mut t, mut cs, mut ok) = (String::new(), Vec::new(), true);
+                    for raw_it in &raw_items {
+                        let it: RespReplayItem<'_> = serde_json::from_str(raw_it.get()).map_err(|_| "invalid stored Responses reasoning")?;
+                        match it.kind.as_deref() {
+                            Some("message") => {
+                                let parts = it.content
+                                    .filter(|_| it.role.as_deref() == Some("assistant"))
+                                    .and_then(|c| serde_json::from_str::<Vec<RespMsgPart<'_>>>(c.get()).ok());
+                                match parts {
+                                    Some(ps) => {
+                                        for p in ps {
+                                            match p.kind.as_deref() {
+                                                Some("output_text") => if let Some(s) = p.text { t.push_str(&s); },
+                                                Some("refusal") => if let Some(s) = p.refusal { t.push_str(&s); },
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    None => ok = false,
+                                }
+                            }
+                            Some("function_call") => cs.push((
+                                it.call_id.clone(),
+                                it.name.clone(),
+                                it.arguments.clone(),
+                            )),
+                            Some("reasoning") => {}
+                            _ => return Err("invalid Responses reasoning item".into()),
+                        }
+                        parsed.push((it.kind.as_deref() == Some("reasoning"), raw_it.get().as_bytes()));
+                    }
+                    let exp = m.tool_calls.as_deref().unwrap_or(&[]);
+                    replayed = ok && t == content && cs.len() == exp.len()
+                        && cs.iter().zip(exp).all(|((id, name, args), c)| {
+                            id.as_deref() == Some(c.id.as_str())
+                                && name.as_deref() == Some(c.function.name.as_str())
+                                && args.as_deref() == Some(c.function.arguments.as_str())
+                        });
+                    for (is_reasoning, raw_bytes) in parsed {
+                        if replayed || is_reasoning {
+                            push_json_elem(&mut cache.bytes, raw_bytes);
+                        }
+                    }
+                }
+            }
+            if m.role == "tool" {
+                match m.images.as_deref().filter(|_| client.images) {
+                    Some(imgs) => {
+                        let output = image_content_parts(content, "input_text", imgs, |img| json!({"type":"input_image","image_url":img.data_url()}));
+                        push_wire_item(&mut cache, false, &RespFnOutputVal {
+                            kind: "function_call_output",
+                            call_id: m.tool_call_id.as_deref(),
+                            output,
+                        })?;
+                    }
+                    None => {
+                        push_wire_item(&mut cache, false, &RespFnOutputStr {
+                            kind: "function_call_output",
+                            call_id: m.tool_call_id.as_deref(),
+                            output: content,
+                        })?;
+                    }
+                }
+            } else if !replayed {
+                if !content.is_empty() {
+                    let is_dev = m.role == "system";
+                    push_wire_item(&mut cache, is_dev, &RespRoleMsg {
+                        role: if is_dev { "developer" } else { &m.role },
+                        content,
+                    })?;
+                }
+                for call in m.tool_calls.iter().flatten() {
+                    push_wire_item(&mut cache, false, &RespFnCall {
+                        kind: "function_call",
+                        call_id: &call.id,
+                        name: &call.function.name,
+                        arguments: &call.function.arguments,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = appended {
+        cache.head.truncate(saved_head);
+        cache.bytes.truncate(saved_bytes);
+        return Err(e);
     }
     cache.fps.extend(messages[start..].iter().map(ChatMessage::wire_fp));
     cache.changes = changes;
@@ -83,15 +263,18 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         || providers::url_host(&client.base_url).is_some_and(|h| h == "api.openai.com" || providers::is_loopback_host(&h, false));
     let in_item = fns.is_some() && openai
         && !providers::TOOLS_FIELD.iter().any(|(h, p)| providers::serves(&client.base_url, &client.model, h, p));
-    let mut body = json!({"model":client.model,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
-    if fns.is_some() { body["parallel_tool_calls"] = json!(true); }
-    if let Some(e) = effort { body["reasoning"] = json!({"effort": e}); }
-    if providers::route_supports_text_verbosity(&client.model) { body["text"] = json!({"verbosity": "low"}); }
-    if let Some(key) = &client.cache_key { body["prompt_cache_key"] = json!(key); }
-    if client.chatgpt.is_none() {
-        body["max_output_tokens"] = json!(limit);
-        if let Some(t) = client.temperature { body["temperature"] = json!(t); }
-    }
+    let body = RespRequestBody {
+        model: &client.model,
+        store: false,
+        stream: true,
+        include: ["reasoning.encrypted_content"],
+        parallel_tool_calls: fns.is_some().then_some(true),
+        reasoning: effort.map(|e| ReasoningEffortObj { effort: e }),
+        text: providers::route_supports_text_verbosity(&client.model).then_some(RespTextVerbosity { verbosity: "low" }),
+        prompt_cache_key: client.cache_key.as_deref(),
+        max_output_tokens: client.chatgpt.is_none().then_some(limit),
+        temperature: client.chatgpt.is_none().then_some(client.temperature).flatten(),
+    };
     let mut out = serde_json::to_vec(&body).map_err(|_| "cannot serialize Responses request")?;
     let mid = if in_item { &fns.unwrap().1[..] } else { &[] };
     let ts = fns.filter(|_| !in_item).map(|(t, _)| &t[..]);
@@ -275,7 +458,8 @@ pub(super) async fn read(
     let mut stream = resp.bytes_stream();
     static DELTA_FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> = std::sync::OnceLock::new();
     let delta_finder = DELTA_FINDER.get_or_init(|| memchr::memmem::Finder::new(b".delta\""));
-    let (mut events, mut output, mut received) = (SseEvents::default(), std::collections::BTreeMap::new(), 0);
+    let (mut events, mut output, mut ready_ids, mut received) =
+        (SseEvents::default(), std::collections::BTreeMap::new(), std::collections::HashSet::<String>::new(), 0);
     loop {
         match feed_sse(&mut stream, &mut events, cancelled, idle, &mut received, "Responses stream ended before response.completed").await {
             SseFeed::Fed => {}
@@ -311,9 +495,30 @@ pub(super) async fn read(
                         return (result, failed(&json!({"message":"Responses output item lacks an index"})));
                     };
                     *partial = true;
-                    if output.insert(idx, ev["item"].take()).is_some() {
+                    let item = ev["item"].take();
+                    if output.contains_key(&idx) {
                         return (result, failed(&json!({"message":"Responses returned a duplicate output index"})));
                     }
+                    if item["type"].as_str() == Some("function_call")
+                        && item.get("status").is_none_or(|s| s.is_null() || s == "completed")
+                        && item.get("namespace").is_none_or(Value::is_null)
+                    {
+                        if let (Some(id), Some(name), Some(args)) = (
+                            item["call_id"].as_str(),
+                            item["name"].as_str(),
+                            item["arguments"].as_str(),
+                        ) {
+                            if ready_ids.len() < MAX_TOOL_CALLS
+                                && !ready_ids.contains(id)
+                            {
+                                if let Some(tc) = try_ready_tool_call(id, name, args) {
+                                    ready_ids.insert(id.to_owned());
+                                    on_delta(StreamDelta::ToolCallReady(tc));
+                                }
+                            }
+                        }
+                    }
+                    output.insert(idx, item);
                 }
                 Some("response.completed") => {
                     let mut r = ev["response"].take();

@@ -28,6 +28,7 @@ impl TokenBatcher {
             StreamDelta::Reasoning(t) => self.thinking.push_str(&t),
             StreamDelta::ThoughtRepresentationRefused => { self.thought_refused = true; return; }
             StreamDelta::Usage(usage) => return self.resent.push(usage),
+            StreamDelta::ToolCallReady(_) => return,
             StreamDelta::Retry { attempt, max_attempts, reason } => {
                 self.flush();
                 self.core.send_agent(&self.session_id, AgentEvent::Retry { attempt, max_attempts, reason });

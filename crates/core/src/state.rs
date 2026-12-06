@@ -66,6 +66,8 @@ pub struct Core {
     run_only: Mutex<Option<RunOnly>>,
     pub(crate) event_log: Mutex<crate::sessions::EventLog>,
     pub(crate) tool_starts: Mutex<HashMap<(String, String), std::time::Instant>>,
+    pub(crate) sent_lens: Mutex<HashMap<String, usize>>,
+    redactor_cache: Mutex<Option<(Option<String>, Arc<crate::providers::Redactor>)>>,
     events: mpsc::UnboundedSender<AgentEventEnvelope>,
 }
 #[derive(Default)]
@@ -216,6 +218,8 @@ impl Core {
             run_only: Mutex::new(None),
             event_log: Default::default(),
             tool_starts: Default::default(),
+            sent_lens: Default::default(),
+            redactor_cache: Default::default(),
             events,
         })
     }
@@ -273,6 +277,7 @@ impl Core {
         if let Some((_, next)) = held {
             *run_only = Some(next);
         }
+        self.invalidate_redactor();
         Ok(persisted)
     }
     pub fn apply_key_flags(&self, flags: &crate::config::KeyFlags) -> Result<crate::config::Applied, String> {
@@ -291,7 +296,40 @@ impl Core {
         }
         *lock(&self.run_only) = RunOnly::new(file, run.clone(), &applied);
         *live = run;
+        self.invalidate_redactor();
         Ok(applied)
+    }
+    pub(crate) fn invalidate_redactor(&self) {
+        *lock(&self.redactor_cache) = None;
+    }
+    pub(crate) fn redactor(&self) -> Arc<crate::providers::Redactor> {
+        let key = lock(&self.settings).api_key.clone();
+        {
+            let cache = lock(&self.redactor_cache);
+            if let Some((ref k, ref r)) = *cache {
+                if *k == key {
+                    return Arc::clone(r);
+                }
+            }
+        }
+        let r = Arc::new(crate::providers::Redactor::new(crate::providers::credentials(key.as_deref(), &self.data_dir)));
+        *lock(&self.redactor_cache) = Some((key, Arc::clone(&r)));
+        r
+    }
+    pub(crate) fn refresh_redactor(&self) -> Arc<crate::providers::Redactor> {
+        let key = lock(&self.settings).api_key.clone();
+        let r = Arc::new(crate::providers::Redactor::new(crate::providers::credentials(key.as_deref(), &self.data_dir)));
+        *lock(&self.redactor_cache) = Some((key, Arc::clone(&r)));
+        r
+    }
+    pub(crate) fn set_sent_len(&self, session_id: &str, len: usize) {
+        lock(&self.sent_lens).insert(session_id.to_string(), len);
+    }
+    pub(crate) fn sent_len(&self, session_id: &str) -> usize {
+        lock(&self.sent_lens).get(session_id).copied().unwrap_or(0)
+    }
+    pub(crate) fn clear_sent_len(&self, session_id: &str) {
+        lock(&self.sent_lens).remove(session_id);
     }
     pub fn run_only(&self, key: &str) -> bool {
         lock(&self.run_only).as_ref().is_some_and(|r| r.keys.contains(&key))
@@ -309,8 +347,7 @@ impl Core {
     pub fn send_agent(&self, session_id: &str, mut event: AgentEvent) {
         if let AgentEvent::ToolStart { call_id, name, .. } = &event {
             if name == "bash" {
-                let key = self.settings.lock().unwrap().api_key.clone();
-                let found = crate::providers::credentials(key.as_deref(), &self.data_dir);
+                let found = self.redactor().credentials_vec();
                 let p = crate::execution::Progress { events: self.events.clone(), ids: (session_id.into(), call_id.clone()), found, seen: Mutex::default() };
                 if let Some(t) = self.cancel_flags.lock().unwrap().get(session_id) { t.progress.lock().unwrap().insert(call_id.clone(), p); }
             }
