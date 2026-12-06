@@ -411,7 +411,7 @@ pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'stat
     let first = popup
         .selected
         .saturating_sub(visible - 1)
-        .min(popup.total_matches - visible);
+        .min(popup.items.len().saturating_sub(visible));
     let mut lines = Vec::with_capacity(visible);
     for (i, item) in popup.items.iter().enumerate().skip(first).take(visible) {
         let selected = i == popup.selected;
@@ -525,5 +525,43 @@ mod tests {
                 for first in [true, false] { assert_eq!(trigger(line, col, first), trig_ref(line, col, first)); }
             }
         }
+    }
+
+    #[test]
+    fn render_lines_bounds_scroll_to_items_len_without_underflow() {
+        let mk_items = |n: usize| -> Vec<Item> {
+            (0..n)
+                .map(|i| Item {
+                    insert: format!("@f{i} "),
+                    label: format!("f{i}.rs"),
+                    detail: String::new(),
+                    submits: false,
+                })
+                .collect()
+        };
+
+        // total_matches < visible must not underflow.
+        let under = Popup {
+            kind: Kind::File,
+            items: mk_items(4),
+            selected: 3,
+            token_start: 0,
+            token_len: 1,
+            total_matches: 1,
+        };
+        let lines = render_lines(&under, 40, false);
+        assert_eq!(lines.len(), 4);
+
+        // total_matches > items.len() with high selected must still slice within items.
+        let capped = Popup {
+            kind: Kind::File,
+            items: mk_items(MAX_VISIBLE * 3),
+            selected: 50,
+            token_start: 0,
+            token_len: 1,
+            total_matches: 100,
+        };
+        let lines = render_lines(&capped, 40, false);
+        assert_eq!(lines.len(), MAX_VISIBLE + 1);
     }
 }

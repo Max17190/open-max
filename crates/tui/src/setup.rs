@@ -72,9 +72,17 @@ pub(crate) fn matching<'a>(choices: &'a [Choice], typed: &str) -> Vec<&'a Choice
         .collect()
 }
 
+/// Whether `c` is forbidden in a single-line setup field (control chars plus
+/// Unicode Line/Paragraph Separators).
+pub(crate) fn is_disallowed_line_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Whether the wizard takes `pasted` into an answer `held` bytes long.
 pub(crate) fn pastes(held: usize, pasted: &str) -> bool {
-    held + pasted.trim().len() <= 4096 && !pasted.trim().chars().any(char::is_control)
+    held + pasted.trim().len() <= 4096
+        && !pasted.trim().chars().any(is_disallowed_line_char)
+        && !pasted.chars().any(|c| matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 pub(crate) fn has_terminal() -> bool {
@@ -754,7 +762,7 @@ fn parse_catalog(bytes: &[u8], openai: bool) -> Result<Vec<Value>, String> {
         .filter(|m| {
             m["id"].as_str().is_some_and(|id| {
                 (1..=256).contains(&id.len())
-                    && !id.chars().any(char::is_control)
+                    && !id.chars().any(is_disallowed_line_char)
                     && (!openai || openai_response_model(id))
             })
         })
@@ -1045,7 +1053,7 @@ impl Prompts {
                             text.pop();
                             selected = 0;
                         }
-                        KeyCode::Char(c) if plain && !c.is_control() && text.len() < 4096 => {
+                        KeyCode::Char(c) if plain && !is_disallowed_line_char(c) && text.len() < 4096 => {
                             text.push(c);
                             selected = 0;
                         }
@@ -1059,5 +1067,42 @@ impl Prompts {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod line_separator_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unicode_line_and_paragraph_separators_in_single_line_fields() {
+        assert!(is_disallowed_line_char('\u{2028}'));
+        assert!(is_disallowed_line_char('\u{2029}'));
+        assert!(!is_disallowed_line_char(' '));
+
+        for bad in [
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{2028}",
+            "\u{2029}",
+            "abc\u{2028}",
+            "abc\u{2029}",
+        ] {
+            assert!(!pastes(0, bad), "expected pastes to reject {bad:?}");
+        }
+        assert!(pastes(0, "  https://api.example.com/v1\n"));
+
+        let catalog = json!({
+            "data": [
+                {"id": "bad\u{2028}model"},
+                {"id": "bad\u{2029}model"},
+                {"id": "good-model"},
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_catalog(catalog.as_bytes(), false).unwrap(),
+            vec![json!({"id": "good-model"})]
+        );
     }
 }

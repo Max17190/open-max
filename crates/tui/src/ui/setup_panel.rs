@@ -298,7 +298,9 @@ impl SetupPanel {
         });
         let _ = self.cancel.send(true);
         let (rx, cancel, task) = (self.again)(replay);
-        self.left = Some(std::mem::replace(&mut self.task, task));
+        if let Some(left) = self.left.replace(std::mem::replace(&mut self.task, task)) {
+            left.abort();
+        }
         (self.rx, self.cancel) = (rx, cancel);
         (self.ask, self.progress, self.notice, self.sent) = (None, None, None, Some(Instant::now()));
         self.text.clear();
@@ -440,9 +442,12 @@ impl SetupPanel {
             }
             KeyCode::Char('w') if ctrl => {
                 let kept = self.text[..self.cursor].trim_end();
-                self.cut(kept.rfind(char::is_whitespace).map_or(0, |at| at + 1));
+                self.cut(
+                    kept.rfind(char::is_whitespace)
+                        .map_or(0, |at| at + kept[at..].chars().next().map_or(0, char::len_utf8)),
+                );
             }
-            KeyCode::Char(c) if plain && !c.is_control() && self.text.len() < 4096 => self.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Char(c) if plain && !setup::is_disallowed_line_char(c) && self.text.len() < 4096 => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
         Key::Stay
@@ -462,6 +467,9 @@ impl SetupPanel {
 impl Drop for SetupPanel {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(left) = self.left.take() {
+            left.abort();
+        }
     }
 }
 
@@ -956,5 +964,103 @@ mod tests {
 
     fn panel_of(first: Wizard, action: Action) -> (SetupPanel, Replays) {
         panel(action, vec![first])
+    }
+
+    #[tokio::test]
+    async fn ctrl_w_multibyte_whitespace_and_unicode_line_separators() {
+        let (first, tx, _asked, _end) = wizard();
+        let (mut panel, _replays) = panel_of(first, Action::Login);
+        let (q, _ans) = ask("API base URL", false, None, None);
+        tx.send(q).unwrap();
+        assert!(panel.next().await.is_none());
+
+        for (input, after_ctrl_w) in [
+            ("a\u{00A0}b", "a\u{00A0}"),
+            ("\u{3000}", ""),
+            ("a\u{3000}b", "a\u{3000}"),
+            ("a\u{00A0}b\u{00A0}", "a\u{00A0}"),
+        ] {
+            assert_eq!(panel.key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL)), Key::Stay);
+            typed(&mut panel, input);
+            assert_eq!(panel.key(KeyEvent::new(Char('w'), KeyModifiers::CONTROL)), Key::Stay);
+            assert_eq!(panel.text, after_ctrl_w, "input={input:?}");
+            assert_eq!(panel.cursor, panel.text.len());
+        }
+
+        // Line/paragraph separators must be refused both via key press and paste.
+        assert_eq!(panel.key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL)), Key::Stay);
+        assert_eq!(panel.key(KeyEvent::from(Char('\u{2028}'))), Key::Stay);
+        assert_eq!(panel.key(KeyEvent::from(Char('\u{2029}'))), Key::Stay);
+        assert!(panel.text.is_empty());
+        panel.paste("a\u{2028}b");
+        assert!(panel.text.is_empty() && panel.notice.is_some());
+        panel.paste("a\u{2029}b");
+        assert!(panel.text.is_empty() && panel.notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn back_and_drop_abort_leftover_wizard_tasks() {
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        fn hanging_wizard() -> (Wizard, mpsc::UnboundedSender<PanelMsg>, oneshot::Receiver<()>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (cancel, _asked) = watch::channel(false);
+            let (drop_tx, drop_rx) = oneshot::channel();
+            let guard = DropSignal(Some(drop_tx));
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<Ended>().await
+            });
+            ((rx, cancel, task), tx, drop_rx)
+        }
+
+        let (w1, tx1, dropped1) = hanging_wizard();
+        let (w2, tx2, dropped2) = hanging_wizard();
+        let (w3, _tx3, dropped3) = hanging_wizard();
+        // Let all spawned tasks start polling so we verify aborting live pending tasks.
+        tokio::task::yield_now().await;
+        let (mut panel, _replays) = panel(Action::Login, vec![w1, w2, w3]);
+
+        // Answer two questions so we can step back twice without waiting for w1 to exit.
+        let (q1, _a1) = ask("Connect a provider", false, Some(&["custom"]), None);
+        tx1.send(q1).unwrap();
+        assert!(panel.next().await.is_none());
+        assert_eq!(panel.key(KeyEvent::from(Enter)), Key::Sent);
+        let (q2, _a2) = ask("API base URL", false, None, None);
+        tx1.send(q2).unwrap();
+        assert!(panel.next().await.is_none());
+        typed(&mut panel, "http://localhost:1/v1");
+        assert_eq!(panel.key(KeyEvent::from(Enter)), Key::Sent);
+
+        // First Esc moves w1 into self.left and starts w2.
+        assert_eq!(panel.key(KeyEvent::from(Esc)), Key::Sent);
+        // Receive a question on w2 and step back again while w1 is still pending in self.left.
+        let (q2b, _a2b) = ask("API base URL", false, None, None);
+        tx2.send(q2b).unwrap();
+        assert!(panel.next().await.is_none());
+        assert_eq!(panel.key(KeyEvent::from(Esc)), Key::Sent);
+
+        // w1 must be aborted when overwritten in self.left.
+        tokio::time::timeout(Duration::from_secs(1), dropped1)
+            .await
+            .expect("replaced self.left task must be aborted")
+            .unwrap();
+
+        // Dropping the panel must abort BOTH self.task (w3) and self.left (w2).
+        drop(panel);
+        tokio::time::timeout(Duration::from_secs(1), dropped2)
+            .await
+            .expect("self.left task must be aborted on Drop")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), dropped3)
+            .await
+            .expect("self.task must be aborted on Drop")
+            .unwrap();
     }
 }
