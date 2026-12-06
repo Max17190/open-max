@@ -51,7 +51,8 @@ cd ~/code/my-app
 openmax
 ```
 
-On first setup, API login saves the model you choose as the default. After
+On first setup, API login saves the model you choose as the default, and
+keeps the other models the server lists with a context window. After
 browser sign-in, choose a model with `/model`. You can use `/model` to change
 your selection later. Once a model is selected, describe a task.
 

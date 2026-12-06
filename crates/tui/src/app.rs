@@ -321,7 +321,6 @@ struct TurnAux {
     approval_hits: [Option<Rect>; 3],
     starting: Option<Starting>,
     early_events: Vec<AgentEventEnvelope>,
-    stream_chars: usize,
     scroll_search_last: Option<String>,
 }
 struct Starting {
@@ -371,6 +370,7 @@ struct ChromeCache {
     start_seq: u64,
     deleted_while_starting: Vec<String>,
     term_focus: Option<bool>,
+    effort_stepped: Option<&'static str>,
 }
 pub struct App {
     core: Arc<Core>,
@@ -398,6 +398,9 @@ pub struct App {
     show_thinking: bool,
     turn_started: Option<Instant>,
     first_token: Option<Instant>,
+    stream_chars: usize,
+    last_token: Option<Instant>,
+    stream_time: Duration,
     pending_approval: Option<(String, String, String, String, Vec<String>)>,
     cache_pct: Option<u8>,
     spinner_i: usize,
@@ -663,6 +666,9 @@ impl App {
             show_thinking: false,
             turn_started: None,
             first_token: None,
+            stream_chars: 0,
+            last_token: None,
+            stream_time: Duration::ZERO,
             pending_approval: None,
             cache_pct: None,
             spinner_i: 0,
@@ -873,7 +879,8 @@ impl App {
         (self.running, self.compacting, self.flush_queue) = (false, false, false);
         self.clear_live_tail();
         (self.tail, self.aux) = (TailState::default(), TurnAux::default());
-        (self.turn_started, self.first_token) = (None, None);
+        (self.turn_started, self.first_token, self.stream_chars) = (None, None, 0);
+        (self.last_token, self.stream_time) = (None, Duration::ZERO);
         (self.pending_approval, self.model_picker, self.cache_pct) = (None, None, None);
         (self.completion, self.history_search, self.scroll_search) = (None, None, None);
         self.focus = Focus::Composer;
@@ -1090,6 +1097,9 @@ impl App {
     async fn on_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.chrome.effort_stepped.take().is_some() {
+            self.dirty.mark_chrome();
+        }
         let del = self.mode == Mode::Sessions
             && self
                 .sessions_panel
@@ -1295,9 +1305,10 @@ impl App {
             let next = lvls[i];
             let eff = config::ReasoningEffort::parse(next).unwrap_or_default();
             match self.core.set_reasoning_effort(eff, false) {
-                Ok(_) => self.note(&format!("reasoning effort {next} for this session")),
+                Ok(_) => self.chrome.effort_stepped = Some(next),
                 Err(e) => self.error(&e),
             }
+            self.dirty.mark_chrome();
             self.refresh_connection();
             return Ok(());
         }
@@ -2141,8 +2152,9 @@ impl App {
         };
         (self.aux.starting, self.running) = (Some(st), true);
         self.set_presence(Presence::Working);
-        (self.turn_started, self.first_token) = (Some(Instant::now()), None);
-        (self.aux.pending_submit, self.aux.stream_chars) = (Some(text), 0);
+        self.aux.pending_submit = Some(text);
+        (self.turn_started, self.first_token, self.stream_chars) = (Some(Instant::now()), None, 0);
+        (self.last_token, self.stream_time) = (None, Duration::ZERO);
         self.clear_live_tail();
         self.dirty.mark_chat();
     }
@@ -2788,12 +2800,18 @@ impl App {
     }
     fn on_agent_event(&mut self, event: AgentEvent) {
         use AgentEvent::*;
+        if !matches!(event, Token { .. } | Thinking { .. }) {
+            self.last_token = None;
+        }
         match event {
             Token { ref text } | Thinking { ref text } => {
                 let now = Instant::now();
                 self.aux.reply_wait = Some(now);
                 self.first_token.get_or_insert(now);
-                self.aux.stream_chars += text.len();
+                if let Some(last) = self.last_token.replace(now) {
+                    self.stream_time += now.saturating_duration_since(last);
+                    self.stream_chars += text.len();
+                }
                 if matches!(event, Token { .. }) {
                     self.stream_text.push_str(text);
                 } else {
@@ -3408,7 +3426,7 @@ impl App {
                 .filter(|q| *q >= REPLY_QUIET_AFTER);
             if let Some(q) = silent {
                 let _ = write!(meta, " · no reply text for {}s", q.as_secs());
-            } else if toks > 0.0 {
+            } else if toks > 0.0 && self.last_token.is_some() {
                 let _ = write!(meta, " · {toks:.0} tok/s");
             }
             if silent.is_none() && self.thinking_chars > 0 && self.stream_text.is_empty() {
@@ -3426,11 +3444,11 @@ impl App {
         self.tail.len()
     }
     fn tok_per_sec(&self) -> f64 {
-        let secs = self.first_token.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let secs = self.stream_time.as_secs_f64();
         if secs < 0.5 {
             0.0
         } else {
-            (self.aux.stream_chars as f64 / 4.0) / secs
+            (self.stream_chars as f64 / 4.0) / secs
         }
     }
     fn draw_status(&mut self, frame: &mut Frame, area: Rect) {
@@ -3494,6 +3512,9 @@ impl App {
         (&self.chrome.status_line).render(area, frame.buffer_mut());
     }
     fn status_hint(&self) -> std::borrow::Cow<'static, str> {
+        if let (Some(level), None) = (self.chrome.effort_stepped, &self.pending_approval) {
+            return format!("effort {level} for this session · /effort saves").into();
+        }
         let scroll = self.focus == Focus::Scrollback;
         let s: &'static str = match () {
             _ if self.composer.has_selection() => "ctrl+c copy selection · esc clear",

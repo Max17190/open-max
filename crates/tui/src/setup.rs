@@ -391,6 +391,13 @@ async fn flow(
         .as_array_mut()
         .ok_or("provider models must be an array")?;
     record_model(cat, &model, win, meta, inh);
+    for other in &models {
+        if let (Some(id), Some(w)) = (other["id"].as_str(), reported_window(other)) {
+            if !cat.iter().any(|kept| kept["id"] == id) {
+                record_model(cat, id, w, other, inh);
+            }
+        }
+    }
     obj.insert("base_url".into(), json!(base));
     let keyless = key.is_empty();
     if saved.as_deref() != Some(key.as_str()) {

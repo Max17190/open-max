@@ -11,7 +11,7 @@ Run `openmax` inside your project directory (`openmax "prompt"` sends an initial
 | Mouse drag · 2x/3x click | Select text · select word / logical line |
 | **Ctrl+C** · **y** (transcript) | Copy selection; without selection, **Ctrl+C** clears idle prompt (2x quits) or cancels turn |
 | Click in prompt · Wheel | Place cursor in wrapped draft · scroll transcript (or draft over prompt) |
-| **Shift+Tab** | Step reasoning effort up for this session only (unsaved; first press = `high`; wraps to default); in pickers, previous row |
+| **Shift+Tab** | Step reasoning effort up for this session only (unsaved; first press = `high`; wraps to default); the status line shows the level; in pickers, previous row |
 | **Esc** | Clear selection -> close menu -> cancel turn -> return to composer |
 | **Ctrl+R** | Search per-project prompt history |
 | Approval card | **y** allow once; **n**/**Esc** deny; **a** then **y** confirm `auto` for project (300 ms display/key guard, 400 ms click guard, ignores key-repeat; other typing/paste stays in prompt) |

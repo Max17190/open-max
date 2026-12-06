@@ -585,6 +585,27 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
         assert!(String::from_utf8_lossy(&s.out[left..]).contains("project remains untrusted"));
     }
 
+    // A paste is not a pause: a letter that comes with it chooses nothing.
+    let mut s = asked("ask-paste-then", b"");
+    s.pump_ms(500);
+    s.write(b"\x1b[200~pasted\x1b[201~y\r");
+    assert!(s.wait_exit(5).and_then(|e| e.code()) == Some(3) && !trusted(&s));
+
+    // A second thought after a pause chooses again; letters in a run do not.
+    let mut s = asked("ask-again", b"");
+    s.write(b"a");
+    s.see("▸ a  Yes, ask");
+    s.pump_ms(500);
+    s.write(b"r");
+    s.see("▸ r  Yes, readonly");
+    s.write(b"ya");
+    s.see("▸ n  No");
+    s.pump_ms(500);
+    s.write(b"a\r");
+    let shown = s.see("stub-model  ask");
+    assert!(shown.contains("READY") && trusted(&s), "{shown}");
+    s.quit();
+
     let mut s = asked("ask-yes", b"");
     s.write(b"y");
     assert!(s.see("▸ y  Yes, auto").contains("  n  No") && !trusted(&s));
@@ -622,7 +643,7 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
         s.see(shown);
     };
     let key = format!("$fixture-hidden-key{}", "x".repeat(4096 - 19));
-    let cat1 = r#"{"data":[{"id":"fixture-model","context_window":32768},{"id":"other-model","context_window":65536}]}"#;
+    let cat1 = r#"{"data":[{"id":"fixture-model","context_window":32768},{"id":"other-model","context_window":65536},{"id":"previous-model","context_window":131072}]}"#;
     let srv = Server::json(&[("200 OK", cat1)]);
     let base = srv.url.clone();
     let mut s = Session::spawn_home("provider-setup", 80, 24, |dir, cmd, term, _| {
@@ -657,7 +678,7 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
     );
     s.write_bounded(paste.as_bytes());
     let models = s.see("Choose a model");
-    assert!(models.contains("✓ API key") && models.contains("fixture-model  32k context") && models.contains("Connected: 2 models available."));
+    assert!(models.contains("✓ API key") && models.contains("fixture-model   32k context") && models.contains("Connected: 3 models available."), "{models}");
     // A list filters by its names, not by what is said beside them.
     s.write(b"x");
     assert!(!s.see("⌕ x").contains("other-model"));
@@ -679,6 +700,14 @@ fn provider_setup_hides_keys_and_never_leaves_the_tui() {
     let hdr = srv.headers.lock().unwrap()[0].to_ascii_lowercase();
     assert!(hdr.contains(&format!("authorization: bearer {key}\r\n")));
     s.see("Saved connection fixture.");
+    // The other model the server listed is kept with its window. One
+    // already in the catalog stays as written, though the server lists it
+    // with another window. /model switches to either.
+    assert!(ms.iter().any(|m| m["id"] == "other-model" && m["context_tokens"] == 65536));
+    assert!(ms.iter().any(|m| m["id"] == "previous-model" && m["context_tokens"] == 16384));
+    s.write(b"/model other-model\r");
+    s.see("model set to other-model");
+    assert_eq!(open_max_core::config::load(&s.ws.data).unwrap().model, "other-model");
 
     // Disconnecting the provider in use leaves no selection pointing at it.
     begin(&mut s, "/logout fixture", "Disconnect fixture?");
@@ -1250,6 +1279,17 @@ fn permissions_and_effort_pickers_keep_project_and_run_scopes_separate() {
         ]);
     });
     s.boot();
+    // The effort key answers in the status line and writes nothing into
+    // the conversation; the next key brings the usual hint back.
+    s.write(b"\x1b[Z");
+    let stepped = s.see("effort high for this session");
+    assert!(stepped.contains("transient · high") && !stepped.contains("reasoning effort"), "{stepped}");
+    s.write(b"\x1b[Z");
+    s.see("effort xhigh for this session");
+    s.write(b"x");
+    let typed = s.see("/help keys and commands");
+    assert!(typed.contains("transient · xhigh") && !typed.contains("for this session"), "{typed}");
+    s.write(b"\x7f");
     s.write(b"/effort default\r");
     s.see("requested: default");
     let cfg = s.ws.json_data("settings.json");
@@ -1507,9 +1547,8 @@ fn the_approval_card_shows_the_whole_call_before_it_can_be_approved() {
     s.write(b"y");
     let held = s.see("the card has not shown all of what this call runs");
     assert!(held.contains("Allow once"), "{held}");
-    // The end of the call is two pages on. Page keys that arrive together
-    // stop at the first row not yet drawn, so none is passed over.
-    s.write(b"\x1b[6~\x1b[6~\x1b[6~");
+    // The end of the call is two pages on; a page in between is not skipped.
+    s.write(b"\x1b[6~");
     let middle = s.see("rows 16-30 of 40");
     assert!(middle.contains("read to the end to allow"), "{middle}");
     s.pump_ms(400);
