@@ -746,12 +746,86 @@ fn parse_git_head(head_path: &Path) -> Option<String> {
         Some(format!("git:@{}", &line[..7]))
     } else { None }
 }
+const GIT_DIRTY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn wait_cmd_bounded(mut child: std::process::Child, timeout: std::time::Duration) -> Option<(std::process::ExitStatus, bool)> {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stdout = child.stdout.take()?;
+    let mut has_out = false;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stdout.as_raw_fd();
+        let mut buf = [0u8; 4096];
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let ms = rem.as_millis().max(1).min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                break;
+            }
+            if r == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            if pfd.revents & libc::POLLIN != 0 {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => has_out = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut buf = [0u8; 1];
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(st)) = child.try_wait() {
+                has_out = stdout.read(&mut buf).is_ok_and(|n| n > 0);
+                return Some((st, has_out));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    drop(stdout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some((st, has_out)),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(1)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn git_tracked_dirty(project_root: &Path, git_dir: &Path) -> bool {
     if !git_dir.join("index").is_file() { return false; }
-    let Ok(out) = crate::compaction::git_cmd(project_root, &["status", "--porcelain=v1", "--untracked-files=no"]).output() else {
+    let Ok(child) = crate::compaction::git_cmd(project_root, &["status", "--porcelain=v1", "--untracked-files=no"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    else {
         return false;
     };
-    out.status.success() && !out.stdout.is_empty()
+    wait_cmd_bounded(child, GIT_DIRTY_TIMEOUT).is_some_and(|(st, has_out)| st.success() && has_out)
 }
 fn finish_git_hint(project_root: &Path, git_dir: &Path, mut hint: String) -> String {
     if git_tracked_dirty(project_root, git_dir) { hint.push('*'); }
@@ -1490,5 +1564,37 @@ pub(crate) mod tests {
         // Modifying tracked file MUST append `*` -> `git:main*`!
         std::fs::write(git_p.join("a.txt"), "v2\n").unwrap();
         assert_eq!(git_head_hint_in(git_p.path(), None).as_deref(), Some("git:main*"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v15_bc17c_git_tracked_dirty_bounded_timeout_and_large_stdout() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // 1. Slow subprocess is killed within GIT_DIRTY_TIMEOUT (~100ms) and returns None (never stalls startup).
+        let child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let t0 = Instant::now();
+        let res = wait_cmd_bounded(child, GIT_DIRTY_TIMEOUT);
+        let elapsed = t0.elapsed();
+        assert!(res.is_none(), "timed-out child must return None");
+        assert!(elapsed < Duration::from_millis(500), "wait_cmd_bounded stalled for {elapsed:?}");
+
+        // 2. Large (>128 KiB) stdout completes without pipe deadlock and reports has_out=true.
+        let big_child = Command::new("sh")
+            .args(["-c", "head -c 131072 /dev/zero | tr '\\0' 'M'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (st, has_out) = wait_cmd_bounded(big_child, Duration::from_secs(2)).expect("large stdout must finish");
+        assert!(st.success() && has_out);
     }
 }
