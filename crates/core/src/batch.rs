@@ -339,6 +339,126 @@ fn approval_detail(args: &Value) -> String {
     let raw = args.to_string();
     if matches!(raw.as_str(), "null" | "{}") { String::new() } else { raw.chars().take(160).collect() }
 }
+#[cfg(test)]
+type EagerLog = std::sync::Mutex<Vec<(PathBuf, String, &'static str, Instant)>>;
+#[cfg(test)]
+static EAGER_EVENTS: std::sync::LazyLock<EagerLog> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+type EagerNotifyList = std::sync::Mutex<Vec<(PathBuf, String, Arc<tokio::sync::Notify>)>>;
+#[cfg(test)]
+static EAGER_DONE_NOTIFY: std::sync::LazyLock<EagerNotifyList> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+fn record_eager_event(root: &Path, id: &str, kind: &'static str) {
+    crate::lock(&EAGER_EVENTS).push((root.to_path_buf(), id.to_owned(), kind, Instant::now()));
+    if kind == "done" {
+        let hits: Vec<Arc<tokio::sync::Notify>> = crate::lock(&EAGER_DONE_NOTIFY)
+            .iter()
+            .filter(|(r, cid, _)| r == root && cid == id)
+            .map(|(_, _, n)| n.clone())
+            .collect();
+        for n in hits { n.notify_waiters(); }
+    }
+}
+pub(crate) fn perms_files_stamp(data_dir: &Path, root: &Path) -> [Option<tools::StatStamp>; 4] {
+    let st = |p: PathBuf| std::fs::metadata(&p).ok().and_then(|m| tools::raw_fd_stamp(&m));
+    [
+        st(root.join(".openmax/permissions.toml")),
+        st(root.join(".openmax/permissions.json")),
+        st(data_dir.join("permissions.toml")),
+        st(data_dir.join("permissions.json")),
+    ]
+}
+pub(crate) fn check_eager_readonly(
+    perms: &TurnPermissions, name: &str, args: &Value, _mode: ApprovalMode, root: &Path, canon: &Path,
+) -> bool {
+    if !matches!(name, "read_file" | "grep" | "glob" | "list_dir") { return false; }
+    let dec = tools::evaluate_permissions(perms, name, args);
+    if matches!(dec, PermissionDecision::Deny { .. } | PermissionDecision::Ask) { return false; }
+    let explicit_allow = matches!(dec, PermissionDecision::Allow);
+    let in_root = |p: &str| tools::resolve_with_canon(root, canon, p).is_ok();
+    match name {
+        "read_file" => {
+            let ps = tools::read_target_paths(args);
+            !ps.is_empty() && (explicit_allow || ps.iter().all(|p| in_root(p)))
+        }
+        "list_dir" | "glob" => args["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .is_none_or(|p| explicit_allow || in_root(p)),
+        "grep" => match args.get("path") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) if s.trim().is_empty() => true,
+            Some(Value::String(s)) => explicit_allow || in_root(s),
+            Some(Value::Array(arr)) => arr.iter().all(|v| v.as_str().is_some_and(|s| s.trim().is_empty() || explicit_allow || in_root(s))),
+            Some(_) => false,
+        },
+        _ => false,
+    }
+}
+#[derive(Default)]
+pub(crate) struct EagerPool {
+    tasks: std::collections::HashMap<(String, String, String), tokio::task::JoinHandle<ToolOutcome>>,
+    max_tasks: usize,
+    saw_mutating: bool,
+    #[cfg(test)]
+    test_root: Option<PathBuf>,
+}
+impl EagerPool {
+    pub(crate) fn new(max_parallel_tools: usize) -> Self {
+        Self { tasks: std::collections::HashMap::new(), max_tasks: parallel_tool_limit(max_parallel_tools).min(8), saw_mutating: false, #[cfg(test)] test_root: None }
+    }
+    pub(crate) fn abort_all(&mut self) {
+        for ((_id, _, _), jh) in self.tasks.drain() {
+            #[cfg(test)]
+            if let Some(r) = self.test_root.as_deref() { record_eager_event(r, &_id, "aborted"); }
+            jh.abort();
+        }
+        self.saw_mutating = false;
+    }
+    pub(crate) fn take(&mut self, call_id: &str, name: &str, args: &str) -> Option<tokio::task::JoinHandle<ToolOutcome>> {
+        self.tasks.remove(&(call_id.to_owned(), name.to_owned(), args.to_owned()))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_tool_call_ready(
+        &mut self, tc: ToolCall, perms: &TurnPermissions, mode: ApprovalMode, root: &Path, canon: &Path,
+        rc: &tools::ReadCache, caps: tools::OutputCaps, cancel: &Arc<CancelToken>,
+    ) {
+        if !matches!(tc.function.name.as_str(), "read_file" | "grep" | "glob" | "list_dir") {
+            self.saw_mutating = true;
+            return;
+        }
+        if self.saw_mutating || self.tasks.len() >= self.max_tasks || cancel.is_cancelled() { return; }
+        let Ok(mut args) = serde_json::from_str::<Value>(&tc.function.arguments) else { return };
+        if !args.is_object() { return; }
+        let name = tools::repair_tool_call(&tc.function.name, &mut args).into_owned();
+        if !matches!(name.as_str(), "read_file" | "grep" | "glob" | "list_dir") { return; }
+        if !check_eager_readonly(perms, &name, &args, mode, root, canon) { return; }
+        if name == "read_file" && rc.has_cached_read_target(&args) { return; }
+        let key = (tc.id, name.clone(), args.to_string());
+        if self.tasks.contains_key(&key) { return; }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (root_buf, tok) = (root.to_path_buf(), cancel.clone());
+        #[cfg(test)]
+        let (test_root, test_id) = (root_buf.clone(), key.0.clone());
+        #[cfg(test)]
+        {
+            self.test_root = Some(root_buf.clone());
+            record_eager_event(&test_root, &test_id, "spawned");
+        }
+        let jh = rt.spawn(async move {
+            let out = tools::execute_readonly(name, args, root_buf, caps, tok).await;
+            #[cfg(test)]
+            record_eager_event(&test_root, &test_id, "done");
+            out
+        });
+        self.tasks.insert(key, jh);
+    }
+}
+impl Drop for EagerPool {
+    fn drop(&mut self) { self.abort_all(); }
+}
+struct AbortGuard(Option<tokio::task::JoinHandle<ToolOutcome>>);
+impl Drop for AbortGuard {
+    fn drop(&mut self) { if let Some(jh) = self.0.take() { jh.abort(); } }
+}
 pub(crate) struct ToolRoundCtx<'a, 'b> {
     pub(crate) core: &'a Arc<Core>,
     pub(crate) sid: &'a str,
@@ -381,6 +501,8 @@ struct RoundState {
     wave_last_ran: Option<usize>,
     deferred_verifies: Vec<DeferredVerify>,
     creds_stamp: Option<CredsStamp>,
+    eager: EagerPool,
+    wave_idx: usize,
 }
 fn file_cold_stamp(p: &Path) -> Option<Option<tools::StatStamp>> {
     match std::fs::metadata(p) {
@@ -468,12 +590,12 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
         let trimmed = orig.trim();
         if trimmed.len() >= B4_MIN_BYTES {
             let h = tools::sha256_bytes(trimmed.as_bytes());
-            if n != "read_file" || read_scope.is_some() {
-                if !seen_blocks.insert((ok, read_scope.clone(), h)) {
-                    if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
-                    o.output = B4_BACKREF.into();
-                    continue;
-                }
+            if (n != "read_file" || read_scope.is_some())
+                && !seen_blocks.insert((ok, read_scope.clone(), h))
+            {
+                if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
+                o.output = B4_BACKREF.into();
+                continue;
             }
         }
         let mut cur = orig.clone();
@@ -1024,6 +1146,7 @@ impl ToolRoundCtx<'_, '_> {
             }
             let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
             if ch {
+                st.eager.abort_all();
                 self.flush_deferred_verifies(st, None).await;
                 for &r in &grp[pos + 1..] { self.start(&calls[r], serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null)); }
                 for &w in grp { st.ready[w] = err_slot(POLICY_CHANGED_DURING_HOOK); }
@@ -1033,6 +1156,7 @@ impl ToolRoundCtx<'_, '_> {
             let blk = match pre {
                 PreToolResult::Block { reason } => Some(ToolOutcome::err(reason)),
                 PreToolResult::Cancelled => {
+                    st.eager.abort_all();
                     st.deferred_verifies.clear();
                     for &p in &grp[..=pos] { st.ready[p] = err_slot(USER_CANCELLED); }
                     self.drain(calls, st, true).await;
@@ -1041,7 +1165,7 @@ impl ToolRoundCtx<'_, '_> {
                 PreToolResult::Allow => match tools::evaluate_permissions(self.perms, n, &parsed[pos]) {
                     PermissionDecision::Deny { reason } => Some(ToolOutcome::err(reason)),
                     p => match self.check_approval(n, &parsed[pos], &p, batch).await {
-                        Some((_, true)) => { st.deferred_verifies.clear(); st.ready[idx] = err_slot(USER_CANCELLED); self.drain(calls, st, true).await; return true; }
+                        Some((_, true)) => { st.eager.abort_all(); st.deferred_verifies.clear(); st.ready[idx] = err_slot(USER_CANCELLED); self.drain(calls, st, true).await; return true; }
                         Some((m, false)) => Some(ToolOutcome::err(m)),
                         None => None,
                     },
@@ -1063,6 +1187,21 @@ impl ToolRoundCtx<'_, '_> {
             if vc.is_some() { if let Some(m) = exec_args[p].as_object_mut() { m.remove("verify"); } }
             split_v.push(vc);
         }
+        let use_eager = st.wave_idx == 0 && self.hooks.is_empty() && self.cut.is_none();
+        let mut eager_handles: Vec<Option<tokio::task::JoinHandle<ToolOutcome>>> = grp
+            .iter()
+            .enumerate()
+            .map(|(pos, &idx)| {
+                if !use_eager || blocked[pos].is_some() { return None; }
+                let c = &calls[idx];
+                let n = c.function.name.as_str();
+                if !matches!(n, "read_file" | "grep" | "glob" | "list_dir") { return None; }
+                if self.rc.lookup(n, &exec_args[pos]).is_some() { return None; }
+                if n == "read_file" && self.rc.has_cached_read_target(&exec_args[pos]) { return None; }
+                st.eager.take(&c.id, n, &c.function.arguments)
+            })
+            .collect();
+        st.eager.abort_all();
         let me = &*self;
         let mut futs = Vec::with_capacity(grp.len());
         for (pos, &idx) in grp.iter().enumerate() {
@@ -1073,9 +1212,26 @@ impl ToolRoundCtx<'_, '_> {
             } else {
                 blk.is_none().then(|| me.cl.before_bash(n, &parsed[pos])).flatten()
             };
+            let mut eg = AbortGuard(eager_handles[pos].take());
             futs.push(async move {
                 if let Some(o) = blk { return (o, None); }
                 let t0 = Instant::now();
+                if let Some(ref mut jh) = eg.0 {
+                    if !me.cancel.is_cancelled() {
+                        let awaited = tokio::select! {
+                            biased;
+                            _ = me.cancel.cancelled() => return (ToolOutcome::err("tool cancelled by user"), Some((pre, t0.elapsed()))),
+                            res = jh => res,
+                        };
+                        eg.0 = None;
+                        if let Ok(out) = awaited {
+                            #[cfg(test)]
+                            record_eager_event(me.root, &id, "consumed");
+                            return (out, Some((pre, t0.elapsed())));
+                        }
+                    }
+                }
+                drop(eg);
                 let run = me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty());
                 (CALL_ID.scope(id, run).await, Some((pre, t0.elapsed())))
             });
@@ -1114,7 +1270,11 @@ impl ToolRoundCtx<'_, '_> {
         st.wave_last_ran = None;
         false
     }
-    pub(crate) async fn execute(mut self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
+    #[cfg(test)]
+    pub(crate) async fn execute(self, calls: &[ToolCall], edited: bool, ran: bool) -> Option<(bool, bool, bool)> {
+        self.execute_with_eager(calls, edited, ran, EagerPool::default()).await
+    }
+    pub(crate) async fn execute_with_eager(mut self, calls: &[ToolCall], edited: bool, ran: bool, eager: EagerPool) -> Option<(bool, bool, bool)> {
         let mut rep = calls.to_vec();
         for (i, c) in rep.iter_mut().enumerate() {
             let is_cut = is_cut_call(calls, i, self.cut.is_some());
@@ -1122,18 +1282,20 @@ impl ToolRoundCtx<'_, '_> {
                 (c.function.name, c.function.arguments) = (n, a.to_string());
             }
         }
-        let mut st = RoundState { keys: vec![ResourceKey::Barrier; rep.len()], ready: (0..rep.len()).map(|_| None).collect(), c_data: crate::state::canonical_root(&self.core.data_dir), edited, ran, ..Default::default() };
+        let mut st = RoundState { keys: vec![ResourceKey::Barrier; rep.len()], ready: (0..rep.len()).map(|_| None).collect(), c_data: crate::state::canonical_root(&self.core.data_dir), edited, ran, eager, ..Default::default() };
         self.rc.next_round();
         self.refresh(&mut st).await;
+        if st.epoch != 0 || !self.hooks.is_empty() || self.cut.is_some() { st.eager.abort_all(); }
         if self.cancel.is_cancelled() { return None; }
         let (mut rem, mut first): (Vec<usize>, bool) = ((0..rep.len()).collect(), true);
         while !rem.is_empty() {
             if !std::mem::take(&mut first) { self.refresh(&mut st).await; }
-            if self.cancel.is_cancelled() { self.drain(&rep, &mut st, true).await; return None; }
+            if self.cancel.is_cancelled() { st.eager.abort_all(); self.drain(&rep, &mut st, true).await; return None; }
             let keys: Vec<_> = rem.iter().map(|&i| { let k = self.classify(&rep, i, &st.c_data); st.keys[i] = k.clone(); k }).collect();
             let wave: Vec<usize> = schedule_waves(&keys, self.hooks.is_empty())[0].iter().map(|&k| rem[k]).collect();
             rem.retain(|i| !wave.contains(i));
             if self.run_group(&rep, &wave, &rem, &mut st).await { return None; }
+            st.wave_idx += 1;
         }
         self.flush_deferred_verifies(&mut st, None).await;
         if st.reload { self.reload_policy(&mut st).await; }
@@ -2179,5 +2341,325 @@ mod tests {
         assert!(closing.st.last_bash_failed && !closing.st.failed_test_cmds.is_empty(), "ClosingCheck must still record failing test runs");
         let e2_body = err_msgs[1].content.as_deref().unwrap_or("");
         assert!(e2_body.contains(B4_BACKREF), "identical >=512B parallel TestBash error must deduplicate via [B4]: {e2_body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v15_eager_streaming_ro_dispatch_overlaps_and_respects_gates() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn drive_turn(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::types::AgentEventEnvelope>,
+        ) -> (String, Vec<AgentEvent>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut events = Vec::new();
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                    let done = match &env.event {
+                        AgentEvent::Done { stop_reason } => Some(stop_reason.clone()),
+                        _ => None,
+                    };
+                    events.push(env.event);
+                    if let Some(stop) = done { return (stop, events); }
+                }
+            }
+            panic!("turn never emitted Done");
+        }
+
+        async fn read_http_req(sock: &mut tokio::net::TcpStream) {
+            let (mut buf, mut b) = (Vec::new(), [0u8; 1]);
+            while !buf.ends_with(b"\r\n\r\n") && sock.read(&mut b).await.unwrap_or(0) == 1 { buf.push(b[0]); }
+            let len: usize = String::from_utf8_lossy(&buf)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            if len > 0 {
+                let mut body = vec![0u8; len];
+                let _ = sock.read_exact(&mut body).await;
+            }
+        }
+
+        const STOP_SSE: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        let setup = |tag: &str, url: String| {
+            let dir = std::env::temp_dir().join(format!("omx-v15-eager-{tag}-{}", uuid::Uuid::new_v4()));
+            let (data, root) = (dir.join("data"), dir.join("project"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            let (core, rx) = Core::new(data.clone()).unwrap();
+            crate::trust::grant_trust(&data, &root, ApprovalMode::Auto).unwrap();
+            core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
+            {
+                let mut s = core.settings.lock().unwrap();
+                (s.base_url, s.model, s.context_tokens) = (url, "stub".into(), Some(64_000));
+            }
+            let sid = crate::sessions::create(&core, root.display().to_string()).unwrap().id;
+            (dir, root, core, rx, sid)
+        };
+
+        let events_for = |root: &Path| -> Vec<(String, &'static str, Instant)> {
+            crate::lock(&EAGER_EVENTS)
+                .iter()
+                .filter(|(r, ..)| r == root)
+                .map(|(_, id, k, t)| (id.clone(), *k, *t))
+                .collect()
+        };
+
+        // 1. Slow mock SSE stream: Call 0 completes eagerly BEFORE Call 1 is even written to TCP!
+        //    Round 2 re-reads a.txt -> served from ReadCache with ZERO eager spawn.
+        let dir1 = std::env::temp_dir().join(format!("omx-v15-eager-ov-{}", uuid::Uuid::new_v4()));
+        let (data1, root1) = (dir1.join("data"), dir1.join("project"));
+        std::fs::create_dir_all(&data1).unwrap();
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::write(root1.join("a.txt"), "alpha_line_1\nalpha_line_2\n").unwrap();
+        std::fs::write(root1.join("b.txt"), "beta_line_1\nbeta_line_2\n").unwrap();
+        let c0_done = Arc::new(tokio::sync::Notify::new());
+        crate::lock(&EAGER_DONE_NOTIFY).push((root1.clone(), "c0".into(), c0_done.clone()));
+        let t_call1_sent = Arc::new(std::sync::Mutex::new(None::<Instant>));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c0_done_srv, t_c1_srv) = (c0_done.clone(), t_call1_sent.clone());
+        tokio::spawn(async move {
+            let mut req_n = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                read_http_req(&mut sock).await;
+                req_n += 1;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+                match req_n {
+                    1 => {
+                        // Emit Call 0 with spaced JSON (exercises repaired-args key match!) and flush.
+                        let chunk0 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\": \\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n";
+                        let _ = sock.write_all(chunk0.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        // Hold the SSE stream open until Call 0 finishes eagerly!
+                        tokio::time::timeout(Duration::from_secs(5), c0_done_srv.notified())
+                            .await
+                            .expect("Call 0 must execute and finish eagerly while stream pauses before Call 1");
+                        *t_c1_srv.lock().unwrap() = Some(Instant::now());
+                        let chunk1 = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        );
+                        let _ = sock.write_all(chunk1.as_bytes()).await;
+                    }
+                    2 => {
+                        let cached_sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        );
+                        let _ = sock.write_all(cached_sse.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = sock.write_all(STOP_SSE.as_bytes()).await;
+                    }
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (core1, mut rx1) = Core::new(data1.clone()).unwrap();
+        crate::trust::grant_trust(&data1, &root1, ApprovalMode::Auto).unwrap();
+        core1.set_project_approval_mode(&root1, ApprovalMode::Auto).unwrap();
+        {
+            let mut s = core1.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens) = (format!("http://{addr}/v1"), "stub".into(), Some(64_000));
+        }
+        let sid1 = crate::sessions::create(&core1, root1.display().to_string()).unwrap().id;
+        crate::agent::start_turn(core1.clone(), sid1.clone(), root1.clone(), "read both".into()).unwrap();
+        let (stop1, evs1) = drive_turn(&mut rx1).await;
+        while core1.is_running(&sid1) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        assert_eq!(stop1, "stop");
+
+        let t_c1 = t_call1_sent.lock().unwrap().expect("Call 1 was sent after Call 0 finished");
+        let log1 = events_for(&root1);
+        let c0_done_t = log1.iter().find(|(id, k, _)| id == "c0" && *k == "done").expect("c0 done").2;
+        assert!(c0_done_t <= t_c1, "Call 0 must complete before Call 1 finishes streaming");
+        assert!(log1.iter().any(|(id, k, _)| id == "c0" && *k == "consumed"), "Wave 1 must consume eager c0: {log1:?}");
+        assert!(!log1.iter().any(|(id, k, _)| id == "c2" && *k == "spawned"), "cached read c2 must skip eager dispatch: {log1:?}");
+
+        // Exact AgentEvent order: MessageDone -> ToolStart(c0) -> ToolStart(c1) -> ToolEnd(c0) -> ToolEnd(c1) -> MessageDone -> ToolStart(c2) -> ToolEnd(c2:unchanged) -> MessageDone(done) -> Done.
+        let order: Vec<String> = evs1.iter().filter_map(|e| match e {
+            AgentEvent::MessageDone { text } => Some(format!("msg:{text}")),
+            AgentEvent::ToolStart { call_id, .. } => Some(format!("start:{call_id}")),
+            AgentEvent::ToolEnd { call_id, ok, .. } => Some(format!("end:{call_id}:{ok}")),
+            AgentEvent::Done { stop_reason } => Some(format!("done:{stop_reason}")),
+            _ => None,
+        }).collect();
+        assert_eq!(
+            order,
+            vec!["msg:", "start:c0", "start:c1", "end:c0:true", "end:c1:true", "msg:", "start:c2", "end:c2:true", "msg:done", "done:stop"],
+        );
+        let end_out = |cid: &str| evs1.iter().find_map(|e| match e {
+            AgentEvent::ToolEnd { call_id, output, .. } if call_id == cid => Some(output.clone()),
+            _ => None,
+        }).unwrap();
+        assert!(end_out("c0").contains("1 alpha_line_1"));
+        assert!(end_out("c1").contains("1 beta_line_1"));
+        assert!(end_out("c2").starts_with(tools::UNCHANGED_READ_PREFIX), "ReadCache must observe eager read: {}", end_out("c2"));
+
+        // 2. Gate: pre_tool_use hook disables eager dispatch completely.
+        let l_hk = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_hk = l_hk.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = l_hk.accept().await {
+                read_http_req(&mut sock).await;
+                n += 1;
+                let body = if n == 1 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"hk0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )
+                } else { STOP_SSE };
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (dir_hk, root_hk, core_hk, mut rx_hk, sid_hk) = setup("hook", format!("http://{a_hk}/v1"));
+        std::fs::write(root_hk.join("a.txt"), "hook_body\n").unwrap();
+        std::fs::create_dir_all(root_hk.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            root_hk.join(".openmax/hooks/gate.toml"),
+            "event = \"pre_tool_use\"\ntool = \"bash\"\ndeny = \"blocked\"\n[match]\nregex = \"NEVER\"\n",
+        ).unwrap();
+        crate::agent::start_turn(core_hk.clone(), sid_hk.clone(), root_hk.clone(), "read".into()).unwrap();
+        let (stop_hk, evs_hk) = drive_turn(&mut rx_hk).await;
+        while core_hk.is_running(&sid_hk) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        assert_eq!(stop_hk, "stop");
+        assert!(events_for(&root_hk).is_empty(), "pre_tool_use hook must disable eager dispatch: {:?}", events_for(&root_hk));
+        assert!(evs_hk.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: true, output, .. } if call_id == "hk0" && output.contains("1 hook_body"))));
+
+        // 3. Gate: deny / ask / path-escape permissions disable eager dispatch.
+        let l_dp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_dp = l_dp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = l_dp.accept().await {
+                read_http_req(&mut sock).await;
+                n += 1;
+                let body = if n == 1 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dp0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )
+                } else { STOP_SSE };
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (dir_dp, root_dp, core_dp, mut rx_dp, sid_dp) = setup("deny", format!("http://{a_dp}/v1"));
+        std::fs::write(root_dp.join("secret.txt"), "TOP_SECRET\n").unwrap();
+        std::fs::write(root_dp.join("ask.txt"), "ASK_FILE\n").unwrap();
+        std::fs::write(root_dp.join("ok.txt"), "OK_FILE\n").unwrap();
+        std::fs::create_dir_all(root_dp.join(".openmax")).unwrap();
+        std::fs::write(
+            root_dp.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"read_file\"\narg_regex = \"^secret\\\\.txt$\"\n[[rules]]\neffect = \"ask\"\ntool = \"read_file\"\narg_regex = \"^ask\\\\.txt$\"\n",
+        ).unwrap();
+        let dp_perms = TurnPermissions::new(Permissions::discover_for_mode(&root_dp, &core_dp.data_dir, ApprovalMode::Auto));
+        let dp_canon = crate::state::canonical_root(&root_dp);
+        assert!(!check_eager_readonly(&dp_perms, "read_file", &json!({"path": "secret.txt"}), ApprovalMode::Auto, &root_dp, &dp_canon));
+        assert!(!check_eager_readonly(&dp_perms, "read_file", &json!({"path": "ask.txt"}), ApprovalMode::Auto, &root_dp, &dp_canon));
+        assert!(!check_eager_readonly(&dp_perms, "read_file", &json!({"path": "../outside.txt"}), ApprovalMode::Auto, &root_dp, &dp_canon));
+        assert!(!check_eager_readonly(&dp_perms, "read_file", &json!({"path": "/etc/hosts"}), ApprovalMode::Auto, &root_dp, &dp_canon));
+        assert!(check_eager_readonly(&dp_perms, "read_file", &json!({"path": "ok.txt"}), ApprovalMode::Auto, &root_dp, &dp_canon));
+
+        crate::agent::start_turn(core_dp.clone(), sid_dp.clone(), root_dp.clone(), "read secret".into()).unwrap();
+        let (stop_dp, evs_dp) = drive_turn(&mut rx_dp).await;
+        while core_dp.is_running(&sid_dp) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        assert_eq!(stop_dp, "stop");
+        assert!(events_for(&root_dp).is_empty(), "deny rule must prevent eager spawn: {:?}", events_for(&root_dp));
+        assert!(evs_dp.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, output, .. } if call_id == "dp0" && output.contains("denied"))));
+
+        // 4. Gate: cut stream (finish_reason == "length") aborts eager tasks and never consumes them.
+        let l_cut = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_cut = l_cut.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = l_cut.accept().await {
+                read_http_req(&mut sock).await;
+                n += 1;
+                let body = if n == 1 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cut0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )
+                } else { STOP_SSE };
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (dir_cut, root_cut, core_cut, mut rx_cut, sid_cut) = setup("cut", format!("http://{a_cut}/v1"));
+        std::fs::write(root_cut.join("a.txt"), "cut_body\n").unwrap();
+        crate::agent::start_turn(core_cut.clone(), sid_cut.clone(), root_cut.clone(), "read cut".into()).unwrap();
+        let (stop_cut, evs_cut) = drive_turn(&mut rx_cut).await;
+        while core_cut.is_running(&sid_cut) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        assert_eq!(stop_cut, "stop");
+        let log_cut = events_for(&root_cut);
+        assert!(!log_cut.iter().any(|(_, k, _)| *k == "consumed"), "length-cut stream must never consume eager tasks: {log_cut:?}");
+        assert!(evs_cut.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, .. } if call_id == "cut0")));
+
+        // 5. Gate: mid-stream approval mode change aborts eager tasks.
+        let dir_ch = std::env::temp_dir().join(format!("omx-v15-eager-ch-{}", uuid::Uuid::new_v4()));
+        let (data_ch, root_ch) = (dir_ch.join("data"), dir_ch.join("project"));
+        std::fs::create_dir_all(&data_ch).unwrap();
+        std::fs::create_dir_all(&root_ch).unwrap();
+        std::fs::write(root_ch.join("a.txt"), "ch_a\n").unwrap();
+        let ch_done = Arc::new(tokio::sync::Notify::new());
+        crate::lock(&EAGER_DONE_NOTIFY).push((root_ch.clone(), "ch0".into(), ch_done.clone()));
+        let (core_ch, mut rx_ch) = Core::new(data_ch.clone()).unwrap();
+        crate::trust::grant_trust(&data_ch, &root_ch, ApprovalMode::Auto).unwrap();
+        core_ch.set_project_approval_mode(&root_ch, ApprovalMode::Auto).unwrap();
+        let l_ch = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_ch = l_ch.local_addr().unwrap();
+        let (core_ch_srv, root_ch_srv) = (core_ch.clone(), root_ch.clone());
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = l_ch.accept().await {
+                read_http_req(&mut sock).await;
+                n += 1;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+                if n == 1 {
+                    let c0 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ch0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n";
+                    let _ = sock.write_all(c0.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), ch_done.notified()).await;
+                    // Flip approval mode mid-stream!
+                    core_ch_srv.set_project_approval_mode(&root_ch_srv, ApprovalMode::Readonly).unwrap();
+                    let fin = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = sock.write_all(fin.as_bytes()).await;
+                } else {
+                    let _ = sock.write_all(STOP_SSE.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        {
+            let mut s = core_ch.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens) = (format!("http://{a_ch}/v1"), "stub".into(), Some(64_000));
+        }
+        let sid_ch = crate::sessions::create(&core_ch, root_ch.display().to_string()).unwrap().id;
+        crate::agent::start_turn(core_ch.clone(), sid_ch.clone(), root_ch.clone(), "read ch".into()).unwrap();
+        let (stop_ch, _) = drive_turn(&mut rx_ch).await;
+        while core_ch.is_running(&sid_ch) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        assert_eq!(stop_ch, "stop");
+        let log_ch = events_for(&root_ch);
+        assert!(log_ch.iter().any(|(id, k, _)| id == "ch0" && *k == "aborted"), "mid-stream mode change must abort eager task: {log_ch:?}");
+        assert!(!log_ch.iter().any(|(_, k, _)| *k == "consumed"), "mid-stream mode change must never consume eager task: {log_ch:?}");
+
+        for d in [dir1, dir_hk, dir_dp, dir_cut, dir_ch] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }
