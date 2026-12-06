@@ -695,7 +695,7 @@ pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> {
             };
             for op in ops {
                 match op {
-                    PatchOp::Add { path, .. } | PatchOp::Delete { path } => push(path),
+                    PatchOp::Add { path, .. } | PatchOp::Delete { path, .. } => push(path),
                     PatchOp::Update { path, move_to, .. } => {
                         push(path);
                         if let Some(dst) = move_to {
@@ -754,7 +754,7 @@ fn tool_check_targets<'a>(
                 if let Ok(ops) = parse_patch(patch, file_path_arg(args)) {
                     for op in ops {
                         match op {
-                            PatchOp::Add { path, .. } | PatchOp::Delete { path } => {
+                            PatchOp::Add { path, .. } | PatchOp::Delete { path, .. } => {
                                 let v = json!({"path": path});
                                 primary.push(("edit_file", v.clone(), false));
                                 primary.push(("write_file", v, true));
@@ -7599,6 +7599,7 @@ struct PreparedEdit {
     rel: String,
     file_id: Option<(u64, u64)>,
     old_perms: Option<fs::Permissions>,
+    new_perms: Option<fs::Permissions>,
     kind: PreparedKind,
     existed: bool,
     old: String,
@@ -8188,12 +8189,36 @@ fn commit_prepared_edits(
                     }
                 }
             }
-            let mode = create_mode_for(root, &edit.path, edit.existed || !is_w);
+            let mode = {
+                #[cfg(unix)]
+                {
+                    if let Some(pm) = edit.new_perms.as_ref().filter(|_| !edit.existed) {
+                        std::os::unix::fs::PermissionsExt::mode(pm) & 0o777
+                    } else {
+                        create_mode_for(root, &edit.path, edit.existed || !is_w)
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    create_mode_for(root, &edit.path, edit.existed || !is_w)
+                }
+            };
             if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes(), mode) {
                 for d in &dirs {
                     let _ = fs::remove_dir(d);
                 }
                 return Err(e);
+            }
+            if let Some(pm) = &edit.new_perms {
+                if let Err(e) = fs::set_permissions(&edit.path, pm.clone()) {
+                    if !edit.existed {
+                        let _ = fs::remove_file(&edit.path);
+                    }
+                    for d in &dirs {
+                        let _ = fs::remove_dir(d);
+                    }
+                    return Err(format!("cannot preserve permissions on {}: {e}", edit.rel));
+                }
             }
             Ok(dirs)
         };
@@ -8289,7 +8314,7 @@ struct PatchHunk {
 }
 enum PatchOp {
     Add { path: String, content: String },
-    Delete { path: String },
+    Delete { path: String, hunks: Vec<PatchHunk> },
     Update { path: String, move_to: Option<String>, hunks: Vec<PatchHunk> },
 }
 fn parse_unified_hunk_hdr(line: &str) -> Option<(usize, usize, usize, usize, Option<String>)> {
@@ -8411,7 +8436,7 @@ fn parse_codex_patch(lines: &[&str]) -> Res<Vec<PatchOp>> {
             let path = p.trim();
             if path.is_empty() { return Err("empty path in '*** Delete File:'".into()); }
             i += 1;
-            ops.push(PatchOp::Delete { path: path.into() });
+            ops.push(PatchOp::Delete { path: path.into(), hunks: Vec::new() });
         } else if let Some(p) = lines[i].strip_prefix("*** Update File:") {
             let path = p.trim();
             if path.is_empty() { return Err("empty path in '*** Update File:'".into()); }
@@ -8502,7 +8527,7 @@ fn parse_unified_patch(lines: &[&str], default_path: Option<&str>) -> Res<Vec<Pa
                     if !all.is_empty() && !no_nl { content.push('\n'); }
                     ops.push(PatchOp::Add { path: dst, content });
                 }
-                (Some(src), None) => ops.push(PatchOp::Delete { path: src }),
+                (Some(src), None) => ops.push(PatchOp::Delete { path: src, hunks }),
                 (Some(src), Some(dst)) => {
                     let move_to = (src != dst).then_some(dst);
                     if hunks.is_empty() && move_to.is_none() { return Err(format!("patch for {src} has no hunks")); }
@@ -8622,13 +8647,12 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
             .or_else(|| h.eof.then(|| count_nl(cur.as_bytes()).max(1)))
             .or_else(|| h.anchor.as_deref().and_then(|a| find_anchor_line(&cur, a).map(|(ln, _)| ln + 1)));
         let (old_j, new_j) = (h.old_lines.join(eol), h.new_lines.join(eol));
-        let (mut s, mut e, mut rep, norm) = match_hunk_span(
+        let (s, mut e, mut rep, norm) = match_hunk_span(
             &cur, (&old_j, &new_j), (hint, h.anchor.as_deref(), h.eof), (crlf, lf), &lbl, (msp, cancel),
         )?;
         if h.new_lines.is_empty() {
             rep.clear();
             if !h.no_nl_old && cur[e..].starts_with(eol) { e += eol.len(); }
-            else if e == cur.len() && s >= eol.len() && cur[..s].ends_with(eol) { s -= eol.len(); }
         } else if h.no_nl_old && !h.no_nl_new && e == cur.len() {
             rep.push_str(eol);
         } else if !h.no_nl_old && h.no_nl_new && cur[e..].starts_with(eol) && e + eol.len() == cur.len() {
@@ -8684,16 +8708,24 @@ fn prepare_patch_edits(
                 if spaths.contains_key(&path) { return Err(format!("duplicate target in patch: {rel}. Nothing was written.")); }
                 push_pe(&mut prep, &mut spaths, &mut sids, read_for_write(&path, &rel, content)?)?;
             }
-            PatchOp::Delete { path: rel } => {
+            PatchOp::Delete { path: rel, hunks } => {
                 let path = resolve_write_path(root, &rel, false, out)?;
                 if is_leaf_symlink(root, &rel) { return Err(format!("cannot delete symlink: {rel}. Nothing was written.")); }
                 if spaths.contains_key(&path) { return Err(format!("duplicate target in patch: {rel}. Nothing was written.")); }
                 let (mut file, meta) = open_regular(&path).map_err(|e| e.message(&rel))?;
                 let mut raw = Vec::new();
                 file.read_to_end(&mut raw).map_err(|e| NotRegular::Io(e).message(&rel))?;
+                let old = String::from_utf8_lossy(&raw).into_owned();
+                if !hunks.is_empty() {
+                    let text = std::str::from_utf8(&raw).map_err(|_| format!("cannot verify text delete patch on binary file {rel}. Nothing was written."))?;
+                    let (rem, _) = apply_patch_hunks(&rel, text, &hunks, cancel, &mut Vec::new())?;
+                    if !rem.is_empty() {
+                        return Err(format!("stale delete patch for {rel}: current file differs from removed hunks. Nothing was written."));
+                    }
+                }
                 push_pe(&mut prep, &mut spaths, &mut sids, PreparedEdit {
                     path, rel, file_id: meta_file_id(&meta), old_perms: Some(meta.permissions()),
-                    kind: PreparedKind::Delete, existed: true, old: String::from_utf8_lossy(&raw).into_owned(),
+                    kind: PreparedKind::Delete, existed: true, old,
                     old_bytes: Some(raw), total: 1, ..Default::default()
                 })?;
             }
@@ -8734,7 +8766,7 @@ fn prepare_patch_edits(
                 if let Some((dst_rel, dst_path)) = dst_opt {
                     if spaths.contains_key(&dst_path) { return Err(format!("duplicate target in patch: {dst_rel}. Nothing was written.")); }
                     let mut dst_pe = read_for_write(&dst_path, dst_rel, new)?;
-                    (dst_pe.normalized_any, dst_pe.total) = (norm, hunks.len().max(1));
+                    (dst_pe.normalized_any, dst_pe.total, dst_pe.new_perms) = (norm, hunks.len().max(1), perms.clone());
                     push_pe(&mut prep, &mut spaths, &mut sids, dst_pe)?;
                     push_pe(&mut prep, &mut spaths, &mut sids, PreparedEdit {
                         path: src_path, rel, file_id: fid, old_perms: perms, kind: PreparedKind::Delete,
@@ -12633,12 +12665,11 @@ async fn run_bash(d: &Path, r: &Path, a: &Value, cp: OutputCaps, k: Tok, bg: Bg<
             acc.spill_log = out.spill_log;
         }
         acc.images.extend(out.images);
-        acc.read_snapshots.extend(out.read_snapshots);
-        parts.push((format!("=== {cmd} ===\n"), out.output, out.ok));
+        parts.push((format!("=== {cmd} ===\n"), out.output, out.ok, out.read_snapshots));
     }
     let join_parts = |thresh: Option<usize>| {
         let mut s = String::with_capacity(total_cap);
-        for (i, (hdr, body, ok)) in parts.iter().enumerate() {
+        for (i, (hdr, body, ok, _)) in parts.iter().enumerate() {
             if i > 0 {
                 s.push('\n');
             }
@@ -12651,20 +12682,31 @@ async fn run_bash(d: &Path, r: &Path, a: &Value, cp: OutputCaps, k: Tok, bg: Bg<
         s
     };
     let mut joined = join_parts(None);
+    let mut clipped_thresh = None;
+    let mut hard_clipped = false;
     if joined.len() > total_cap {
         acc.process_truncated = true;
-        let hdr_sum: usize = parts.iter().map(|(h, _, _)| h.len()).sum::<usize>()
+        let hdr_sum: usize = parts.iter().map(|(h, _, _, _)| h.len()).sum::<usize>()
             + parts.len().saturating_sub(1);
-        let lens: Vec<usize> = parts.iter().map(|(_, b, _)| b.len()).collect();
+        let lens: Vec<usize> = parts.iter().map(|(_, b, _, _)| b.len()).collect();
         let thresh = waterfill_threshold(&lens, total_cap.saturating_sub(hdr_sum));
+        clipped_thresh = Some(thresh);
         joined = join_parts(Some(thresh));
         if joined.len() > total_cap {
+            hard_clipped = true;
             let note = "\n[… combined commands output truncated]";
             joined.truncate(floor_char_boundary(
                 &joined,
                 total_cap.saturating_sub(note.len()),
             ));
             joined.push_str(note);
+        }
+    }
+    if !hard_clipped {
+        for (_, body, _, snaps) in parts {
+            if clipped_thresh.is_none_or(|t| body.len() <= t) {
+                acc.read_snapshots.extend(snaps);
+            }
         }
     }
     acc.output = joined;
@@ -13709,6 +13751,7 @@ pub(crate) mod tests {
                     rel: "src/run.sh".into(),
                     file_id: None,
                     old_perms: Some(std::fs::Permissions::from_mode(0o755)),
+                    new_perms: None,
                     kind: PreparedKind::Edit,
                     existed: true,
                     old: "#!/bin/sh\necho old\n".into(),
@@ -13724,6 +13767,7 @@ pub(crate) mod tests {
                     rel: "src/new_dir/f.txt".into(),
                     file_id: None,
                     old_perms: None,
+                    new_perms: None,
                     kind: PreparedKind::Write,
                     existed: false,
                     old: String::new(),
@@ -13739,6 +13783,7 @@ pub(crate) mod tests {
                     rel: "src".into(),
                     file_id: None,
                     old_perms: None,
+                    new_perms: None,
                     kind: PreparedKind::Edit,
                     existed: true,
                     old: String::new(),
@@ -20591,6 +20636,85 @@ E   + and   expected = 99
             fail_38k.output.len(),
             fail_38k.process_truncated
         );
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v19_p2_greptile_patch_perms_stale_del_unterminated_nl_and_clipped_snaps() {
+        let root = temp_project();
+        let data = outside_dir();
+        let cancel = Arc::new(CancelToken::default());
+        let bg = SessionBackground::default();
+
+        // 1. Moved files preserve source permissions (both 0755 executable and 0600 private).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let s_exec = root.join("run.sh");
+            let s_priv = root.join("secret.key");
+            std::fs::write(&s_exec, "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::write(&s_priv, "top-secret\n").unwrap();
+            std::fs::set_permissions(&s_exec, fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&s_priv, fs::Permissions::from_mode(0o600)).unwrap();
+            let mv = edit_file(
+                &root,
+                &json!({"patch": "*** Begin Patch\n*** Update File: run.sh\n*** Move to: bin/run2.sh\n@@\n #!/bin/sh\n-echo hi\n+echo hello\n*** Update File: secret.key\n*** Move to: vault/secret2.key\n@@\n-top-secret\n+top-secret-v2\n*** End Patch\n"}),
+            );
+            assert!(mv.ok, "move patch failed: {}", mv.output);
+            assert_eq!(fs::metadata(root.join("bin/run2.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(fs::metadata(root.join("vault/secret2.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // 2. Stale unified delete patch fails closed and keeps newer work intact; exact unified delete succeeds.
+        std::fs::write(root.join("keep.txt"), "newer-line-1\nnewer-line-2\n").unwrap();
+        let stale_del = edit_file(
+            &root,
+            &json!({"patch": "--- a/keep.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-old-line-1\n-old-line-2\n"}),
+        );
+        assert!(!stale_del.ok && root.join("keep.txt").is_file(), "stale unified delete must refuse: {}", stale_del.output);
+        let partial_del = edit_file(
+            &root,
+            &json!({"patch": "--- a/keep.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-newer-line-1\n"}),
+        );
+        assert!(!partial_del.ok && root.join("keep.txt").is_file(), "partial unified delete must refuse: {}", partial_del.output);
+        let exact_del = edit_file(
+            &root,
+            &json!({"patch": "--- a/keep.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-newer-line-1\n-newer-line-2\n"}),
+        );
+        assert!(exact_del.ok && !root.join("keep.txt").exists(), "exact unified delete must succeed: {}", exact_del.output);
+
+        // 3. Deleting final unterminated line preserves the preceding line's newline (`a\nfoo` -> `a\n`).
+        std::fs::write(root.join("unterm.txt"), "a\nfoo").unwrap();
+        let unterm = edit_file(
+            &root,
+            &json!({"patch": "--- a/unterm.txt\n+++ b/unterm.txt\n@@ -2,1 +2,0 @@\n-foo\n\\ No newline at end of file\n"}),
+        );
+        assert!(unterm.ok, "unterm patch failed: {}", unterm.output);
+        assert_eq!(std::fs::read_to_string(root.join("unterm.txt")).unwrap(), "a\n");
+
+        // 4. Clipped promoted `cat` commands in `bash.commands[]` drop ReadSnapshots so hidden lines never stub as read.
+        let big_a: String = (1..=450).map(|i| format!("a_line_{i:04}_{}\n", "x".repeat(55))).collect();
+        let big_b: String = (1..=450).map(|i| format!("b_line_{i:04}_{}\n", "y".repeat(55))).collect();
+        std::fs::write(root.join("big_a.txt"), &big_a).unwrap();
+        std::fs::write(root.join("big_b.txt"), &big_b).unwrap();
+        let lw = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
+        let mut out = run_bash(
+            &data,
+            &root,
+            &json!({"commands": ["cat big_a.txt", "cat big_b.txt"]}),
+            lw,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(out.ok && out.process_truncated, "two 30KiB cats must waterfill-clip under 40KiB");
+        assert!(out.read_snapshots.is_empty(), "clipped commands must drop ReadSnapshots so hidden lines never stub as read");
+        let mut rc = ReadCache::with_caps(&root, lw);
+        rc.observe("bash", &json!({"commands": ["cat big_a.txt", "cat big_b.txt"]}), &mut out, false);
+        assert!(rc.lookup("read_file", &json!({"path": "big_a.txt"})).is_none());
+        assert!(rc.lookup("read_file", &json!({"path": "big_b.txt"})).is_none());
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
