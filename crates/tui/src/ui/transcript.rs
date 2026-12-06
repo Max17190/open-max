@@ -8,7 +8,9 @@ use ratatui::Terminal;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme;
-use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, TAB_WIDTH};
+use crate::ui::text::{
+    cell_width, is_printable_ascii, paint_line, push_stripped, strip_escapes, Selection, TAB_WIDTH,
+};
 
 pub type Term = Terminal<crate::ui::screen::ShadowBackend<crate::FrameWriter<std::io::Stdout>>>;
 
@@ -474,7 +476,7 @@ impl Block {
         };
         loop {
             let rest = &out[off..];
-            let cut = rest.as_bytes().get(piece..).and_then(|t| t.iter().position(|&b| b == b'\n'));
+            let cut = rest.as_bytes().get(piece..).and_then(|t| memchr::memchr(b'\n', t));
             let end = cut.map_or(rest.len(), |c| piece + c);
             buf.clear();
             push_stripped(buf, &rest[..end]);
@@ -1965,7 +1967,7 @@ struct FindSet {
 struct Find {
     needle: String,
     ascii: bool,
-    probe: Option<u8>,
+    probe: Option<(u8, usize)>,
     text: String,
     lowered: String,
     line: Option<String>,
@@ -1974,13 +1976,20 @@ struct Find {
 impl Find {
     fn new(query: &str) -> Self {
         let needle = query.to_lowercase();
-        // Only U+212A and U+0130 lower into ASCII ('k', 'i'), so any other ASCII letter or digit of the
-        // needle must be in the raw text in one case or the other.
-        let rank = |b: &u8| b"etaonsrhldcumfpgwybvxjqz".iter().position(|r| r == b).unwrap_or(24);
+        // Only U+212A and U+0130 lower into ASCII ('k', 'i'), so any other ASCII byte of the
+        // needle must appear in the raw text in one case or the other.
+        let rank = |b: u8| {
+            b"etaonsrhldcumfpgwybvxjqz"
+                .iter()
+                .position(|&r| r == b)
+                .map_or(25, |p| p + 1)
+        };
         let probe = needle
             .bytes()
-            .filter(|b| b.is_ascii_alphanumeric() && !matches!(b, b'k' | b'i'))
-            .max_by_key(rank);
+            .enumerate()
+            .filter(|&(_, b)| b.is_ascii() && !matches!(b, b'k' | b'i' | b' ' | b'\t' | b'\n'))
+            .max_by_key(|&(_, b)| rank(b))
+            .map(|(i, b)| (b, i));
         Self {
             ascii: needle.is_ascii(),
             needle,
@@ -1997,7 +2006,7 @@ impl Find {
         #[cfg(test)]
         FIND_SCANS.with(|c| c.set(c.get() + 1));
         let Self { needle, ascii, probe, text, lowered, line } = self;
-        if needle.contains('\n') {
+        if memchr::memchr(b'\n', needle.as_bytes()).is_some() {
             b.search_text_into(text);
             let at = match_line(text, lowered, needle, *ascii, None, keep)?;
             if keep {
@@ -2011,7 +2020,7 @@ impl Find {
                 return false;
             };
             if keep {
-                *line = raw.unwrap_or(piece).split('\n').nth(at).map(str::to_string);
+                *line = nth_line(raw.unwrap_or(piece), at).map(str::to_string);
             }
             found = Some(start);
             true
@@ -2020,40 +2029,156 @@ impl Find {
     }
 }
 
-// Lowercases `text` (in place unless `lines`) and finds `needle`: the lines before it, or Some(0) for
-// any match unless `lines`. Pieces split at line breaks lower as the whole does: final sigma never looks
-// across one.
+fn nth_line(s: &str, n: usize) -> Option<&str> {
+    let mut iter = memchr::memchr_iter(b'\n', s.as_bytes());
+    let start = if n == 0 { 0 } else { iter.nth(n - 1)? + 1 };
+    let end = iter.next().unwrap_or(s.len());
+    Some(&s[start..end])
+}
+
+fn probe_ascii_needle(needle: &[u8]) -> (u8, usize) {
+    let rank = |b: u8| {
+        b"etaonsrhldcumfpgwybvxjqz"
+            .iter()
+            .position(|&r| r == b)
+            .unwrap_or(24)
+    };
+    needle
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by_key(|&(_, b)| rank(b))
+        .map_or((needle[0], 0), |(i, b)| (b, i))
+}
+
+#[inline]
+fn second_probe_ascii(needle: &[u8], pos1: usize) -> (u8, usize) {
+    let rank = |b: u8| {
+        b"etaonsrhldcumfpgwybvxjqz"
+            .iter()
+            .position(|&r| r == b)
+            .map_or(25, |p| p + 1)
+    };
+    needle
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, _)| i != pos1)
+        .max_by_key(|&(_, b)| rank(b))
+        .map_or((needle[0], 0), |(i, b)| (b, i))
+}
+
+fn find_ascii_ignore_case_from(
+    hay: &[u8],
+    needle: &[u8],
+    p: u8,
+    pos: usize,
+    first_at: usize,
+) -> Option<usize> {
+    let n = needle.len();
+    let start0 = first_at - pos;
+    if n == 1 || hay[start0..start0 + n].eq_ignore_ascii_case(needle) {
+        return Some(start0);
+    }
+    let limit = hay.len() - (n - 1 - pos);
+    let next_at = first_at + 1;
+    if next_at >= limit {
+        return None;
+    }
+    let (p2, pos2) = second_probe_ascii(needle, pos);
+    let base = next_at - pos;
+    let scan = &hay[next_at..limit];
+    let check = |rel: usize| {
+        let start = base + rel;
+        hay[start + pos2].to_ascii_lowercase() == p2
+            && hay[start..start + n].eq_ignore_ascii_case(needle)
+    };
+    let up = p.to_ascii_uppercase();
+    let rel = if p == up {
+        memchr::memchr_iter(p, scan).find(|&rel| check(rel))?
+    } else {
+        memchr::memchr2_iter(p, up, scan).find(|&rel| check(rel))?
+    };
+    Some(base + rel)
+}
+
+// Finds `needle` case-insensitively in `text` without allocating or mutating on the ASCII path:
+// returns the lines before the match when `lines`, or Some(0) for any match otherwise. Pieces split
+// at line breaks lower as the whole does: final sigma never looks across one.
 fn match_line(
-    text: &mut String,
+    text: &str,
     lowered: &mut String,
     needle: &str,
     ascii: bool,
-    probe: Option<u8>,
+    probe: Option<(u8, usize)>,
     lines: bool,
 ) -> Option<usize> {
-    if let Some(p) = probe {
-        let (bytes, up) = (text.as_bytes(), p.to_ascii_uppercase());
-        if !bytes.contains(&p) && (up == p || !bytes.contains(&up)) {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = text.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if ascii {
+        let n = needle_bytes.len();
+        if hay.len() < n {
             return None;
         }
-        if needle.len() == 1 && !lines {
-            return Some(0);
+        if let Some((p, pos)) = probe {
+            let up = p.to_ascii_uppercase();
+            let limit = hay.len() - (n - 1 - pos);
+            let rel = if p == up {
+                memchr::memchr(p, &hay[pos..limit])?
+            } else {
+                memchr::memchr2(p, up, &hay[pos..limit])?
+            };
+            // ASCII lowering differs only where U+212A or U+0130 lower to 'k' or 'i'.
+            let special = memchr::memchr2(b'k', b'i', needle_bytes).is_some()
+                && lowers_any_into_ascii(text);
+            if !special {
+                let at = find_ascii_ignore_case_from(hay, needle_bytes, p, pos, pos + rel)?;
+                return Some(if lines {
+                    memchr::memchr_iter(b'\n', &hay[..at]).count()
+                } else {
+                    0
+                });
+            }
+        } else {
+            let special = memchr::memchr2(b'k', b'i', needle_bytes).is_some()
+                && lowers_any_into_ascii(text);
+            if !special {
+                let (p, pos) = probe_ascii_needle(needle_bytes);
+                let up = p.to_ascii_uppercase();
+                let limit = hay.len() - (n - 1 - pos);
+                let rel = if p == up {
+                    memchr::memchr(p, &hay[pos..limit])?
+                } else {
+                    memchr::memchr2(p, up, &hay[pos..limit])?
+                };
+                let at = find_ascii_ignore_case_from(hay, needle_bytes, p, pos, pos + rel)?;
+                return Some(if lines {
+                    memchr::memchr_iter(b'\n', &hay[..at]).count()
+                } else {
+                    0
+                });
+            }
+        }
+    } else if let Some((p, _)) = probe {
+        let up = p.to_ascii_uppercase();
+        let has = if p == up {
+            memchr::memchr(p, hay).is_some()
+        } else {
+            memchr::memchr2(p, up, hay).is_some()
+        };
+        if !has {
+            return None;
         }
     }
-    // ASCII lowering differs only where U+212A or U+0130 lower to 'k' or 'i'.
-    let special = needle.contains(['k', 'i']) && lowers_any_into_ascii(text);
-    let low: &str = if ascii && !lines && !special {
-        lowercase_ascii(text);
-        text
-    } else {
-        lowercase_into(text, lowered);
-        lowered
-    };
+    lowercase_into(text, lowered);
     if !lines {
-        return low.contains(needle).then_some(0);
+        return lowered.contains(needle).then_some(0);
     }
-    let at = low.find(needle)?;
-    Some(low.as_bytes()[..at].iter().filter(|&&byte| byte == b'\n').count())
+    let at = lowered.find(needle)?;
+    Some(memchr::memchr_iter(b'\n', &lowered.as_bytes()[..at]).count())
 }
 
 // Only non-ASCII chars whose `to_lowercase` emits ASCII: U+212A (K -> k), U+0130 (İ -> i\u{307}).
@@ -2062,8 +2187,7 @@ fn lowers_into_ascii(ch: char) -> bool {
 }
 
 fn lowers_any_into_ascii(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    (bytes.contains(&0xB0) || bytes.contains(&0xAA)) && text.contains(lowers_into_ascii)
+    memchr::memchr2(0xB0, 0xAA, text.as_bytes()).is_some() && text.contains(lowers_into_ascii)
 }
 
 // SWAR ASCII lowercasing (8 bytes/word) for opt-level="z" release builds.
@@ -2112,7 +2236,7 @@ fn lowercase_into(text: &str, out: &mut String) {
 }
 
 fn search_text_line(b: &Block, line_idx: usize) -> Option<String> {
-    let nth = |s: &str, i: usize| s.split('\n').nth(i).map(str::to_string);
+    let nth = |s: &str, i: usize| nth_line(s, i).map(str::to_string);
     let Some(out) = &b.full_output else {
         return nth(&lines_to_plain(&b.raw), line_idx);
     };
@@ -2120,7 +2244,7 @@ fn search_text_line(b: &Block, line_idx: usize) -> Option<String> {
     if header.is_empty() {
         return nth(out, line_idx);
     }
-    let header_slots = header.matches('\n').count() + 1;
+    let header_slots = memchr::memchr_iter(b'\n', header.as_bytes()).count() + 1;
     if line_idx < header_slots {
         nth(&header, line_idx)
     } else {
@@ -2169,11 +2293,7 @@ fn for_each_grapheme(text: &str, mut f: impl FnMut(usize, Grapheme<'_>)) {
         } else {
             ascii.saturating_sub(1).max(at)
         };
-        if let Some(cr) = bytes[at..end]
-            .iter()
-            .position(|&b| b == b'\r')
-            .map(|p| at + p)
-        {
+        if let Some(cr) = memchr::memchr(b'\r', &bytes[at..end]).map(|p| at + p) {
             if let Some(crlf) = text[cr..end.min(bytes.len() - 1) + 1].find("\r\n") {
                 end = cr + crlf;
             }
@@ -2246,6 +2366,18 @@ fn break_at(start: usize, end: usize, len: usize, last_space: Option<usize>) -> 
     }
 }
 
+const SPACES_128: &str = "                                                                                                                                ";
+const _: () = assert!(SPACES_128.len() == 128);
+
+#[inline]
+fn indent_span(n: usize) -> Span<'static> {
+    if n <= SPACES_128.len() {
+        Span::raw(&SPACES_128[..n])
+    } else {
+        Span::raw(" ".repeat(n))
+    }
+}
+
 fn wrap_lines_into(
     lines: &[Line<'static>],
     width: u16,
@@ -2254,13 +2386,19 @@ fn wrap_lines_into(
     maps: &mut Vec<Option<CachedLineMap>>,
 ) {
     let width = width.max(8) as usize;
+    out.reserve(lines.len());
+    maps.reserve(lines.len());
     let (mut logical_start, mut logical_byte) = start;
     let mut joined = String::new();
     let mut units: Vec<Unit> = Vec::new();
     for line in lines {
         if let [span] = line.spans.as_slice() {
             let s = span.content.as_ref();
-            if !s.is_empty() && s.is_ascii() && s.len() <= width && !s.contains('\t') {
+            if !s.is_empty()
+                && s.len() <= width
+                && s.is_ascii()
+                && memchr::memchr(b'\t', s.as_bytes()).is_none()
+            {
                 out.push(Line::from(vec![span.clone()]));
                 maps.push(Some(CachedLineMap::new(
                     logical_start,
@@ -2278,9 +2416,9 @@ fn wrap_lines_into(
             if rail_span.content == "│ "
                 && rail_span.style != code_span.style
                 && !code.is_empty()
-                && code.is_ascii()
                 && 2 + code.len() <= width
-                && !code.contains('\t')
+                && code.is_ascii()
+                && memchr::memchr(b'\t', code.as_bytes()).is_none()
             {
                 let (chars, bytes) = (2 + code.len(), 4 + code.len());
                 out.push(Line::from(vec![rail_span.clone(), code_span.clone()]));
@@ -2324,27 +2462,69 @@ fn wrap_lines_into(
         let rail = is_rail_line(line);
         let mut cursor = SpanCursor::default();
         let mut emit_row = |from_char, to_char, from_byte, to_byte, first_row: bool| {
-            let mut row = rebuild(line, from_byte, to_byte, &mut cursor);
-            if !first_row && indent > 0 {
-                if rail && indent >= 2 {
-                    row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
-                    row.spans.insert(0, Span::styled("│ ", line.spans[0].style));
-                } else {
-                    row.spans.insert(0, Span::raw(" ".repeat(indent)));
-                }
-            }
+            let row_indent = if first_row { 0 } else { indent };
+            let row = rebuild(line, from_byte, to_byte, &mut cursor, row_indent, rail);
             out.push(row);
             maps.push(Some(CachedLineMap::new(
                 logical_start + from_char,
                 logical_start + to_char,
                 logical_byte + from_byte,
                 logical_byte + to_byte,
-                if first_row { 0 } else { indent },
+                row_indent,
             )));
         };
+        let bytes = plain.as_bytes();
         let line_chars;
-        if plain.is_ascii() {
-            let bytes = plain.as_bytes();
+        if is_printable_ascii(bytes) {
+            line_chars = bytes.len();
+            let (mut start, mut first_row) = (0usize, true);
+            if let [span] = line.spans.as_slice() {
+                let style = span.style;
+                while start < bytes.len() {
+                    let avail = if first_row { width } else { width - indent };
+                    let end = (start + avail).min(bytes.len());
+                    let cut = if end == bytes.len() {
+                        end
+                    } else if let Some(rel) = memchr::memrchr(b' ', &bytes[start + 1..end]) {
+                        start + rel + 2
+                    } else {
+                        end
+                    };
+                    let row_indent = if first_row { 0 } else { indent };
+                    let body = Span::styled(plain[start..cut].to_owned(), style);
+                    let spans = if row_indent > 0 {
+                        vec![indent_span(row_indent), body]
+                    } else {
+                        vec![body]
+                    };
+                    out.push(Line::from(spans));
+                    maps.push(Some(CachedLineMap::new(
+                        logical_start + start,
+                        logical_start + cut,
+                        logical_byte + start,
+                        logical_byte + cut,
+                        row_indent,
+                    )));
+                    start = cut;
+                    first_row = false;
+                }
+            } else {
+                while start < bytes.len() {
+                    let avail = if first_row { width } else { width - indent };
+                    let end = (start + avail).min(bytes.len());
+                    let cut = if end == bytes.len() {
+                        end
+                    } else if let Some(rel) = memchr::memrchr(b' ', &bytes[start + 1..end]) {
+                        start + rel + 2
+                    } else {
+                        end
+                    };
+                    emit_row(start, cut, start, cut, first_row);
+                    start = cut;
+                    first_row = false;
+                }
+            }
+        } else if plain.is_ascii() {
             line_chars = bytes.len();
             let (mut start, mut first_row) = (0usize, true);
             while start < bytes.len() {
@@ -2423,6 +2603,12 @@ fn wrap_lines_into(
 }
 
 pub(crate) fn hanging_indent(text: &str, width: usize) -> usize {
+    let Some(&first) = text.as_bytes().first() else {
+        return 0;
+    };
+    if first < 0x80 && !matches!(first, b' ' | b'\t' | b'-' | b'*' | b'0'..=b'9') {
+        return 0;
+    }
     let rest = text.trim_start_matches([' ', '\t']);
     let leading: usize = text.as_bytes()[..text.len() - rest.len()]
         .iter()
@@ -2529,7 +2715,14 @@ struct SpanCursor {
     start: usize,
 }
 
-fn rebuild(line: &Line<'static>, from: usize, to: usize, cursor: &mut SpanCursor) -> Line<'static> {
+fn rebuild(
+    line: &Line<'static>,
+    from: usize,
+    to: usize,
+    cursor: &mut SpanCursor,
+    indent: usize,
+    rail: bool,
+) -> Line<'static> {
     while line
         .spans
         .get(cursor.span)
@@ -2538,7 +2731,23 @@ fn rebuild(line: &Line<'static>, from: usize, to: usize, cursor: &mut SpanCursor
         cursor.start += line.spans[cursor.span].content.len();
         cursor.span += 1;
     }
-    let mut spans: Vec<Span<'static>> = Vec::new();
+    let prefix_spans = if indent == 0 {
+        0
+    } else if rail && indent >= 2 {
+        2
+    } else {
+        1
+    };
+    let rem_spans = line.spans.len().saturating_sub(cursor.span);
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(prefix_spans + rem_spans.clamp(1, 4));
+    if indent > 0 {
+        if rail && indent >= 2 {
+            spans.push(Span::styled("│ ", line.spans[0].style));
+            spans.push(indent_span(indent - 2));
+        } else {
+            spans.push(indent_span(indent));
+        }
+    }
     let mut buf = String::new();
     let mut style: Option<Style> = None;
     let mut span_start = cursor.start;
@@ -2554,7 +2763,10 @@ fn rebuild(line: &Line<'static>, from: usize, to: usize, cursor: &mut SpanCursor
             }
             style = Some(span.style);
             let text = &span.content[lo - span_start..hi - span_start];
-            if text.contains('\t') {
+            if buf.is_empty() {
+                buf.reserve(hi - lo);
+            }
+            if memchr::memchr(b'\t', text.as_bytes()).is_some() {
                 for ch in text.chars() {
                     if ch == '\t' {
                         buf.extend(std::iter::repeat_n(' ', TAB_WIDTH));
@@ -3002,5 +3214,44 @@ mod tests {
         assert_eq!((shown.len(), shown[shown.len() - 2].as_str()), (83, "  … 15 more lines"));
         fail.selected = Some(0);
         assert!(fail.toggle_fold_selected() && fail.blocks[0].folded);
+
+        // Exhaustive match_line edge parity (ASCII memchr2 fast path + Unicode special cases + newlines).
+        let hays = [
+            "",
+            "a",
+            "baa",
+            "Alpha\nBeta\nGAMMA\nfoo -> bar\n300 \u{212A}K\n\u{130}stanbul\nΟΔΟΣ ΣΟΦΙΑ",
+            "line0\nline1\nline2 FINDME here\nline3",
+            "no matches at all in this plain ascii text",
+        ];
+        let queries = [
+            "", "a", "k", "i", "kk", "ki", "fi", "if", "aa", "->", "beta", "gamma", "findme",
+            "beta\ngamma", "300 kk", "is", "İs", "σ", "ς", "οδος", "missing", "line2",
+        ];
+        let mut lowered = String::new();
+        for hay in hays {
+            for q in queries {
+                let f = Find::new(q);
+                let low_hay = hay.to_lowercase();
+                let want_any = low_hay.contains(&f.needle).then_some(0);
+                let want_line = low_hay
+                    .find(&f.needle)
+                    .map(|at| low_hay.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count());
+                let probe = if f.needle.contains('\n') { None } else { f.probe };
+                assert_eq!(
+                    match_line(hay, &mut lowered, &f.needle, f.ascii, probe, false),
+                    want_any,
+                    "lines=false hay={hay:?} q={q:?}"
+                );
+                assert_eq!(
+                    match_line(hay, &mut lowered, &f.needle, f.ascii, probe, true),
+                    want_line,
+                    "lines=true hay={hay:?} q={q:?}"
+                );
+            }
+        }
+        // Wrapping with hanging indent exceeding SPACES_128 fallback.
+        let deep = vec![Line::from(format!("{}word1 word2 word3", " ".repeat(140)))];
+        assert_eq!(wrap_lines_mapped(&deep, 300), wrap_reference::wrap_lines_mapped(&deep, 300));
     }
 }

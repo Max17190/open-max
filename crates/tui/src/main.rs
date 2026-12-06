@@ -1403,26 +1403,176 @@ fn watch_quit_signals_on_runtime(tui: bool) -> Arc<Notify> {
 }
 
 #[cfg(unix)]
+static QUIT_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn quit_signal_handler(sig: libc::c_int) {
+    let fd = QUIT_PIPE_WRITE.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    let errno = errno_ptr();
+    // SAFETY: `errno` (when `Some`) is the current thread's errno location; `libc::write` is
+    // async-signal-safe, `fd` is an open non-blocking pipe write end, and `&byte` is 1 byte.
+    unsafe {
+        let saved = errno.map(|p| *p);
+        let byte = sig as u8;
+        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        if let (Some(p), Some(v)) = (errno, saved) {
+            *p = v;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline(always)]
+fn errno_ptr() -> Option<*mut libc::c_int> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: `__errno_location` returns a valid thread-local pointer.
+    return Some(unsafe { libc::__errno_location() });
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: `__error` returns a valid thread-local pointer.
+    return Some(unsafe { libc::__error() });
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    None
+}
+
+#[cfg(unix)]
+fn open_signal_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fds` is a valid 2-element array; `pipe2` opens both ends with `O_CLOEXEC`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: `fds` is a valid 2-element array for `pipe` and `fcntl(FD_CLOEXEC)`.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let _ = libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // SAFETY: `fds[1]` is the newly opened write end; keep `fds[0]` blocking for `read`.
+    unsafe {
+        let flags = libc::fcntl(fds[1], libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    Some((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+fn read_quit_signal(fd: libc::c_int) -> Option<libc::c_int> {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: `fd` is owned by the watcher thread and `byte` is a 1-byte stack buffer.
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if n == 1 {
+            return Some(libc::c_int::from(byte));
+        }
+        if n == 0 {
+            return None;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn watch_quit_signals(tui: bool) -> Arc<Notify> {
     let quit = Arc::new(Notify::new());
     let event_loop = Arc::downgrade(&quit);
-    let (registered, ready) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
+    let Some((read_fd, write_fd)) = open_signal_pipe() else {
+        return quit;
+    };
+    QUIT_PIPE_WRITE.store(write_fd, Ordering::Release);
+    let mut installed = false;
+    for number in QUIT_SIGNALS {
+        if ignored(number) {
+            continue;
+        }
+        // SAFETY: `act` is zero-initialized, `sa_mask` is emptied via `sigemptyset`, and
+        // `quit_signal_handler` is an async-signal-safe `extern "C" fn(libc::c_int)`.
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = quit_signal_handler as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut act.sa_mask);
+            act.sa_flags = libc::SA_RESTART;
+            if libc::sigaction(number, &act, std::ptr::null_mut()) == 0 {
+                installed = true;
+            }
+        }
+    }
+    if !installed {
+        QUIT_PIPE_WRITE.store(-1, Ordering::Release);
+        // SAFETY: no signal handlers were installed; close both newly opened descriptors once.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return quit;
+    }
+    if std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .build()
-            else {
+            let Some(first) = read_quit_signal(read_fd) else {
+                // SAFETY: watcher thread owns `read_fd`.
+                unsafe { libc::close(read_fd) };
                 return;
             };
-            runtime.block_on(async move {
-                let signals = register_quit_signals();
-                let _ = registered.send(());
-                drive_quit_signals(tui, event_loop, signals).await;
+            let last = match event_loop
+                .upgrade()
+                .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
+            {
+                Some(quit) => {
+                    QUIT_SIGNAL.store(first, Ordering::SeqCst);
+                    quit.notify_one();
+                    drop(quit);
+                    match read_quit_signal(read_fd) {
+                        Some(second) => second,
+                        None => {
+                            // SAFETY: watcher thread owns `read_fd`.
+                            unsafe { libc::close(read_fd) };
+                            return;
+                        }
+                    }
+                }
+                None => first,
+            };
+            execution::kill_process_groups();
+            let _setup_input = setup::restore_input();
+            let _stdout = tui.then(|| {
+                let stdout = io::stdout().lock();
+                restore_terminal();
+                stdout
             });
-        });
-    let _ = ready.recv();
+            std::process::exit(128 + last);
+        })
+        .is_err()
+    {
+        // SAFETY: thread failed to start; close `read_fd` so it does not leak.
+        unsafe { libc::close(read_fd) };
+    }
     quit
 }
 
