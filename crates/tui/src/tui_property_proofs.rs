@@ -1998,6 +1998,7 @@ async fn pt_12_app_steer_queue_paste_routing_and_utf8_export() {
             "tui_property_proofs::pt_12_app_steer_queue_paste_routing_and_utf8_export",
             "--nocapture",
         ])
+        .env_remove("OPENMAX_CHECK")
         .env(PROBE_ENV, td.path())
         .env("OPENMAX_PT12_SID", utf8_sid)
         .env("TERM", "xterm-256color");
@@ -2008,10 +2009,12 @@ async fn pt_12_app_steer_queue_paste_routing_and_utf8_export() {
                 libc::dup2(follower, 0);
                 libc::dup2(follower, 1);
                 libc::dup2(follower, 2);
-                if follower > 2 {
-                    libc::close(follower);
+                // Close any inherited non-CLOEXEC fds (e.g. parallel CheckGuard markers) so sibling
+                // test cleanup never mistakes this isolated PTY child for a leaked descendant.
+                let max_fd = follower.max(leader).max(255);
+                for fd in 3..=max_fd {
+                    libc::close(fd);
                 }
-                libc::close(leader);
                 Ok(())
             });
         }
