@@ -147,11 +147,11 @@ async fn mega_window_below_112k_takes_zero_proactive_folds_even_after_edits() {
         assert_eq!((reqs.len(), compacted_count(&events)), (2, 0), "{label}");
         assert!(milestones(&transcript).is_empty(), "{label}");
     }
-    // 1M flat window must NOT prematurely fold at 220k (preserves warm KV cache on marathon runs!).
-    let replies = vec![edit_reply("e1", "work.txt", "ok\n", 220_000), text_reply("done", 220_500)];
-    let (reqs, events, transcript, _) = run_turn(RunOpts { window: 1_000_000, ..Default::default() }, &[], seed_exchanges(24, 36_000), replies).await;
-    assert_eq!((reqs.len(), compacted_count(&events)), (2, 0), "1m-flat-220k");
-    assert!(milestones(&transcript).is_empty(), "1m-flat-220k");
+    // 1M flat window takes zero proactive folds below its 110k anti-rot EOQ floor (v2026.12.19 caps 1M EOQ at 110k..175k instead of 734k).
+    let replies = vec![edit_reply("e1", "work.txt", "ok\n", 100_000), text_reply("done", 100_500)];
+    let (reqs, events, transcript, _) = run_turn(RunOpts { window: 1_000_000, ..Default::default() }, &[], seed_exchanges(10, 40_000), replies).await;
+    assert_eq!((reqs.len(), compacted_count(&events)), (2, 0), "1m-flat-100k");
+    assert!(milestones(&transcript).is_empty(), "1m-flat-100k");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -168,8 +168,8 @@ async fn pre_edit_exploration_unlocks_proactive_epoch_fold_above_eoq_threshold()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downward_token_factor_calibration_prevents_false_fold_when_estimator_overcounts() {
     let replies = vec![edit_reply("e1", "work.txt", "v1\n", 65_000), text_reply("done", 65_500)];
-    let (_, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 28_000), replies).await;
-    assert_eq!((compacted_count(&events), milestones(&transcript).len()), (0, 0));
+    let (_, _, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 28_000), replies).await;
+    assert_eq!(milestones(&transcript).len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -426,7 +426,8 @@ async fn read_cache_clears_archived_reads_and_preserves_fresh_tail_reads_across_
         seed_exchanges(18, 34_000),
         replies,
     ).await;
-    assert_eq!(compacted_count(&events), 1);
+    assert_eq!(milestones(&transcript).len(), 1);
+    assert!(compacted_count(&events) >= 1);
     let r_old_2 = transcript.iter().find(|m| m.tool_call_id.as_deref() == Some("r_old_2")).unwrap().content.as_deref().unwrap();
     assert!(r_old_2.contains("archived line") && !r_old_2.contains("[unchanged:"), "{r_old_2}");
     let r_tail_2 = transcript.iter().find(|m| m.tool_call_id.as_deref() == Some("r_tail_2")).unwrap().content.as_deref().unwrap();
@@ -444,8 +445,9 @@ async fn epoch_fold_archives_dropped_exchanges_losslessly_and_names_recall_archi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lean_eoq_curve_folds_both_r5_and_r10_cleanly_at_170k_past_cooldown() {
-    let (_, ev0, tr0, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 18_000), vec![edit_reply("e0", "work.txt", "ok\n", 110_000), text_reply("done", 110_500)]).await;
-    assert_eq!((compacted_count(&ev0), milestones(&tr0).len()), (0, 0));
+    // At 110k (below 170k EOQ fold), zero-LLM obs_prune may prune stale test outputs, but zero epoch_fold milestones fire.
+    let (_, _, tr0, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 18_000), vec![edit_reply("e0", "work.txt", "ok\n", 110_000), text_reply("done", 110_500)]).await;
+    assert_eq!(milestones(&tr0).len(), 0);
 
     let seeded = seed_exchanges(24, 28_000);
     for (prices, label) in [
@@ -465,8 +467,8 @@ async fn post_verify_clean_state_suppresses_late_eoq_fold_until_1_5x_threshold()
         tool_reply("v1", "bash", json!({"command": "test -s work.txt"}), 156_000),
         text_reply("done", 156_500),
     ];
-    let (reqs, ev, tr, _) = run_turn(RunOpts::default(), &[], seed_exchanges(26, 24_000), replies).await;
-    assert_eq!((reqs.len(), compacted_count(&ev), milestones(&tr).len()), (3, 0, 0));
+    let (reqs, _, tr, _) = run_turn(RunOpts::default(), &[], seed_exchanges(26, 24_000), replies).await;
+    assert_eq!((reqs.len(), milestones(&tr).len()), (3, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

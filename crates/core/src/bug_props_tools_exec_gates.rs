@@ -545,8 +545,12 @@ fn prop_t2_02_read_cache_differential_model_checker() {
                             o.output
                         );
                         assert!(
-                            round.saturating_sub(models[fi].last_shown_round) < 15,
-                            "seed={seed} step={step}: stubbed >15-round stale {rel}"
+                            round.saturating_sub(models[fi].last_shown_round) < 4,
+                            "seed={seed} step={step}: stubbed >=4-round stale {rel}"
+                        );
+                        assert!(
+                            !models[fi].from_edit,
+                            "seed={seed} step={step}: stubbed post-edit read {rel}"
                         );
                         assert!(
                             std::str::from_utf8(&models[fi].bytes).is_ok(),
@@ -568,7 +572,7 @@ fn prop_t2_02_read_cache_differential_model_checker() {
                         rc.observe("read_file", &args, &mut out, false);
                         if was_ok && models[fi].exists {
                             let ls = models[fi].logical_lines();
-                            let stale = models[fi].in_context && round.saturating_sub(models[fi].last_shown_round) >= 15;
+                            let stale = models[fi].in_context && round.saturating_sub(models[fi].last_shown_round) >= 4;
                             if stale {
                                 models[fi].shown_unclipped.clear();
                             }
@@ -600,7 +604,7 @@ fn prop_t2_02_read_cache_differential_model_checker() {
                     if let Some(ref o) = hit {
                         assert!(o.output.starts_with(UNCHANGED_READ_PREFIX));
                         assert!(models[fi].exists && models[fi].in_context);
-                        assert!(round.saturating_sub(models[fi].last_shown_round) < 15);
+                        assert!(round.saturating_sub(models[fi].last_shown_round) < 4);
                         assert!(!models[fi].from_edit, "explicit window after edit must not stub");
                         let n_lines = models[fi].logical_lines().len();
                         if off <= n_lines {
@@ -2075,8 +2079,8 @@ fn prop_t2_10_cgroup_oom_kill_buffer_split_and_short_reads() {
 // T2-11: SpamWatch / SpamChunker Retry False-Positive Immunity & Progress Reset
 // ---------------------------------------------------------------------------
 
-#[test]
-fn prop_t2_11_spam_watch_retry_immunity_and_progress_reset() {
+#[tokio::test(start_paused = true)]
+async fn prop_t2_11_spam_watch_retry_immunity_and_progress_reset() {
     let mut rng = Rng::new(0x7211_0011);
     let feed_chunked = |w: Arc<SpamWatch>, payload: &[u8], rng: &mut Rng| {
         let mut feeder = SpamChunker::new(w);
@@ -2088,7 +2092,7 @@ fn prop_t2_11_spam_watch_retry_immunity_and_progress_reset() {
         }
     };
 
-    // 250 random chunk-split streams across all 3 invariants (zero-sleep deterministic lbw=0 + min_el=0).
+    // 250 random chunk-split streams across all 3 invariants (paused tokio clock = 100% deterministic).
     for case in 0..250usize {
         let now = tokio::time::Instant::now();
         let make_watch = |min_b: u64| {

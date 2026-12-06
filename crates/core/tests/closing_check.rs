@@ -277,9 +277,12 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
     assert!(reply("r3").starts_with("2 beta\n3 gamma\n"));
     assert!(reply("rc1").starts_with("1 l1\n2 l2\n"));
     assert!(reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"));
-    assert!(reply("r4").starts_with("[unchanged: a.txt (lines 1-3)"));
-    assert!(reply("r5").starts_with("[unchanged: a.txt (lines 1-3) unchanged since your edit; pass ranges to inspect specific lines]"));
-    assert_eq!(reply("br_a"), "1 alpha\n2 BETA\n3 gamma\n");
+    // r4 is >=4 rounds after r1 (READ_CACHE_STALE_ROUNDS = 4), so it expires and returns full content.
+    assert_eq!(reply("r4"), "1 alpha\n2 beta\n3 gamma\n");
+    // r5 is immediately after e1 (from_edit), so post-edit reads never stub.
+    assert_eq!(reply("r5"), "1 alpha\n2 BETA\n3 gamma\n");
+    // br_a is 1 round after fresh r5 with no intervening edit, so immediate duplicate stubs.
+    assert!(reply("br_a").starts_with("[unchanged: a.txt (lines 1-3) is already in context above;"));
     assert_eq!(reply("br_b1"), "1 one\n2 two\n");
     assert_eq!(reply("br_b2"), "[unchanged: b.txt (lines 1-2) is already in context above; edit directly or pass a different offset/limit]");
     assert!(reply("r6").starts_with("[unchanged: b.txt (lines 1-2)"));
@@ -342,7 +345,8 @@ async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once
     ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
     let (core, mut rx, id) = ws.core_session();
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "two edit cycles").await;
-    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (8, 2));
+    // ClosingCheck is capped at 1 stop-interception per session (v2026.12.19).
+    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (7, 1));
 }
 
 #[cfg(target_os = "linux")]
