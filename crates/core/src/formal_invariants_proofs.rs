@@ -1590,6 +1590,7 @@ async fn proof_inv4_execution_supervision_proc_and_spam_watch() {
             "INV4 CE-4C counterexample: unique training log lines falsely triggered SpamWatch"
         );
     }
+    tokio::time::resume();
 
     // 4D. StreamCapture circular ring exact parity vs reference slice across arbitrary write chunking.
     let cases: Vec<(usize, usize, usize)> = (0..20)

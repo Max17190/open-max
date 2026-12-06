@@ -3545,40 +3545,81 @@ fn heredoc_body_for_seg<'a>(cmd: &'a str, idx: usize, segs: &[(&str, ShellOp)]) 
     let nl = gap.find('\n')?;
     Some(&gap[nl + 1..])
 }
+fn has_quoted_write_mode(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let q = b[i];
+        if q == b'\'' || q == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < b.len() && j - start <= 4 && b[j] != q && b[j] != b'\n' && b[j] != b'\\' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == q && j > start {
+                let tok = &b[start..j];
+                let all_mode = tok
+                    .iter()
+                    .all(|c| matches!(c, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'+' | b'U'));
+                let has_wr = tok
+                    .iter()
+                    .any(|c| matches!(c, b'w' | b'a' | b'x' | b'+'));
+                if all_mode && has_wr {
+                    return true;
+                }
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
 fn is_ro_verify_heredoc(cmd: &str, idx: usize, segs: &[(&str, ShellOp)]) -> bool {
     const INTERP: &str = "python|python3|node|ruby|perl|php|Rscript|julia";
     const WR_HINTS: &[&str] = &[
+        ".write(",
+        ".writelines(",
         ".write_text(",
         ".write_bytes(",
+        ".truncate(",
+        ".touch(",
+        ".mkdir(",
+        ".unlink(",
+        ".rmdir(",
         "writeFile",
+        "appendFile",
         "write_file",
-        "shutil.copy",
-        "shutil.move",
+        "shutil.",
+        "os.open(",
         "os.replace",
         "os.rename",
         "os.remove",
         "os.unlink",
-        ".unlink(",
+        "os.chmod",
+        "os.mkdir",
+        "os.makedirs",
+        "os.rmdir",
+        "os.symlink",
+        "os.link",
+        "os.system",
+        "os.popen",
+        "subprocess.",
         "Path.write",
+        "File.write",
+        "File.open",
+        "File.delete",
+        "IO.write",
+        "file_put_contents",
+        "fwrite",
         "np.save",
         "torch.save",
+        "savefig(",
         "pickle.dump",
         "json.dump(",
         ".to_csv(",
-        "\"w\"",
-        "'w'",
-        "\"wb\"",
-        "'wb'",
-        "\"a\"",
-        "'a'",
-        "\"ab\"",
-        "'ab'",
-        "\"w+\"",
-        "'w+'",
-        "\"r+\"",
-        "'r+'",
-        "\"x\"",
-        "'x'",
+        ".to_json(",
+        ".to_parquet(",
     ];
     let raw = segs[idx].0;
     if !raw.contains("<<") || has_file_redir(raw) {
@@ -3588,8 +3629,11 @@ fn is_ro_verify_heredoc(cmd: &str, idx: usize, segs: &[(&str, ShellOp)]) -> bool
     if !has_tok(INTERP, w) {
         return false;
     }
-    heredoc_body_for_seg(cmd, idx, segs)
-        .is_some_and(|body| !body.trim().is_empty() && !WR_HINTS.iter().any(|h| body.contains(h)))
+    heredoc_body_for_seg(cmd, idx, segs).is_some_and(|body| {
+        !body.trim().is_empty()
+            && !has_quoted_write_mode(body)
+            && !WR_HINTS.iter().any(|h| body.contains(h))
+    })
 }
 fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
     const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file|pwd|nl|du|df|od|xxd|hexdump|ldd|readelf|objdump|nm|strings|size";
@@ -7834,15 +7878,31 @@ mod tests {
         let cmd_ldd = "cd /app && cp /tmp/cli_static cli_tool && chmod +x cli_tool && ./cli_tool weights.json img.png && printf 'ok'; od -An -tx1 prediction.txt && ldd cli_tool 2>&1 | head -3; ls -l cli_tool";
         assert!(has_trailing_verify(cmd_ldd, &split_shell_segments(cmd_ldd)));
 
-        // 3. Write heredocs (cat > file or python writing file) MUST NOT pass as trailing verify!
+        // 3. Write heredocs (cat > file or python writing file via write_text or open(..., 'wt')/.write()) MUST NOT pass as trailing verify!
         let cmd_wr_cat = "cd /app && cat > app.py <<'EOF'\nprint(1)\nEOF";
         assert!(!has_trailing_verify(cmd_wr_cat, &split_shell_segments(cmd_wr_cat)));
         let cmd_wr_py = "cd /app && ls && python3 - <<'PY'\nfrom pathlib import Path\nPath('app.py').write_text('x')\nPY";
         assert!(!has_trailing_verify(cmd_wr_py, &split_shell_segments(cmd_wr_py)));
+        let cmd_wr_wt = "sed -i 's/old/new/' app.py && python3 - <<'PY'\nwith open('app.py', 'wt') as f:\n    f.write('broken = missing_name\\n')\nPY";
+        assert!(!has_trailing_verify(cmd_wr_wt, &split_shell_segments(cmd_wr_wt)));
 
-        // 4. Clean 300s compile with 0 timeouts does NOT trigger LONG_BASH_PACE_NOTE (requires >=600s or >=2 timeouts).
+        // State-machine regression: sed -i + python open('app.py', 'wt')/.write() MUST keep ClosingCheck dirty and emit UNVERIFIED_EDIT_NOTE!
         let dir = std::env::temp_dir().join(format!("omx-v20-pace-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("app.py");
+        fs::write(&app, "x = 'old'\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        cc.st.executed_rounds = 4;
+        rec_bash(&mut cc, cmd_wr_wt, true, "", || {
+            fs::write(&app, "broken = missing_name\n").unwrap();
+        });
+        assert!(cc.is_dirty(), "heredoc write via 'wt' + .write() must stay dirty");
+        assert_eq!(
+            cc.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+
+        // 4. Clean 300s compile with 0 timeouts does NOT trigger LONG_BASH_PACE_NOTE (requires >=600s or >=2 timeouts).
         let mut lb = ClosingCheck::new(&dir);
         lb.observe_bash_time(std::time::Duration::from_secs(300), "compiled ok\n");
         assert_eq!(lb.take_loop_hint(), None);
