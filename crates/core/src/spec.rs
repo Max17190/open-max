@@ -116,7 +116,7 @@ Declarative zero-fork JSON hook (`.openmax/hooks/no-force-push.json`, preferred 
 ```json
 {"event":"pre_tool_use","tools":["bash"],"match":{"field":"args.command","regex":"git push.*--force"},"deny":"force push blocked"}
 ```
-Single-file warm Python hook (`.openmax/hooks/guard.py`): `# @openmax {"event":"pre_tool_use","tool":"bash"}` + `def check(event): return True`.
+Single-file warm Python hook (`.openmax/hooks/guard.py`): `# @openmax {"event":"pre_tool_use","tool":"bash"}` + `def check(event): return True` (`check(event)` return contract: `True`/exit 0 = allow; `False`/nonzero/`str`/dict `{"decision":"block","reason":"..."}`/`{"allow":false}`/`(False,"msg")` = block).
 Verify with `openmax --check` (`--spec stdio`)."#;
 const PERMISSIONS: &str = r#"# Permission rules
 `.openmax/permissions.{toml,json}` (project), then `~/.openmax/permissions.{toml,json}` (global; `.toml` > `.json` in same dir). First match wins (`hooks pre -> permissions -> approval_mode -> execute -> hooks post`).
@@ -131,6 +131,7 @@ effect = "allow"
 tool = "bash"
 arg_regex = "^cargo (test|check|build)"
 ```
+JSON equivalent (`.openmax/permissions.json`): `{"rules":[{"effect":"deny","tool":"bash","arg_regex":"rm\\s+-rf"},{"effect":"allow","tool":"bash","arg_regex":"^cargo (test|check|build)"}]}`.
 Verify with `openmax --check`."#;
 const PROVIDERS: &str = r#"# Providers (`~/.openmax/providers.json`, global only, hot per turn)
 Shape: `{"providers":{"<name>":{...}}}`. Fields: `base_url` (required; creds never sent over plain http except loopback), `api_key`, `api_key_env` (name or list), `wire_api` (`chat_completions`|`responses`|`anthropic`), `chatgpt_account` (`responses` + `https://api.openai.com/v1`), `headers`, `models` (`id`,`name?`,`context_tokens?`,`max_tokens?`,`compaction_tokens?`,`image_input?`,`prices?`/1M for priced cliff compaction), `compat` (`use_max_completion_tokens`,`send_stream_options`,`omit_temperature`,`prefer_reasoning_details`,`reports_cuts`), `idle_timeout_secs` (>0, default 600).
@@ -310,5 +311,13 @@ mod tests {
             }
         }
         assert!(!text.lines().find(|l| l.starts_with("- `refrozen`")).unwrap().contains("runs"));
+    }
+
+    #[test]
+    fn hooks_and_permissions_specs_document_return_contract_and_json_example() {
+        let hooks = render("hooks").unwrap();
+        assert!(hooks.contains("check(event)") && hooks.contains("{\"decision\":\"block\""));
+        let perms = render("permissions").unwrap();
+        assert!(perms.contains("permissions.json") && perms.contains("{\"rules\":["));
     }
 }

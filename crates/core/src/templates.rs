@@ -81,7 +81,8 @@ pub fn expand_invocation(data_dir: &Path, project_root: &Path, input: &str) -> O
     }
     let spec = resolve(data_dir, project_root, head)?;
     let text = std::fs::read_to_string(&spec.path).ok()?;
-    let body = split_frontmatter(&text).ok().flatten().map_or(text.as_str(), |(_, b)| b);
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let body = split_frontmatter(clean).ok().flatten().map_or(clean, |(_, b)| b);
     Some(substitute(body, args))
 }
 
@@ -128,9 +129,10 @@ pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateS
             "invalid template name '{shown}': 1-64 chars of [a-zA-Z0-9_-] required (the stem becomes /{shown})"
         ));
     }
-    let (fm, body) = match split_frontmatter(text)? {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (fm, body) = match split_frontmatter(clean)? {
         Some((fm, body)) => (Some(fm), body),
-        None => (None, text),
+        None => (None, clean),
     };
     if body.trim().is_empty() {
         return Err("template body is empty".into());
@@ -145,6 +147,7 @@ pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateS
 }
 
 fn split_frontmatter(text: &str) -> Result<Option<(&str, &str)>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text.strip_prefix("---") else { return Ok(None) };
     let end = rest.find("\n---").ok_or("frontmatter never closes with `---`")?;
     let after = &rest[end + 4..];
@@ -270,5 +273,20 @@ mod tests {
     fn dollar_before_unicode_does_not_panic_and_stays_literal() {
         assert_eq!(substitute("price $é and $1", "foo"), "price $é and foo");
         assert_eq!(substitute("$€", "bar"), "$€\n\nbar");
+    }
+
+    #[test]
+    fn bom_prefixed_template_frontmatter_parses_and_expands() {
+        let root = temp_dir("bom");
+        let prompts = root.join(".agents/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        let raw = "\u{feff}---\ndescription: BOM template\n---\nFix $1\n";
+        write_tmpl(&prompts, "bom", raw);
+        let spec = parse_template(&prompts.join("bom.md")).unwrap();
+        assert_eq!(spec.name, "bom");
+        assert_eq!(spec.description, "BOM template");
+        assert_eq!(raw_description(raw).as_deref(), Some("BOM template"));
+        assert_eq!(expand_invocation(&root.join("data"), &root, "bom 42").unwrap(), "Fix 42\n");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
