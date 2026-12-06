@@ -168,21 +168,14 @@ impl OutputCaps {
         let cap = if self.large_window { big } else { small };
         self.explicit_output_bytes.map_or(cap, |b| b.min(cap))
     }
+    fn cliff_cap(self, b: usize, tight: usize) -> usize {
+        if self.prompt_scaled && self.command_bytes <= 10_240 { b.min(tight) } else { b }
+    }
     pub(crate) fn read_bytes(self) -> usize {
-        let b = self.cap_pair(64 * 1024, MAX_READ_BYTES);
-        if self.prompt_scaled && self.command_bytes <= 10_240 {
-            b.min(32 * 1024)
-        } else {
-            b
-        }
+        self.cliff_cap(self.cap_pair(64 * 1024, MAX_READ_BYTES), 32 * 1024)
     }
     pub(crate) fn batch_read_bytes(self) -> usize {
-        let b = self.cap_pair(128 * 1024, 96 * 1024);
-        if self.prompt_scaled && self.command_bytes <= 10_240 {
-            b.min(64 * 1024)
-        } else {
-            b
-        }
+        self.cliff_cap(self.cap_pair(128 * 1024, 96 * 1024), 64 * 1024)
     }
     pub(crate) fn default_read_lines(self) -> usize {
         if self.large_window {
@@ -424,40 +417,18 @@ fn with_key(v: &Value, k: &str, val: Value) -> Value {
 }
 fn strip_json_trailing_commas(s: &str) -> String {
     let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let (mut i, mut in_str, mut esc) = (0, false, false);
-    while i < b.len() {
-        let c = b[i];
+    let (mut out, mut in_str, mut esc) = (Vec::with_capacity(b.len()), false, false);
+    for (i, &c) in b.iter().enumerate() {
         if in_str {
-            out.push(c);
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
+            (in_str, esc) = if esc { (true, false) } else { (c != b'"', c == b'\\') };
+        } else if c == b'"' {
             in_str = true;
-            out.push(c);
-            i += 1;
+        } else if c == b','
+            && b[i + 1..].iter().find(|x| !x.is_ascii_whitespace()).is_some_and(|x| matches!(x, b'}' | b']'))
+        {
             continue;
-        }
-        if c == b',' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < b.len() && matches!(b[j], b'}' | b']') {
-                i += 1;
-                continue;
-            }
         }
         out.push(c);
-        i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }

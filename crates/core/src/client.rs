@@ -494,7 +494,7 @@ pub enum StreamDelta {
 }
 pub const TRUNCATED: &str = "truncated";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TOOL_CALLS: usize = 128;
+pub(crate) const MAX_TOOL_CALLS: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const FINISHED_GRACE: Duration = Duration::from_secs(5);
 const FINISHED_USAGE_GRACE: Duration = Duration::from_millis(500);
