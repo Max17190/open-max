@@ -72,6 +72,50 @@ fn escape_len(seq: &[u8]) -> Option<usize> {
     }
 }
 
+const ASCII_PRINTABLE: &[u8; 95] =
+    b" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+#[inline]
+pub(crate) fn is_printable_ascii(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if ((w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080)
+            != 0
+        {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| (0x20..=0x7E).contains(&b))
+}
+
+#[inline(always)]
+fn ascii_symbol(b: u8) -> &'static str {
+    debug_assert!((0x20..=0x7E).contains(&b));
+    let i = usize::from(b - 0x20);
+    // SAFETY: `ASCII_PRINTABLE` holds only single-byte printable ASCII (`0x20..=0x7E`), and
+    // callers guarantee `b` is in `0x20..=0x7E` via `is_printable_ascii`, so `i < 95`.
+    unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_ref(ASCII_PRINTABLE.get_unchecked(i)))
+    }
+}
+
+#[inline(always)]
+fn apply_style(cell: &mut ratatui::buffer::Cell, style: Style) {
+    if let Some(c) = style.fg {
+        cell.fg = c;
+    }
+    if let Some(c) = style.bg {
+        cell.bg = c;
+    }
+    if let Some(c) = style.underline_color {
+        cell.underline_color = c;
+    }
+    cell.modifier.insert(style.add_modifier);
+    cell.modifier.remove(style.sub_modifier);
+}
+
 // Paints a borrowed line into a 1-row area identically to an unwrapped Paragraph, avoiding clones.
 pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line: &Line<'_>) {
     let area = area.intersection(buf.area);
@@ -79,34 +123,79 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
         return;
     }
     let line_style = Style::new().patch(line.style);
+    let max = usize::from(area.width);
+    let row_start = buf.index_of(area.x, area.y);
+    let row = &mut buf.content[row_start..row_start + max];
+    let alignment = line.alignment.unwrap_or(Alignment::Left);
+    if alignment == Alignment::Left {
+        let mut x = 0usize;
+        for span in prefix.into_iter().chain(line.spans.iter()) {
+            if x >= max {
+                break;
+            }
+            let bytes = span.content.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let take = bytes.len().min(max - x);
+            // Include the next byte (if any) so a following combining mark cannot merge with the
+            // last painted ASCII byte; printable ASCII bytes always start a new grapheme cluster.
+            let check_len = (take + 1).min(bytes.len());
+            if is_printable_ascii(&bytes[..check_len]) {
+                let style = line_style.patch(span.style);
+                if style == Style::new() {
+                    for (cell, &b) in row[x..x + take].iter_mut().zip(&bytes[..take]) {
+                        cell.set_symbol(ascii_symbol(b));
+                    }
+                } else {
+                    for (cell, &b) in row[x..x + take].iter_mut().zip(&bytes[..take]) {
+                        cell.set_symbol(ascii_symbol(b));
+                        apply_style(cell, style);
+                    }
+                }
+                x += take;
+            } else {
+                for StyledGrapheme { symbol, style } in span.styled_graphemes(line_style) {
+                    let w = usize::from(symbol.cell_width());
+                    if w > max {
+                        continue;
+                    }
+                    if x + w > max {
+                        return;
+                    }
+                    if w == 0 {
+                        continue;
+                    }
+                    let symbol = if symbol.is_empty() { " " } else { symbol };
+                    row[x].set_symbol(symbol).set_style(style);
+                    x += w;
+                }
+            }
+        }
+        return;
+    }
     let graphemes = || {
         prefix
             .into_iter()
             .flat_map(move |span| span.styled_graphemes(line_style))
             .chain(line.styled_graphemes(Style::new()))
     };
-    let max = usize::from(area.width);
-    let mut x = match line.alignment.unwrap_or(Alignment::Left) {
-        Alignment::Left => 0,
-        alignment => {
-            let mut used = 0usize;
-            for g in graphemes() {
-                let w = usize::from(g.symbol.cell_width());
-                if w > max {
-                    continue;
-                }
-                if used + w > max {
-                    break;
-                }
-                used += w;
-            }
-            let used = used as u16;
-            match alignment {
-                Alignment::Center => (area.width / 2).saturating_sub(used / 2),
-                _ => area.width.saturating_sub(used),
-            }
+    let mut used = 0usize;
+    for g in graphemes() {
+        let w = usize::from(g.symbol.cell_width());
+        if w > max {
+            continue;
         }
-    };
+        if used + w > max {
+            break;
+        }
+        used += w;
+    }
+    let used = used as u16;
+    let mut x = usize::from(match alignment {
+        Alignment::Center => (area.width / 2).saturating_sub(used / 2),
+        _ => area.width.saturating_sub(used),
+    });
     let mut used = 0usize;
     for StyledGrapheme { symbol, style } in graphemes() {
         let w = usize::from(symbol.cell_width());
@@ -121,10 +210,8 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
             continue;
         }
         let symbol = if symbol.is_empty() { " " } else { symbol };
-        buf[(area.x + x, area.y)]
-            .set_symbol(symbol)
-            .set_style(style);
-        x += w as u16;
+        row[x].set_symbol(symbol).set_style(style);
+        x += w;
     }
 }
 
@@ -319,5 +406,56 @@ mod tests {
         assert_eq!(word_bounds("   ", 1), (0, 3));
         assert_eq!(line_bounds("one\ntwo three\nfour", 6), (4, 13));
         assert_eq!(strip_escapes("\x1b[31mhi\x1b[0m \x1b]8;;https://x\x07link\x1b]8;;\x1b\\"), "hi link");
+    }
+
+    #[test]
+    fn printable_ascii_swar_and_paint_line_edge_parity() {
+        use ratatui::style::{Color, Modifier};
+        use ratatui::widgets::{Paragraph, Widget};
+        for len in 0..=18 {
+            let mut buf = vec![b'A'; len];
+            assert!(is_printable_ascii(&buf));
+            for pos in 0..len {
+                for byte in 0u8..=255 {
+                    buf[pos] = byte;
+                    let want = (0x20..=0x7E).contains(&byte);
+                    assert_eq!(is_printable_ascii(&buf), want, "len={len} pos={pos} byte={byte:#x}");
+                }
+                buf[pos] = b'~';
+            }
+        }
+        let red = Style::default().fg(Color::Red);
+        let bg = Style::default().bg(Color::Blue).add_modifier(Modifier::BOLD);
+        let pre_bg = Style::default().bg(Color::Green);
+        let lines = [
+            Line::from(ASCII_PRINTABLE.iter().map(|&b| b as char).collect::<String>()),
+            Line::from(vec![Span::raw("│ "), Span::styled("let x = compute(a, b);", red)]),
+            Line::from("0123456789\u{301}tail"),
+            Line::from("0123456789\tmore").style(bg),
+            Line::from(vec![Span::raw(""), Span::styled("plain ascii", red), Span::raw(" end")]),
+            Line::from("wide 漢字 and 👩‍💻 then ascii").alignment(Alignment::Left),
+            Line::from("ascii center").alignment(Alignment::Center),
+            Line::from("ascii right").alignment(Alignment::Right),
+        ];
+        let ascii_pre = Span::styled("> ", Style::default().fg(Color::Yellow));
+        let uni_pre = Span::styled("❯ ", Style::default().fg(Color::DarkGray));
+        for line in &lines {
+            for w in [1u16, 4, 10, 11, 25, 100] {
+                for pre in [None, Some(&ascii_pre), Some(&uni_pre)] {
+                    let cv = Rect::new(5, 3, w + 4, 3);
+                    let area = Rect::new(7, 4, w, 1);
+                    let (mut exp, mut got) = (Buffer::empty(cv), Buffer::empty(cv));
+                    exp.set_style(area, pre_bg);
+                    got.set_style(area, pre_bg);
+                    let mut owned = line.clone();
+                    if let Some(p) = pre {
+                        owned.spans.insert(0, p.clone());
+                    }
+                    Paragraph::new(vec![owned]).render(area, &mut exp);
+                    paint_line(&mut got, area, pre, line);
+                    assert_eq!(got, exp, "w={w} line={line:?} pre={pre:?}");
+                }
+            }
+        }
     }
 }

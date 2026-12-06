@@ -20,11 +20,26 @@ struct Shift {
     up: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Bucket {
+    key: u64,
+    head: u32,
+    epoch: u32,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self {
+        key: 0,
+        head: u32::MAX,
+        epoch: 0,
+    };
+}
+
 pub struct ShadowBackend<W: Write> {
     inner: CrosstermBackend<W>,
     shown: Buffer,
     next: Buffer,
-    updated: Vec<(u16, u16, bool)>,
+    updated: Vec<(u16, u16, u8, bool)>,
     held: Vec<Cell>,
     emit: Vec<(u16, u16)>,
     changed: Vec<u16>,
@@ -34,6 +49,9 @@ pub struct ShadowBackend<W: Write> {
     shown_print: Vec<Option<u64>>,
     next_print: Vec<Option<u64>>,
     votes: Vec<u16>,
+    buckets: Vec<Bucket>,
+    chain: Vec<u32>,
+    plan_epoch: u32,
     blank_print: u64,
     special: bool,
     trusted: bool,
@@ -83,6 +101,9 @@ impl<W: Write> ShadowBackend<W> {
             shown_print: Vec::new(),
             next_print: Vec::new(),
             votes: Vec::new(),
+            buckets: Vec::new(),
+            chain: Vec::new(),
+            plan_epoch: 0,
             blank_print: 0,
             special: false,
             trusted: false,
@@ -120,6 +141,10 @@ impl<W: Write> ShadowBackend<W> {
         refill(&mut self.shown_print, rows, None);
         refill(&mut self.next_print, rows, None);
         refill(&mut self.votes, 2 * rows, 0);
+        let cap = (rows * 2).next_power_of_two().max(8);
+        refill(&mut self.buckets, cap, Bucket::EMPTY);
+        refill(&mut self.chain, rows, u32::MAX);
+        self.plan_epoch = 0;
         let blank = vec![Cell::EMPTY; usize::from(size.width)];
         self.blank_print = fingerprint(&blank);
         self.trusted = true;
@@ -165,7 +190,7 @@ impl<W: Write> ShadowBackend<W> {
                 .draw(self.emit.iter().map(|&(x, y)| (x, y, cell(x, y))));
         }
         self.inner
-            .draw(self.updated.iter().filter_map(|&(x, y, kept)| {
+            .draw(self.updated.iter().filter_map(|&(x, y, _, kept)| {
                 if kept {
                     held.next().map(|kept| (x, y, kept))
                 } else {
@@ -187,28 +212,92 @@ impl<W: Write> ShadowBackend<W> {
                 self.shown_print[r] = Some(fingerprint(row(&self.shown, r)));
             }
         }
-        // votes[rows + d] counts changed non-blank rows where shown[r + d] matches next[r].
-        self.votes.fill(0);
-        for r in (0..rows).filter(|&r| self.changed[r] > 0) {
-            let print = self.next_print[r];
-            if print == Some(self.blank_print) {
-                continue;
-            }
-            for s in (0..rows).filter(|&s| s != r) {
-                if self.shown_print[s] == print {
-                    self.votes[rows + s - r] += 1;
-                }
+        // Index non-blank `shown` rows by fingerprint in an epoch-stamped open-addressed table so
+        // voting runs in O(rows) instead of O(rows^2), preserving exact counts for duplicate rows.
+        self.plan_epoch = self.plan_epoch.wrapping_add(1);
+        if self.plan_epoch == 0 {
+            self.plan_epoch = 1;
+            for bucket in &mut self.buckets {
+                bucket.epoch = 0;
             }
         }
-        let distance = (1..rows)
-            .flat_map(|d| [d as isize, -(d as isize)])
-            .max_by_key(|&d| {
-                (
-                    self.votes[(rows as isize + d) as usize],
-                    std::cmp::Reverse(d.unsigned_abs()),
-                )
-            })?;
-        if self.votes[(rows as isize + distance) as usize] < 2 {
+        let epoch = self.plan_epoch;
+        let mask = self.buckets.len() - 1;
+        let hash = |p: u64| ((p ^ (p >> 32)) as usize) & mask;
+        for s in 0..rows {
+            let Some(p) = self.shown_print[s] else {
+                continue;
+            };
+            if p == self.blank_print {
+                continue;
+            }
+            let mut slot = hash(p);
+            loop {
+                let bucket = &mut self.buckets[slot];
+                if bucket.epoch != epoch {
+                    bucket.epoch = epoch;
+                    bucket.key = p;
+                    bucket.head = s as u32;
+                    self.chain[s] = u32::MAX;
+                    break;
+                }
+                if bucket.key == p {
+                    self.chain[s] = bucket.head;
+                    bucket.head = s as u32;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        // votes[rows + d] counts changed non-blank rows where shown[r + d] matches next[r].
+        self.votes.fill(0);
+        for r in 0..rows {
+            if self.changed[r] == 0 {
+                continue;
+            }
+            let Some(p) = self.next_print[r] else {
+                continue;
+            };
+            if p == self.blank_print {
+                continue;
+            }
+            let mut slot = hash(p);
+            loop {
+                let bucket = &self.buckets[slot];
+                if bucket.epoch != epoch {
+                    break;
+                }
+                if bucket.key == p {
+                    let mut cur = bucket.head;
+                    while cur != u32::MAX {
+                        let s = cur as usize;
+                        if s != r {
+                            self.votes[rows + s - r] += 1;
+                        }
+                        cur = self.chain[s];
+                    }
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        // Match max_by_key((votes, Reverse(|d|))) where later -d wins ties against +d.
+        let mut best_votes = 1u16;
+        let mut distance = 0isize;
+        for d in 1..rows {
+            let pos = self.votes[rows + d];
+            let neg = self.votes[rows - d];
+            if neg >= pos {
+                if neg > best_votes {
+                    best_votes = neg;
+                    distance = -(d as isize);
+                }
+            } else if pos > best_votes {
+                best_votes = pos;
+                distance = d as isize;
+            }
+        }
+        if distance == 0 {
             return None;
         }
 
@@ -318,10 +407,10 @@ impl<W: Write> ShadowBackend<W> {
         band[cleared].fill(Cell::EMPTY);
         self.scrolled += 1;
         self.emit.clear();
-        let split = |y: u16| self.updated.partition_point(|&(_, at, _)| at < y);
+        let split = |y: u16| self.updated.partition_point(|&(_, at, _, _)| at < y);
         let (above, below) = (split(top), split(bottom + 1));
         self.emit
-            .extend(self.updated[..above].iter().map(|&(x, y, _)| (x, y)));
+            .extend(self.updated[..above].iter().map(|&(x, y, _, _)| (x, y)));
         for r in usize::from(top)..=usize::from(bottom) {
             if !self.verified[r] {
                 diff_row(
@@ -333,7 +422,7 @@ impl<W: Write> ShadowBackend<W> {
             }
         }
         self.emit
-            .extend(self.updated[below..].iter().map(|&(x, y, _)| (x, y)));
+            .extend(self.updated[below..].iter().map(|&(x, y, _, _)| (x, y)));
         Ok(())
     }
 
@@ -342,15 +431,33 @@ impl<W: Write> ShadowBackend<W> {
         let banded = |r: usize| {
             shift.is_some_and(|s| (usize::from(s.top)..=usize::from(s.bottom)).contains(&r))
         };
-        for &(x, y, _) in &self.updated {
-            let (x, r) = (usize::from(x), usize::from(y));
-            if banded(r) || self.special {
-                continue;
+        if !self.special {
+            let (mut pending_start, mut pending_end) = (0usize, 0usize);
+            for &(x, y, cells, _) in &self.updated {
+                let (x, r) = (usize::from(x), usize::from(y));
+                if banded(r) {
+                    continue;
+                }
+                let at = r * width;
+                let cells = usize::from(cells).max(1);
+                let start = at + x.saturating_sub(1);
+                let end = at + (x + cells + 1).min(width);
+                if pending_start < pending_end && start <= pending_end && end >= pending_start {
+                    pending_start = pending_start.min(start);
+                    pending_end = pending_end.max(end);
+                } else {
+                    if pending_start < pending_end {
+                        self.shown.content[pending_start..pending_end]
+                            .clone_from_slice(&self.next.content[pending_start..pending_end]);
+                    }
+                    pending_start = start;
+                    pending_end = end;
+                }
             }
-            let at = r * width;
-            let cells = usize::from(cell_width(&self.next.content[at + x]).max(1));
-            let span = at + x.saturating_sub(1)..at + (x + cells + 1).min(width);
-            self.shown.content[span.clone()].clone_from_slice(&self.next.content[span]);
+            if pending_start < pending_end {
+                self.shown.content[pending_start..pending_end]
+                    .clone_from_slice(&self.next.content[pending_start..pending_end]);
+            }
         }
         for r in 0..self.changed.len() {
             if (banded(r) && !self.verified[r]) || (self.special && self.changed[r] > 0) {
@@ -544,7 +651,7 @@ impl<W: Write> Backend for ShadowBackend<W> {
         let (mut lost, mut drifted) = (false, false);
         for (x, y, cell) in content {
             if x >= width || y >= height {
-                self.updated.push((x, y, true));
+                self.updated.push((x, y, 1, true));
                 self.held.push(cell.clone());
                 lost = true;
                 continue;
@@ -567,7 +674,8 @@ impl<W: Write> Backend for ShadowBackend<W> {
             if drifted || (symbol.len() > 4 && cells > 1 && ambiguous(cell)) {
                 self.uncertain[usize::from(y)] = true;
             }
-            self.updated.push((x, y, drifted));
+            self.updated
+                .push((x, y, cells.min(u16::from(u8::MAX)) as u8, drifted));
             if drifted {
                 self.held.push(cell.clone());
             }
@@ -1211,5 +1319,96 @@ mod tests {
             crossterm.ok(),
             "with or without a terminal, crossterm's answer"
         );
+    }
+
+    #[test]
+    fn plan_votes_and_settle_match_quadratic_reference_with_duplicates_and_ties() {
+        let mut backend = ShadowBackend::fixed(Sink::default(), Size::new(40, 24), true);
+        let rows = 24usize;
+        let fill_row = |buf: &mut Buffer, r: usize, text: &str| {
+            let w = usize::from(buf.area.width);
+            buf.content[r * w..(r + 1) * w].fill(ratatui::buffer::Cell::EMPTY);
+            buf.set_string(0, r as u16, text, Style::default());
+        };
+        // Populate repeated non-blank divider rows and symmetric +/-2 shift candidates to test
+        // duplicate-fingerprint chaining and exact -d over +d tie-breaking.
+        for r in 0..rows {
+            let label = match r {
+                2 | 6 | 10 | 14 | 18 => "------------------------------------".to_string(),
+                _ => format!("row-{r:02}-content-unique-payload"),
+            };
+            fill_row(&mut backend.shown, r, &label);
+            backend.shown_print[r] = Some(super::fingerprint(super::row(&backend.shown, r)));
+        }
+        backend.next.content.clone_from(&backend.shown.content);
+        // Shift top half up by 2 and bottom half down by 2 (equal votes -> -2 must beat +2).
+        for r in 1..=5 {
+            let src = super::row(&backend.shown, r + 2).to_vec();
+            let w = usize::from(backend.next.area.width);
+            backend.next.content[r * w..(r + 1) * w].clone_from_slice(&src);
+            backend.changed[r] = 30;
+        }
+        for r in 15..=19 {
+            let src = super::row(&backend.shown, r - 2).to_vec();
+            let w = usize::from(backend.next.area.width);
+            backend.next.content[r * w..(r + 1) * w].clone_from_slice(&src);
+            backend.changed[r] = 30;
+        }
+        let got = backend.plan();
+        // Verify exact vote counts against O(rows^2) reference.
+        let mut ref_votes = vec![0u16; 2 * rows];
+        for r in 0..rows {
+            if backend.changed[r] == 0 {
+                continue;
+            }
+            let p = backend.next_print[r];
+            if p == Some(backend.blank_print) {
+                continue;
+            }
+            for s in 0..rows {
+                if s != r && backend.shown_print[s] == p {
+                    ref_votes[rows + s - r] += 1;
+                }
+            }
+        }
+        assert_eq!(backend.votes, ref_votes);
+        let ref_d = (1..rows)
+            .flat_map(|d| [d as isize, -(d as isize)])
+            .max_by_key(|&d| {
+                (
+                    ref_votes[(rows as isize + d) as usize],
+                    std::cmp::Reverse(d.unsigned_abs()),
+                )
+            })
+            .unwrap();
+        assert_eq!(got.map(|s| if s.up { s.rows as isize } else { -(s.rows as isize) }), Some(ref_d));
+
+        // Verify coalesced settle matches per-cell reference even with gaps and out-of-order x.
+        let mut ref_shown = backend.shown.clone();
+        backend.updated = vec![
+            (0, 0, 1, false),
+            (1, 0, 1, false),
+            (2, 0, 1, false),
+            (3, 0, 1, false),
+            (10, 0, 1, false),
+            (7, 0, 1, false),
+            (39, 0, 1, false),
+            (0, 1, 1, false),
+        ];
+        fill_row(&mut backend.next, 0, "0123456789abcdefghijklmnopqrstuvwxyzABCD");
+        fill_row(&mut backend.next, 1, "next row content");
+        let w = usize::from(backend.next.area.width);
+        for &(x, y, _, _) in &backend.updated {
+            let (x, r) = (usize::from(x), usize::from(y));
+            let at = r * w;
+            let cells = usize::from(super::cell_width(&backend.next.content[at + x]).max(1));
+            let span = at + x.saturating_sub(1)..at + (x + cells + 1).min(w);
+            ref_shown.content[span.clone()].clone_from_slice(&backend.next.content[span]);
+        }
+        backend.changed.fill(0);
+        backend.changed[0] = 7;
+        backend.changed[1] = 1;
+        backend.settle(None);
+        assert_eq!(backend.shown, ref_shown);
     }
 }
