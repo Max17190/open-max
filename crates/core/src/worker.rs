@@ -1343,7 +1343,17 @@ async fn call_py_with_grace(
             (false, false, hit, Some(m))
         }
     };
-    let lim = (if ok { 6 * 1024 } else { 16 * 1024 }).min(caps.bash_output_bytes());
+    let ok_lim = if caps.large_window {
+        24 * 1024
+    } else {
+        6 * 1024
+    };
+    let fail_lim = if caps.large_window {
+        32 * 1024
+    } else {
+        16 * 1024
+    };
+    let lim = (if ok { ok_lim } else { fail_lim }).min(caps.bash_output_bytes());
     let (mut output, tot, trunc, spill) = read_py_cap(&mut pw.cap_file, &dir, lim, ok, capped);
     if err.is_none() {
         *g = Some(pw);
@@ -3004,6 +3014,103 @@ mod tests {
             lines, 2,
             "expected 1 warm call + 1 crashing call (never retried)"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v19_b1_py_large_window_24k_inline_and_small_window_6k_cap() {
+        let dir = std::env::temp_dir().join(format!("omx-v19-py-{}", uuid::Uuid::new_v4()));
+        let (root, data) = (dir.join("root"), dir.join("data"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let slot: PySlot = tokio::sync::Mutex::new(None);
+        let cancel = Arc::new(CancelToken::default());
+        let lw = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
+        let sw = OutputCaps::default();
+        assert!(lw.large_window && !sw.large_window);
+
+        // Large-window exit-0 ~20 KiB returns completely inline without spill.
+        let ok_20k = call_py(
+            &slot,
+            ("for i in range(400): print(f'py20_{i:04}_' + 'a'*40)", false, 30),
+            (&data, &root),
+            lw,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            ok_20k.ok
+                && !ok_20k.process_truncated
+                && ok_20k.spill_log.is_none()
+                && ok_20k.output.len() >= 20_000
+                && ok_20k.output.contains("py20_0000_")
+                && ok_20k.output.contains("py20_0399_"),
+            "large-window 20KiB py ok must stay inline: len={} trunc={}",
+            ok_20k.output.len(),
+            ok_20k.process_truncated
+        );
+
+        // Large-window exit-0 ~30 KiB (> 24 KiB) spills AND keeps ~24 KiB inline.
+        let ok_30k = call_py(
+            &slot,
+            ("for i in range(600): print(f'py30_{i:04}_' + 'b'*40)", false, 30),
+            (&data, &root),
+            lw,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            ok_30k.ok
+                && ok_30k.process_truncated
+                && ok_30k.spill_log.as_deref().is_some_and(Path::is_file)
+                && ok_30k.output.len() > 20_000
+                && ok_30k.output.len() <= 24 * 1024 + 512,
+            "large-window 30KiB py ok must spill with ~24KiB inline: len={}",
+            ok_30k.output.len()
+        );
+
+        // Large-window failing ~28 KiB stays inline up to 32 KiB.
+        let fail_28k = call_py(
+            &slot,
+            (
+                "for i in range(560): print(f'pyf28_{i:04}_' + 'f'*40)\nraise RuntimeError('boom28')",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            !fail_28k.ok
+                && !fail_28k.process_truncated
+                && fail_28k.output.len() >= 28_000
+                && fail_28k.output.contains("RuntimeError: boom28"),
+            "large-window 28KiB py fail must stay inline up to 32KiB: len={} trunc={}",
+            fail_28k.output.len(),
+            fail_28k.process_truncated
+        );
+
+        // Small-window exit-0 ~10 KiB still caps at 6 KiB and spills.
+        let sw_10k = call_py(
+            &slot,
+            ("for i in range(200): print(f'pysw_{i:04}_' + 's'*40)", false, 30),
+            (&data, &root),
+            sw,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            sw_10k.ok
+                && sw_10k.process_truncated
+                && sw_10k.spill_log.as_deref().is_some_and(Path::is_file)
+                && sw_10k.output.len() <= 6 * 1024 + 512,
+            "small-window 10KiB py ok must keep 6KiB cap: len={}",
+            sw_10k.output.len()
+        );
+
+        drop(slot);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -73,14 +73,16 @@ const MAX_GREP_PER_FILE: usize = 16;
 const MAX_GREP_BYTES: usize = 24 * 1024;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const LARGE_WINDOW_BASH_OUTPUT_BYTES: usize = 32 * 1024;
-const LARGE_WINDOW_BASH_FAIL_BYTES: usize = 16 * 1024;
+const LARGE_WINDOW_BASH_FAIL_BYTES: usize = 32 * 1024;
 const BASH_OK_INLINE_CAP_BYTES: usize = 6 * 1024;
+const LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES: usize = 24 * 1024;
 const HEAD_SHARE_DIVISOR: usize = 4;
 const DEFAULT_READ_LINES: usize = 500;
 const UNRANGED_OUTLINE_LINES: usize = 450;
 const UNRANGED_OUTLINE_BYTES: usize = 16_384;
 const MAX_READ_LINES: usize = 1_500;
 const OUTLINE_HEAD_LINES: usize = 250;
+const LARGE_WINDOW_OUTLINE_HEAD_LINES: usize = 500;
 const OUTLINE_MAX_BYTES: usize = 3_584;
 const GREP_SPARSE_MAX_HITS: usize = 10;
 const GREP_SPARSE_MAX_FILES: usize = 6;
@@ -151,11 +153,10 @@ impl OutputCaps {
             return self;
         }
         let cap = match used_real {
-            ..40_000 => return self,
-            40_000..80_000 => 12_288,
-            80_000..140_000 => 8_192,
-            140_000..200_000 => 6_144,
-            _ => 4_096,
+            ..100_000 => return self,
+            100_000..160_000 => 20_480,
+            160_000..220_000 => 14_336,
+            _ => 10_240,
         };
         Self {
             command_bytes: self.command_bytes.min(cap),
@@ -182,11 +183,18 @@ impl OutputCaps {
     }
     pub(crate) fn outline_limits(self, max: usize) -> (usize, usize) {
         let (ol, ob) = if self.large_window {
-            (500, 20_480)
+            (1_500, 48 * 1024)
         } else {
             (UNRANGED_OUTLINE_LINES, UNRANGED_OUTLINE_BYTES)
         };
         (self.default_read_lines().min(ol), max.min(ob))
+    }
+    pub(crate) fn outline_head_lines(self) -> usize {
+        if self.large_window {
+            LARGE_WINDOW_OUTLINE_HEAD_LINES
+        } else {
+            OUTLINE_HEAD_LINES
+        }
     }
     pub(crate) fn bash_output_bytes(self) -> usize {
         match self.explicit_output_bytes {
@@ -866,12 +874,12 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) const BASH_DESCRIPTION: &str = "180..600s; bg: setsid";
+pub(crate) const BASH_DESCRIPTION: &str = "shell; chain && or commands[]; 180..600s; bg: setsid";
 #[cfg(not(target_os = "linux"))]
-pub(crate) const BASH_DESCRIPTION: &str = "180..600s; bg: tmux";
+pub(crate) const BASH_DESCRIPTION: &str = "shell; chain && or commands[]; 180..600s; bg: tmux";
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
-pub(crate) const READ_FILE_DESCRIPTION: &str = "1-based";
-pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "1-based; images";
+pub(crate) const READ_FILE_DESCRIPTION: &str = "1-based; batch files[]";
+pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "1-based; images; batch files[]";
 pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
     "path",
     "files",
@@ -905,17 +913,17 @@ pub fn tool_schemas() -> &'static Value {
         let rf_files = json!({"type": "array", "description": "symbol,ranges,offset,limit", "items": pf.clone()});
         let ef_files = json!({"type": "array", "description": "old_string,new_string,edits,line,replace_all,content", "items": pf});
         Value::Array(vec![
-            t("list_dir", "", json!({"path": s(), "depth": i()}), &[]),
+            t("list_dir", "dir tree", json!({"path": s(), "depth": i()}), &[]),
             t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "symbol": s(), "offset": i(), "limit": i(), "last_lines": i(), "ranges": arr(arr(i())), "files": rf_files}), &[]),
-            t("write_file", "prefer edit_file", json!({"path": s(), "content": s(), "verify": s(), "timeout_secs": i()}), &["path", "content"]),
-            t("edit_file", "", json!({
+            t("write_file", "write file; prefer edit_file", json!({"path": s(), "content": s(), "verify": s(), "timeout_secs": i()}), &["path", "content"]),
+            t("edit_file", "patch file; batch edits[]/files[]; optional verify", json!({
                 "path": s(), "old_string": s(), "new_string": s(), "replace_all": b(), "line": i(),
                 "edits": arr(ed), "files": ef_files, "verify": s(), "timeout_secs": i(),
             }), &[]),
-            t("glob", "", json!({"pattern": s(), "path": s()}), &["pattern"]),
-            t("grep", "", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b(), "ignore_case": b(), "fixed": b()}), &["pattern"]),
+            t("glob", "find paths by glob", json!({"pattern": s(), "path": s()}), &["pattern"]),
+            t("grep", "search file contents", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b(), "ignore_case": b(), "fixed": b()}), &["pattern"]),
             t("bash", BASH_DESCRIPTION, json!({"command": s(), "commands": arr(s()), "timeout_secs": i()}), &[]),
-            t("py", "stateful py3", json!({"code": s(), "reset": b(), "timeout_secs": i()}), &["code"]),
+            t("py", "persistent py3 REPL (state/imports kept)", json!({"code": s(), "reset": b(), "timeout_secs": i()}), &["code"]),
         ])
     })
 }
@@ -1415,6 +1423,12 @@ impl CachedFile {
                 .slice_bytes(s, e)
                 .is_none_or(|b| b <= READ_CACHE_NARROW_BYTES)
     }
+    fn is_small_file(&self) -> bool {
+        self.total_lines <= 120
+            && self
+                .slice_bytes(1, self.total_lines)
+                .is_none_or(|b| b <= 4_096)
+    }
     fn ranges_are_narrow(&self, raw: &[Span]) -> bool {
         if spans_line_count(raw) > READ_CACHE_NARROW_LINES {
             return false;
@@ -1508,7 +1522,12 @@ impl CachedFile {
         self.reached_eof |= !capped && full;
         prune_post_edit_bases(&mut self.post_edit_bases, spans, full);
     }
-    fn update_has_outline(&mut self, outlined: bool, (tot, fb): Span, (ol, ob): Span) {
+    fn update_has_outline(
+        &mut self,
+        outlined: bool,
+        (tot, fb): Span,
+        (ol, ob, head_lines): (usize, usize, usize),
+    ) {
         if outlined {
             self.has_outline_symbols = true;
             return;
@@ -1524,7 +1543,7 @@ impl CachedFile {
                 scan_structural_symbols(&self.lines.str_refs())
             }
         });
-        self.has_outline_symbols = spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES);
+        self.has_outline_symbols = spans.iter().any(|s| s.start > head_lines);
     }
     fn take_bases(&mut self, push_cur: bool) -> Vec<PostEditBase> {
         let mut bases = std::mem::take(&mut self.post_edit_bases);
@@ -1546,7 +1565,7 @@ impl CachedFile {
         )
     }
 }
-const READ_CACHE_STALE_ROUNDS: u64 = 15;
+const READ_CACHE_STALE_ROUNDS: u64 = 4;
 const BASH_ERR_CTX_MAX_FILES: usize = 5;
 const BASH_ERR_CTX_RADIUS: usize = 12;
 const BASH_ERR_CTX_MAX_BYTES_SMALL: usize = 2_400;
@@ -1557,6 +1576,7 @@ pub(crate) struct ReadCache {
     default_read_lines: usize,
     outline_lines: usize,
     outline_bytes: usize,
+    outline_head_lines: usize,
     seq: u64,
     round: u64,
     entries: HashMap<PathBuf, CachedFile>,
@@ -2515,6 +2535,7 @@ impl ReadCache {
             default_read_lines: caps.default_read_lines(),
             outline_lines,
             outline_bytes,
+            outline_head_lines: caps.outline_head_lines(),
             seq: 0,
             round: 0,
             entries: HashMap::new(),
@@ -2541,14 +2562,9 @@ impl ReadCache {
             || e.last_stubbed_round
                 .is_some_and(|r| r < self.round && self.round - r <= 2)
     }
-    fn stub_msg(&self, canon: &Path, range: &str, from_edit: bool) -> String {
-        let tail = if from_edit {
-            "unchanged since your edit; pass ranges to inspect specific lines]"
-        } else {
-            "is already in context above; edit directly or pass a different offset/limit]"
-        };
+    fn stub_msg(&self, canon: &Path, range: &str) -> String {
         format!(
-            "{UNCHANGED_READ_PREFIX}{} ({range}) {tail}",
+            "{UNCHANGED_READ_PREFIX}{} ({range}) is already in context above; edit directly or pass a different offset/limit]",
             rel_display(&self.root_canon, canon)
         )
     }
@@ -2672,7 +2688,11 @@ impl ReadCache {
             e.update_has_outline(
                 false,
                 (snap.total_lines, snap.file_bytes),
-                (self.outline_lines, self.outline_bytes),
+                (
+                    self.outline_lines,
+                    self.outline_bytes,
+                    self.outline_head_lines,
+                ),
             );
         } else {
             e.outline_spans = Some(scan_structural_symbols(&snap.lines.str_refs()));
@@ -2714,10 +2734,13 @@ impl ReadCache {
             && ll_a.is_none()
             && off_a.is_none()
             && lim_a.is_none();
-        if e.from_edit && !unranged {
+        if e.from_edit {
             return None;
         }
         let range = if unranged {
+            if e.is_small_file() {
+                return None;
+            }
             if is_lock_or_minified(&canon) {
                 e.covered_range(
                     1,
@@ -2789,7 +2812,7 @@ impl ReadCache {
         Some((
             canon.clone(),
             expected,
-            Out::ok(self.stub_msg(&canon, &range, unranged && e.from_edit)),
+            Out::ok(self.stub_msg(&canon, &range)),
         ))
     }
     #[cfg(test)]
@@ -2918,11 +2941,8 @@ impl ReadCache {
                 }
             }
         }
-        let mut out = TURN_PERMS
-            .scope(
-                p.cloned(),
-                reg.execute(n, a, &c.data_dir, &self.root, caps, k.clone()),
-            )
+        let mut out = reg
+            .execute(n, a, &c.data_dir, &self.root, caps, k.clone())
             .await;
         if !skip
             && !k.is_cancelled()
@@ -3024,7 +3044,11 @@ impl ReadCache {
             e.update_has_outline(
                 snap.outlined_full || e.has_outline_symbols,
                 (e.total_lines, snap.file_bytes),
-                (self.outline_lines, self.outline_bytes),
+                (
+                    self.outline_lines,
+                    self.outline_bytes,
+                    self.outline_head_lines,
+                ),
             );
             if snap.outlined_full {
                 (e.outlined_head_end, e.has_outline_symbols) = (e.outlined_head_end.max(e0), true);
@@ -3140,8 +3164,9 @@ impl ReadCache {
                     modified =
                         self.collapse_snapshot(&snap, output, None, &bases, trailer.as_deref());
                 }
-            } else if e.in_context && !(e.from_edit && (snap.is_ranged || snap.is_explicit_window))
-            {
+            } else if e.in_context && !e.from_edit {
+                let unranged_snap =
+                    !snap.is_ranged && !snap.is_explicit_window && !snap.outlined_unranged;
                 let wide_eof = e.reached_eof && !e.ranges_are_narrow(&snap.shown_spans);
                 let eof_lbl = |r: String| {
                     if eof_c {
@@ -3162,7 +3187,9 @@ impl ReadCache {
                 } else if snap.outlined_unranged {
                     e.covered_unranged(self.default_read_lines, self.outline_lines)
                         .map(|r| (r, false))
-                } else if snap.is_explicit_window && e.slice_is_narrow(off, req_end, lim) {
+                } else if (unranged_snap && e.is_small_file())
+                    || (snap.is_explicit_window && e.slice_is_narrow(off, req_end, lim))
+                {
                     None
                 } else if !eof_c {
                     e.covered_range(off, req_end, lim).map(|r| {
@@ -3182,13 +3209,17 @@ impl ReadCache {
                     let stub = if snap.batch_span.is_some() {
                         self.batch_stub(&snap.path)
                     } else {
-                        self.stub_msg(&snap.path, &lbl, e.from_edit)
+                        self.stub_msg(&snap.path, &lbl)
                     };
                     if force || output.len() > stub.len() {
                         stub_hit = Some(stub);
                     }
                 }
-                if stub_hit.is_none() && (!snap.is_ranged || !eof_c) && !snap.outlined_unranged {
+                if stub_hit.is_none()
+                    && (!snap.is_ranged || !eof_c)
+                    && !snap.outlined_unranged
+                    && !(unranged_snap && e.is_small_file())
+                {
                     modified = self.collapse_snapshot(
                         &snap,
                         output,
@@ -3477,7 +3508,6 @@ fn spawn_file_tool(
     args: Value,
     root: PathBuf,
     caps: OutputCaps,
-    perms: Option<TurnPermissions>,
     cancel: Tok,
     readonly: bool,
 ) -> tokio::task::JoinHandle<Out> {
@@ -3491,13 +3521,9 @@ fn spawn_file_tool(
             "write_file" if !readonly => {
                 write_file_with_policy(&root, &args, caps.allow_outside_root)
             }
-            "edit_file" if !readonly => edit_file_with_policy(
-                &root,
-                &args,
-                caps.allow_outside_root,
-                perms.as_ref(),
-                &cancel,
-            ),
+            "edit_file" if !readonly => {
+                edit_file_with_policy(&root, &args, caps.allow_outside_root, &cancel)
+            }
             other if readonly => Out::err(format!("not a readonly builtin tool: {other}")),
             other => Out::err(format!(
                 "unknown tool: {other}; the available tools are {}",
@@ -3517,14 +3543,11 @@ pub(crate) async fn execute_readonly(
         return Out::err("tool cancelled by user");
     }
     finish_file_task(
-        spawn_file_tool(name, args, root, caps, None, cancel.clone(), true),
+        spawn_file_tool(name, args, root, caps, cancel.clone(), true),
         false,
         cancel,
     )
     .await
-}
-tokio::task_local! {
-    static TURN_PERMS: Option<TurnPermissions>;
 }
 thread_local! {
     static IN_BLOCKING_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3588,13 +3611,11 @@ pub(crate) async fn execute_in_session(
             })
         })
     };
-    let perms = TURN_PERMS.try_with(Clone::clone).ok().flatten();
     let task = spawn_file_tool(
         n.into(),
         a.clone(),
         r.to_path_buf(),
         caps,
-        perms,
         k.clone(),
         false,
     );
@@ -5372,16 +5393,17 @@ fn render_in_memory_read(
             })
         };
         let (ol, ob) = caps.outline_limits(max_b);
+        let head_lines = caps.outline_head_lines();
         let syms = if !asked && !bare_lock && tot > ol && fb > ob {
             scan_structural_symbols(&ls.str_refs())
         } else {
             Vec::new()
         };
-        let use_ol = syms.iter().any(|s| s.start > OUTLINE_HEAD_LINES);
+        let use_ol = syms.iter().any(|s| s.start > head_lines);
         let (hc, el) = if use_ol {
             (
                 max_b.saturating_sub(OUTLINE_MAX_BYTES.min(max_b / 3)),
-                OUTLINE_HEAD_LINES,
+                head_lines,
             )
         } else {
             (max_b, lim)
@@ -8036,341 +8058,6 @@ fn prepare_single_edit(
     t.total += total;
     Ok(fresh)
 }
-const CODE_EXTS: &str = "rs|py|ts|tsx|js|jsx|mjs|go|c|cc|cpp|h|hpp|java|rb|kt|swift";
-fn symbol_signature_norm(lines: &[&str], sym: &SymbolSpan) -> String {
-    let (mut idx, stop) = (sym.start.saturating_sub(1), sym.end.min(lines.len()));
-    while idx < stop && lines[idx].trim().starts_with('@') {
-        idx += 1;
-    }
-    if idx >= stop {
-        return String::new();
-    }
-    let first_t = lines[idx].trim();
-    let first_indent = leading_indent(lines[idx]).len();
-    let hash_lang = any_pfx(first_t, "def |async def ")
-        || (first_t.starts_with("class ") && !first_t.contains('{'));
-    let (mut raw, mut depth, mut seen_eq) = (String::new(), 0usize, false);
-    for (off, &line) in lines[idx..(idx + 8).min(stop)].iter().enumerate() {
-        if off > 0
-            && hash_lang
-            && depth == 0
-            && leading_indent(line).len() > first_indent
-            && !line.trim_start().starts_with("->")
-        {
-            break;
-        }
-        let (b, mut i, mut q, mut esc, mut end, mut done) =
-            (line.as_bytes(), 0, 0u8, false, line.len(), false);
-        while i < b.len() {
-            let c = b[i];
-            if q != 0 {
-                if esc {
-                    esc = false;
-                } else if c == b'\\' {
-                    esc = true;
-                } else if c == q {
-                    q = 0;
-                }
-            } else if c == b'"' || c == b'`' || (hash_lang && c == b'\'') {
-                q = c;
-            } else if !hash_lang && c == b'\'' {
-                i += if b.get(i + 2) == Some(&b'\'') && b[i + 1] != b'\\' {
-                    3
-                } else if b.get(i + 3) == Some(&b'\'') && b[i + 1] == b'\\' {
-                    4
-                } else {
-                    1
-                };
-                continue;
-            } else if (hash_lang && c == b'#') || (!hash_lang && b[i..].starts_with(b"//")) {
-                end = i;
-                break;
-            } else if depth == 0
-                && ((!hash_lang && matches!(c, b'{' | b';')) || (hash_lang && c == b':'))
-            {
-                end = i;
-                done = true;
-                break;
-            } else if matches!(c, b'(' | b'[' | b'{') {
-                depth += 1;
-            } else if matches!(c, b')' | b']' | b'}') {
-                depth = depth.saturating_sub(1);
-            } else if !hash_lang && depth == 0 && c == b'=' {
-                if b.get(i + 1) == Some(&b'>') {
-                    if seen_eq {
-                        end = i;
-                        done = true;
-                        break;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if !b
-                    .get(i.wrapping_sub(1))
-                    .is_some_and(|p| b"=!<>".contains(p))
-                    && b.get(i + 1) != Some(&b'=')
-                {
-                    seen_eq = true;
-                }
-            }
-            i += 1;
-        }
-        let seg = line[..end].trim();
-        if seg.is_empty() {
-            if !raw.is_empty() && depth == 0 {
-                break;
-            }
-        } else {
-            if !raw.is_empty() {
-                raw.push(' ');
-            }
-            raw.push_str(seg);
-        }
-        if done {
-            break;
-        }
-    }
-    raw.trim_end_matches([':', ';', ' '])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn changed_symbol_identifiers(old: &str, new: &str) -> Vec<String> {
-    if old.is_empty()
-        || old == new
-        || old.len() as u64 > MAX_FILE_BYTES
-        || new.len() as u64 > MAX_FILE_BYTES
-    {
-        return Vec::new();
-    }
-    let (ol, nl): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
-    let old_syms = scan_structural_symbols(&ol);
-    if old_syms.is_empty() {
-        return Vec::new();
-    }
-    let new_sigs: HashSet<_> = scan_structural_symbols(&nl)
-        .iter()
-        .filter_map(|s| {
-            let (_, name, kind) = extract_symbol_name(&s.header);
-            (!name.is_empty() && kind != "impl").then(|| (name, symbol_signature_norm(&nl, s)))
-        })
-        .collect();
-    let mut changed = Vec::new();
-    for s in &old_syms {
-        let (_, name, kind) = extract_symbol_name(&s.header);
-        if name.len() < 3
-            || kind == "impl"
-            || any_pfx(&name, "test_|Test")
-            || has_tok("main|__init__|drop|fmt|clone|default|new", &name)
-        {
-            continue;
-        }
-        if !new_sigs.contains(&(name.clone(), symbol_signature_norm(&ol, s)))
-            && !changed.contains(&name)
-        {
-            changed.push(name);
-            if changed.len() >= 2 {
-                break;
-            }
-        }
-    }
-    changed
-}
-fn impact_radar_search(
-    rc: &Path,
-    skip_paths: &[PathBuf],
-    ident: &str,
-    perms: Option<&TurnPermissions>,
-) -> Option<String> {
-    let budget = Duration::from_micros(2_500);
-    let (dl, finder, nlen) = (
-        Instant::now() + budget,
-        memmem::Finder::new(ident.as_bytes()),
-        ident.len(),
-    );
-    let gi = rc
-        .join(".gitignore")
-        .is_file()
-        .then(|| {
-            let (g, _) = Gitignore::new(rc.join(".gitignore"));
-            (!g.is_empty()).then_some(g)
-        })
-        .flatten();
-    let allow_read = |rel: &str, full: &Path| {
-        perms.is_none_or(|pm| {
-            [rel, &full.to_string_lossy()].into_iter().all(|p| {
-                matches!(
-                    pm.evaluate("read_file", &json!({"path": p})),
-                    PermissionDecision::Allow | PermissionDecision::Default
-                )
-            })
-        })
-    };
-    let (mut scanned, mut hits, mut buf) = (
-        0usize,
-        Vec::<(String, usize)>::new(),
-        Vec::with_capacity(8192),
-    );
-    walk_bfs_bounded(
-        rc,
-        budget,
-        12,
-        |nb| nb.len() >= 4 && nb[..4].eq_ignore_ascii_case(b".env"),
-        |full, is_dir| {
-            gi.as_ref()
-                .is_none_or(|g| !g.matched(full, is_dir).is_ignore())
-        },
-        |full, open| {
-            if scanned >= 1_000 || (scanned & 15 == 0 && Instant::now() >= dl) {
-                return false;
-            }
-            if skip_paths.iter().any(|sp| sp == full) || is_lock_or_minified(full) {
-                return true;
-            }
-            let rel = rel_display(rc, full);
-            if !allow_read(&rel, full) {
-                return true;
-            }
-            scanned += 1;
-            let Some(mut file) = open() else { return true };
-            buf.clear();
-            if file.by_ref().take(262_144).read_to_end(&mut buf).is_ok()
-                && !buf.is_empty()
-                && memchr(0, &buf[..buf.len().min(4096)]).is_none()
-            {
-                if let Some(pos) = finder.find_iter(&buf).find(|&p| {
-                    (p == 0 || !is_ident_byte(buf[p - 1]))
-                        && (p + nlen == buf.len() || !is_ident_byte(buf[p + nlen]))
-                }) {
-                    hits.push((rel, 1 + count_nl(&buf[..pos])));
-                }
-            }
-            true
-        },
-    );
-    if hits.is_empty() {
-        return None;
-    }
-    hits.sort_by(|a, b| {
-        path_priority(&a.0)
-            .cmp(&path_priority(&b.0))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let shown: Vec<_> = hits
-        .iter()
-        .take(3)
-        .map(|(r, l)| format!("{r}:L{l}"))
-        .collect();
-    let extra = if hits.len() > 3 {
-        format!(" (+{})", hits.len() - 3)
-    } else {
-        String::new()
-    };
-    Some(format!("[impact: {ident} -> {}{extra}]", shown.join(", ")))
-}
-fn discover_sibling_test(rc: &Path, edited: &Path) -> Option<String> {
-    if !ext_is_any(edited, CODE_EXTS) {
-        return None;
-    }
-    let rel = edited.strip_prefix(rc).ok()?.to_string_lossy();
-    let (stem, ext) = (
-        edited.file_stem()?.to_str()?,
-        edited.extension()?.to_str()?.to_ascii_lowercase(),
-    );
-    if path_priority(&rel) == 2 || stem.is_empty() || has_tok("mod|lib|main|index|__init__", stem) {
-        return None;
-    }
-    static SUGGESTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    {
-        let mut g = lock(SUGGESTED.get_or_init(Default::default));
-        if g.contains(edited) {
-            return None;
-        }
-        if g.len() >= 512 {
-            if let Some(ev) = g.iter().next().cloned() {
-                g.remove(&ev);
-            }
-        }
-        g.insert(edited.to_path_buf());
-    }
-    let parent = edited.parent()?;
-    let rel_dir = Path::new(&*rel)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut exts = vec![ext.as_str()];
-    if has_tok("ts|tsx|js|jsx|mjs", &ext) {
-        for e in ["ts", "tsx", "js", "jsx"] {
-            if !exts.contains(&e) {
-                exts.push(e);
-            }
-        }
-    }
-    let probe = |cand: PathBuf| {
-        fs::metadata(&cand)
-            .is_ok_and(|m| m.is_file())
-            .then(|| rel_display(rc, &cand))
-    };
-    let std_probe = |dir: &Path, e: &str, rev: bool| {
-        let (a, b) = (format!("{stem}_test.{e}"), format!("test_{stem}.{e}"));
-        let [f1, f2] = if rev { [b, a] } else { [a, b] };
-        [
-            f1,
-            f2,
-            format!("{stem}.test.{e}"),
-            format!("{stem}.spec.{e}"),
-        ]
-        .into_iter()
-        .find_map(|f| probe(dir.join(f)))
-    };
-    for e in &exts {
-        if let Some(h) = std_probe(parent, e, false) {
-            return Some(h);
-        }
-        let tdir = parent.join("__tests__");
-        for f in [
-            format!("{stem}.test.{e}"),
-            format!("{stem}.spec.{e}"),
-            format!("{stem}.{e}"),
-        ] {
-            if let Some(h) = probe(tdir.join(f)) {
-                return Some(h);
-            }
-        }
-    }
-    if ext == "rs" {
-        if let Some((cd, _)) = rel.split_once("/src/") {
-            for f in [format!("{stem}.rs"), format!("{stem}_test.rs")] {
-                if let Some(h) = probe(rc.join(cd).join("tests").join(f)) {
-                    return Some(h);
-                }
-            }
-        }
-    }
-    let sub = ["src/", "lib/", "pkg/", "app/"]
-        .iter()
-        .find_map(|p| rel_dir.strip_prefix(p))
-        .unwrap_or(if has_tok("src|lib|pkg|app", &rel_dir) {
-            ""
-        } else {
-            &rel_dir
-        });
-    for td in [sub, rel_dir.as_str()]
-        .into_iter()
-        .filter(|d| !d.is_empty())
-        .map(|d| rc.join("tests").join(d))
-        .chain([rc.join("tests")])
-    {
-        for e in &exts {
-            if let Some(h) = std_probe(&td, e, true) {
-                return Some(h);
-            }
-        }
-    }
-    (ext == "rs")
-        .then(|| probe(rc.join("tests").join(format!("{stem}.rs"))))
-        .flatten()
-}
 fn format_prepared_edit(
     root: &Path,
     edit: &PreparedEdit,
@@ -8410,7 +8097,6 @@ fn commit_prepared_edits(
     prep: Vec<PreparedEdit>,
     out: bool,
     skip: bool,
-    perms: Option<&TurnPermissions>,
 ) -> Res<Out> {
     let (rc_opt, temps) = (root.canonicalize().ok(), scoped_temp_roots());
     let mut cdirs = Vec::with_capacity(prep.len());
@@ -8483,7 +8169,6 @@ fn commit_prepared_edits(
     } else {
         HashMap::new()
     };
-    let edited_paths: Vec<PathBuf> = prep.iter().map(|e| e.path.clone()).collect();
     let (mut lines, mut snaps, mut dbuf, mut add, mut rem) = (
         Vec::with_capacity(nf),
         Vec::with_capacity(nf),
@@ -8498,24 +8183,6 @@ fn commit_prepared_edits(
             skip || (b_py && ext_is_any(&edit.path, "py")),
             py_d.get(&edit.path).map(String::as_str),
         );
-        if matches!(edit.kind, PreparedKind::Edit) {
-            if let Some(rc) = rc_opt.as_deref().filter(|rc| edit.path.starts_with(rc)) {
-                if !skip {
-                    if let Some(trel) = discover_sibling_test(rc, &edit.path) {
-                        let nl = s.output.find('\n').unwrap_or(s.output.len());
-                        s.output.insert_str(nl, &format!(" [test: {trel}]"));
-                    }
-                }
-                if ext_is_any(&edit.path, CODE_EXTS) {
-                    if let Some(imp) = changed_symbol_identifiers(&edit.old, &edit.new)
-                        .iter()
-                        .find_map(|id| impact_radar_search(rc, &edited_paths, id, perms))
-                    {
-                        let _ = write!(s.output, "\n{imp}");
-                    }
-                }
-            }
-        }
         let snap = match edit.kind {
             PreparedKind::Write => make_mutation_snapshot(edit.path, edit.new, true, None),
             PreparedKind::Edit if edit.new.len() as u64 <= MAX_FILE_BYTES => {
@@ -8558,13 +8225,12 @@ fn commit_prepared_edits(
 }
 #[cfg(test)]
 pub(crate) fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> Out {
-    edit_file_with_policy(root, args, false, None, cancel)
+    edit_file_with_policy(root, args, false, cancel)
 }
 fn edit_file_with_policy(
     root: &Path,
     args: &Value,
     out: bool,
-    perms: Option<&TurnPermissions>,
     cancel: &CancelToken,
 ) -> Out {
     let (skip, mut msnaps) = (verify_command(args).is_some(), Vec::new());
@@ -8630,7 +8296,7 @@ fn edit_file_with_policy(
                 .collect();
             return Err(ls.join("\n---\n"));
         }
-        commit_prepared_edits(root, prep, out, skip, perms)
+        commit_prepared_edits(root, prep, out, skip)
     })();
     res.unwrap_or_else(|e| Out {
         ok: false,
@@ -10971,7 +10637,7 @@ fn render_process_output_for(
     } else {
         max_bytes
     };
-    let shown = if spill && exit_ok && !full {
+    let shown = if spill && exit_ok && !full && eff_max < 16 * 1024 {
         sc.min(max_bytes.saturating_mul(2) / 3).min(eff_max).max(1)
     } else {
         eff_max
@@ -12482,7 +12148,12 @@ async fn run_bash_single(
         8 * 1024
     });
     let cap = if spec { eff_cmd } else { icap };
-    let ok_cap = (!full && cap >= icap).then_some((eff_cmd.min(BASH_OK_INLINE_CAP_BYTES), data));
+    let ok_inline = if caps.large_window {
+        LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES
+    } else {
+        BASH_OK_INLINE_CAP_BYTES
+    };
+    let ok_cap = (!full && cap >= icap).then_some((eff_cmd.min(ok_inline), data));
     let img_dir = crate::worker::make_image_dir(data, caps.images);
     let extra_env = img_dir
         .path()
@@ -13492,7 +13163,7 @@ pub(crate) mod tests {
                     total: 1,
                 },
             ];
-            assert!(commit_prepared_edits(&root, batch, false, false, None).is_err());
+            assert!(commit_prepared_edits(&root, batch, false, false).is_err());
             assert_eq!(
                 std::fs::read_to_string(&script).unwrap(),
                 "#!/bin/sh\necho old\n"
@@ -14202,14 +13873,17 @@ pub(crate) mod tests {
 
         // Same-size same-mtime external edit invalidates; concurrent mod before observe never poisons; lookup_stamped recheck works.
         let same = root.join("docs/same.txt");
-        std::fs::write(&same, "alpha\n").unwrap();
+        let same_alpha: String = (1..=140).map(|i| format!("alpha_{i:03}_row\n")).collect();
+        let same_omega: String = (1..=140).map(|i| format!("omega_{i:03}_row\n")).collect();
+        assert_eq!(same_alpha.len(), same_omega.len());
+        std::fs::write(&same, &same_alpha).unwrap();
         let orig_mtime = std::fs::metadata(&same).unwrap().modified().unwrap();
         let same_args = json!({"path": "docs/same.txt"});
         let mut cache = ReadCache::new(&root);
         let mut r0 = read_file(&root, &same_args);
         cache.observe("read_file", &same_args, &mut r0, false);
         assert!(cache.lookup("read_file", &same_args).is_some());
-        std::fs::write(&same, "omega\n").unwrap();
+        std::fs::write(&same, &same_omega).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
             .open(&same)
@@ -14226,16 +13900,19 @@ pub(crate) mod tests {
 
         let racy = root.join("docs/racy.txt");
         let racy_args = json!({"path": "docs/racy.txt"});
-        std::fs::write(&racy, "v1\n").unwrap();
+        let racy_v = |tag: &str| -> String {
+            (1..=140).map(|i| format!("{tag}_{i:03}_row\n")).collect()
+        };
+        std::fs::write(&racy, racy_v("v1")).unwrap();
         let mut stale = read_file(&root, &racy_args);
-        std::fs::write(&racy, "v2\n").unwrap();
+        std::fs::write(&racy, racy_v("v2")).unwrap();
         cache.observe("read_file", &racy_args, &mut stale, false);
         assert!(cache.lookup("read_file", &racy_args).is_none());
         let mut fresh = read_file(&root, &racy_args);
         cache.observe("read_file", &racy_args, &mut fresh, false);
         let (canon, stamp, _) = cache.lookup_stamped("read_file", &racy_args).unwrap();
         assert!(file_matches_stamp(&canon, stamp));
-        std::fs::write(&racy, "v3\n").unwrap();
+        std::fs::write(&racy, racy_v("v3")).unwrap();
         assert!(!file_matches_stamp(&canon, stamp));
 
         // Reduced-cap batched read never poisons standalone ReadCache.
@@ -14982,7 +14659,7 @@ pub(crate) mod tests {
         let caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
         let small_caps = OutputCaps::default();
         let bg = SessionBackground::default();
-        // Passing 36 KiB file dump on large_window spills & previews (~10 KiB), saves exact log, and appends read_file tip.
+        // Passing 36 KiB file dump on large_window spills & keeps ~24 KiB inline preview (not crushed to 10 KiB), saves exact log, and appends read_file tip.
         let ok = run_bash(
             &data,
             &root,
@@ -14993,7 +14670,10 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            ok.ok && ok.process_truncated && ok.output.len() < 11_500,
+            ok.ok
+                && ok.process_truncated
+                && ok.output.len() > 20_000
+                && ok.output.len() <= LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES + 1_024,
             "got len={}",
             ok.output.len()
         );
@@ -15005,7 +14685,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(std::fs::read_to_string(log_path).unwrap() == big);
         assert!(ok.output.contains("use read_file(files=[{path,ranges}])"));
-        // 27 KiB and 9 KiB now spill on large_window (6 KiB exit-0 cap), while 4 KiB stays inline; 9 KiB also spills on default window.
+        // 27 KiB spills on large_window (24 KiB exit-0 cap, ~24 KiB inline); 9 KiB and 4 KiB stay inline on large_window; 9 KiB spills on default window (6 KiB cap).
         let small4: String = (1..=120)
             .map(|i| format!("line_{i:04}_payload_for_testing\n"))
             .collect();
@@ -15035,7 +14715,10 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            med27_lw.ok && med27_lw.process_truncated && med27_lw.output.len() < 7_000,
+            med27_lw.ok
+                && med27_lw.process_truncated
+                && med27_lw.output.len() > 20_000
+                && med27_lw.output.len() <= LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES + 1_024,
             "med27_lw len={}",
             med27_lw.output.len()
         );
@@ -15049,7 +14732,7 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            med_lw.ok && med_lw.process_truncated && med_lw.output.len() < 7_000,
+            med_lw.ok && !med_lw.process_truncated && med_lw.output.len() >= 9_000,
             "med_lw len={}",
             med_lw.output.len()
         );
@@ -15131,7 +14814,7 @@ pub(crate) mod tests {
     #[test]
     fn apex_v10_aci_large_window_edit_shims_limit_zero_and_scratch_search() {
         let root = temp_project();
-        // 1. Large-window 1-turn read fidelity (900L/36KiB full in large_window (1000L/48KiB), outline in small; 1260L/52KiB outlines in both).
+        // 1. Large-window 1-turn read fidelity (900L/36KiB full in large_window (1500L/48KiB), outline in small; 1620L/60KiB outlines in both with 500L head in large_window).
         let mk_mod = |funcs: usize| {
             (1..=funcs)
                 .map(|i| {
@@ -15143,9 +14826,9 @@ pub(crate) mod tests {
                 .collect::<String>()
         };
         let f900 = mk_mod(30); // 900 lines, ~36 KiB, 30 symbols
-        let f1380 = mk_mod(46); // 1380 lines, ~51 KiB, 46 symbols
+        let f1620 = mk_mod(54); // 1620 lines, ~60 KiB, 54 symbols
         std::fs::write(root.join("med.rs"), &f900).unwrap();
-        std::fs::write(root.join("big.rs"), &f1380).unwrap();
+        std::fs::write(root.join("big.rs"), &f1620).unwrap();
         let small_caps = OutputCaps::default();
         let large_caps =
             OutputCaps::from_settings(&crate::config::Settings::default(), Some(256_000));
@@ -15153,8 +14836,8 @@ pub(crate) mod tests {
         let cancel = CancelToken::default();
         let r_small = super::read_file(&root, &json!({"path": "med.rs"}), small_caps, &cancel);
         assert!(
-            r_small.ok && r_small.output.contains("--- outline (lines "),
-            "small should outline: {}",
+            r_small.ok && r_small.output.contains("--- outline (lines 251-"),
+            "small should outline at 250L: {}",
             &r_small.output[..200.min(r_small.output.len())]
         );
         let mut lcache = ReadCache::with_caps(&root, large_caps);
@@ -15162,39 +14845,39 @@ pub(crate) mod tests {
         let mut r_large = super::read_file(&root, &med_args, large_caps, &cancel);
         assert!(
             r_large.ok
-                && r_large.output.contains("--- outline (lines ")
+                && !r_large.output.contains("--- outline (lines ")
                 && r_large.output.contains("pub fn fn_030()"),
-            "large should outline 900L/36KiB (>800L/32KiB) with head + outline"
+            "large should return 900L/36KiB complete without outline"
         );
         lcache.observe("read_file", &med_args, &mut r_large, false);
         let r_large_dup = lcache.lookup("read_file", &med_args).unwrap();
         assert!(r_large_dup.ok && r_large_dup.output.contains("[unchanged: med.rs"));
-        let r_1380 = super::read_file(&root, &json!({"path": "big.rs"}), large_caps, &cancel);
+        let r_1620 = super::read_file(&root, &json!({"path": "big.rs"}), large_caps, &cancel);
         assert!(
-            r_1380.ok
-                && r_1380.output.contains("--- outline (lines ")
-                && r_1380.output.contains("pub fn fn_046()"),
-            "large_window outlines 1380L/51KiB"
+            r_1620.ok
+                && r_1620.output.contains("--- outline (lines 501-")
+                && r_1620.output.contains("pub fn fn_054()"),
+            "large_window outlines 1620L/60KiB with 500L head"
         );
-        let r_1380_win = super::read_file(
+        let r_1620_win = super::read_file(
             &root,
             &json!({"path": "big.rs", "offset": 1, "limit": 1500}),
             large_caps,
             &cancel,
         );
         assert!(
-            r_1380_win.ok
-                && !r_1380_win.output.contains("--- outline (lines ")
-                && r_1380_win.output.contains("pub fn fn_046()"),
-            "explicit window returns full 1380L verbatim"
+            r_1620_win.ok
+                && !r_1620_win.output.contains("--- outline (lines ")
+                && r_1620_win.output.contains("pub fn fn_046()"),
+            "explicit window returns verbatim lines without auto-outline"
         );
 
         // 2. Exposed schema parameters & tight schema budget.
         let schemas = tool_schemas();
         let serialized = serde_json::to_string(schemas).unwrap();
         assert!(
-            serialized.len() <= 2_650,
-            "tool_schemas exceeded 2650B: {}",
+            serialized.len() <= 2_900,
+            "tool_schemas exceeded 2900B: {}",
             serialized.len()
         );
         let by_name = |n: &str| {
@@ -15536,13 +15219,17 @@ pub(crate) mod tests {
             "{}",
             hit_rf.output
         );
-        // Edit 1 line via edit_file -> promoted bash knows exact post-edit state and dedups!
+        // Edit 1 line via edit_file -> post-edit read NEVER stubs (returns verbatim edited content), and subsequent duplicate read hits ReadCache!
         let mut ed = edit_file(
             &root,
             &json!({"path": "big.txt", "old_string": "line_110 = value_110", "new_string": "line_110 = CHANGED_110"}),
         );
         assert!(ed.ok, "{}", ed.output);
         rcache.observe("edit_file", &json!({"path": "big.txt"}), &mut ed, true);
+        assert!(
+            rcache.lookup("bash", &cat_args).is_none(),
+            "post-edit lookup must never stub"
+        );
         let mut out2 = bash_tool(
             &data,
             &root,
@@ -15553,9 +15240,19 @@ pub(crate) mod tests {
         .await;
         rcache.observe("bash", &cat_args, &mut out2, true);
         assert!(
-            out2.ok && out2.output.contains("[unchanged: big.txt"),
+            out2.ok
+                && !out2.output.starts_with(UNCHANGED_READ_PREFIX)
+                && out2.output.contains("line_110 = CHANGED_110"),
             "{}",
             out2.output
+        );
+        let hit_after_reread = rcache
+            .lookup("bash", &cat_args)
+            .expect("second read after post-edit read hits ReadCache");
+        assert!(
+            hit_after_reread.ok && hit_after_reread.output.contains("[unchanged: big.txt"),
+            "{}",
+            hit_after_reread.output
         );
         // External 1-line change on disk -> promoted bash re-read collapses unchanged spans!
         let ext_body = big_body.replace("line_110 = value_110", "line_110 = EXTERNAL_110");
@@ -15937,8 +15634,8 @@ pub(crate) mod tests {
         let data = outside_dir();
         let cancel = Arc::new(CancelToken::default());
 
-        // 1. ReadCache 2nd-ask anti-boomerang bypass (<=2 rounds) + 20-round staleness decay.
-        let body: String = (1..=80).map(|i| format!("row_{i:03} = {i}\n")).collect();
+        // 1. ReadCache 2nd-ask anti-boomerang bypass (<=2 rounds) + 4-round staleness decay.
+        let body: String = (1..=140).map(|i| format!("row_{i:03} = {i}\n")).collect();
         std::fs::write(root.join("rc.txt"), &body).unwrap();
         let mut rc = ReadCache::new(&root);
         let args = json!({"path": "rc.txt"});
@@ -15956,12 +15653,12 @@ pub(crate) mod tests {
         let mut r2 = super::read_file(&root, &args, OutputCaps::default(), &cancel);
         rc.observe("read_file", &args, &mut r2, false);
         assert!(r2.output.contains("1 row_001"));
-        for _ in 0..20 {
+        for _ in 0..4 {
             rc.next_round();
         }
         assert!(
             rc.lookup("read_file", &args).is_none(),
-            "20+ rounds later must decay and deliver fresh content"
+            "4+ rounds later must decay and deliver fresh content"
         );
 
         // 2. edit_file: line hint disambiguation, multi-hunk error aggregation, sequential dependent edits[], batched .py tier-1.
@@ -16739,8 +16436,8 @@ pub(crate) mod tests {
         let mut r103 = read_file(&root, &r103_args);
         vrc.observe("read_file", &r103_args, &mut r103, false);
         assert!(r103.output.contains("1 def step_001"));
-        // T109 (+6 rounds): ranges spanning already-seen [1, 120] and unseen [201, 260] -> collapses [1, 120].
-        for _ in 0..6 {
+        // T105 (+2 rounds, within 4-round window): ranges spanning already-seen [1, 120] and unseen [201, 260] -> collapses [1, 120].
+        for _ in 0..2 {
             vrc.next_round();
         }
         let r109_args = json!({"path": "video.py", "ranges": [[1, 120], [201, 260]]});
@@ -16749,21 +16446,21 @@ pub(crate) mod tests {
         vrc.observe("read_file", &r109_args, &mut r109, false);
         assert!(
             r109.output.contains(UNCHANGED_READ_PREFIX) && r109.output.contains("201 def step_201"),
-            "T109 should collapse [1,120]: {}",
+            "T105 should collapse [1,120]: {}",
             r109.output
         );
-        // T110 (+1 round): re-requesting [1, 120] (with or without another range) must bypass BOTH full-stub AND partial-collapse!
+        // T106 (+1 round): re-requesting [1, 120] (with or without another range) must bypass BOTH full-stub AND partial-collapse!
         vrc.next_round();
         let r110_args = json!({"path": "video.py", "ranges": [[1, 120], [261, 310]]});
         assert!(
             vrc.lookup("read_file", &r110_args).is_none(),
-            "T110 must bypass full-stub"
+            "T106 must bypass full-stub"
         );
         let mut r110 = read_file(&root, &r110_args);
         vrc.observe("read_file", &r110_args, &mut r110, false);
         assert!(
             !r110.output.contains(UNCHANGED_READ_PREFIX) && !r110.output.contains("unchanged"),
-            "T110 must bypass partial-collapse: {}",
+            "T106 must bypass partial-collapse: {}",
             r110.output
         );
         assert!(
@@ -16772,21 +16469,21 @@ pub(crate) mod tests {
                 && r110.output.contains("310 def step_310")
         );
 
-        // Exact 15-round staleness boundary (14 rounds still stubs; 15 rounds decays & bypasses both stub and post-edit collapse).
+        // Exact 4-round staleness boundary (3 rounds still stubs; 4 rounds decays & bypasses both stub and post-edit collapse).
         let stale_args = json!({"path": "video.py", "offset": 1, "limit": 120});
-        for _ in 0..14 {
+        for _ in 0..3 {
             vrc.next_round();
         }
         assert!(
             vrc.lookup("read_file", &stale_args).is_some(),
-            "14 rounds must still hit cache"
+            "3 rounds must still hit cache"
         );
         vrc.next_round();
         assert!(
             vrc.lookup("read_file", &stale_args).is_none(),
-            "15 rounds must decay"
+            "4 rounds must decay"
         );
-        // Even if edited externally (!same), >=15 rounds stale must NOT partial-collapse!
+        // Even if edited externally (!same), >=4 rounds stale must NOT partial-collapse!
         std::fs::write(
             root.join("video.py"),
             vid_src.replace("step_050", "step_050_edited"),
@@ -17008,39 +16705,39 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // 1. Universal large-file structural outlining (large_window = (500, 20_480), 250L head + <=3.5 KiB outline,
+        // 1. Universal large-file structural outlining (large_window = (1500, 48 KiB), 500L head + <=3.5 KiB outline,
         //    plus explicit ranged/windowed reads returning verbatim text and appending remainder outline when capped).
-        assert_eq!(lw_caps.outline_limits(64_000), (500, 20_480));
+        assert_eq!(lw_caps.outline_limits(64_000), (1_500, 48 * 1024));
         let mut big_rs = String::new();
-        for i in 0..90 {
-            let _ = writeln!(big_rs, "pub(crate) fn stage_{i:02}(x: usize) -> usize {{");
+        for i in 0..140 {
+            let _ = writeln!(big_rs, "pub(crate) fn stage_{i:03}(x: usize) -> usize {{");
             for j in 0..9 {
                 let _ = writeln!(
                     big_rs,
-                    "    let v_{j} = x + {i} + {j}; // filler padding for 32KiB threshold"
+                    "    let v_{j} = x + {i} + {j}; // filler padding for 48KiB threshold"
                 );
             }
             big_rs.push_str("    x\n}\n");
         }
-        assert!(big_rs.lines().count() > 800 && big_rs.len() > 32_768);
+        assert!(big_rs.lines().count() > 1_500 && big_rs.len() > 48 * 1024);
         std::fs::write(root.join("src/big.rs"), &big_rs).unwrap();
         let r_unranged =
             read_file_for_test(&root, &json!({"path": "src/big.rs"}), lw_caps, &cancel);
         assert!(
             r_unranged.ok
-                && r_unranged.output.contains("250 ")
-                && !r_unranged.output.contains("\n251 ")
+                && r_unranged.output.contains("500 ")
+                && !r_unranged.output.contains("\n501 ")
         );
         let ol_idx = r_unranged
             .output
-            .find("--- outline (lines 251-")
-            .expect("large_window unranged must outline");
+            .find("--- outline (lines 501-")
+            .expect("large_window unranged >1500L/>48KiB must outline at 500L");
         assert!(
             r_unranged.output.len() - ol_idx <= OUTLINE_MAX_BYTES + 160,
             "outline must stay <= ~3.5 KiB"
         );
         assert!(
-            r_unranged.output[ol_idx..].contains("pub(crate) fn stage_30("),
+            r_unranged.output[ol_idx..].contains("pub(crate) fn stage_060("),
             "{}",
             &r_unranged.output[ol_idx..]
         );
@@ -17180,9 +16877,13 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
         );
         grc.observe("grep", &g_sparse_args, &mut g_sparse, false);
         assert!(
-            grc.lookup("read_file", &json!({"path": "src/g1.rs"}))
-                .is_some(),
+            grc.debug_entry_in_context(&root.join("src/g1.rs")),
             "sparse grep must populate ReadCache"
+        );
+        assert!(
+            grc.lookup("read_file", &json!({"path": "src/g1.rs"}))
+                .is_none(),
+            "small <=120L file from sparse grep must not stub unranged read"
         );
 
         let dense_body: String = (1..=6)
@@ -17449,8 +17150,7 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             mf_err.read_snapshots.len()
         );
 
-        // Edit-aware ReadCache delta: after read -> edit_file, immediate unranged read returns compact edit confirmation,
-        // while explicit ranges/offset/last_lines ALWAYS serve verbatim edited lines!
+        // Edit-aware ReadCache: after read -> edit_file, post-edit reads NEVER stub (unranged OR explicit ranges/offset/last_lines ALWAYS serve verbatim edited lines!).
         let mut ed_read =
             read_file_for_test(&root, &json!({"path": "src/ed.rs"}), lw_caps, &cancel);
         erc.observe(
@@ -17463,15 +17163,10 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
         let mut ed_ok = edit_file(&root, &ed_ok_args);
         assert!(ed_ok.ok);
         erc.observe("edit_file", &ed_ok_args, &mut ed_ok, true);
-        let whole_hit = erc
-            .lookup("read_file", &json!({"path": "src/ed.rs"}))
-            .expect("unranged read after edit must stub");
         assert!(
-            whole_hit
-                .output
-                .contains("unchanged since your edit; pass ranges to inspect specific lines"),
-            "{}",
-            whole_hit.output
+            erc.lookup("read_file", &json!({"path": "src/ed.rs"}))
+                .is_none(),
+            "unranged read after edit must NEVER stub"
         );
         assert!(
             erc.lookup(
@@ -17494,6 +17189,20 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
                 .is_none(),
             "last_lines after edit must bypass stub"
         );
+        let mut unranged_after =
+            read_file_for_test(&root, &json!({"path": "src/ed.rs"}), lw_caps, &cancel);
+        erc.observe(
+            "read_file",
+            &json!({"path": "src/ed.rs"}),
+            &mut unranged_after,
+            false,
+        );
+        assert!(
+            unranged_after.output.contains("15     let line_15 = 1500;")
+                && !unranged_after.output.contains(UNCHANGED_READ_PREFIX),
+            "unranged read after edit must return verbatim edited lines: {}",
+            unranged_after.output
+        );
         let mut ranged_after = read_file_for_test(
             &root,
             &json!({"path": "src/ed.rs", "ranges": [[1, 30]]}),
@@ -17513,23 +17222,26 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             ranged_after.output
         );
 
-        // 5. Exit-0 6 KiB bash inline cap on large_window + 16 KiB fail cap + long_bash_telemetry + write_file auto-0755.
+        // 5. Exit-0 24 KiB bash inline cap on large_window + 32 KiB fail cap + long_bash_telemetry + write_file auto-0755.
         let ok_mid = run_bash(&data, &root, &json!({"command": "for i in $(seq 1 150); do printf 'ok_mid_%04d %060d\\n' \"$i\" 0; done; echo 'test result: ok. 42 passed'"}), lw_caps, cancel.clone(), &bg).await;
         assert!(
-            ok_mid.ok && ok_mid.output.len() <= BASH_OK_INLINE_CAP_BYTES + 256,
-            "exit-0 11KiB large_window must cap <=6KiB, got {}B",
+            ok_mid.ok && !ok_mid.process_truncated && ok_mid.output.len() >= 10_000,
+            "exit-0 11KiB large_window must stay inline without spill, got {}B",
             ok_mid.output.len()
         );
         assert!(
             ok_mid.output.contains("test result: ok. 42 passed")
-                && ok_mid.output.contains("cmd-ok-"),
+                && !ok_mid.output.contains("cmd-ok-"),
             "{}",
             ok_mid.output
         );
         let ok_big = run_bash(&data, &root, &json!({"command": "for i in $(seq 1 350); do printf 'ok_line_%04d %060d\\n' \"$i\" 0; done; echo 'test result: ok. 42 passed'"}), lw_caps, cancel.clone(), &bg).await;
         assert!(
-            ok_big.ok && ok_big.output.len() <= BASH_OK_INLINE_CAP_BYTES + 256,
-            "exit-0 25KiB large_window must cap <=6KiB, got {}B",
+            ok_big.ok
+                && ok_big.process_truncated
+                && ok_big.output.len() > 20_000
+                && ok_big.output.len() <= LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES + 1_024,
+            "exit-0 25KiB large_window must spill with ~24KiB inline, got {}B",
             ok_big.output.len()
         );
         assert!(
@@ -17538,10 +17250,10 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             "{}",
             ok_big.output
         );
-        let fail_big = run_bash(&data, &root, &json!({"command": "for i in $(seq 1 350); do printf 'fail_line_%04d %060d\\n' \"$i\" 0; done; exit 1"}), lw_caps, cancel.clone(), &bg).await;
+        let fail_big = run_bash(&data, &root, &json!({"command": "for i in $(seq 1 550); do printf 'fail_line_%04d %060d\\n' \"$i\" 0; done; exit 1"}), lw_caps, cancel.clone(), &bg).await;
         assert!(
             !fail_big.ok
-                && fail_big.output.len() > BASH_OK_INLINE_CAP_BYTES + 1_000
+                && fail_big.output.len() > LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES + 1_000
                 && fail_big.output.len() <= LARGE_WINDOW_BASH_FAIL_BYTES + 1_024,
             "fail output got {}B",
             fail_big.output.len()
@@ -17762,8 +17474,8 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
 
         // H3: Failed edit_file invalidates ReadCache BEFORE applying miss_snaps, and omits clipped (>450B) lines from miss_spans.
         let mut h3_src = String::new();
-        for i in 1..=30 {
-            let _ = writeln!(h3_src, "    let h3_{i:02} = {i};");
+        for i in 1..=140 {
+            let _ = writeln!(h3_src, "    let h3_{i:03} = {i};");
         }
         std::fs::write(root.join("src/h3.rs"), &h3_src).unwrap();
         let mut rc_h3 = ReadCache::with_caps(&root, lw_caps);
@@ -17772,7 +17484,7 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
         assert!(rc_h3
             .lookup("read_file", &json!({"path": "src/h3.rs"}))
             .is_some());
-        let h3_fail_args = json!({"path": "src/h3.rs", "old_string": "    let h3_15 = 15;\n    let h3_16 = WRONG;\n", "new_string": "x\n"});
+        let h3_fail_args = json!({"path": "src/h3.rs", "old_string": "    let h3_015 = 15;\n    let h3_016 = WRONG;\n", "new_string": "x\n"});
         let mut h3_fail = edit_file(&root, &h3_fail_args);
         assert!(!h3_fail.ok && !h3_fail.read_snapshots.is_empty());
         rc_h3.observe("edit_file", &h3_fail_args, &mut h3_fail, true);
@@ -17791,8 +17503,8 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             false,
         );
         assert!(
-            r_h3_rec.output.contains("1     let h3_01 = 1;")
-                && r_h3_rec.output.contains("30     let h3_30 = 30;")
+            r_h3_rec.output.contains("1     let h3_001 = 1;")
+                && r_h3_rec.output.contains("140     let h3_140 = 140;")
                 && !r_h3_rec.output.contains(UNCHANGED_READ_PREFIX),
             "recovery read must return full file: {}",
             r_h3_rec.output
@@ -18643,8 +18355,14 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
         }
 
         // Multi-Model #5: ReadCache::observe("py", ...) must NOT wipe ReadCache dedup or milestone outlines.
+        let mut py_keep_src = String::from("pub fn py_keep_fn() {\n");
+        for i in 1..=140 {
+            let _ = writeln!(py_keep_src, "    let k_{i:03} = {i};");
+        }
+        py_keep_src.push_str("}\n");
+        std::fs::write(root.join("src/py_keep.rs"), &py_keep_src).unwrap();
         let mut rc = ReadCache::new(&root);
-        let ra = json!({"path": "src/a.rs"});
+        let ra = json!({"path": "src/py_keep.rs"});
         let mut ro = read_file(&root, &ra);
         rc.observe("read_file", &ra, &mut ro, false);
         assert!(rc.lookup("read_file", &ra).is_some());
@@ -18655,7 +18373,7 @@ pub(super) async fn multi_line_generic<\n    T: Clone,\n    U: Send,\n>(\n    a:
             "py must NOT clear ReadCache dedup!"
         );
         assert!(
-            rc.outlines_summary(512).contains("src/a.rs"),
+            rc.outlines_summary(512).contains("src/py_keep.rs"),
             "py must NOT wipe milestone outlines!"
         );
 
@@ -19022,7 +18740,7 @@ impl Runner {
             "repeat symbol read must hit ReadCache"
         );
 
-        // [B1] Post-Edit Symbol Impact Radar + Automatic Differential Test Discovery.
+        // Post-edit output omits speculative `[test: ...]` and `[impact: ...]` nudges while preserving Tier-1 syntax diagnostics.
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::write(
             root.join("src/calc.py"),
@@ -19039,50 +18757,33 @@ impl Runner {
             "from calc import compute_price\ndef test_basic():\n    assert compute_price(1) == 2\n",
         )
         .unwrap();
-        // Edit 1 (body-only, no verify): discovers sibling test `[test: tests/test_calc.py]`, NO `[impact:]`.
         let e_body = edit_file(
             &root,
             &json!({"path": "src/calc.py", "old_string": "return x + 1", "new_string": "return x + 2"}),
         );
-        assert!(e_body.ok, "{}", e_body.output);
         assert!(
-            e_body.output.contains("[test: tests/test_calc.py]"),
-            "missing test discovery: {}",
+            e_body.ok && !e_body.output.contains("[test:") && !e_body.output.contains("[impact:"),
+            "body edit must not emit speculative test/impact nudges: {}",
             e_body.output
         );
-        assert!(
-            !e_body.output.contains("[impact:"),
-            "body-only edit must not trigger impact radar: {}",
-            e_body.output
-        );
-        // Edit 2 (signature change, no verify): triggers `[impact: compute_price -> ...]`, does NOT repeat `[test: ...]`.
         let e_sig = edit_file(
             &root,
             &json!({"path": "src/calc.py", "old_string": "def compute_price(x: int) -> int:", "new_string": "def compute_price(x: int, tax: int) -> int:"}),
         );
-        assert!(e_sig.ok, "{}", e_sig.output);
         assert!(
-            e_sig.output.contains("[impact: compute_price ->")
-                && e_sig.output.contains("src/caller.py:L1"),
-            "missing impact radar: {}",
+            e_sig.ok && !e_sig.output.contains("[impact:") && !e_sig.output.contains("[test:"),
+            "signature edit must not emit speculative test/impact nudges: {}",
             e_sig.output
         );
-        assert!(
-            !e_sig.output.contains("[test:"),
-            "test discovery should only fire on first edit: {}",
-            e_sig.output
-        );
-        // Edit with verify omits `[test: ...]`.
-        std::fs::write(root.join("src/other.py"), "def f():\n    return 1\n").unwrap();
-        std::fs::write(root.join("tests/test_other.py"), "def test_f(): pass\n").unwrap();
-        let e_ver = edit_file(
+        // Tier-1 syntax diagnostics still surface on broken edits!
+        let e_bad = edit_file(
             &root,
-            &json!({"path": "src/other.py", "old_string": "return 1", "new_string": "return 2", "verify": "true"}),
+            &json!({"path": "src/calc.py", "old_string": "return x + 2", "new_string": "return (x + 2"}),
         );
         assert!(
-            e_ver.ok && !e_ver.output.contains("[test:"),
-            "edit with verify must omit test hint: {}",
-            e_ver.output
+            e_bad.ok && e_bad.output.contains("[diag:") && !e_bad.output.contains("[impact:") && !e_bad.output.contains("[test:"),
+            "Tier-1 syntax diagnostics must remain intact: {}",
+            e_bad.output
         );
 
         let _ = std::fs::remove_dir_all(&data);
@@ -19321,18 +19022,17 @@ E   + and   expected = 99
         assert_eq!(lw.command_bytes, 24 * 1024);
         assert_eq!(lw.bash_output_bytes(), 32 * 1024);
 
-        // Exact scaling breakpoints on large-window caps + 4_096 floor.
+        // Exact scaling breakpoints on large-window caps (intact <100k; 20_480 / 14_336 / 10_240 floor).
         for (used, exp_cmd, exp_bash) in [
             (0usize, 24 * 1024, 32 * 1024),
-            (39_999, 24 * 1024, 32 * 1024),
-            (40_000, 12_288, 12_288),
-            (79_999, 12_288, 12_288),
-            (80_000, 8_192, 8_192),
-            (139_999, 8_192, 8_192),
-            (140_000, 6_144, 6_144),
-            (199_999, 6_144, 6_144),
-            (200_000, 4_096, 4_096),
-            (1_000_000, 4_096, 4_096),
+            (40_000, 24 * 1024, 32 * 1024),
+            (99_999, 24 * 1024, 32 * 1024),
+            (100_000, 20_480, 20_480),
+            (159_999, 20_480, 20_480),
+            (160_000, 14_336, 14_336),
+            (219_999, 14_336, 14_336),
+            (220_000, 10_240, 10_240),
+            (1_000_000, 10_240, 10_240),
         ] {
             let s = lw.scaled_for_prompt(used);
             assert_eq!(s.command_bytes, exp_cmd, "used={used} command_bytes");
@@ -19344,14 +19044,19 @@ E   + and   expected = 99
             assert_eq!(s.explicit_output_bytes, None);
         }
 
-        // Small-window caps never grow and scale smoothly down to 4_096 floor.
+        // Small-window caps never grow and clamp cleanly at the 10_240 floor.
         let sm = OutputCaps::from_settings(&crate::config::Settings::default(), Some(24_000));
         assert_eq!(sm.command_bytes, 9_000);
-        assert_eq!(sm.scaled_for_prompt(39_999).command_bytes, 9_000);
-        assert_eq!(sm.scaled_for_prompt(40_000).command_bytes, 9_000);
-        assert_eq!(sm.scaled_for_prompt(80_000).command_bytes, 8_192);
-        assert_eq!(sm.scaled_for_prompt(140_000).command_bytes, 6_144);
-        assert_eq!(sm.scaled_for_prompt(200_000).command_bytes, 4_096);
+        assert_eq!(sm.scaled_for_prompt(99_999).command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(100_000).command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(160_000).command_bytes, 9_000);
+        assert_eq!(sm.scaled_for_prompt(220_000).command_bytes, 9_000);
+        let md = OutputCaps::from_settings(&crate::config::Settings::default(), Some(48_000));
+        assert_eq!(md.command_bytes, 18_000);
+        assert_eq!(md.scaled_for_prompt(99_999).command_bytes, 18_000);
+        assert_eq!(md.scaled_for_prompt(100_000).command_bytes, 18_000);
+        assert_eq!(md.scaled_for_prompt(160_000).command_bytes, 14_336);
+        assert_eq!(md.scaled_for_prompt(220_000).command_bytes, 10_240);
 
         // Explicit user max_output_bytes is NEVER overridden.
         for explicit in [2_048usize, 20_000, 65_536] {
@@ -19360,7 +19065,7 @@ E   + and   expected = 99
                 ..Default::default()
             };
             let exp_caps = OutputCaps::from_settings(&settings, Some(200_000));
-            for used in [0, 40_000, 80_000, 140_000, 200_000, 500_000] {
+            for used in [0, 100_000, 160_000, 220_000, 500_000] {
                 let s = exp_caps.scaled_for_prompt(used);
                 assert_eq!(s.command_bytes, explicit, "explicit={explicit} used={used}");
                 assert_eq!(s.explicit_output_bytes, Some(explicit));
@@ -19368,7 +19073,7 @@ E   + and   expected = 99
             }
         }
 
-        // Scaled bash output truncates at 4_096 floor AND still writes a readable spill log on disk!
+        // Scaled bash output truncates at 10_240 floor AND still writes a readable spill log on disk!
         let tag = uuid::Uuid::new_v4();
         let (data, root) = (
             std::env::temp_dir().join(format!("omx-v15-caps-d-{tag}")),
@@ -19379,8 +19084,8 @@ E   + and   expected = 99
         let bg = SessionBackground::default();
         let cancel = Arc::new(CancelToken::default());
         let tight = lw.scaled_for_prompt(220_000);
-        assert_eq!(tight.command_bytes, 4_096);
-        assert_eq!(tight.bash_output_bytes(), 4_096);
+        assert_eq!(tight.command_bytes, 10_240);
+        assert_eq!(tight.bash_output_bytes(), 10_240);
         let out = run_bash(
             &data,
             &root,
@@ -19396,8 +19101,8 @@ E   + and   expected = 99
             out.output
         );
         assert!(
-            out.output.len() <= 4_800,
-            "scaled bash output exceeded ~4KiB budget: len={}",
+            out.output.len() <= 10_240 + 800,
+            "scaled bash output exceeded ~10KiB budget: len={}",
             out.output.len()
         );
         let spill = out
@@ -19606,28 +19311,324 @@ E   + and   expected = 99
         ).await;
         assert!(e_sig.ok, "e_sig failed: {}", e_sig.output);
         assert!(
-            e_sig.output.contains("[impact: compute ->")
-                && e_sig.output.contains("src/use_all.py:L1"),
-            "allowed caller must appear: {}",
+            !e_sig.output.contains("[impact:") && !e_sig.output.contains("[test:"),
+            "speculative [impact:]/[test:] nudges must be absent: {}",
             e_sig.output
         );
         assert!(
             !e_sig.output.contains(".env"),
-            ".env must NEVER leak into [impact:]: {}",
+            ".env must NEVER leak: {}",
             e_sig.output
         );
         assert!(
             !e_sig.output.contains("denied_caller.py"),
-            "read_file-denied file must NEVER leak into [impact:]: {}",
+            "read_file-denied file must NEVER leak: {}",
             e_sig.output
         );
         assert!(
             !e_sig.output.contains("escape_link.py") && !e_sig.output.contains("outside_secret.py"),
-            "symlink escape must NEVER leak into [impact:]: {}",
+            "symlink escape must NEVER leak: {}",
             e_sig.output
         );
 
         let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v19_b1_caps_reads_cache_radar_and_descriptions() {
+        let root = temp_project();
+        let data = outside_dir();
+        let cancel = Arc::new(CancelToken::default());
+        let bg = SessionBackground::default();
+        let lw = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
+        let sw = OutputCaps::default();
+        assert!(lw.large_window && !sw.large_window);
+
+        // 1. Large-window exit-0 bash returns up to 24 KiB inline without spill, spills >24 KiB keeping ~24 KiB inline,
+        //    failing bash keeps up to 32 KiB inline, while small windows stay capped at 6 KiB.
+        let ok_20k = run_bash(
+            &data,
+            &root,
+            &json!({"command": "python3 -c 'for i in range(400): print(f\"ok20_{i:04}_\" + \"a\"*40)'"}),
+            lw,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(
+            ok_20k.ok
+                && !ok_20k.process_truncated
+                && ok_20k.spill_log.is_none()
+                && ok_20k.output.len() >= 20_000
+                && ok_20k.output.contains("ok20_0000_")
+                && ok_20k.output.contains("ok20_0399_"),
+            "large-window 20KiB ok must return completely inline: len={} trunc={}",
+            ok_20k.output.len(),
+            ok_20k.process_truncated
+        );
+
+        let ok_30k = run_bash(
+            &data,
+            &root,
+            &json!({"command": "python3 -c 'for i in range(600): print(f\"ok30_{i:04}_\" + \"b\"*40)'"}),
+            lw,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        let ok_30k_log = ok_30k
+            .output
+            .split("bounded output log saved to ")
+            .nth(1)
+            .and_then(|r| r.split(';').next())
+            .expect("30KiB ok output must report spill log path");
+        assert!(
+            ok_30k.ok
+                && ok_30k.process_truncated
+                && Path::new(ok_30k_log).is_file()
+                && ok_30k_log.contains("cmd-ok-")
+                && ok_30k.output.len() > 20_000
+                && ok_30k.output.len() <= LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES + 1_024,
+            "large-window 30KiB ok must spill AND keep ~24KiB inline (not crushed to 10KiB): len={}",
+            ok_30k.output.len()
+        );
+        assert!(
+            std::fs::read_to_string(ok_30k_log)
+                .unwrap()
+                .contains("ok30_0599_"),
+            "30KiB spill log must preserve full output on disk"
+        );
+
+        let fail_28k = run_bash(
+            &data,
+            &root,
+            &json!({"command": "python3 -c 'import sys; [print(f\"fail28_{i:04}_\" + \"f\"*40) for i in range(560)]; sys.exit(1)'"}),
+            lw,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(
+            !fail_28k.ok && !fail_28k.process_truncated && fail_28k.output.len() >= 28_000,
+            "large-window 28KiB fail must stay inline up to 32KiB: len={} trunc={}",
+            fail_28k.output.len(),
+            fail_28k.process_truncated
+        );
+
+        let sw_10k = run_bash(
+            &data,
+            &root,
+            &json!({"command": "python3 -c 'for i in range(200): print(f\"sw10_{i:04}_\" + \"s\"*40)'"}),
+            sw,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(
+            sw_10k.ok
+                && sw_10k.process_truncated
+                && sw_10k.output.len() <= BASH_OK_INLINE_CAP_BYTES + 512,
+            "small-window 10KiB ok must keep 6KiB cap: len={}",
+            sw_10k.output.len()
+        );
+
+        // 2. scaled_for_prompt keeps caps intact below 100k tokens and scales at 100k / 160k / 220k.
+        assert_eq!(lw.scaled_for_prompt(99_999).bash_output_bytes(), 32 * 1024);
+        assert_eq!(lw.scaled_for_prompt(100_000).bash_output_bytes(), 20_480);
+        assert_eq!(lw.scaled_for_prompt(159_999).bash_output_bytes(), 20_480);
+        assert_eq!(lw.scaled_for_prompt(160_000).bash_output_bytes(), 14_336);
+        assert_eq!(lw.scaled_for_prompt(219_999).bash_output_bytes(), 14_336);
+        assert_eq!(lw.scaled_for_prompt(220_000).bash_output_bytes(), 10_240);
+
+        // 3. Large-window read_file returns 600L/25KiB complete without 250L outline truncation,
+        //    and outlines >1500L/>48KiB with 500L head (small window still outlines 600L at 250L head).
+        let mut f600 = String::new();
+        for i in 0..60 {
+            let _ = writeln!(f600, "pub fn mid_fn_{i:02}(x: usize) -> usize {{");
+            for j in 0..7 {
+                let _ = writeln!(f600, "    let slot_{j} = x + {i} + {j}; // pad_25kb_filler_text");
+            }
+            f600.push_str("    x\n}\n");
+        }
+        assert_eq!(f600.lines().count(), 600);
+        assert!(f600.len() >= 24_000 && f600.len() <= 32_000, "len={}", f600.len());
+        std::fs::write(root.join("src/mid600.rs"), &f600).unwrap();
+        let r_lw_600 = read_file_for_test(&root, &json!({"path": "src/mid600.rs"}), lw, &cancel);
+        assert!(
+            r_lw_600.ok
+                && !r_lw_600.output.contains("--- outline (lines ")
+                && r_lw_600.output.contains("pub fn mid_fn_00(")
+                && r_lw_600.output.contains("pub fn mid_fn_59(")
+                && r_lw_600.output.contains("600 }"),
+            "large-window 600L/25KiB read must return complete without outline"
+        );
+        let r_sw_600 = read_file_for_test(&root, &json!({"path": "src/mid600.rs"}), sw, &cancel);
+        assert!(
+            r_sw_600.ok && r_sw_600.output.contains("--- outline (lines 251-"),
+            "small-window 600L/25KiB read must still outline at 250L"
+        );
+
+        let mut f1600 = String::new();
+        for i in 0..160 {
+            let _ = writeln!(f1600, "pub fn huge_fn_{i:03}(x: usize) -> usize {{");
+            for j in 0..7 {
+                let _ = writeln!(f1600, "    let slot_{j} = x + {i} + {j}; // pad_64kb_file_text");
+            }
+            f1600.push_str("    x\n}\n");
+        }
+        assert!(f1600.lines().count() == 1600 && f1600.len() > 48 * 1024);
+        std::fs::write(root.join("src/huge1600.rs"), &f1600).unwrap();
+        let mut rc_huge = ReadCache::with_caps(&root, lw);
+        let huge_args = json!({"path": "src/huge1600.rs"});
+        let mut r_huge = read_file_for_test(&root, &huge_args, lw, &cancel);
+        assert!(
+            r_huge.ok
+                && r_huge.output.contains("500 ")
+                && !r_huge.output.contains("\n501 ")
+                && r_huge.output.contains("--- outline (lines 501-")
+                && r_huge.output.contains("pub fn huge_fn_060("),
+            "large-window >1500L/>48KiB file must outline with 500L head"
+        );
+        rc_huge.observe("read_file", &huge_args, &mut r_huge, false);
+        let huge_stub = rc_huge
+            .lookup("read_file", &huge_args)
+            .expect("repeat outlined read within 4 rounds stubs");
+        assert!(
+            huge_stub.output.contains("lines 1-500 + outline"),
+            "ReadCache stub must reflect 500L head: {}",
+            huge_stub.output
+        );
+
+        // 4. ReadCache never stubs post-edit reads, never stubs small <=120L & <=4KiB files, and expires after 4 rounds.
+        let small_120: String = (1..=120).map(|i| format!("let small_{i:03} = {i};\n")).collect();
+        assert!(small_120.len() <= 4_096, "small_120 len={}", small_120.len());
+        std::fs::write(root.join("src/small120.rs"), &small_120).unwrap();
+        let mut rc = ReadCache::with_caps(&root, lw);
+        let sm_args = json!({"path": "src/small120.rs"});
+        let mut sm1 = read_file_for_test(&root, &sm_args, lw, &cancel);
+        rc.observe("read_file", &sm_args, &mut sm1, false);
+        assert!(
+            rc.lookup("read_file", &sm_args).is_none(),
+            "small <=120L/<=4KiB file must never stub on lookup"
+        );
+        let mut sm2 = read_file_for_test(&root, &sm_args, lw, &cancel);
+        rc.observe("read_file", &sm_args, &mut sm2, false);
+        assert!(
+            !sm2.output.starts_with(UNCHANGED_READ_PREFIX)
+                && !sm2.output.contains("unchanged")
+                && sm2.output.contains("1 let small_001 = 1;")
+                && sm2.output.contains("120 let small_120 = 120;"),
+            "small <=120L/<=4KiB file must never stub or collapse in observe: {}",
+            sm2.output
+        );
+
+        let big_160: String = (1..=160)
+            .map(|i| format!("let big_{i:03} = {i}; // padding_for_cache\n"))
+            .collect();
+        std::fs::write(root.join("src/big160.rs"), &big_160).unwrap();
+        let big_args = json!({"path": "src/big160.rs"});
+        let mut b1 = read_file_for_test(&root, &big_args, lw, &cancel);
+        rc.observe("read_file", &big_args, &mut b1, false);
+        // 3 rounds later still stubs; 4 rounds later expires.
+        for _ in 0..3 {
+            rc.next_round();
+        }
+        assert!(
+            rc.lookup("read_file", &big_args).is_some(),
+            "3 rounds later must still stub >120L file"
+        );
+        rc.next_round();
+        assert!(
+            rc.lookup("read_file", &big_args).is_none(),
+            "4 rounds later must expire stub"
+        );
+        // Re-read fresh, then edit -> post-edit read must NEVER stub in lookup OR observe!
+        let mut b2 = read_file_for_test(&root, &big_args, lw, &cancel);
+        rc.observe("read_file", &big_args, &mut b2, false);
+        assert!(rc.lookup("read_file", &big_args).is_some());
+        let ed_args = json!({"path": "src/big160.rs", "old_string": "let big_050 = 50;", "new_string": "let big_050 = 5000;"});
+        let mut ed = edit_file(&root, &ed_args);
+        assert!(ed.ok);
+        rc.observe("edit_file", &ed_args, &mut ed, true);
+        assert!(
+            rc.lookup("read_file", &big_args).is_none(),
+            "post-edit unranged lookup must NEVER stub"
+        );
+        let mut b_post = read_file_for_test(&root, &big_args, lw, &cancel);
+        rc.observe("read_file", &big_args, &mut b_post, false);
+        assert!(
+            !b_post.output.starts_with(UNCHANGED_READ_PREFIX)
+                && b_post.output.contains("50 let big_050 = 5000;"),
+            "post-edit observe must return verbatim edited file: {}",
+            b_post.output
+        );
+
+        // 5. edit_file omits [impact:]/[test:] nudges while keeping Tier-1 syntax diagnostics,
+        //    and builtin tool descriptions match de-cryptified specs.
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("src/widget.py"),
+            "def render_widget(x: int) -> int:\n    return x + 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/app.py"),
+            "from widget import render_widget\nres = render_widget(7)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tests/test_widget.py"),
+            "from widget import render_widget\ndef test_w(): assert render_widget(1) == 2\n",
+        )
+        .unwrap();
+        let e_sig = edit_file(
+            &root,
+            &json!({"path": "src/widget.py", "old_string": "def render_widget(x: int) -> int:", "new_string": "def render_widget(x: int, y: int) -> int:"}),
+        );
+        assert!(
+            e_sig.ok && !e_sig.output.contains("[impact:") && !e_sig.output.contains("[test:"),
+            "edit_file must not emit [impact:] or [test:]: {}",
+            e_sig.output
+        );
+        let e_syntax = edit_file(
+            &root,
+            &json!({"path": "src/widget.py", "old_string": "return x + 1", "new_string": "return (x + 1"}),
+        );
+        assert!(
+            e_syntax.ok
+                && e_syntax.output.contains("[diag:")
+                && !e_syntax.output.contains("[impact:")
+                && !e_syntax.output.contains("[test:"),
+            "Tier-1 syntax error must still appear: {}",
+            e_syntax.output
+        );
+
+        let desc_of = |name: &str| -> String {
+            tool_schemas()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == name)
+                .unwrap()["function"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(desc_of("list_dir"), "dir tree");
+        assert_eq!(desc_of("read_file"), "1-based; batch files[]");
+        assert_eq!(READ_FILE_IMAGE_DESCRIPTION, "1-based; images; batch files[]");
+        assert_eq!(desc_of("write_file"), "write file; prefer edit_file");
+        assert_eq!(
+            desc_of("edit_file"),
+            "patch file; batch edits[]/files[]; optional verify"
+        );
+        assert_eq!(desc_of("glob"), "find paths by glob");
+        assert_eq!(desc_of("grep"), "search file contents");
+        assert_eq!(desc_of("bash"), BASH_DESCRIPTION);
+        assert_eq!(desc_of("py"), "persistent py3 REPL (state/imports kept)");
+
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
     }
