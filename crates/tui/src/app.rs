@@ -827,8 +827,9 @@ impl App {
                             serde_json::from_str(&call.function.arguments).unwrap_or_default();
                         let sum = registry::summarize_call(name, &args);
                         let body = tm.content.as_deref().unwrap_or("");
-                        let ok =
-                            !body.starts_with("Error:") && body != agent::APPROVAL_TIMEOUT_MESSAGE;
+                        // A timed-out approval and a cancelled turn are saved without `Error:`.
+                        let ok = !body.starts_with("Error:")
+                            && !matches!(body, agent::APPROVAL_TIMEOUT_MESSAGE | agent::USER_CANCELLED);
                         let first = body.lines().next().unwrap_or("");
                         let wr = first
                             .strip_prefix("wrote ")
@@ -4742,6 +4743,7 @@ mod tests {
             tc("c3", "bash", r#"{"command":"./probe.sh"}"#),
             tc("c4", "write_file", r#"{"path":"./notes.md","content":"x"}"#),
             tc("c5", "bash", r#"{"command":"./refused.sh"}"#),
+            tc("c6", "bash", r#"{"command":"./stopped.sh"}"#),
         ];
         let msgs = [
             ChatMessage::user("go"),
@@ -4752,6 +4754,7 @@ mod tests {
             ChatMessage::tool("c3", format!("{to}\nprobe continues")),
             ChatMessage::tool("c4", "wrote notes.md (+3 −0)"),
             ChatMessage::tool("c5", format!("Error: {}", open_max_core::agent::DECLINED_MESSAGE)),
+            ChatMessage::tool("c6", open_max_core::agent::USER_CANCELLED),
         ];
         sessions::save_messages(&a2.core, &meta.id, &msgs, &mut 0, false);
         a2.replay(&meta.id);
@@ -4760,6 +4763,8 @@ mod tests {
         assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
         // A declined call is saved after `Error: `: resumed, its row says the same word as when it was live.
         assert!(text.contains("./refused.sh") && text.contains("  declined") && !text.contains("The user declined"), "{text}");
+        // A call cut short by a cancelled turn did not succeed: resumed, it is not drawn as done.
+        assert!(text.contains("✗ Shell ./stopped.sh") && text.contains("  cancelled") && !text.contains("The user cancelled"), "{text}");
         assert!(text.contains("+3"));
         a2.slash("export out.md").await;
         assert!(fs::read_to_string(a2.project.join("out.md"))
