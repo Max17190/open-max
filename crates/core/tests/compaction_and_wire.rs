@@ -810,7 +810,7 @@ mod indexed_tool_arguments {
             assert_eq!(turn.requests.len(), count);
             assert!(turn.outcomes().is_empty());
             assert_eq!(call_text_notes(&turn), vec![TEXT_CALL_NOTE; count - 1]);
-            assert!(matches!(&turn.events[turn.events.len() - 2], AgentEvent::Error { message } if message == diagnostic));
+            assert!(matches!(&turn.events[turn.events.len() - 2], AgentEvent::Error { message } if message.starts_with(diagnostic)));
             let last = turn.requests.last().unwrap()["messages"].as_array().unwrap();
             assert_eq!(last[last.len() - 2]["content"], CALL_AS_TEXT);
             assert_eq!(last.last().unwrap()["content"], TEXT_CALL_NOTE);

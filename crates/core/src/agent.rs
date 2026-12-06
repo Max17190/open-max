@@ -82,8 +82,9 @@ fn build_assistant_msg(
 ) -> ChatMessage {
     let mut rec = calls.to_vec();
     for tc in &mut rec {
-        if !serde_json::from_str::<Value>(&tc.function.arguments).is_ok_and(|v| v.is_object()) {
-            tc.function.arguments = "{}".into();
+        match crate::tools::parse_tool_args(&tc.function.arguments) {
+            Ok(v) if v.is_object() => tc.function.arguments = v.to_string(),
+            _ => tc.function.arguments = "{}".into(),
         }
     }
     let c = (!content.is_empty()).then(|| content.into());
@@ -662,9 +663,20 @@ async fn run_loop(
             || !hooks.is_empty()
             || pre_pol.is_some_and(|p| stamp() != p);
         spend.record(c, sid, retry.map_or(ur, |(i, _)| i), &res);
-        let content =
+        let mut content =
             crate::client::strip_leading_think(&res.content).unwrap_or_else(|| res.content.clone());
-        let calls = res.tool_calls.clone();
+        let mut calls = res.tool_calls.clone();
+        if ep.compat.parse_text_tool_calls
+            && calls.is_empty()
+            && matches!(res.finish_reason.as_str(), "stop" | "tool_calls")
+        {
+            if let Some((prose, parsed)) =
+                notes::extract_text_tool_calls(&content, reg.tool_schemas_json())
+            {
+                content = prose;
+                calls = parsed;
+            }
+        }
         send(Ev::MessageDone {
             text: content.clone(),
         });
@@ -855,9 +867,14 @@ async fn run_loop(
             }
             turn_end_fired = true;
             if wc.is_some() {
-                send(Ev::Error {
-                    message: "The reply wrote a tool call as text. Nothing from it ran.".into(),
-                });
+                let local_hint = crate::providers::url_host(&ep.base_url)
+                    .is_some_and(|h| crate::providers::is_loopback_host(&h, false));
+                let mut msg =
+                    "The reply wrote a tool call as text. Nothing from it ran.".to_string();
+                if local_hint {
+                    msg.push_str(" (for local servers like llama-server, start with --jinja or set compat.parse_text_tool_calls: true in providers.json)");
+                }
+                send(Ev::Error { message: msg });
             }
             if !refused && !out.unverified && !out.passed.is_empty() {
                 send(Ev::TurnVerified { hooks: out.passed });
@@ -2715,7 +2732,7 @@ mod tests {
                     .iter()
                     .any(|m| {
                         m["role"] == "assistant"
-                            && m.get("content").is_none()
+                            && m["content"].as_str().is_none_or(str::is_empty)
                             && m.get("tool_calls").is_none()
                     })
                     .then_some(400)
@@ -3005,5 +3022,94 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v21_compat_parse_text_tool_calls_executes_xml_and_default_warns_local_hint() {
+        use serde_json::json;
+        let xml_sse = format!(
+            "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "content": "Reading file.\n<tool_call>\n<function=read_file>\n<parameter=file>a.txt</parameter>\n</function>\n</tool_call>"
+                    }
+                }]
+            })
+        );
+
+        // 1. With compat.parse_text_tool_calls: true, XML tool call runs normally and completes on turn 2.
+        let dir = tmp_dir("v21-xml-on");
+        let (core, mut rx, project) = setup_trusted(&dir);
+        std::fs::write(project.join("a.txt"), "hello-lfm3\n").unwrap();
+        let (url, bodies) = mock_endpoint(&[xml_sse.as_str(), STOP_SSE], |_, _| None).await;
+        std::fs::write(
+            dir.join("data/providers.json"),
+            json!({
+                "providers": {
+                    "local": {
+                        "base_url": url,
+                        "compat": {"parse_text_tool_calls": true},
+                        "models": [{"id": "lfm3-1.7b"}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.provider, s.model, s.context_tokens, s.approval_mode) = (
+                Some("local".into()),
+                "lfm3-1.7b".into(),
+                Some(32_768),
+                ApprovalMode::Auto,
+            );
+        }
+        start_turn(core.clone(), "xml-on".into(), project, "read a.txt".into()).unwrap();
+        let (stop, evs) = drive_events(&mut rx).await;
+        assert_eq!(stop, "stop");
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        {
+            let bs = bodies.lock().unwrap();
+            assert_eq!(bs.len(), 2);
+            assert!(
+                bs[1].contains("hello-lfm3"),
+                "second request must include read_file tool result: {}",
+                bs[1]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Default (parse_text_tool_calls: false) on loopback does NOT execute and shows --jinja/compat hint.
+        let dir2 = tmp_dir("v21-xml-off");
+        let (core2, mut rx2, project2) = setup_trusted(&dir2);
+        std::fs::write(project2.join("a.txt"), "hello-lfm3\n").unwrap();
+        let (url2, _) = mock_endpoint(&[xml_sse.as_str(), xml_sse.as_str()], |_, _| None).await;
+        {
+            let mut s = core2.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens, s.approval_mode) =
+                (url2, "lfm3-1.7b".into(), Some(32_768), ApprovalMode::Auto);
+        }
+        start_turn(
+            core2.clone(),
+            "xml-off".into(),
+            project2,
+            "read a.txt".into(),
+        )
+        .unwrap();
+        let (_, evs2) = drive_events(&mut rx2).await;
+        let err = evs2
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("written_call_recovery must emit error when parse_text_tool_calls=false");
+        assert!(
+            err.contains("--jinja") && err.contains("compat.parse_text_tool_calls"),
+            "loopback text-tool-call error missing local hint: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

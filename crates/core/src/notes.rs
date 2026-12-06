@@ -4152,21 +4152,179 @@ pub(crate) fn classify_cut(
     let keep = !tl && (ct || !trim.is_empty());
     (silent, capped, kind, ct, tl, keep)
 }
+fn valid_tool_call_lead(p: &str, body: &str, inline: bool) -> bool {
+    let ex = p
+        .split_whitespace()
+        .last()
+        .is_some_and(|w| w.eq_ignore_ascii_case("example:"));
+    let ok_body = body.starts_with(['\n', '\r'])
+        || (inline && (body.starts_with("<function=") || body.starts_with('{')));
+    let lead = p.ends_with('\n') && p.starts_with(char::is_alphanumeric) && ok_body;
+    p.is_empty() || (lead && !p.contains("```") && !p.contains("~~~") && !ex)
+}
+fn coerce_xml_args(args: &mut Val, entry: &Val) {
+    let (Some(m), Some(props)) = (
+        args.as_object_mut(),
+        entry["function"]["parameters"]["properties"].as_object(),
+    ) else {
+        return;
+    };
+    for (k, v) in m.iter_mut() {
+        let (Some(s), Some(spec)) = (v.as_str().map(str::trim), props.get(k)) else {
+            continue;
+        };
+        let has = |t| {
+            spec["type"].as_str() == Some(t)
+                || spec["type"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t)))
+        };
+        if has("string") {
+            continue;
+        }
+        let parsed = [
+            has("object").then(|| crate::tools::parse_tool_args(s).ok().filter(Val::is_object)),
+            has("array").then(|| serde_json::from_str::<Val>(s).ok().filter(Val::is_array)),
+            has("integer").then(|| s.parse::<i64>().ok().map(Into::into)),
+            has("number")
+                .then(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Val::Number)),
+            has("boolean").then(|| s.to_ascii_lowercase().parse::<bool>().ok().map(Val::Bool)),
+            (has("null") && s == "null").then_some(Some(Val::Null)),
+        ];
+        if let Some(val) = parsed.into_iter().flatten().flatten().next() {
+            *v = val;
+        }
+    }
+}
+fn parse_xml_tool_call(body: &str) -> Opt<(String, Val)> {
+    let rest = body.strip_prefix("<function=")?;
+    let (raw_name, mut after) = rest.split_once('>')?;
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some((inner, trailing)) = after.rsplit_once("</function>") {
+        if !trailing.trim().is_empty() {
+            return None;
+        }
+        after = inner;
+    }
+    let mut map = serde_json::Map::new();
+    let mut cur = after;
+    while let Some(idx) = cur.find("<parameter=") {
+        if !cur[..idx].trim().is_empty() {
+            return None;
+        }
+        let after_tag = &cur[idx + "<parameter=".len()..];
+        let (k, val_rest) = after_tag.split_once('>')?;
+        let (raw_val, next) = val_rest.split_once("</parameter>")?;
+        let key = k.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let val = if raw_val.contains('\n') {
+            let s = raw_val
+                .strip_prefix("\r\n")
+                .or_else(|| raw_val.strip_prefix('\n'))
+                .unwrap_or(raw_val);
+            s.strip_suffix("\r\n")
+                .or_else(|| s.strip_suffix('\n'))
+                .unwrap_or(s)
+        } else {
+            raw_val.trim()
+        };
+        map.insert(key.to_string(), Val::String(val.to_string()));
+        cur = next;
+    }
+    if !cur.trim().is_empty() {
+        return None;
+    }
+    Some((name.to_string(), Val::Object(map)))
+}
+fn parse_json_tool_call(body: &str) -> Opt<(String, Val)> {
+    let v = crate::tools::parse_tool_args(body).ok()?;
+    let m = v.as_object()?;
+    let name = m.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = match m.get("arguments").or_else(|| m.get("parameters")) {
+        Some(Val::Object(o)) => Val::Object(o.clone()),
+        Some(Val::String(s)) => crate::tools::parse_tool_args(s)
+            .ok()
+            .filter(Val::is_object)?,
+        None => Val::Object(serde_json::Map::new()),
+        _ => return None,
+    };
+    Some((name.to_string(), args))
+}
+#[cold]
+pub(crate) fn extract_text_tool_calls(
+    text: &str,
+    schemas: &Val,
+) -> Opt<(String, Vec<crate::types::ToolCall>)> {
+    let trimmed = text.trim();
+    if !trimmed.ends_with("</tool_call>") {
+        return None;
+    }
+    let entries = schemas.as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let (lead, after_first) = trimmed.split_once("<tool_call>")?;
+    if !valid_tool_call_lead(lead, after_first, true) {
+        return None;
+    }
+    let find_entry = |name: &str| entries.iter().find(|e| crate::registry::entry_name(e) == name);
+    let mut cur = &trimmed[lead.len()..];
+    let mut out = Vec::new();
+    while !cur.is_empty() {
+        if out.len() >= crate::client::MAX_TOOL_CALLS {
+            return None;
+        }
+        cur = cur.trim_start();
+        let rest = cur.strip_prefix("<tool_call>")?;
+        let (body, tail) = rest.split_once("</tool_call>")?;
+        let b = body.trim();
+        let (is_xml, raw_name, mut args) = if b.starts_with("<function=") {
+            let (n, a) = parse_xml_tool_call(b)?;
+            (true, n, a)
+        } else if b.starts_with('{') {
+            let (n, a) = parse_json_tool_call(b)?;
+            (false, n, a)
+        } else {
+            return None;
+        };
+        let keep = !crate::tools::TOOL_NAMES.contains(&raw_name.as_str())
+            && find_entry(&raw_name).is_some();
+        let canon = if keep {
+            raw_name
+        } else {
+            crate::tools::repair_tool_call(&raw_name, &mut args).into_owned()
+        };
+        let entry = find_entry(&canon)?;
+        if is_xml {
+            coerce_xml_args(&mut args, entry);
+        }
+        out.push(crate::types::ToolCall {
+            id: format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            kind: "function".into(),
+            function: crate::types::ToolCallFunction {
+                name: canon,
+                arguments: args.to_string(),
+            },
+            extra_content: None,
+        });
+        cur = tail.trim_start();
+    }
+    (!out.is_empty()).then(|| (lead.trim_end().to_string(), out))
+}
 #[cold]
 pub(crate) fn written_call_recovery(text: &str, schemas: &Val) -> Opt<String> {
     let text = text.trim();
     let mut names = schemas.as_array()?.iter().map(crate::registry::entry_name);
     if let Some(tagged) = text.strip_suffix("</tool_call>") {
-        let valid_lead = |(p, body): (&str, &str)| {
-            let ex = p
-                .split_whitespace()
-                .last()
-                .is_some_and(|w| w.eq_ignore_ascii_case("example:"));
-            let lead = p.ends_with('\n')
-                && p.starts_with(char::is_alphanumeric)
-                && body.starts_with(['\n', '\r']);
-            p.is_empty() || (lead && !p.contains("```") && !p.contains("~~~") && !ex)
-        };
+        let valid_lead = |(p, body): (&str, &str)| valid_tool_call_lead(p, body, false);
         let (_, body) = tagged
             .split_once("<tool_call>")
             .filter(|&s| valid_lead(s))
@@ -7909,5 +8067,95 @@ mod tests {
         lb.observe_bash_time(std::time::Duration::from_secs(305), "compiled ok\n");
         assert_eq!(lb.take_loop_hint().as_deref(), Some(LONG_BASH_PACE_NOTE));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v21_extract_text_tool_calls_xml_json_guards_and_unique_ids() {
+        use serde_json::json;
+        let schemas = json!([
+            {"function": {"name": "bash"}},
+            {"function": {"name": "read_file"}},
+            {"function": {"name": "write_file"}},
+            {"function": {"name": "edit_file"}},
+        ]);
+
+        // 1. LFM3 / qwen3_coder XML call with prose lead, multiline content, and timeout_ms coercion.
+        let xml = "Checking files.\n<tool_call>\n<function=bash>\n<parameter=command>echo hi</parameter>\n<parameter=timeout_ms>5000</parameter>\n</function>\n</tool_call>\n<tool_call><function=write_file><parameter=file>src/a.py</parameter><parameter=content>\ndef f():\n    return 1\n</parameter></function></tool_call>";
+        let (prose, calls) = extract_text_tool_calls(xml, &schemas).expect("xml calls must parse");
+        assert_eq!(prose, "Checking files.");
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].id, calls[1].id);
+        assert_eq!(calls[0].function.name, "bash");
+        let a0: Val = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(a0, json!({"command": "echo hi", "timeout_secs": 5}));
+        assert_eq!(calls[1].function.name, "write_file");
+        let a1: Val = serde_json::from_str(&calls[1].function.arguments).unwrap();
+        assert_eq!(
+            a1,
+            json!({"path": "src/a.py", "content": "def f():\n    return 1"})
+        );
+        // Repeated calls across turns generate distinct IDs.
+        let (_, calls2) = extract_text_tool_calls(xml, &schemas).unwrap();
+        assert_ne!(calls[0].id, calls2[0].id);
+
+        // 2. JSON <tool_call> with alias + trailing comma + stringified int.
+        let jtxt = "<tool_call>{\"name\":\"read\",\"arguments\":{\"file\":\"a.rs\",\"offset\":\"10\",}}</tool_call>";
+        let (p2, jc) = extract_text_tool_calls(jtxt, &schemas).expect("json call must parse");
+        assert!(p2.is_empty() && jc.len() == 1);
+        assert_eq!(jc[0].function.name, "read_file");
+        assert_eq!(
+            serde_json::from_str::<Val>(&jc[0].function.arguments).unwrap(),
+            json!({"path": "a.rs", "offset": 10})
+        );
+
+        // 3. Guards: fenced example, example: lead, mid-line mention, and unknown tool MUST return None.
+        assert!(extract_text_tool_calls("```\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>", &schemas).is_none());
+        assert!(extract_text_tool_calls("Example:\n<tool_call>\n<function=bash><parameter=command>ls</parameter></function>\n</tool_call>", &schemas).is_none());
+        assert!(extract_text_tool_calls("Use <tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>", &schemas).is_none());
+        assert!(extract_text_tool_calls(
+            "<tool_call><function=unknown_tool><parameter=x>1</parameter></function></tool_call>",
+            &schemas
+        )
+        .is_none());
+
+        // 4. Custom MCP proxy tool preserves name, decodes declared object/int/bool/array params, and keeps string params verbatim.
+        let mcp_schemas = json!([
+            {"function": {"name": "read_file"}},
+            {"function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"type": "string"},
+                        "arguments": {"type": "object"},
+                        "tags": {"type": "array"},
+                        "limit": {"type": "integer"},
+                        "dry_run": {"type": "boolean"},
+                        "raw_flag": {"type": "string"}
+                    }
+                }
+            }},
+        ]);
+        let (_, mc) = extract_text_tool_calls(
+            "<tool_call><function=read><parameter=tool>search</parameter><parameter=arguments>{\"query\":\"hello\"}</parameter><parameter=tags>[\"a\",\"b\"]</parameter><parameter=limit>5</parameter><parameter=dry_run>true</parameter><parameter=raw_flag>true</parameter></function></tool_call>",
+            &mcp_schemas,
+        )
+        .expect("custom tool must parse");
+        assert_eq!(mc[0].function.name, "read");
+        assert_eq!(
+            serde_json::from_str::<Val>(&mc[0].function.arguments).unwrap(),
+            json!({"tool": "search", "arguments": {"query": "hello"}, "tags": ["a", "b"], "limit": 5, "dry_run": true, "raw_flag": "true"})
+        );
+
+        // 5. Enforces MAX_TOOL_CALLS (128 accepted, 129 rejected).
+        let one = "<tool_call><function=bash><parameter=command>true</parameter></function></tool_call>";
+        assert_eq!(
+            extract_text_tool_calls(&one.repeat(crate::client::MAX_TOOL_CALLS), &schemas)
+                .expect("128 calls allowed")
+                .1
+                .len(),
+            crate::client::MAX_TOOL_CALLS
+        );
+        assert!(extract_text_tool_calls(&one.repeat(crate::client::MAX_TOOL_CALLS + 1), &schemas).is_none());
     }
 }

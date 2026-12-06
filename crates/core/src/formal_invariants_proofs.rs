@@ -2481,10 +2481,10 @@ async fn proof_inv8_compaction_monotonicity_272k_cliff_and_milestone_cap() {
         ms
     };
 
-    // Hole 1: `total_real` at `230k` (272k - 42k) triggers cliff prune with cooldown 4 (even if Tier-2 `act` is small!).
+    // Hole 1: `total_real` at `240k` (272k - 32k) triggers cliff prune with cooldown 4 (even if Tier-2 `act` is small!).
     {
-        // Put 175k in Tier-1 user prompt + 60k in Tier-2 -> total_real ~ 235k >= 230k!
-        let ms = build_transcript(175_000, 20, 3_000);
+        // Put 182k in Tier-1 user prompt + 60k in Tier-2 -> total_real ~ 242k >= 240k!
+        let ms = build_transcript(182_000, 20, 3_000);
         let mut ctrl_wait = EpochController::default();
         ctrl_wait.turns_since_fold = 5;
         ctrl_wait.prunes = 1;
@@ -2502,7 +2502,7 @@ async fn proof_inv8_compaction_monotonicity_272k_cliff_and_milestone_cap() {
         let p_fire = ctrl_fire.plan(&ep_272k, &settings, 360_000, 100, 1.0, None, true, false, &ms, est);
         assert!(
             plan_has_prune(&p_fire),
-            "INV8 Hole 1 counterexample: total_real >= 230k with cooldown 4 failed to schedule cliff prune!"
+            "INV8 Hole 1 counterexample: total_real >= 240k with cooldown 4 failed to schedule cliff prune!"
         );
     }
 
@@ -2520,9 +2520,10 @@ async fn proof_inv8_compaction_monotonicity_272k_cliff_and_milestone_cap() {
         );
     }
 
-    // Hole 3: `obs_prune_min_total` drops to 12k near the 272k cliff vs 16k below cliff!
+    // Hole 3: `obs_prune_min_total` drops to 12k near the 272k cliff (>=240k) vs 16k below cliff!
     assert_eq!(obs_prune_min_total(&ep_272k, 100_000), 16_000);
-    assert_eq!(obs_prune_min_total(&ep_272k, 230_000), 12_000);
+    assert_eq!(obs_prune_min_total(&ep_272k, 239_999), 16_000);
+    assert_eq!(obs_prune_min_total(&ep_272k, 240_000), 12_000);
     assert_eq!(obs_prune_min_total(&ep_272k, 250_000), 12_000);
 
     // 33:1 / 20:1 / 5:1 cache-ratio pruner regimes:

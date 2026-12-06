@@ -564,7 +564,12 @@ fn unchanged(cur: Option<&Value>, prev: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 fn reported_window(m: &Value) -> Option<u64> {
-    let ks = ["context_window", "context_length", "max_input_tokens"];
+    let ks = [
+        "context_window",
+        "context_length",
+        "max_input_tokens",
+        "loaded_context_length",
+    ];
     ks.iter()
         .find_map(|k| m[*k].as_u64())
         .filter(|&n| n > 0 && usize::try_from(n).is_ok())
@@ -1040,6 +1045,28 @@ mod line_separator_tests {
         assert_eq!(
             parse_catalog(catalog.as_bytes(), false).unwrap(),
             vec![json!({"id": "good-model"})]
+        );
+    }
+
+    #[test]
+    fn reported_window_reads_loaded_window_and_ignores_training_capacity() {
+        assert_eq!(
+            reported_window(&json!({"id": "lfm3", "loaded_context_length": 32_768, "max_context_length": 262_144})),
+            Some(32_768)
+        );
+        assert_eq!(
+            reported_window(&json!({"id": "lfm3", "max_context_length": 262_144})),
+            None
+        );
+        assert_eq!(
+            reported_window(&json!({"id": "lfm3", "meta": {"n_ctx_train": 262_144}})),
+            None
+        );
+        assert_eq!(
+            reported_window(
+                &json!({"id": "lfm3", "context_length": 65_536, "meta": {"n_ctx_train": 262_144}})
+            ),
+            Some(65_536)
         );
     }
 }

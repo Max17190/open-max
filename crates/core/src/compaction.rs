@@ -1427,11 +1427,14 @@ fn is_large_window(ep: &ActiveEndpoint) -> bool {
 }
 fn obs_prune_floor(ep: &ActiveEndpoint) -> usize {
     if is_large_window(ep) {
-        return if cache_ratio(ep) <= 6.0 {
+        let base = if cache_ratio(ep) <= 6.0 {
             160_000
         } else {
             200_000
         };
+        return ep
+            .tariff_cliff_tokens()
+            .map_or(base, |cl| base.max(cl.saturating_sub(32_000)));
     }
     match cache_ratio(ep) {
         r if r <= 6.0 => 55_000,
@@ -1441,7 +1444,9 @@ fn obs_prune_floor(ep: &ActiveEndpoint) -> usize {
 }
 fn obs_prune_anti_rot_act(ep: &ActiveEndpoint) -> usize {
     if is_large_window(ep) {
-        220_000
+        let base = 220_000;
+        ep.tariff_cliff_tokens()
+            .map_or(base, |cl| base.max(cl.saturating_sub(30_000)))
     } else {
         OBS_PRUNE_ANTI_ROT_ACT
     }
@@ -1456,7 +1461,7 @@ fn obs_prune_cooldown(ep: &ActiveEndpoint) -> u32 {
     }
 }
 fn is_near_tariff_cliff(ep: &ActiveEndpoint, tr: usize) -> bool {
-    cliff_at(ep, tr, 42_000)
+    cliff_at(ep, tr, 32_000)
 }
 pub(crate) fn obs_prune_min_total(ep: &ActiveEndpoint, tr: usize) -> usize {
     let low = cache_ratio(ep) <= 6.0 || is_near_tariff_cliff(ep, tr);
@@ -1566,7 +1571,7 @@ fn select_prune_suffix(
     let c_drop = ep
         .tariff_cliff_tokens()
         .filter(|_| near)
-        .map(|cl| tr.saturating_sub(cl.saturating_sub(60_000)).max(min_t));
+        .map(|cl| tr.saturating_sub(cl.saturating_sub(52_000)).max(min_t));
     let (mut acc, mut best, mut anti) = (0usize, None, None);
     let (mut c_hit, mut c_max) = (None, None::<(usize, f64, usize)>);
     let upd = |s: &mut Opt<(usize, f64, usize)>, k, sv, a| {
@@ -1807,7 +1812,7 @@ fn plan_stale_observations_with_total(
     let head_ok = |sv: usize| {
         ep.tariff_cliff_tokens()
             .filter(|_| near)
-            .is_none_or(|cl| tr.saturating_sub(sv) <= cl.saturating_sub(60_000))
+            .is_none_or(|cl| tr.saturating_sub(sv) <= cl.saturating_sub(52_000))
     };
     let take = |mut v: Vec<PrunePick>, (k, sv)| {
         v.drain(..k);
@@ -1815,7 +1820,7 @@ fn plan_stale_observations_with_total(
     };
     let first = select_prune_suffix(ep, &mut cands, &suf, (act, tr, ep_turns, anti_rot), f);
     let cold_ok = (near && first.is_none_or(|(_, sv)| !head_ok(sv)))
-        || (first.is_none() && anti_rot && act >= OBS_PRUNE_ANTI_ROT_ACT);
+        || (first.is_none() && anti_rot && act >= obs_prune_anti_rot_act(ep));
     if allow_cold && !cold.is_empty() && cold_ok {
         let mut wc = cands.clone();
         wc.extend(cold);
@@ -6162,7 +6167,7 @@ pub(crate) mod tests {
             peak_tok = peak_tok.max(1_000 + sum_tok(&lms, est));
         }
         assert!(
-            lprunes >= 3 && peak_tok < 260_000,
+            lprunes >= 2 && peak_tok < 260_000,
             "gpt-6-luna 150-turn marathon: peak_tok={peak_tok} (>=260k!), prunes={lprunes}"
         );
 
@@ -6400,9 +6405,9 @@ pub(crate) mod tests {
         // 1. All 3 holes of the OpenAI 272k tariff-cliff shield:
         let mut gpt6 = frontier_endpoint(1_000_000, None);
         gpt6.model = "gpt-6-luna".into();
-        // Hole 1 & 2: Huge Tier-0/1 (165k) + small Tier-2 act (72k across 18 exchanges, >14-turn tail) => total_real ~238k (in 230k..248k) triggers cliff_prune with cooldown 4!
+        // Hole 1 & 2: Huge Tier-0/1 (170k) + small Tier-2 act (72k across 18 exchanges, >14-turn tail) => total_real ~243k (in 240k..248k) triggers cliff_prune with cooldown 4!
         let mut cliff_ms = vec![
-            ChatMessage::system("s".repeat(660_000)),
+            ChatMessage::system("s".repeat(680_000)),
             ChatMessage::user("task"),
         ];
         for i in 0..18 {
@@ -6425,13 +6430,13 @@ pub(crate) mod tests {
             .prune
             .is_none());
         ec.turns_since_prune = 4;
-        let p236 = ec.plan(
+        let p242 = ec.plan(
             &gpt6, &settings, 980_000, 1_000, 1.0, None, true, false, &cliff_ms, est,
         );
         assert!(
-            p236.prune.is_some() && !p236.fold,
-            "total_real >= 230k (total={}) must fire cliff_prune without folding",
-            p236.total
+            p242.prune.is_some() && !p242.fold,
+            "total_real >= 240k (total={}) must fire cliff_prune without folding",
+            p242.total
         );
 
         // Hole 3: cliff_emergency at total_real >= 248k bypasses fold cooldown (turns_since_fold = 2) AND verified_clean 1.5x inflation!
@@ -6680,9 +6685,22 @@ pub(crate) mod tests {
             est,
         );
         let cold_tot = real_tok(&cold_ms, 1.0, est);
+        // 1M-window endpoint stays quiet at ~127k (<220k anti-rot floor); standard 200k window prunes cold reads at >=120k.
         assert!(plan_stale_observations_with_total(
             &project,
             &ds33,
+            &cold_ms,
+            (2, cold_tail),
+            (cold_tot, 30, true, true),
+            1.0,
+            est
+        )
+        .is_none());
+        let mut ds_std = ds33.clone();
+        ds_std.context_tokens = 200_000;
+        assert!(plan_stale_observations_with_total(
+            &project,
+            &ds_std,
             &cold_ms,
             (2, cold_tail),
             (cold_tot, 30, true, false),
@@ -6692,7 +6710,7 @@ pub(crate) mod tests {
         .is_none());
         let (cold_picks, cold_saved) = plan_stale_observations_with_total(
             &project,
-            &ds33,
+            &ds_std,
             &cold_ms,
             (2, cold_tail),
             (cold_tot, 30, true, true),
@@ -7305,18 +7323,18 @@ pub(crate) mod tests {
             waited: false,
         };
         let mut cm = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        // 18 unique cold reads (~10k each = 180k) + 6 recent reads (~9.5k each = 57k) => total ~237k (in 230k..248k cliff_prune band!)
+        // 18 unique cold reads (~10.2k each) + 6 recent reads => total ~244k (in 240k..248k cliff_prune band!)
         for i in 0..24 {
             cm.extend(tool_exchange(
                 &format!("cr_{i}"),
                 "read_file",
                 &format!(r#"{{"path":"mod_{i}.rs"}}"#),
-                &format!("1 {}\n", "c".repeat(39_000)),
+                &format!("1 {}\n", "c".repeat(40_500)),
             ));
         }
         assert!(sessions::save_messages(&core, &sid, &cm, &mut 0, true));
         let pre = 500 + sum_tok(&cm, est);
-        assert!((230_000..248_000).contains(&pre), "pre={pre}");
+        assert!((240_000..248_000).contains(&pre), "pre={pre}");
         let mut ctrl = EpochController {
             turns_since_fold: 10,
             prunes: 1,
@@ -7333,8 +7351,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(
-            dropped > 0 && used <= 272_000 - 60_000,
-            "single cliff prune must clear >=60k headroom (<=212k), got used={used} (pre={pre})"
+            dropped > 0 && used <= 272_000 - 52_000,
+            "single cliff prune must clear >=52k headroom (<=220k), got used={used} (pre={pre})"
         );
         assert_eq!(
             *served.lock().unwrap(),

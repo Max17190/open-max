@@ -20,6 +20,8 @@ pub struct CompatFlags {
     pub prefer_reasoning_details: bool,
     #[serde(deserialize_with = "flag::<false, _>")]
     pub reports_cuts: bool,
+    #[serde(deserialize_with = "flag::<false, _>")]
+    pub parse_text_tool_calls: bool,
 }
 fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(OMITTED))
@@ -32,6 +34,7 @@ impl Default for CompatFlags {
             omit_temperature: false,
             prefer_reasoning_details: false,
             reports_cuts: false,
+            parse_text_tool_calls: false,
         }
     }
 }
@@ -453,7 +456,7 @@ fn unknown_key_warnings(val: &serde_json::Value) -> Vec<String> {
     };
     const K: [&str; 4] = [
         "base_url|api_key|api_key_env|headers|models|compat|idle_timeout_secs|wire_api|chatgpt_account",
-        "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts",
+        "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts|parse_text_tool_calls",
         "id|name|context_tokens|max_tokens|compaction_tokens|image_input|prices",
         "input|cached_input|output|cache_write|long_above|long_multiplier",
     ];
