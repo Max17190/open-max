@@ -1487,15 +1487,18 @@ impl Transcript {
         else {
             return false;
         };
-        // A call inside a folded run is brought into view once its run is open.
-        let folded_away = self.blocks[i].hidden;
-        self.reveal(i);
-        self.selected = Some(i);
-        let toggled = self.toggle_fold_selected();
-        if folded_away {
+        // A call inside a folded run is asked for its output, never to hide it: its run is opened,
+        // its output too unless a failed call already shows it, and it is brought into view.
+        if self.blocks[i].hidden {
+            self.reveal(i);
+            if self.blocks[i].folded {
+                self.refold(i, false);
+            }
             self.focus_block(i);
+            return true;
         }
-        toggled
+        self.selected = Some(i);
+        self.toggle_fold_selected()
     }
 
     pub fn selected_copy_text(&self) -> Option<String> {
@@ -3026,6 +3029,16 @@ mod tests {
             t.settle_view(6, 0);
             assert_eq!(view(&mut t), reading, "scrolled up {back}");
         }
+
+        // The last call of a folded run failed: asked for, its output is shown, not hidden.
+        let mut t = tr(40);
+        for n in 0..4 { call(&mut t, n, n != 3); }
+        t.push_assistant(lv("done"));
+        t.fold_runs();
+        assert_eq!(shown(&mut t), ["▸ 4 tool calls · 1 failed", "done"]);
+        assert!(t.expand_last_tool());
+        let open = shown(&mut t);
+        assert!(open.contains(&"✗ Shell echo 3".into()) && open.iter().any(|r| r.trim() == "out 3"), "{open:?}");
 
         // On a screen shorter than the transcript, a run that is opened is in view under its line: all
         // of it where it fits, and from its first row where it does not. The last call's output,
