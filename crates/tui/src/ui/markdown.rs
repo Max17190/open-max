@@ -417,10 +417,13 @@ fn links(text: &str) -> Vec<(usize, usize, usize)> {
     let (mut open, mut parens, mut found) = (Vec::new(), Vec::new(), Vec::new());
     // Each label's `]` and `[`, in the order the `]` are met.
     let mut labels = Vec::<(usize, usize)>::new();
+    // Whether an address is being read: the outermost open parenthesis follows a label.
+    let mut address = false;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'`' | b'*' => match mark_at(&text[i..]) {
+            // An address is read as it is written: a mark inside one is part of it.
+            b'`' | b'*' if !address => match mark_at(&text[i..]) {
                 Mark::Run(len) => {
                     i += len;
                     continue;
@@ -434,17 +437,21 @@ fn links(text: &str) -> Vec<(usize, usize, usize)> {
             },
             b'[' => open.push(i),
             b']' => labels.extend(open.pop().map(|start| (i, start))),
-            b'(' => parens.push(i),
+            b'(' => {
+                address |= parens.is_empty() && i > 0 && labels.last().is_some_and(|l| l.0 == i - 1);
+                parens.push(i);
+            }
             b')' => {
                 let label = parens.pop().filter(|&p| p > 0 && i > p + 1).and_then(|p| {
                     let k = labels.binary_search_by_key(&(p - 1), |l| l.0).ok()?;
                     Some((labels[k].1, p - 1))
                 });
                 found.extend(label.filter(|l| i - l.0 <= MAX_LINK).map(|(start, close)| (start, close, i)));
+                address &= !parens.is_empty();
             }
             // A space ends every address that is still open: one that is not ASCII too.
-            b if b.is_ascii_whitespace() => parens.clear(),
-            0xc2.. if text[i..].starts_with(char::is_whitespace) => parens.clear(),
+            b if b.is_ascii_whitespace() => (parens.clear(), address = false).0,
+            0xc2.. if text[i..].starts_with(char::is_whitespace) => (parens.clear(), address = false).0,
             _ => {}
         }
         i += 1;
@@ -647,6 +654,10 @@ mod tests {
         assert_eq!(shown("2 ** 3 [a](b)"), ["2 ** 3 ", "a", " (b)"]);
         assert_eq!(shown("[a *b](c)* d"), ["[a ", "b](c)", " d"]);
         assert_eq!(shown("[**bold** text](u)"), ["bold", " text", " (u)"]);
+        // An address is read as it is written: its stars and backticks are part of it.
+        assert_eq!(shown("[glob](src/*/test*.rs) *then*"), ["glob", " (src/*/test*.rs)", " ", "then"]);
+        assert_eq!(shown("[a](b`c`d) and [e](f*g) *h*"), ["a", " (b`c`d)", " and ", "e", " (f*g)", " ", "h"]);
+        assert_eq!(shown("[a](b *c* d) [e](f"), ["[a](b ", "c", " d) [e](f"]);
         // Addresses nested very deep, and far more brackets than could pair, cost one pass: a
         // pass for each of them would not end while this test is waited for.
         let nested = "[a](".repeat(100_000) + "x" + &")".repeat(100_000);
