@@ -29,7 +29,7 @@ pub(crate) const SH_FRAME_ERR: &str = "shell worker framing rejects CR/LF";
 const MCP_VERS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TERM"];
 const PY_COMMON: &str = "import importlib,json,os,sys,traceback,types\ndef _hi(d):\n try: return bool(d and os.listdir(d))\n except OSError: return True\ndef _is_wf(m,pfs):\n f=getattr(m,'__file__',None)\n if not isinstance(f,str) or not f: return None\n rf=os.path.realpath(f);pf=next((p for p in pfs if p and rf.startswith(p)),None)\n if pf is None: return None\n ps=rf[len(pf):].split(os.sep);return None if ('site-packages' in ps or 'dist-packages' in ps) else rf\ndef _evict_mt(mt):\n chg=set()\n for k,(rf,ino,t,sz) in list(mt.items()):\n  if k not in sys.modules: mt.pop(k,None);continue\n  try: st=os.stat(rf);ch=(st.st_ino,st.st_mtime_ns,st.st_size)!=(ino,t,sz)\n  except OSError: ch=True\n  if ch: chg.add(k)\n if not chg: return set()\n ev=set(chg)\n for k in list(chg):\n  p=k.rpartition('.')[0]\n  while p:\n   if p in sys.modules: ev.add(p)\n   p=p.rpartition('.')[0]\n for k in ev: sys.modules.pop(k,None);mt.pop(k,None)\n importlib.invalidate_caches();return ev\ndef _snap_mt(mt,pfs,base=None):\n for k,m in list(sys.modules.items()):\n  if k in mt or (base is not None and k in base): continue\n  rf=_is_wf(m,pfs)\n  if rf:\n   try: st=os.stat(rf);mt[k]=(rf,st.st_ino,st.st_mtime_ns,st.st_size)\n   except OSError: pass\n  elif base is not None: base.add(k)\ndef _set_img(img):\n if img: os.makedirs(img,exist_ok=True);os.environ['OPENMAX_IMAGE_DIR']=img\n else: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n";
-const PY_REPL: &str = "import ast,math,pathlib,re,reprlib,subprocess\ntry: import fcntl\nexcept ImportError: fcntl=None\ndef _hfd(src,base=64):\n if fcntl is not None:\n  try: return fcntl.fcntl(src,fcntl.F_DUPFD_CLOEXEC,base)\n  except Exception: pass\n d=os.dup(src);os.set_inheritable(d,False);return d\npfd,ifd=_hfd(1,64),_hfd(0,65);cap_p=cap_fd=None;_dr=os.open(os.devnull,os.O_RDONLY);os.dup2(_dr,0);os.close(_dr);_dw=os.open(os.devnull,os.O_WRONLY);dnw=_hfd(_dw,66);os.close(_dw);os.dup2(dnw,1);os.dup2(dnw,2)\ndef _aft_fork():\n for _f in (pfd,ifd,dnw,cap_fd):\n  if _f is not None:\n   try: os.close(_f)\n   except OSError: pass\nif hasattr(os,'register_at_fork'): os.register_at_fork(after_in_child=_aft_fork)\nproto,pin=os.fdopen(pfd,'w',encoding='utf-8',buffering=1),os.fdopen(ifd,'r',encoding='utf-8');_CAP_MAX=16*1024*1024;_cap_st=[0,False]\nclass _CapHit(BaseException): pass\ndef _cap_trip(): _cap_st[1]=True;os.dup2(dnw,1);os.dup2(dnw,2);raise _CapHit()\nclass _CapBuf:\n def __init__(self,b,fd): self._b,self._fd=b,fd\n def write(self,d):\n  if self._b.closed: raise ValueError('I/O operation on closed file')\n  mv=memoryview(d).cast('B');n=len(mv)\n  if not n: return 0\n  if _cap_st[1]: raise _CapHit()\n  rem=_CAP_MAX-_cap_st[0]\n  if n<=rem: _cap_st[0]+=n;return self._b.write(mv)\n  if rem>0: self._b.write(mv[:rem]);self._b.flush();_cap_st[0]=_CAP_MAX\n  _cap_trip()\n def flush(self):\n  if not self._b.closed: self._b.flush()\n def fileno(self): return self._fd\n def __getattr__(self,k): return getattr(self._b,k)\nclass _CapStream:\n def __init__(self,f,fd): self._f,self._fd,self.buffer=f,fd,_CapBuf(f.buffer,fd)\n def write(self,s):\n  if self._f.closed: raise ValueError('I/O operation on closed file')\n  if not s: return 0\n  if _cap_st[1]: raise _CapHit()\n  rem=_CAP_MAX-_cap_st[0]\n  if s.isascii():\n   n=len(s)\n   if n<=rem: _cap_st[0]+=n;return self._f.write(s)\n   if rem>0: self._f.write(s[:rem]);self._f.flush();_cap_st[0]=_CAP_MAX\n  else:\n   b=s.encode('utf-8','replace');n=len(b)\n   if n<=rem: _cap_st[0]+=n;self._f.write(s);return len(s)\n   if rem>0: self._f.flush();self._f.buffer.write(b[:rem]);self._f.buffer.flush();_cap_st[0]=_CAP_MAX\n  _cap_trip()\n def writelines(self,ls):\n  for s in ls: self.write(s)\n def flush(self):\n  if not self._f.closed: self._f.flush()\n def close(self): self._f.close()\n @property\n def closed(self): return self._f.closed\n def fileno(self): return self._fd\n def __getattr__(self,k): return getattr(self._f,k)\ndef _mk_std(fd): return _CapStream(os.fdopen(fd,'w',encoding='utf-8',buffering=1,closefd=False),fd)\n_so0,_se0=_mk_std(1),_mk_std(2);sys.__stdout__,sys.__stderr__,sys.stdout,sys.stderr=_so0,_se0,_so0,_se0\ndef _fix_std():\n global _so0,_se0\n if _so0 is None or getattr(_so0,'closed',True): _so0=_mk_std(1);sys.__stdout__=_so0\n if _se0 is None or getattr(_se0,'closed',True): _se0=_mk_std(2);sys.__stderr__=_se0\n sys.stdout,sys.stderr=_so0,_se0\nroot=os.path.realpath(os.environ.pop('OPENMAX_PY_ROOT',os.getcwd()));rpfx=root.rstrip(os.sep)+os.sep\nif root not in sys.path: sys.path.insert(0,root)\nbp,ns,mt=sys.path[:],{},{}\ndef _reset():\n for k in list(mt): sys.modules.pop(k,None)\n for k,m in list(sys.modules.items()):\n  if _is_wf(m,(rpfx,)): sys.modules.pop(k,None)\n mt.clear();importlib.invalidate_caches();sys.path[:]=bp;_fix_std();ns.clear();ns.update({'__name__':'__main__','os':os,'sys':sys,'re':re,'json':json,'math':math,'subprocess':subprocess,'Path':pathlib.Path,'reset':_reset})\n try: os.chdir(root)\n except OSError: pass\n_reset()\ndef _reload():\n ev=_evict_mt(mt)\n if not ev: return\n evs=sorted(ev)\n for vn,vv in list(ns.items()):\n  if isinstance(vv,types.ModuleType) and getattr(vv,'__name__',None) in ev:\n   mn=vv.__name__;ns.pop(vn,None)\n   try:\n    nm=importlib.import_module(mn);ns[vn]=nm\n    for em in evs:\n     if em.startswith(mn+'.'): importlib.import_module(em)\n    for sm in list(sys.modules):\n     if sm.startswith(mn+'.') and '.' not in sm[len(mn)+1:]: setattr(nm,sm[len(mn)+1:],sys.modules[sm])\n   except Exception: pass\n  elif isinstance(vv,(types.FunctionType,type)) and getattr(vv,'__module__',None) in ev:\n   mn,on=vv.__module__,getattr(vv,'__name__',None);ns.pop(vn,None)\n   try:\n    m=importlib.import_module(mn)\n    if on and hasattr(m,on): ns[vn]=getattr(m,on)\n   except Exception: pass\n print(f\"[py: reloaded {', '.join(evs)}]\",flush=True)\nclass _R(reprlib.Repr):\n def _s(self,x,l): m=self.maxstring;s=repr(x[:m]);return s if len(x)<=m and len(s)<=m else s[:m-3]+'...'\n repr_str=repr_bytes=repr_bytearray=_s\n_rp=_R();_rp.maxother=_rp.maxstring=_rp.maxlong=4096;_rp.maxlist=_rp.maxtuple=_rp.maxdict=_rp.maxset=_rp.maxarray=_rp.maxdeque=_rp.maxfrozenset=64\ndef _fmt(v):\n try:\n  if hasattr(v,'shape') and hasattr(v,'dtype'):\n   n=v.numel() if callable(getattr(v,'numel',None)) else getattr(v,'size',0)\n   if isinstance(n,int) and n>64: return f'{type(v).__name__}(shape={tuple(v.shape)}, dtype={v.dtype})'\n except Exception: pass\n r=_rp.repr(v);return r if len(r)<=4096 else r[:4093]+'...'\nproto.write('{\"ready\":1}\\n');proto.flush()\nfor raw in pin:\n raw=raw.strip()\n if not raw: continue\n ok,img,rid,capped=True,None,None,False\n try:\n  req=json.loads(raw);rid=req.get('id');cp=req['cap']\n  if cap_fd is None or cp!=cap_p:\n   if cap_fd is not None:\n    try: os.close(cap_fd)\n    except OSError: pass\n   _c=os.open(cp,os.O_WRONLY|os.O_APPEND);cap_fd=_hfd(_c,67);os.close(_c);cap_p=cp\n  _cap_st[:]=[0,False];os.dup2(cap_fd,1);os.dup2(cap_fd,2);_fix_std();img=req.get('image_dir');_set_img(img)\n  if req.get('reset'): _reset()\n  _reload();code=req.get('code','')\n  if code.strip():\n   tr=ast.parse(code,'<py>','exec')\n   if tr.body and isinstance(tr.body[-1],ast.Expr):\n    last=ast.Expression(tr.body.pop().value)\n    if tr.body: exec(compile(tr,'<py>','exec'),ns)\n    v=eval(compile(last,'<py>','eval'),ns)\n    if v is not None: ns['_']=v;print(_fmt(v),flush=True)\n   else: exec(compile(tr,'<py>','exec'),ns)\n except _CapHit: capped,ok=True,False\n except SystemExit as e:\n  rc=0 if e.code is None else (int(e.code) if isinstance(e.code,int) else 1)\n  if not (e.code is None or isinstance(e.code,int)):\n   try: _fix_std();print(e.code,file=sys.stderr,flush=True)\n   except (OSError,_CapHit): pass\n  ok=rc==0\n except BaseException:\n  ok=False\n  try:\n   if sys.stderr is None or getattr(sys.stderr,'closed',True): _fix_std()\n   traceback.print_exc()\n  except (OSError,_CapHit): pass\n finally:\n  _snap_mt(mt,(rpfx,))\n  if img: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n  try: sys.stdout.flush();sys.stderr.flush()\n  except Exception: pass\n  try:\n   if not capped and (_cap_st[1] or (cap_fd is not None and os.fstat(cap_fd).st_size>_CAP_MAX)): capped=True\n  except OSError: pass\n  os.dup2(dnw,1);os.dup2(dnw,2)\n  try: sys.stdout.flush();sys.stderr.flush()\n  except Exception: pass\n  _fix_std()\n proto.write(json.dumps({'id':rid,'ok':ok,'has_images':_hi(img),'capped':capped})+'\\n');proto.flush()\n";
+const PY_REPL: &str = "import ast,concurrent.futures,fnmatch,math,pathlib,re,reprlib,shutil,subprocess,tempfile\ntry: import fcntl\nexcept ImportError: fcntl=None\ndef _hfd(src,base=64):\n if fcntl is not None:\n  try: return fcntl.fcntl(src,fcntl.F_DUPFD_CLOEXEC,base)\n  except Exception: pass\n d=os.dup(src);os.set_inheritable(d,False);return d\npfd,ifd=_hfd(1,64),_hfd(0,65);cap_p=cap_fd=None;_dr=os.open(os.devnull,os.O_RDONLY);os.dup2(_dr,0);os.close(_dr);_dw=os.open(os.devnull,os.O_WRONLY);dnw=_hfd(_dw,66);os.close(_dw);os.dup2(dnw,1);os.dup2(dnw,2)\ndef _aft_fork():\n for _f in (pfd,ifd,dnw,cap_fd):\n  if _f is not None:\n   try: os.close(_f)\n   except OSError: pass\nif hasattr(os,'register_at_fork'): os.register_at_fork(after_in_child=_aft_fork)\nproto,pin=os.fdopen(pfd,'w',encoding='utf-8',buffering=1),os.fdopen(ifd,'r',encoding='utf-8');_CAP_MAX=16*1024*1024;_cap_st=[0,False]\nclass _CapHit(BaseException): pass\ndef _cap_trip(): _cap_st[1]=True;os.dup2(dnw,1);os.dup2(dnw,2);raise _CapHit()\nclass _CapBuf:\n def __init__(self,b,fd): self._b,self._fd=b,fd\n def write(self,d):\n  if self._b.closed: raise ValueError('I/O operation on closed file')\n  mv=memoryview(d).cast('B');n=len(mv)\n  if not n: return 0\n  if _cap_st[1]: raise _CapHit()\n  rem=_CAP_MAX-_cap_st[0]\n  if n<=rem: _cap_st[0]+=n;return self._b.write(mv)\n  if rem>0: self._b.write(mv[:rem]);self._b.flush();_cap_st[0]=_CAP_MAX\n  _cap_trip()\n def flush(self):\n  if not self._b.closed: self._b.flush()\n def fileno(self): return self._fd\n def __getattr__(self,k): return getattr(self._b,k)\nclass _CapStream:\n def __init__(self,f,fd): self._f,self._fd,self.buffer=f,fd,_CapBuf(f.buffer,fd)\n def write(self,s):\n  if self._f.closed: raise ValueError('I/O operation on closed file')\n  if not s: return 0\n  if _cap_st[1]: raise _CapHit()\n  rem=_CAP_MAX-_cap_st[0]\n  if s.isascii():\n   n=len(s)\n   if n<=rem: _cap_st[0]+=n;return self._f.write(s)\n   if rem>0: self._f.write(s[:rem]);self._f.flush();_cap_st[0]=_CAP_MAX\n  else:\n   b=s.encode('utf-8','replace');n=len(b)\n   if n<=rem: _cap_st[0]+=n;self._f.write(s);return len(s)\n   if rem>0: self._f.flush();self._f.buffer.write(b[:rem]);self._f.buffer.flush();_cap_st[0]=_CAP_MAX\n  _cap_trip()\n def writelines(self,ls):\n  for s in ls: self.write(s)\n def flush(self):\n  if not self._f.closed: self._f.flush()\n def close(self): self._f.close()\n @property\n def closed(self): return self._f.closed\n def fileno(self): return self._fd\n def __getattr__(self,k): return getattr(self._f,k)\ndef _mk_std(fd): return _CapStream(os.fdopen(fd,'w',encoding='utf-8',buffering=1,closefd=False),fd)\n_so0,_se0=_mk_std(1),_mk_std(2);sys.__stdout__,sys.__stderr__,sys.stdout,sys.stderr=_so0,_se0,_so0,_se0\ndef _fix_std():\n global _so0,_se0\n if _so0 is None or getattr(_so0,'closed',True): _so0=_mk_std(1);sys.__stdout__=_so0\n if _se0 is None or getattr(_se0,'closed',True): _se0=_mk_std(2);sys.__stderr__=_se0\n sys.stdout,sys.stderr=_so0,_se0\n_RG_SKIP=frozenset(('.git','node_modules','__pycache__','target','.venv'))\n_RG_N=re.compile(r'\\d+:')\ndef _rd(path,lo=1,hi=None):\n lo=1 if lo is None else max(1,int(lo))\n hi=None if hi is None else int(hi)\n if hi is not None and hi<lo: return '(empty)'\n out,sz,lim=[],0,131072\n with open(path,'r',encoding='utf-8',errors='replace') as f:\n  for i,l in enumerate(f,1):\n   if i<lo: continue\n   if hi is not None and i>hi: break\n   t=l.rstrip('\\r\\n');s=f'{i} {t}'\n   if sz+len(s)+1>lim:\n    out.append(s[:lim]+'...' if not out else f'... (truncated at line {i-1}; pass lo={i} to continue)')\n    break\n   out.append(s);sz+=len(s)+1\n return '\\n'.join(out) if out else '(empty)'\ndef _rg_gm(fp,rel,gls):\n if not gls: return True\n bn,inc,hi=os.path.basename(fp),False,False\n for g in gls:\n  neg=g.startswith('!');pg=g[1:] if neg else g\n  m=fnmatch.fnmatch(rel,pg) if '/' in pg else fnmatch.fnmatch(bn,pg)\n  if not m and pg.startswith('**/'): m=fnmatch.fnmatch(rel,pg[3:]) or fnmatch.fnmatch(bn,pg[3:])\n  if neg:\n   if m: return False\n  else:\n   hi=True\n   if m: inc=True\n return inc if hi else True\ndef _rg(pat,path='.',glob=None,max_hits=80,ctx=0):\n p,mh,cx=os.fspath(path),max(1,int(max_hits)),max(0,int(ctx))\n gls=[glob] if isinstance(glob,str) else (list(glob) if glob else [])\n rb=shutil.which('rg')\n if rb:\n  cmd=[rb,'--no-heading','--line-number','--color=never','-H']\n  for g in gls: cmd+=['-g',g]\n  if cx>0: cmd+=['-0','-C',str(cx)]\n  cmd+=['-e',str(pat),'--',p]\n  r=subprocess.run(cmd,text=True,capture_output=True,errors='replace',stdin=subprocess.DEVNULL,timeout=30)\n  if r.returncode>1 and not r.stdout: raise RuntimeError(r.stderr.strip() or f'rg exit {r.returncode}')\n  so=r.stdout\n  if not so: return 'no matches'\n  ls=(so[:-1] if so.endswith('\\n') else so).split('\\n')\n  if cx==0:\n   return '\\n'.join(ls[:mh])+(f'\\n... ({len(ls)-mh} more hits omitted)' if len(ls)>mh else '')\n  out,hits,om,aft=[],0,0,0\n  for l in ls:\n   if l=='--':\n    if hits<mh: out.append(l)\n    else: aft=0\n    continue\n   fn,_,rest=l.partition('\\x00')\n   im=bool(_RG_N.match(rest))\n   fl=f'{fn}:{rest}' if im else f'{fn}-{rest}'\n   if im:\n    if hits<mh: out.append(fl);hits+=1;aft=cx\n    else: om+=1;aft=0\n   elif hits<mh: out.append(fl)\n   elif aft>0: out.append(fl);aft-=1\n  while out and out[-1]=='--': out.pop()\n  if om: out.append(f'... ({om} more hits omitted)')\n  return '\\n'.join(out) if out else 'no matches'\n if not os.path.exists(p): raise FileNotFoundError(f'rg: {p}: No such file or directory')\n rx=re.compile(str(pat))\n out,hits,om=[],0,0\n def _scan(fp,disp):\n  nonlocal hits,om\n  try:\n   with open(fp,'rb') as f: raw=f.read()\n  except OSError: return\n  if b'\\x00' in raw[:8192]: return\n  txt=raw.decode('utf-8','replace').replace('\\r\\n','\\n')\n  ls=(txt[:-1] if txt.endswith('\\n') else txt).split('\\n') if txt else []\n  if cx==0:\n   for i,l in enumerate(ls,1):\n    if rx.search(l):\n     if hits<mh: out.append(f'{disp}:{i}:{l}');hits+=1\n     else: om+=1\n   return\n  ms=[i for i,l in enumerate(ls) if rx.search(l)]\n  if not ms: return\n  tk=max(0,mh-hits);km=ms[:tk];hits+=len(km);om+=len(ms)-len(km)\n  if not km: return\n  mset=set(km);sps=[]\n  for m in km:\n   a,b=max(0,m-cx),min(len(ls)-1,m+cx)\n   if sps and a<=sps[-1][1]+1: sps[-1]=(sps[-1][0],max(sps[-1][1],b))\n   else: sps.append((a,b))\n  for a,b in sps:\n   if out: out.append('--')\n   for j in range(a,b+1):\n    sep=':' if j in mset else '-'\n    out.append(f'{disp}{sep}{j+1}{sep}{ls[j]}')\n if os.path.isfile(p):\n  if _rg_gm(p,os.path.basename(p),gls): _scan(p,p)\n else:\n  for dp,ds,fs in os.walk(p):\n   ds[:]=sorted(d for d in ds if d not in _RG_SKIP)\n   for fn in sorted(fs):\n    fp=os.path.join(dp,fn);rel=os.path.relpath(fp,p).replace(os.sep,'/')\n    if not _rg_gm(fp,rel,gls): continue\n    _scan(fp,fp[2:] if p=='.' and fp.startswith('.'+os.sep) else fp)\n if not out: return 'no matches'\n if om: out.append(f'... ({om} more hits omitted)')\n return '\\n'.join(out)\ndef _sh(cmd,timeout=60,check=False):\n r=subprocess.run(cmd,shell=isinstance(cmd,str),text=True,capture_output=True,timeout=timeout,errors='replace',stdin=subprocess.DEVNULL)\n so,se=r.stdout or '',r.stderr or ''\n out=(so+('' if so.endswith('\\n') else '\\n')+'[stderr]\\n'+se) if (so and se) else (so or se)\n if r.returncode!=0:\n  if check: raise RuntimeError(f'exit {r.returncode}\\n{out}')\n  return f'[exit {r.returncode}]\\n{out}'\n return out\ndef _par(*fns,max_workers=8):\n if len(fns)==1 and isinstance(fns[0],(list,types.GeneratorType)): fns=tuple(fns[0])\n if not fns: return []\n def _run(x):\n  try:\n   if callable(x): return x()\n   if isinstance(x,str): return _sh(x)\n   if isinstance(x,tuple) and x and callable(x[0]): return x[0](*x[1:])\n   raise TypeError(f'par expects callable, str, or (fn,*args), got {type(x).__name__}')\n  except Exception as e: return f'ERROR: {type(e).__name__}: {e}'\n mw=min(max(1,int(max_workers)),len(fns))\n with concurrent.futures.ThreadPoolExecutor(max_workers=mw) as ex:\n  return list(ex.map(_run,fns))\ndef _patch(path,old,new,count=1):\n p,c=pathlib.Path(path),int(count)\n if not old: raise ValueError(f'patch: old text must be non-empty in {path}')\n if c<0: raise ValueError(f'patch: count must be >= 0, got {count}')\n with open(p,'r',encoding='utf-8',newline='') as f: txt=f.read()\n n=txt.count(old)\n if n==0: raise ValueError(f'patch: old text not found in {path}')\n if c==1 and n>1: raise ValueError(f'patch: old text matched {n} times in {path}; pass count=0 to replace all or add more context')\n upd=txt.replace(old,new) if c==0 else txt.replace(old,new,c)\n rep=n if c==0 else min(n,c)\n rp=os.path.realpath(p);st=os.stat(rp);d=os.path.dirname(rp)\n fd,tp=tempfile.mkstemp(prefix='.omx_patch_',dir=d)\n try:\n  with os.fdopen(fd,'w',encoding='utf-8',newline='') as f: f.write(upd)\n  try: os.chmod(tp,st.st_mode&0o7777)\n  except OSError: pass\n  if rp.endswith('.py'): _snap_mt(mt,(rpfx,))\n  os.replace(tp,rp)\n except BaseException:\n  try: os.unlink(tp)\n  except OSError: pass\n  raise\n return f'patched {path} ({rep} replacement)'\nroot=os.path.realpath(os.environ.pop('OPENMAX_PY_ROOT',os.getcwd()));rpfx=root.rstrip(os.sep)+os.sep\nif root not in sys.path: sys.path.insert(0,root)\nbp,ns,mt=sys.path[:],{},{}\ndef _reset():\n for k in list(mt): sys.modules.pop(k,None)\n for k,m in list(sys.modules.items()):\n  if _is_wf(m,(rpfx,)): sys.modules.pop(k,None)\n mt.clear();importlib.invalidate_caches();sys.path[:]=bp;_fix_std();ns.clear();ns.update({'__name__':'__main__','os':os,'sys':sys,'re':re,'json':json,'math':math,'subprocess':subprocess,'Path':pathlib.Path,'reset':_reset,'rd':_rd,'rg':_rg,'sh':_sh,'par':_par,'patch':_patch})\n try: os.chdir(root)\n except OSError: pass\n_reset()\ndef _reload():\n ev=_evict_mt(mt)\n if not ev: return\n evs=sorted(ev)\n for vn,vv in list(ns.items()):\n  if isinstance(vv,types.ModuleType) and getattr(vv,'__name__',None) in ev:\n   mn=vv.__name__;ns.pop(vn,None)\n   try:\n    nm=importlib.import_module(mn);ns[vn]=nm\n    for em in evs:\n     if em.startswith(mn+'.'): importlib.import_module(em)\n    for sm in list(sys.modules):\n     if sm.startswith(mn+'.') and '.' not in sm[len(mn)+1:]: setattr(nm,sm[len(mn)+1:],sys.modules[sm])\n   except Exception: pass\n  elif isinstance(vv,(types.FunctionType,type)) and getattr(vv,'__module__',None) in ev:\n   mn,on=vv.__module__,getattr(vv,'__name__',None);ns.pop(vn,None)\n   try:\n    m=importlib.import_module(mn)\n    if on and hasattr(m,on): ns[vn]=getattr(m,on)\n   except Exception: pass\n print(f\"[py: reloaded {', '.join(evs)}]\",flush=True)\nclass _R(reprlib.Repr):\n def _s(self,x,l): m=self.maxstring;s=repr(x[:m]);return s if len(x)<=m and len(s)<=m else s[:m-3]+'...'\n repr_str=repr_bytes=repr_bytearray=_s\n_rp=_R();_rp.maxother=_rp.maxstring=_rp.maxlong=4096;_rp.maxlist=_rp.maxtuple=_rp.maxdict=_rp.maxset=_rp.maxarray=_rp.maxdeque=_rp.maxfrozenset=64\ndef _fmt(v):\n try:\n  if hasattr(v,'shape') and hasattr(v,'dtype'):\n   n=v.numel() if callable(getattr(v,'numel',None)) else getattr(v,'size',0)\n   if isinstance(n,int) and n>64: return f'{type(v).__name__}(shape={tuple(v.shape)}, dtype={v.dtype})'\n except Exception: pass\n r=_rp.repr(v);return r if len(r)<=4096 else r[:4093]+'...'\nproto.write('{\"ready\":1}\\n');proto.flush()\nfor raw in pin:\n raw=raw.strip()\n if not raw: continue\n ok,img,rid,capped=True,None,None,False\n try:\n  req=json.loads(raw);rid=req.get('id');cp=req['cap']\n  if cap_fd is None or cp!=cap_p:\n   if cap_fd is not None:\n    try: os.close(cap_fd)\n    except OSError: pass\n   _c=os.open(cp,os.O_WRONLY|os.O_APPEND);cap_fd=_hfd(_c,67);os.close(_c);cap_p=cp\n  _cap_st[:]=[0,False];os.dup2(cap_fd,1);os.dup2(cap_fd,2);_fix_std();img=req.get('image_dir');_set_img(img)\n  if req.get('reset'): _reset()\n  _reload();code=req.get('code','')\n  if code.strip():\n   tr=ast.parse(code,'<py>','exec')\n   if tr.body and isinstance(tr.body[-1],ast.Expr):\n    last=ast.Expression(tr.body.pop().value)\n    if tr.body: exec(compile(tr,'<py>','exec'),ns)\n    v=eval(compile(last,'<py>','eval'),ns)\n    if v is not None: ns['_']=v;print(_fmt(v),flush=True)\n   else: exec(compile(tr,'<py>','exec'),ns)\n except _CapHit: capped,ok=True,False\n except SystemExit as e:\n  rc=0 if e.code is None else (int(e.code) if isinstance(e.code,int) else 1)\n  if not (e.code is None or isinstance(e.code,int)):\n   try: _fix_std();print(e.code,file=sys.stderr,flush=True)\n   except (OSError,_CapHit): pass\n  ok=rc==0\n except BaseException:\n  ok=False\n  try:\n   if sys.stderr is None or getattr(sys.stderr,'closed',True): _fix_std()\n   traceback.print_exc()\n  except (OSError,_CapHit): pass\n finally:\n  _snap_mt(mt,(rpfx,))\n  if img: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n  try: sys.stdout.flush();sys.stderr.flush()\n  except Exception: pass\n  try:\n   if not capped and (_cap_st[1] or (cap_fd is not None and os.fstat(cap_fd).st_size>_CAP_MAX)): capped=True\n  except OSError: pass\n  os.dup2(dnw,1);os.dup2(dnw,2)\n  try: sys.stdout.flush();sys.stderr.flush()\n  except Exception: pass\n  _fix_std()\n proto.write(json.dumps({'id':rid,'ok':ok,'has_images':_hi(img),'capped':capped})+'\\n');proto.flush()\n";
 const PY_RUNNER: &str = "import contextlib,inspect,io\npfd,ifd=os.dup(1),os.dup(0);os.set_inheritable(pfd,False);os.set_inheritable(ifd,False);dn=os.open(os.devnull,os.O_RDONLY);os.dup2(dn,0);os.close(dn);os.dup2(2,1)\nproto,pin=os.fdopen(pfd,'w',encoding='utf-8',buffering=1),os.fdopen(ifd,'r',encoding='utf-8')\nbc,be,bp,mods,codes,sigs,paths,wmt=os.getcwd(),dict(os.environ),sys.path[:],{},{},{},{},{}\n_ed=getattr(os.environ,'_data',None);_be_raw=dict(_ed) if isinstance(_ed,dict) else None;_bcp=os.path.realpath(bc).rstrip(os.sep)+os.sep;_sm_base=set(sys.modules);_BN=frozenset(('args','params','payload','input','data','arguments','req','request'))\nproto.write('{\"ready\":1}\\n');proto.flush()\nclass _Stdin(io.StringIO):\n encoding='utf-8'\n def __init__(self,s): super().__init__(s);self.buffer=io.BytesIO(s.encode('utf-8'))\nclass _NoClose(io.TextIOWrapper):\n def close(self): pass\ndef _put(d,k,v):\n if len(d)>=128: d.clear()\n d[k]=v;return v\ndef _ap(p):\n r=paths.get(p)\n if r is None: ap=os.path.abspath(p);sd=os.path.dirname(ap);r=_put(paths,p,(ap,sd,os.path.realpath(sd).rstrip(os.sep)+os.sep))\n return r\ndef _ex(e,err):\n if e.code is None or isinstance(e.code,int): return 0 if e.code is None else int(e.code)\n err.write(str(e.code)+'\\n');return 1\ndef _send(ok,code,so,se,img): proto.write(json.dumps({'ok':ok,'exit_code':code,'stdout':so,'stderr':se,'has_images':_hi(img)})+'\\n')\ndef _restore(img):\n if img: os.environ.pop('OPENMAX_IMAGE_DIR',None)\n lg=sys.modules.get('logging')\n if lg:\n  lg.disable(lg.NOTSET);lg.root.handlers.clear();lg.root.setLevel(lg.WARNING)\n  for v in lg.Logger.manager.loggerDict.values():\n   if hasattr(v,'handlers'): v.handlers.clear()\n if sys.path!=bp: sys.path[:]=bp\n try:\n  if os.getcwd()!=bc: os.chdir(bc)\n except OSError:\n  try: os.chdir(bc)\n  except OSError: pass\n if (_be_raw is not None and os.environ._data!=_be_raw) or (_be_raw is None and (len(os.environ)!=len(be) or any(os.environ.get(k)!=v for k,v in be.items()))): os.environ.clear();os.environ.update(be)\ndef _reload_helpers():\n if not wmt: return\n ev=_evict_mt(wmt)\n if not ev: return\n for wk in ev: _sm_base.discard(wk)\n mods.clear();sigs.clear()\ndef _bridge(fn,mk):\n r=sigs.get(mk,...)\n if r is not ...: return r\n res=None\n try:\n  ps=list(inspect.signature(fn).parameters.values())\n  if len(ps)==1 and ps[0].kind in (inspect.Parameter.POSITIONAL_ONLY,inspect.Parameter.POSITIONAL_OR_KEYWORD) and ps[0].name in _BN: res=(ps[0].name,ps[0].default is not inspect.Parameter.empty and not isinstance(ps[0].default,(dict,type(None))))\n except (TypeError,ValueError): pass\n return _put(sigs,mk,res)\ndef _add_out(so,msg): return (so+('\\n' if so and not so.endswith('\\n') else '')+msg) if so else msg\ndef _hook_res(res,so):\n if isinstance(res,bool): return (0 if res else 1),so\n if isinstance(res,int): return res,so\n if isinstance(res,str): return (1,_add_out(so,res)) if res else (0,so)\n if isinstance(res,(tuple,list)) and res:\n  v0=res[0]\n  if v0 is False or (isinstance(v0,int) and not isinstance(v0,bool) and v0!=0): msg=str(res[1]) if len(res)>1 and res[1] is not None else '';return (1 if isinstance(v0,bool) else int(v0)),(_add_out(so,msg) if msg else so)\n  return 0,so\n if isinstance(res,dict) and (res.get('allow') is False or res.get('ok') is False or res.get('block') is True or str(res.get('decision') or '').lower() in ('block','deny')): msg=next((str(res[x]) for x in ('reason','message','msg','deny','error') if res.get(x) is not None and str(res[x])),'');return 1,(_add_out(so,msg) if msg else so)\n return 0,so\ndef _has_fn(src,co,nm):\n if nm not in co.co_names: return False\n import ast;return any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name==nm for n in ast.parse(src).body)\ndef _load(p,k):\n co=codes.get(k)\n if co is not None: return co,None\n with open(p,'rb') as f: rb=f.read()\n return _put(codes,k,compile(rb,p,'exec')),rb\ndef _run_s(p,k,stdin_s,argv,img):\n ob,eb=io.BytesIO(),io.BytesIO();out,err=_NoClose(ob,encoding='utf-8',write_through=True),_NoClose(eb,encoding='utf-8',write_through=True);oi,oa,op,om=sys.stdin,sys.argv,sys.path[:],sys.modules.get('__main__');ap,sdir,_=_ap(p);pre_n,pre_last=len(sys.modules),next(reversed(sys.modules),None);code=0\n try:\n  co,_=_load(p,k);sm=types.ModuleType('__main__');sm.__file__=ap;sys.modules['__main__']=sm;sys.stdin=_Stdin(stdin_s);sys.argv=[p]+argv;sys.path.insert(0,sdir)\n  with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err): exec(co,sm.__dict__)\n except SystemExit as e: code=_ex(e,err)\n except BaseException: err.write(traceback.format_exc());code=1\n finally:\n  sys.stdin,sys.argv,sys.path[:]=oi,oa,op\n  if om is None: sys.modules.pop('__main__',None)\n  else: sys.modules['__main__']=om\n  if len(sys.modules)!=pre_n or next(reversed(sys.modules),None)!=pre_last:\n   for mn in list(sys.modules):\n    if mn not in _sm_base:\n     if (getattr(sys.modules.get(mn),'__file__',None) or '').startswith((sdir,bc)): sys.modules.pop(mn,None)\n     else: _sm_base.add(mn)\n  _restore(img)\n out.flush();err.flush();return code,ob.getvalue().decode('utf-8','replace'),eb.getvalue().decode('utf-8','replace')\nfor raw in pin:\n raw=raw.strip()\n if not raw: continue\n out,err=io.StringIO(),io.StringIO();code=0;img=None\n try:\n  req=json.loads(raw);p=req['path'];sha=req.get('sha','');ih=req.get('kind')=='hook';k=(p,sha)\n  if req.get('syntax_only'):\n   try:\n    with open(p,'rb') as f: compile(f.read(),p,'exec')\n    _send(True,0,'','',None)\n   except SyntaxError as e: _send(False,1,'',f'{type(e).__name__}: {e}',None)\n   continue\n  img=req.get('image_dir');_set_img(img)\n  if req.get('mode')!='script': _reload_helpers()\n  nm='check' if ih else 'run';mk=(p,sha,nm);mod=False if req.get('mode')=='script' else mods.get(mk);run_s=mod is False\n  if mod is None:\n   co,rb=_load(p,k)\n   if rb is None:\n    with open(p,'rb') as f: rb=f.read()\n   if not _has_fn(rb,co,nm): _put(mods,mk,False);run_s=True\n  if not run_s:\n   res=None;ap,sdir,sdp=_ap(p);pre_n,pre_last=len(sys.modules),next(reversed(sys.modules),None)\n   try:\n    sys.path.insert(0,sdir)\n    with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):\n     if mod is None: co,_=_load(p,k);mod=types.ModuleType('_omx_'+sha[:16]);mod.__file__=ap;exec(co,mod.__dict__);_put(mods,mk,mod)\n     fn=getattr(mod,nm,None)\n     if fn is None: raise AttributeError(f'{nm}() not defined in {p}')\n     if ih: res=fn(req.get('event'))\n     else: a=req.get('args') or {};br=_bridge(fn,mk);res=fn(a) if (br is not None and not (len(a)==1 and br[0] in a) and not (not a and br[1])) else fn(**a)\n     if inspect.isawaitable(res): import asyncio;res=asyncio.run(res)\n   except SystemExit as e: code=_ex(e,err)\n   finally:\n    if len(sys.modules)!=pre_n or next(reversed(sys.modules),None)!=pre_last: _snap_mt(wmt,(_bcp,sdp),_sm_base)\n    _restore(img)\n   so,se=out.getvalue(),err.getvalue()\n   if ih and code==0 and res is not None: code,so=_hook_res(res,so)\n   elif not ih and res is not None: so=_add_out(so,res if isinstance(res,str) else json.dumps(res))\n  if run_s: code,so,se=_run_s(p,k,req.get('stdin','') if req.get('mode')=='script' else json.dumps(req.get('event' if ih else 'args') or {})+'\\n',req.get('argv') or [],img)\n  _send(code==0,code,so,se,img)\n except BaseException: _send(False,1,out.getvalue(),err.getvalue()+traceback.format_exc(),img)\n";
 #[cfg(unix)]
 const SH_RUNNER: &str = "_omx_cp=$OPENMAX_SH_CP;unset OPENMAX_SH_CP;printf '{\"ready\":1}\\n' >&3;while IFS= read -r _omx_n <&4 && IFS= read -r _omx_p <&4 && IFS= read -r _omx_i <&4;do (_omx_f=$_omx_p;_omx_d=$_omx_i;unset _omx_n _omx_p _omx_i _omx_cp _omx_rc;exec 3>&- 4>&- 5>&-;if [ -n \"$_omx_d\" ];then mkdir -p \"$_omx_d\"&&export OPENMAX_IMAGE_DIR=\"$_omx_d\";else unset OPENMAX_IMAGE_DIR;fi;set --;. \"$_omx_f\")>\"${_omx_cp}${_omx_n}.cap\" 2>&1 <&5;_omx_rc=$?;printf '__OMX_DONE_%s__ %d\\n' \"$_omx_n\" \"$_omx_rc\" >&3;done\n";
@@ -1344,12 +1344,12 @@ async fn call_py_with_grace(
         }
     };
     let ok_lim = if caps.large_window {
-        24 * 1024
+        36 * 1024
     } else {
         6 * 1024
     };
     let fail_lim = if caps.large_window {
-        32 * 1024
+        40 * 1024
     } else {
         16 * 1024
     };
@@ -3032,7 +3032,11 @@ mod tests {
         // Large-window exit-0 ~20 KiB returns completely inline without spill.
         let ok_20k = call_py(
             &slot,
-            ("for i in range(400): print(f'py20_{i:04}_' + 'a'*40)", false, 30),
+            (
+                "for i in range(400): print(f'py20_{i:04}_' + 'a'*40)",
+                false,
+                30,
+            ),
             (&data, &root),
             lw,
             cancel.clone(),
@@ -3050,10 +3054,14 @@ mod tests {
             ok_20k.process_truncated
         );
 
-        // Large-window exit-0 ~30 KiB (> 24 KiB) spills AND keeps ~24 KiB inline.
+        // Large-window exit-0 ~30 KiB stays inline (cap raised to 36 KiB, clamped by bash_output_bytes()).
         let ok_30k = call_py(
             &slot,
-            ("for i in range(600): print(f'py30_{i:04}_' + 'b'*40)", false, 30),
+            (
+                "for i in range(600): print(f'py30_{i:04}_' + 'b'*40)",
+                false,
+                30,
+            ),
             (&data, &root),
             lw,
             cancel.clone(),
@@ -3061,15 +3069,39 @@ mod tests {
         .await;
         assert!(
             ok_30k.ok
-                && ok_30k.process_truncated
-                && ok_30k.spill_log.as_deref().is_some_and(Path::is_file)
-                && ok_30k.output.len() > 20_000
-                && ok_30k.output.len() <= 24 * 1024 + 512,
-            "large-window 30KiB py ok must spill with ~24KiB inline: len={}",
-            ok_30k.output.len()
+                && !ok_30k.process_truncated
+                && ok_30k.spill_log.is_none()
+                && ok_30k.output.len() >= 30_000,
+            "large-window 30KiB py ok must stay inline: len={} trunc={}",
+            ok_30k.output.len(),
+            ok_30k.process_truncated
         );
 
-        // Large-window failing ~28 KiB stays inline up to 32 KiB.
+        // Large-window exit-0 ~44 KiB (> 36 KiB) spills AND keeps ~min(36 KiB, bash_output_bytes) inline.
+        let expected_ok_lim = (36 * 1024).min(lw.bash_output_bytes());
+        let ok_44k = call_py(
+            &slot,
+            (
+                "for i in range(880): print(f'py44_{i:04}_' + 'b'*40)",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            ok_44k.ok
+                && ok_44k.process_truncated
+                && ok_44k.spill_log.as_deref().is_some_and(Path::is_file)
+                && ok_44k.output.len() > expected_ok_lim - 4096
+                && ok_44k.output.len() <= expected_ok_lim + 512,
+            "large-window 44KiB py ok must spill with ~{expected_ok_lim}B inline: len={}",
+            ok_44k.output.len()
+        );
+
+        // Large-window failing ~28 KiB stays inline up to min(40 KiB, bash_output_bytes).
         let fail_28k = call_py(
             &slot,
             (
@@ -3087,7 +3119,7 @@ mod tests {
                 && !fail_28k.process_truncated
                 && fail_28k.output.len() >= 28_000
                 && fail_28k.output.contains("RuntimeError: boom28"),
-            "large-window 28KiB py fail must stay inline up to 32KiB: len={} trunc={}",
+            "large-window 28KiB py fail must stay inline: len={} trunc={}",
             fail_28k.output.len(),
             fail_28k.process_truncated
         );
@@ -3095,7 +3127,11 @@ mod tests {
         // Small-window exit-0 ~10 KiB still caps at 6 KiB and spills.
         let sw_10k = call_py(
             &slot,
-            ("for i in range(200): print(f'pysw_{i:04}_' + 's'*40)", false, 30),
+            (
+                "for i in range(200): print(f'pysw_{i:04}_' + 's'*40)",
+                false,
+                30,
+            ),
             (&data, &root),
             sw,
             cancel.clone(),
@@ -3108,6 +3144,397 @@ mod tests {
                 && sw_10k.output.len() <= 6 * 1024 + 512,
             "small-window 10KiB py ok must keep 6KiB cap: len={}",
             sw_10k.output.len()
+        );
+
+        drop(slot);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v19_p2_py_code_mode_helpers_rd_rg_sh_par_patch() {
+        let dir = std::env::temp_dir().join(format!("omx-v19-p2-py-{}", uuid::Uuid::new_v4()));
+        let (root, data) = (dir.join("root"), dir.join("data"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("__pycache__")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join(".venv")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        fs::write(root.join("sample.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        fs::write(root.join("empty.txt"), "").unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            "fn alpha() {}\n// TARGET_1\nfn mid() {}\n// TARGET_2\n// TARGET_3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/b.py"),
+            "# TARGET_PY\nfoo:2:bar\n# HIT_CTX\nafter_ctx\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/a-1-b.txt"),
+            "foo:2:bar\nHIT_DASH\nafter_dash\n",
+        )
+        .unwrap();
+        fs::write(root.join("node_modules/skip.py"), "# TARGET_SKIP_NM\n").unwrap();
+        fs::write(root.join(".git/skip.py"), "# TARGET_SKIP_GIT\n").unwrap();
+        fs::write(root.join("__pycache__/skip.py"), "# TARGET_SKIP_PYC\n").unwrap();
+        fs::write(root.join("target/skip.rs"), "// TARGET_SKIP_TGT\n").unwrap();
+        fs::write(root.join(".venv/skip.py"), "# TARGET_SKIP_VENV\n").unwrap();
+        fs::write(root.join("bin.dat"), b"TARGET_BIN\x00\x01\x02").unwrap();
+        let big_body: String = (0..5000)
+            .map(|i| format!("line_{i:04}_{}\n", "x".repeat(32)))
+            .collect();
+        fs::write(root.join("big.txt"), big_body).unwrap();
+        let edit_sh = root.join("edit.sh");
+        fs::write(&edit_sh, "#!/bin/sh\necho foo\necho bar\necho foo\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&edit_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("hotpatch.py"), "VAL = 10\n").unwrap();
+
+        let slot: PySlot = tokio::sync::Mutex::new(None);
+        let cancel = Arc::new(CancelToken::default());
+        let caps = OutputCaps::default();
+
+        // 1. rd(): full file, ranged lo..hi, lo<=0 clamp, Path arg, empty/out-of-range, and size cap.
+        let r_rd = call_py(
+            &slot,
+            (
+                r#"
+assert rd('sample.txt') == '1 alpha\n2 beta\n3 gamma\n4 delta'
+assert rd(Path('sample.txt'), 2, 3) == '2 beta\n3 gamma'
+assert rd('sample.txt', 0, 1) == '1 alpha'
+assert rd('empty.txt') == '(empty)'
+assert rd('sample.txt', 99) == '(empty)'
+assert rd('sample.txt', 3, 2) == '(empty)'
+big_r = rd('big.txt')
+assert 'truncated at line' in big_r and len(big_r) <= 132000
+'rd_ok'
+"#,
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_rd.ok && r_rd.output.contains("'rd_ok'"),
+            "r_rd={}",
+            r_rd.output
+        );
+
+        // 2. rg(): hits, glob, max_hits truncation, ctx>0 with dashed filenames & colon context,
+        //    'no matches', and pure-Python fallback (with PATH cleared so shutil.which('rg') is None).
+        let r_rg = call_py(
+            &slot,
+            (
+                r#"
+h_all = rg('TARGET_')
+assert 'a.rs:2:// TARGET_1' in h_all and 'b.py:1:# TARGET_PY' in h_all
+assert 'TARGET_BIN' not in h_all
+h_py = rg('TARGET_', glob='*.py')
+assert 'b.py:1:# TARGET_PY' in h_py and 'a.rs' not in h_py
+h_lim = rg('TARGET_', path='src/a.rs', max_hits=1)
+assert 'TARGET_1' in h_lim and '... (2 more hits omitted)' in h_lim
+h_ctx = rg('HIT_DASH', path='src', ctx=1)
+assert 'a-1-b.txt-1-foo:2:bar' in h_ctx and 'a-1-b.txt:2:HIT_DASH' in h_ctx and 'a-1-b.txt-3-after_dash' in h_ctx
+h_ctx_lim = rg('TARGET_', path='src/a.rs', max_hits=1, ctx=1)
+assert 'TARGET_1' in h_ctx_lim and '... (2 more hits omitted)' in h_ctx_lim and 'TARGET_3' not in h_ctx_lim
+assert rg('NONEXISTENT_XYZ_999') == 'no matches'
+
+old_path = os.environ.get('PATH')
+try:
+ os.environ['PATH'] = ''
+ fb_all = rg('TARGET_')
+ assert 'src/a.rs:2:// TARGET_1' in fb_all and 'src/b.py:1:# TARGET_PY' in fb_all
+ for bad in ('TARGET_SKIP_NM', 'TARGET_SKIP_GIT', 'TARGET_SKIP_PYC', 'TARGET_SKIP_TGT', 'TARGET_SKIP_VENV', 'TARGET_BIN'):
+  assert bad not in fb_all, f'fallback leaked {bad}'
+ fb_rs = rg('TARGET_', glob='*.rs')
+ assert 'src/a.rs:2:// TARGET_1' in fb_rs and 'b.py' not in fb_rs
+ fb_ctx = rg('TARGET_', path='src/a.rs', max_hits=1, ctx=1)
+ assert 'TARGET_1' in fb_ctx and 'fn alpha()' in fb_ctx and '... (2 more hits omitted)' in fb_ctx
+ assert rg('NONEXISTENT_XYZ_999') == 'no matches'
+finally:
+ if old_path is None: os.environ.pop('PATH', None)
+ else: os.environ['PATH'] = old_path
+'rg_ok'
+"#,
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_rg.ok && r_rg.output.contains("'rg_ok'"),
+            "r_rg={}",
+            r_rg.output
+        );
+
+        // 3. sh(): exit 0, stdout+stderr separator, non-zero non-check [exit N], non-zero check=True raises.
+        let r_sh = call_py(
+            &slot,
+            (
+                r#"
+assert sh('echo hello_sh') == 'hello_sh\n'
+assert sh('echo out_s; echo err_s >&2') == 'out_s\n[stderr]\nerr_s\n'
+assert sh('echo fail_s; exit 7') == '[exit 7]\nfail_s\n'
+try:
+ sh('echo boom_s >&2; exit 9', check=True)
+ assert False, 'expected RuntimeError'
+except RuntimeError as e:
+ assert str(e).startswith('exit 9\n') and 'boom_s' in str(e)
+'sh_ok'
+"#,
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_sh.ok && r_sh.output.contains("'sh_ok'"),
+            "r_sh={}",
+            r_sh.output
+        );
+
+        // 4. par(): concurrent callables (proven via Barrier), shell strings, (fn, *args), order, error isolation.
+        let r_par = call_py(
+            &slot,
+            (
+                r#"
+import threading
+assert par() == []
+b = threading.Barrier(2, timeout=2.0)
+def boom(): raise ValueError('bad_probe')
+res = par(
+ lambda: (b.wait(), 'p0')[1],
+ lambda: (b.wait(), 'p1')[1],
+ 'echo sh_par',
+ boom,
+ (rd, 'sample.txt', 2, 2),
+ lambda: sh('exit 5', check=True),
+)
+assert res[0] == 'p0' and res[1] == 'p1'
+assert res[2] == 'sh_par\n'
+assert res[3] == 'ERROR: ValueError: bad_probe'
+assert res[4] == '2 beta'
+assert res[5].startswith('ERROR: RuntimeError: exit 5')
+'par_ok'
+"#,
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_par.ok && r_par.output.contains("'par_ok'"),
+            "r_par={}",
+            r_par.output
+        );
+
+        // 5. patch(): unique replace, mode preservation, atomic (no temp leftovers), missing/ambiguous errors,
+        //    count=0 replace all, empty old error, and workspace hot-reload compatibility.
+        let r_patch = call_py(
+            &slot,
+            (
+                r#"
+import hotpatch
+assert hotpatch.VAL == 10
+m1 = patch('edit.sh', 'echo bar', 'echo baz')
+assert m1 == 'patched edit.sh (1 replacement)', m1
+assert 'echo baz' in Path('edit.sh').read_text()
+assert not [p for p in os.listdir('.') if p.startswith('.omx_patch_')]
+try:
+ patch('edit.sh', 'DOES_NOT_EXIST', 'x')
+ assert False
+except ValueError as e:
+ assert 'not found' in str(e)
+try:
+ patch('edit.sh', 'echo foo', 'echo qux')
+ assert False
+except ValueError as e:
+ assert 'matched 2 times' in str(e)
+assert Path('edit.sh').read_text().count('echo foo') == 2
+m2 = patch('edit.sh', 'echo foo', 'echo qux', count=0)
+assert m2 == 'patched edit.sh (2 replacement)', m2
+txt = Path('edit.sh').read_text()
+assert txt.count('echo foo') == 0 and txt.count('echo qux') == 2
+try:
+ patch('edit.sh', '', 'x')
+ assert False
+except ValueError:
+ pass
+m3 = patch('hotpatch.py', 'VAL = 10', 'VAL = 77')
+assert m3 == 'patched hotpatch.py (1 replacement)', m3
+'patch_ok'
+"#,
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_patch.ok && r_patch.output.contains("'patch_ok'"),
+            "r_patch={}",
+            r_patch.output
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&edit_sh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "patch must preserve executable file mode");
+        }
+
+        // 6. Hot-reload after patch + helper survival across cells + restoration on reset: true.
+        let r_cell2 = call_py(
+            &slot,
+            (
+                "assert hotpatch.VAL == 77\nkeep_var = 42\nrd = 123; sh = None\n(callable(rg), callable(par), callable(patch))",
+                false,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_cell2.ok
+                && r_cell2.output.contains("[py: reloaded hotpatch]")
+                && r_cell2.output.contains("(True, True, True)"),
+            "r_cell2={}",
+            r_cell2.output
+        );
+        let r_reset = call_py(
+            &slot,
+            (
+                "assert 'keep_var' not in globals()\nassert all(callable(f) for f in (rd, rg, sh, par, patch, reset))\nassert all(k in globals() for k in ('os','sys','re','json','math','subprocess','Path'))\nrd('sample.txt', 1, 1)",
+                true,
+                30,
+            ),
+            (&data, &root),
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            r_reset.ok && r_reset.output.contains("'1 alpha'"),
+            "r_reset={}",
+            r_reset.output
+        );
+
+        // 7. Large-window 36 KiB ok / 40 KiB fail inline caps (verified with explicit 40 KiB cap so
+        //    the test checks the exact new limits both pre-merge and post-merge).
+        let lw40 = OutputCaps {
+            large_window: true,
+            command_bytes: 40 * 1024,
+            explicit_output_bytes: Some(40 * 1024),
+            ..OutputCaps::default()
+        };
+        let ok_34k = call_py(
+            &slot,
+            (
+                "for i in range(680): print(f'py34_{i:04}_' + 'a'*40)",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw40,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            ok_34k.ok
+                && !ok_34k.process_truncated
+                && ok_34k.spill_log.is_none()
+                && ok_34k.output.len() >= 34_000,
+            "34KiB large-window ok must stay inline up to 36KiB: len={} trunc={}",
+            ok_34k.output.len(),
+            ok_34k.process_truncated
+        );
+        let ok_44k = call_py(
+            &slot,
+            (
+                "for i in range(880): print(f'py44_{i:04}_' + 'b'*40)",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw40,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            ok_44k.ok
+                && ok_44k.process_truncated
+                && ok_44k.spill_log.as_deref().is_some_and(Path::is_file)
+                && ok_44k.output.len() > 32 * 1024
+                && ok_44k.output.len() <= 36 * 1024 + 512,
+            "44KiB large-window ok must spill at ~36KiB: len={}",
+            ok_44k.output.len()
+        );
+        let fail_38k = call_py(
+            &slot,
+            (
+                "for i in range(740): print(f'pyf38_{i:04}_' + 'f'*40)\nraise RuntimeError('boom38')",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw40,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            !fail_38k.ok
+                && !fail_38k.process_truncated
+                && fail_38k.spill_log.is_none()
+                && fail_38k.output.len() >= 37_500
+                && fail_38k.output.contains("RuntimeError: boom38"),
+            "38KiB large-window fail must stay inline up to 40KiB: len={} trunc={}",
+            fail_38k.output.len(),
+            fail_38k.process_truncated
+        );
+        let fail_48k = call_py(
+            &slot,
+            (
+                "for i in range(960): print(f'pyf48_{i:04}_' + 'e'*40)\nraise RuntimeError('boom48')",
+                false,
+                30,
+            ),
+            (&data, &root),
+            lw40,
+            cancel.clone(),
+        )
+        .await;
+        assert!(
+            !fail_48k.ok
+                && fail_48k.process_truncated
+                && fail_48k.spill_log.as_deref().is_some_and(Path::is_file)
+                && fail_48k.output.len() > 36 * 1024
+                && fail_48k.output.len() <= 40 * 1024 + 512
+                && fail_48k.output.contains("RuntimeError: boom48"),
+            "48KiB large-window fail must spill at ~40KiB: len={}",
+            fail_48k.output.len()
         );
 
         drop(slot);
