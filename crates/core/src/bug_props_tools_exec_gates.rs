@@ -2188,9 +2188,9 @@ fn prop_t2_11_spam_watch_retry_immunity_and_progress_reset() {
                         (SPAM_MIN_BYTES, s.into_bytes())
                     }
                     1 => {
-                        // Low-bw identical plain-line flood (>= 20 lines, <= 2 distinct).
+                        // Low-bw identical plain-line flood (>= 20 lines AND >= 1024 B CE-4C byte floor, <= 2 distinct).
                         let mut s = String::new();
-                        for i in 1..=24 {
+                        for i in 1..=36 {
                             let _ = writeln!(s, "[12:00:{:02}] waiting for lock...", i % 60);
                         }
                         (SPAM_MIN_BYTES, s.into_bytes())

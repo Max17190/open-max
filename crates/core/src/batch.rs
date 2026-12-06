@@ -446,7 +446,7 @@ fn hash4_lines(ls: &[&str]) -> u64 {
 fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -> Vec<Option<String>> {
     let mut raw_cl: Vec<Option<String>> = vec![None; grp.len()];
     if grp.len() < 2 { return raw_cl; }
-    let mut seen_blocks: std::collections::HashSet<(bool, [u8; 32])> = std::collections::HashSet::new();
+    let mut seen_blocks: std::collections::HashSet<(bool, Option<String>, [u8; 32])> = std::collections::HashSet::new();
     let mut prior_lines: Vec<Vec<String>> = Vec::new();
     let mut anchors: std::collections::HashMap<(bool, u64), Vec<(usize, usize)>> = std::collections::HashMap::new();
     for (pos, &idx) in grp.iter().enumerate() {
@@ -460,11 +460,21 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
         if !elig { continue; }
         let ok = o.ok;
         let orig = o.output.clone();
+        let read_scope = (n == "read_file").then(|| {
+            serde_json::from_str::<Value>(&calls[idx].function.arguments)
+                .ok()
+                .and_then(|v| v["path"].as_str().or_else(|| v["file"].as_str()).map(|p| format!("=== {} ===", p.trim())))
+        }).flatten();
         let trimmed = orig.trim();
-        if trimmed.len() >= B4_MIN_BYTES && !seen_blocks.insert((ok, tools::sha256_bytes(trimmed.as_bytes()))) {
-            if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
-            o.output = B4_BACKREF.into();
-            continue;
+        if trimmed.len() >= B4_MIN_BYTES {
+            let h = tools::sha256_bytes(trimmed.as_bytes());
+            if n != "read_file" || read_scope.is_some() {
+                if !seen_blocks.insert((ok, read_scope.clone(), h)) {
+                    if matches!(n, "bash" | "py") { raw_cl[pos] = Some(orig); }
+                    o.output = B4_BACKREF.into();
+                    continue;
+                }
+            }
         }
         let mut cur = orig.clone();
         let mut changed = false;
@@ -483,7 +493,8 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                 if chunk.starts_with("=== ") {
                     if let Some((hdr, body)) = chunk.split_once('\n') {
                         let bt = body.trim();
-                        if bt.len() >= B4_MIN_BYTES && !seen_blocks.insert((ok, tools::sha256_bytes(bt.as_bytes()))) {
+                        let sec_scope = (n == "read_file").then(|| hdr.trim().to_owned());
+                        if bt.len() >= B4_MIN_BYTES && !seen_blocks.insert((ok, sec_scope, tools::sha256_bytes(bt.as_bytes()))) {
                             rebuilt.push_str(hdr);
                             rebuilt.push('\n');
                             rebuilt.push_str(B4_BACKREF);
@@ -506,7 +517,7 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                 let mut rebuilt = Vec::with_capacity(parts.len());
                 for p in parts {
                     let pt = p.trim();
-                    if pt.len() >= B4_MIN_BYTES && !seen_blocks.insert((false, tools::sha256_bytes(pt.as_bytes()))) {
+                    if pt.len() >= B4_MIN_BYTES && !seen_blocks.insert((false, None, tools::sha256_bytes(pt.as_bytes()))) {
                         rebuilt.push(B4_BACKREF);
                         changed = true;
                     } else {
@@ -516,7 +527,7 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                 if changed { cur = rebuilt.join("\n\n"); }
             }
         }
-        if ok && matches!(n, "read_file" | "grep") {
+        if ok && n == "grep" {
             let lines: Vec<&str> = cur.lines().collect();
             if lines.len() >= 4 && !prior_lines.is_empty() {
                 let mut out_lines: Vec<&str> = Vec::with_capacity(lines.len());

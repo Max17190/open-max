@@ -74,7 +74,7 @@ fn read_at(id: &str, path: &str, offset: usize) -> Value {
 
 fn sized_workspace(url: &str) -> TempWorkspace {
     let ws = TempWorkspace::new("oversized");
-    ws.write_project("a.png", &png_sized(Some(20_000)));
+    ws.write_project("a.png", png_sized(Some(20_000)));
     ws.write_project("notes.txt", "a line of notes\n".repeat(1_000));
     for i in 1..=5 {
         ws.write_project(&format!("short{i}.txt"), "a short line of fixture text\n".repeat(300));

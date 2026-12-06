@@ -1955,18 +1955,19 @@ fn prop_t1_09_tariff_cliff_shield_and_16k_reasoning_step_down_floor() {
             let init_max_ge = ep.max_tokens >= 16_384;
             assert!(ep.reply_ceiling >= 16_384 && ep.reply_room >= 16_384, "trial {trial}: initial ceiling/room below 16k");
 
-            // A) Repeated step_down_half with arbitrary limits never drops below 16_384!
+            // A) Repeated step_down_half honors 16k soft floor & 8k hard fallback floor (Blind Challenger #14).
             let mut ep_half = ep.clone();
             let mut bound = ep_half.reply_ceiling;
+            let hard_floor = ep_half.reply_reserve.max(8_192);
             for _ in 0..8 {
                 let lim = *rng.choose(&[4_096, 8_192, 16_383, 16_384, 20_000, 24_000, 32_768, 65_536, 131_072]);
                 let ok = ep_half.step_down_half(lim, &mut bound);
-                if lim <= 16_384 {
-                    assert!(!ok, "trial {trial}: step_down_half must refuse lim={lim} <= 16_384");
+                if lim < 16_384 || lim <= hard_floor {
+                    assert!(!ok, "trial {trial}: step_down_half must refuse lim={lim} (<16384 or <= {hard_floor})");
                 }
-                assert!(ep_half.reply_ceiling >= 16_384 && ep_half.reply_room >= 16_384 && bound >= 16_384);
+                assert!(ep_half.reply_ceiling >= hard_floor && ep_half.reply_room >= hard_floor && bound >= hard_floor);
                 if init_max_ge {
-                    assert!(ep_half.max_tokens >= 16_384);
+                    assert!(ep_half.max_tokens >= hard_floor);
                 }
             }
 
@@ -1995,7 +1996,7 @@ fn prop_t1_09_tariff_cliff_shield_and_16k_reasoning_step_down_floor() {
                 }
             }
 
-            // C) Injecting a smaller remembered_ceiling (e.g. 4_096 or 8_192) NEVER causes resolve_endpoint to drop below 16_384!
+            // C) Injecting a smaller remembered_ceiling (e.g. 4_096) NEVER drops below hard_floor (8_192; Blind Challenger #14).
             let small_cap = rng.gen_range(1_024, 16_000);
             let fresh_url = format!("http://prop-t1-09-rem-{trial}.invalid/v1");
             remember_ceiling_for_test(&fresh_url, model, small_cap);
@@ -2004,10 +2005,11 @@ fn prop_t1_09_tariff_cliff_shield_and_16k_reasoning_step_down_floor() {
                 &dir.join("none"),
             )
             .unwrap();
-            assert!(re.reply_ceiling >= 16_384, "trial {trial}: remembered_ceiling={small_cap} pulled reply_ceiling to {}", re.reply_ceiling);
-            assert!(re.reply_room >= 16_384, "trial {trial}: remembered_ceiling={small_cap} pulled reply_room to {}", re.reply_room);
+            let re_hard_floor = re.reply_reserve.max(8_192);
+            assert!(re.reply_ceiling >= re_hard_floor, "trial {trial}: remembered_ceiling={small_cap} pulled reply_ceiling to {}", re.reply_ceiling);
+            assert!(re.reply_room >= re_hard_floor, "trial {trial}: remembered_ceiling={small_cap} pulled reply_room to {}", re.reply_room);
             if init_max_ge {
-                assert!(re.max_tokens >= 16_384, "trial {trial}: remembered_ceiling={small_cap} pulled max_tokens to {}", re.max_tokens);
+                assert!(re.max_tokens >= re_hard_floor, "trial {trial}: remembered_ceiling={small_cap} pulled max_tokens to {}", re.max_tokens);
             }
         }
     }

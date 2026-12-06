@@ -1087,7 +1087,7 @@ async fn prop_p5_ce7_ce8_ce9_ce10_compaction_and_rollup_invariants() {
         effort: Some("high".into()),
         ..ChatMessage::user("CRITICAL FOLLOWUP REQUIREMENT")
     });
-    for i in 0..8 {
+    for i in 0..12 {
         let id = format!("f1_{i}");
         epoch_msgs.push(ChatMessage::assistant(
             None,
@@ -1108,8 +1108,8 @@ async fn prop_p5_ce7_ce8_ce9_ce10_compaction_and_rollup_invariants() {
     };
     assert_eq!(count_crit(&epoch_msgs), 1, "CE-10: Epoch 1 keeps restored_prompt exactly once");
 
-    // Append another 8 exchanges and run Epoch 2 fold.
-    for i in 0..8 {
+    // Append another 12 exchanges and run Epoch 2 fold.
+    for i in 0..12 {
         let id = format!("f2_{i}");
         epoch_msgs.push(ChatMessage::assistant(
             None,

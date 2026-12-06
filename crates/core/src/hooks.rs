@@ -208,7 +208,12 @@ impl Hooks {
     }
     pub async fn user_prompt_submit(&self, sid: &str, text: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> (PreToolResult, Vec<HookFailure>) {
         if let Some(reason) = self.fail_closed_reason() {
-            let all_repairable = self.auto
+            let prompt_broken = !self.auto
+                && self.invalid.iter().any(|(p, r)| {
+                    r.contains("user_prompt_submit")
+                        || fs::read_to_string(p).is_ok_and(|s| s.contains("user_prompt_submit"))
+                });
+            let all_repairable = !prompt_broken
                 && self.not_running.is_empty()
                 && cwd.canonicalize().ok().is_some_and(|r| {
                     self.invalid.iter().all(|(p, _)| resolve_for_repair(p).is_some_and(|c| c.starts_with(&r)))
@@ -1069,9 +1074,9 @@ pub(crate) mod tests {
             PreToolResult::Block { reason: "only_src_allowed".into() }
         );
 
-        // 3. CE-2C: user_prompt_submit enforces fail_closed_reason!
+        // 3. CE-2C: user_prompt_submit enforces fail_closed_reason on broken prompt gates, global broken hooks, and over-cap gates!
         let d4 = TempDir::new();
-        write_file(d4.join(".openmax/hooks/broken.toml"), "event = \"bad\"\ncommand = \"true\"\n");
+        write_file(d4.join(".openmax/hooks/broken.toml"), "event = \"user_prompt_submit\"\ncommand = \n");
         let h_ask = Hooks::discover_for_mode(d4.path(), &d4.join("data"), ApprovalMode::Ask);
         assert!(matches!(h_ask.user_prompt_submit("s", "hello", d4.path(), &cancel).await.0, PreToolResult::Block { ref reason } if reason.contains("invalid hook")));
         // Project broken hook in Auto mode remains repairable by user prompt.
