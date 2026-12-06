@@ -2994,7 +2994,6 @@ async fn proof_inv10_warm_worker_isolation_fd_nonce_and_reload() {
             assert!(!rc.ok);
         }
 
-        worker::shutdown_pool();
         let leaks = list_leaks();
         assert!(
             leaks.is_empty(),
@@ -3249,5 +3248,4 @@ pipes = [int(f) for f in os.listdir('/proc/self/fd') if f.isdigit() and _is_pipe
     assert!(!worker::shell_framing_bad_for_test(root.as_path(), "a.sh", "", "{\"a\":1}"));
 
     drop(slot);
-    worker::shutdown_pool();
 }
