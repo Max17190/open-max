@@ -1674,6 +1674,13 @@ impl<'a> ClosingCheck<'a> {
         (pace && cyc != Some(s.edit_cycle)).then(|| { s.bash_pace.2 = Some(s.edit_cycle); LONG_BASH_PACE_NOTE.into() })
     }
     pub(crate) fn before_bash(&self, name: &str, args: &Val) -> Snap {
+        if name == "py" {
+            let s = &self.st;
+            let cached = s.daemons.is_empty().then(|| s.last_ws.clone()).flatten();
+            let files = cached.unwrap_or_else(|| self.snap());
+            let live = s.daemons.iter().filter_map(|d| daemon_alive(d).then_some(d.0)).collect();
+            return Some(BashSnapshot(files, None, live));
+        }
         (name == "bash").then_some(())?;
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         let (s, may) = (&self.st, has_detach_primitive(&cmd));
@@ -1849,14 +1856,15 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn record(&mut self, n: &str, a: &Val, r: bool, ok: bool, o: &str, p: Snap) -> bool {
         let true = r else { return false };
         self.st.round_executed = true;
+        let is_py = n == "py";
         match n {
             "edit_file" | "write_file" => return self.record_file_edit(a, ok, o),
-            "bash" => {}
+            "bash" | "py" => {}
             "read_file" | "grep" | "glob" | "list_dir" => return false,
             _ => { self.invalidate_ws_cache(); return false; }
         }
         self.st.dirty_cache.store(0, Relaxed);
-        let cmd = crate::tools::bash_commands_for_notes(a).join(" && ");
+        let cmd = if is_py { String::new() } else { crate::tools::bash_commands_for_notes(a).join(" && ") };
         let segs = split_shell_segments(&cmd);
         let is_k = |(s, _): &(&str, ShellOp)| {
             let ws = shell_words(clean_seg(s));
@@ -1907,20 +1915,20 @@ impl<'a> ClosingCheck<'a> {
         }
         let (was_dirty, changed) = (self.is_dirty(), del || !chg.is_empty());
         let (clean, eff_ok, _) = self.eval_verify(&cmd, ok, o);
-        let (trv, rec) = (is_triv(&cmd), is_recall_only_cmd(&cmd));
+        let (trv, rec) = if is_py { (false, false) } else { (is_triv(&cmd), is_recall_only_cmd(&cmd)) };
         let wr_s = |(s, _): &(&str, ShellOp)| {
             let c = clean_seg(s);
             c.is_empty() || matches!(cmd_head(c).0, "perl" | "awk") || is_pure_file_write_cmd(c)
         };
-        let pure_wr = is_pure_file_write_cmd(&cmd) || (changed && segs.iter().all(wr_s));
+        let pure_wr = !is_py && (is_pure_file_write_cmd(&cmd) || (changed && segs.iter().all(wr_s)));
         let cc_s = |(s, _): &(&str, ShellOp)| {
             let w = cmd_head(clean_seg(s)).0;
             w.is_empty() || has_tok(COMPILERS, w) || has_tok("cd|export|set|mkdir", w)
         };
         let is_ba = |(x, _): &(PathBuf, Stamp)| has_ext(x, "o|a|so|dylib|dll") || is_compiled_binary(x);
-        let bld = was_dirty && (chg.iter().any(is_ba) || segs.iter().all(cc_s));
+        let bld = !is_py && was_dirty && (chg.iter().any(is_ba) || segs.iter().all(cc_s));
         let bad_r = |(s, _): &(&str, ShellOp)| has_file_redir(s) && !is_art_redir_v(s.trim());
-        let pure_redir = cmd.contains("<<") || segs.iter().any(bad_r);
+        let pure_redir = !is_py && (cmd.contains("<<") || segs.iter().any(bad_r));
         let non_triv = !trv && !pure_wr && !rec;
         let all_c = |f: fn(&Path) -> bool| chg.iter().all(|(x, _)| f(x));
         let no_ed = chg.iter().all(|(x, _)| !self.st.tool_edited.contains(x));
@@ -3738,6 +3746,31 @@ mod tests {
         let v4_b = crate::lock(&cc.st.git_idx_sig).1.clone().unwrap();
         assert!(Arc::ptr_eq(&v4_a.1, &v4_b.1), "v4 fallback set must stay cached across lookups");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apex_v14b_py_closing_check_mutations_and_verify() {
+        let dir = init_temp_git("v14b-py-cc", &[("app.py", "def f(): return 1\n")]);
+        let mut cc = ClosingCheck::new(&dir);
+        let py_args = serde_json::json!({"code": "open('app.py','w').write('def f(): return 2\\n')"});
+        let pre = cc.before_bash("py", &py_args);
+        assert!(pre.is_some(), "py must snapshot workspace before execution");
+        fs::write(dir.join("app.py"), "def f(): return 2\n").unwrap();
+        assert!(cc.record("py", &py_args, true, true, "", pre));
+        assert!(cc.is_dirty(), "py disk mutation must mark ClosingCheck dirty");
+
+        // Failing py verification keeps dirty + marks bash_failed.
+        let v_bad = serde_json::json!({"code": "import app; assert app.f() == 42"});
+        let pre2 = cc.before_bash("py", &v_bad);
+        assert!(!cc.record("py", &v_bad, true, false, "AssertionError", pre2));
+        assert!(cc.is_dirty() && cc.st.last_bash_failed);
+
+        // Passing py verification clears dirty + captures green checkpoint.
+        let v_ok = serde_json::json!({"code": "import app; assert app.f() == 2"});
+        let pre3 = cc.before_bash("py", &v_ok);
+        assert!(!cc.record("py", &v_ok, true, true, "ok", pre3));
+        assert!(cc.is_clean_verified() && cc.st.last_green.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

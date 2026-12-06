@@ -121,6 +121,8 @@ pub(crate) struct ProcessOutput {
     pub spam_loop: Option<(u64, String)>,
     pub elapsed: Duration,
     pub peak_rss_bytes: Option<u64>,
+    #[cfg(test)]
+    pub proc_walked: bool,
 }
 #[derive(Debug, Default)]
 pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
@@ -758,17 +760,19 @@ pub(crate) async fn run_process_watching(req: ProcessRequest, cancel: Tok, wake:
     let sc = (pid, req.timeout, gcap, req.idle_watch, oom_before.clone(), forks_before);
     let sio = (&*ctx.output_bytes, &*ctx.last_output_ms, started, &*ctx.spam, &peak_rss);
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork, scanned) =
+    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop, zero_fork, scanned, mut proc_walked) =
         supervise_child_inner(&mut child, sc, &cancel, wake, sio, (detach_probe, skip_proc)).await?;
     group.settled();
     let elapsed = started.elapsed();
     #[cfg(target_os = "linux")]
     if !scanned && !zero_fork && (may_detach || left_running.is_some()) {
         if let Some(tag) = call_tag.as_deref() {
+            proc_walked = true;
             detached_pids.extend(scan_detached_async(0, Some((tag, leader_start))).await.1);
         }
     }
-    #[cfg(not(target_os = "linux"))] let _ = (zero_fork, scanned);
+    #[cfg(not(target_os = "linux"))] let _ = (zero_fork, scanned, &mut proc_walked);
+    #[cfg(not(test))] let _ = proc_walked;
     if let Some(task) = stdin_task { finish_stdin_task(task).await; }
     let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { Duration::from_millis(150) };
     let ((out, out_p, out_om), (err, err_p, err_om)) = join_streams(out_task, err_task, ctx.stop, grace).await?;
@@ -791,6 +795,8 @@ pub(crate) async fn run_process_watching(req: ProcessRequest, cancel: Tok, wake:
         termination, stdout: out, stderr: err, log_path, log_truncated: out_om || err_om, left_running,
         woke_sleep, detached_pids, oom_killed, oom_kills_after, silent_before_timeout: silent, had_output,
         spam_loop, elapsed, peak_rss_bytes: (peak > 0).then_some(peak),
+        #[cfg(test)]
+        proc_walked,
     })
 }
 type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
@@ -864,7 +870,7 @@ pub(crate) fn prune_spill_dir_sync(dir: &Path) {
 type SupCfg = (Option<u32>, Duration, Option<Duration>, IdleWatch, Option<(PathBuf, u64)>, Option<u64>);
 type SupIo<'a> = (&'a AtomicU64, &'a AtomicU64, Instant, &'a SpamWatch, &'a AtomicU64);
 type DetachProbe<'a> = Option<(&'a str, Option<u64>)>;
-type SupRes = (Termination, Option<LeftRunning>, WakeList, Option<i32>, Option<(u64, String)>, bool, bool);
+type SupRes = (Termination, Option<LeftRunning>, WakeList, Option<i32>, Option<(u64, String)>, bool, bool, bool);
 async fn wait_deadline((started, limit, gcap): (Instant, Duration, Option<Duration>), pid: Option<u32>, (ob, lms): (&AtomicU64, &AtomicU64)) {
     let (mut dl, cap) = (started + limit, gcap.filter(|&m| m > limit).map(|m| started + m));
     loop {
@@ -890,7 +896,7 @@ async fn supervise_child(
     forks: Option<u64>, cancel: &CancelToken, wake: WakeList, (ob, spam): (&AtomicU64, &SpamWatch),
 ) -> PRes<(Termination, Option<LeftRunning>, WakeList, Option<i32>, Option<(u64, String)>, bool)> {
     let (rss, lms) = (AtomicU64::new(0), AtomicU64::new(0));
-    let (t, l, d, w, s, z, _) = supervise_child_inner(child, (cfg.0, cfg.1, None, cfg.2, cfg.3, forks), cancel, wake, (ob, &lms, Instant::now(), spam, &rss), (None, false)).await?;
+    let (t, l, d, w, s, z, _, _) = supervise_child_inner(child, (cfg.0, cfg.1, None, cfg.2, cfg.3, forks), cancel, wake, (ob, &lms, Instant::now(), spam, &rss), (None, false)).await?;
     Ok((t, l, d, w, s, z))
 }
 async fn supervise_child_inner(
@@ -935,17 +941,17 @@ async fn supervise_child_inner(
             let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, s => Some(s) };
             let pg_gone = !process_group_exists(pid);
             let zf = pg_gone && fb.is_some_and(|a| proc_forks_count().is_some_and(|b| b >= a && b - a <= 1));
-            let (left, detached, scanned) = if zf || (pg_gone && skip_proc) { (None, Vec::new(), true) } else {
+            let (left, detached, scanned, walked) = if zf || (pg_gone && skip_proc) { (None, Vec::new(), true, false) } else {
                 #[cfg(target_os = "linux")]
                 if let Some(l) = pid.filter(|_| pg_gone) {
                     let (has_s, tagged) = scan_detached_async(l, dprobe).await;
-                    if !has_s { return Ok((Termination::Exited(st), None, tagged, woke, None, zf, true)); }
+                    if !has_s { return Ok((Termination::Exited(st), None, tagged, woke, None, zf, true, true)); }
                 }
                 #[cfg(not(target_os = "linux"))] let _ = dprobe;
                 let (l, d) = stop_what_was_left_running(pid).await;
-                (l, d, false)
+                (l, d, false, true)
             };
-            return Ok((Termination::Exited(st), left, detached, woke, None, zf, scanned));
+            return Ok((Termination::Exited(st), left, detached, woke, None, zf, scanned, walked));
         }
         _ = cancel.cancelled() => (Termination::Cancelled, None),
         _ = wait_deadline((started, lim, gcap), pid, (ob, lms)) => (Termination::TimedOut, None),
@@ -961,7 +967,7 @@ async fn supervise_child_inner(
         if let (Some(l), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) { flush_trailing_filter(l, cancel).await; }
     }
     terminate_process_group(child, pid).await?;
-    Ok((termination, None, Vec::new(), None, spam_loop, false, false))
+    Ok((termination, None, Vec::new(), None, spam_loop, false, false, false))
 }
 #[inline(never)]
 pub(crate) fn memory_kill_counter() -> Option<(PathBuf, u64)> {
@@ -2810,11 +2816,10 @@ mod tests {
             let mut req = request("/bin/sh", &["-c", "echo hi"]);
             req.self_link = true;
             req.env = vec![("OPENMAX_COMMAND".into(), "echo hi".into())];
-            let before = PROC_SCAN_STATS.0.load(Ordering::Relaxed);
             let out = run_process(req, Arc::new(CancelToken::default())).await.unwrap();
             assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
             // No /proc walk when simple non-backgrounding command cleanly exited with pg_gone.
-            assert_eq!(PROC_SCAN_STATS.0.load(Ordering::Relaxed), before, "clean oneshot cmd should skip /proc walk");
+            assert!(!out.proc_walked, "clean oneshot cmd should skip /proc walk");
 
             // Direct scan_session_and_detached exercises cgroup_procs_walk when in a leaf cgroup.
             let cg0 = PROC_SCAN_STATS.1.load(Ordering::Relaxed);

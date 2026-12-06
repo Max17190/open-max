@@ -358,7 +358,12 @@ pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> { target_paths(args
 pub(crate) fn read_target_paths(args: &Value) -> Vec<String> { target_paths(args, true) }
 pub(crate) fn bash_commands_for_notes(args: &Value) -> Vec<String> { parse_bash_commands(args).unwrap_or_default() }
 pub(crate) fn ran_shell_command(name: &str, args: &Value) -> bool {
-    match name { "bash" => parse_bash_commands(args).is_ok(), "edit_file" | "write_file" => verify_command(args).is_some(), _ => false }
+    match name {
+        "bash" => parse_bash_commands(args).is_ok(),
+        "py" => args.get("code").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+        "edit_file" | "write_file" => verify_command(args).is_some(),
+        _ => false,
+    }
 }
 fn combine_permission(a: PermissionDecision, b: PermissionDecision) -> PermissionDecision {
     let rank = |d: &PermissionDecision| match d {
@@ -5997,6 +6002,7 @@ mod tests {
             spam_loop: None,
             elapsed: Duration::ZERO,
             peak_rss_bytes: None,
+            proc_walked: false,
         }
     }
 
