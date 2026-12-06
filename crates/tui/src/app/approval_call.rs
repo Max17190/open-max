@@ -23,8 +23,12 @@ pub(crate) enum Kind {
     File,
     Removed,
     Added,
+    /// A line an edit's old and new text share: it stays as it is.
+    Same,
 }
 type Row = (Kind, String);
+/// How long an edit's two texts are compared for: past it the comparison is coarser, not wrong.
+const DIFF_BUDGET: std::time::Duration = std::time::Duration::from_millis(40);
 type OnDisk<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 #[derive(Default)]
@@ -133,11 +137,11 @@ fn change(rows: &mut Vec<Row>, u: &Value, write: bool) {
         rows.push((Kind::File, "every occurrence of:".into()));
     }
     let (old, new) = (pick("old_string", "old"), pick("new_string", "new"));
-    if let Some(s) = old {
-        push(rows, Kind::Removed, "- ", "- ", s);
-    }
-    if let Some(s) = new {
-        push(rows, Kind::Added, "+ ", "+ ", s);
+    match (old, new) {
+        (Some(o), Some(n)) => replaced(rows, o, n),
+        (Some(s), None) => push(rows, Kind::Removed, "- ", "- ", s),
+        (None, Some(s)) => push(rows, Kind::Added, "+ ", "+ ", s),
+        (None, None) => {}
     }
     let no_edits = list(&u["edits"]).is_none_or(|e| e.is_empty());
     match u["content"].as_str() {
@@ -146,6 +150,39 @@ fn change(rows: &mut Vec<Row>, u: &Value, write: bool) {
         }
         Some(c) if !c.is_empty() => push(rows, Kind::Added, "+ ", "+ ", c),
         _ => {}
+    }
+}
+/// An edit's old text against its new, line by line. A line both hold is shown once, as kept, in
+/// the place it has in each; every other line of the old is shown removed and of the new added,
+/// so the rows are the whole of both texts. Lines are the same only when their bytes are, the
+/// newline that ends them included: an edit that only takes a last newline away, or adds one,
+/// shows its last line removed and added, and says which text ends without one.
+fn replaced(rows: &mut Vec<Row>, old: &str, new: &str) {
+    let (was, now): (Vec<&str>, Vec<&str>) = (
+        old.split_inclusive('\n').collect(),
+        new.split_inclusive('\n').collect(),
+    );
+    let diff = similar::TextDiff::configure()
+        .timeout(DIFF_BUDGET)
+        .diff_slices(&was, &now);
+    for change in diff.iter_all_changes() {
+        let (kind, pre) = match change.tag() {
+            similar::ChangeTag::Equal => (Kind::Same, "  "),
+            similar::ChangeTag::Delete => (Kind::Removed, "- "),
+            similar::ChangeTag::Insert => (Kind::Added, "+ "),
+        };
+        let line = change.value();
+        rows.push((
+            kind,
+            format!("{pre}{}", drawn(line.strip_suffix('\n').unwrap_or(line))),
+        ));
+    }
+    if old.ends_with('\n') != new.ends_with('\n') {
+        let which = ["new", "old"][usize::from(new.ends_with('\n'))];
+        rows.push((
+            Kind::File,
+            format!("the {which} text ends without a newline"),
+        ));
     }
 }
 fn files(rows: &mut Vec<Row>, args: &Value, write: bool, on_disk: OnDisk<'_>) {
@@ -283,11 +320,12 @@ impl Call {
         w: u16,
         h: u16,
     ) -> Vec<Line<'static>> {
-        const ST: [Style; 4] = [
+        const ST: [Style; 5] = [
             Style::new(),
             DIM,
             Style::new().fg(theme::ERR),
             Style::new().fg(theme::OK),
+            DIM,
         ];
         let (read, hold_all, wu) = (self.read, self.hold_all, w as usize);
         let total = self.wrapped(wu).len();
@@ -436,6 +474,30 @@ mod tests {
         assert_eq!(
             rows("edit_file", &beside),
             ["s1.rs", "for the files listed:", "- ALPHA", "+ GAMMA"]
+        );
+        // A line an edit keeps is shown once, where it stays, and the rows are still the whole of both texts.
+        let kept = json!({"path": "a.rs", "old_string": "fn a() {\n    one();\n    two();\n}\n", "new_string": "fn a() {\n    one();\n    2;\n    three();\n}\n"});
+        assert_eq!(
+            rows("edit_file", &kept),
+            ["a.rs", "  fn a() {", "      one();", "-     two();", "+     2;", "+     three();", "  }"]
+        );
+        let (summary, detail) = (registry::summarize_call("edit_file", &kept), detail_of(&kept));
+        let call = Call::of("edit_file", &summary, &detail, Some(&kept), &|_| None);
+        let kinds: Vec<Kind> = call.rows.iter().map(|r| r.0).collect();
+        assert_eq!(kinds[1..], [Kind::Same, Kind::Same, Kind::Removed, Kind::Added, Kind::Added, Kind::Same]);
+        // Lines that only draw alike are not the same line: both are shown.
+        let alike = json!({"path": "a.rs", "old_string": "x = 1\u{200b}\ny", "new_string": "x = 1\ny"});
+        assert_eq!(rows("edit_file", &alike), ["a.rs", "- x = 1", "+ x = 1", "  y"]);
+        // An edit that only takes the last newline away is not a kept line: the card says what ends differently.
+        let joined = json!({"path": "a.rs", "old_string": "one();\nfoo()\n", "new_string": "one();\nfoo()"});
+        assert_eq!(
+            rows("edit_file", &joined),
+            ["a.rs", "  one();", "- foo()", "+ foo()", "the new text ends without a newline"]
+        );
+        let ended = json!({"path": "a.rs", "old_string": "foo()", "new_string": "foo()\n"});
+        assert_eq!(
+            rows("edit_file", &ended),
+            ["a.rs", "- foo()", "+ foo()", "the old text ends without a newline"]
         );
         // A write of nothing says that it empties the file.
         assert_eq!(
