@@ -852,7 +852,7 @@ impl App {
                             .next()
                             .map_or_else(|| body.to_owned(), |_| format!("{}\n…", head.join("\n")));
                         let card = tool_card::tool_block(name, &sum, ok, &short, badge.as_ref());
-                        self.push_tool(card, body.to_string(), badge, (ok, false));
+                        self.push_tool(card, tool_card::reader_words(body).to_owned(), badge, (ok, false));
                     }
                 }
                 _ => {}
@@ -2874,6 +2874,10 @@ impl App {
                 let diff = self.aux.pending_diffs.remove(&id);
                 let el = meta.started.map(|t| t.elapsed());
                 let card = tool_card::tool_block_timed(&meta.name, &meta.summary, ok, &output, diff.as_ref(), el);
+                let output = match tool_card::reader_words(&output) {
+                    said if said.len() == output.len() => output,
+                    said => said.to_owned(),
+                };
                 self.push_tool(card, output, diff, (ok, true));
                 let a = &mut self.aux;
                 a.running_tool = a.active_tools.last().and_then(|k| a.tool_meta.get(k)).map(|m| (m.name.clone(), m.summary.clone()));
@@ -4751,7 +4755,7 @@ mod tests {
         a2.replay(&meta.id);
         let text = btxt(&render_app(&mut a2, 100, 40));
         assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
-        assert!(text.contains("timed out with no response") && !text.contains("probe continues"));
+        assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
         assert!(text.contains("+3"));
         a2.slash("export out.md").await;
         assert!(fs::read_to_string(a2.project.join("out.md"))

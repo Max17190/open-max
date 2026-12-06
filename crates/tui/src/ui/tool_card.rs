@@ -42,7 +42,8 @@ pub fn tool_block_timed(
     } else {
         h.push(Span::styled(format!(" {}", clip_inline(summary, 90)), dim));
     }
-    if let Some(d) = dur {
+    // A call that took no time a person would notice shows none.
+    if let Some(d) = dur.filter(|d| *d >= SHOWN_FROM) {
         let el = if d.as_secs() > 0 {
             format!("  {:.1}s", d.as_secs_f64())
         } else {
@@ -57,11 +58,24 @@ pub fn tool_block_timed(
             .map(strip_escapes)
             .find(|l| !l.trim().is_empty())
         {
-            let err = format!("  {}", clip_inline(&r, 110));
+            let err = format!("  {}", clip_inline(reader_words(&r), 110));
             out.push(Line::from(Span::styled(err, fg(theme::ERR))));
         }
     }
     out
+}
+/// The shortest time a finished call shows beside its name.
+const SHOWN_FROM: Duration = Duration::from_millis(100);
+/// What the row says to the person reading it, where the call's result is a sentence written
+/// for the model about what that person did.
+pub(crate) fn reader_words(result: &str) -> &str {
+    use open_max_core::agent::{APPROVAL_TIMEOUT_MESSAGE, DECLINED_MESSAGE, USER_CANCELLED};
+    match result {
+        DECLINED_MESSAGE => "declined",
+        APPROVAL_TIMEOUT_MESSAGE => "approval timed out",
+        USER_CANCELLED => "cancelled",
+        other => other,
+    }
 }
 pub fn running_line(name: &str, summary: &str) -> Line<'static> {
     let fg = |c| Style::new().fg(c);
@@ -141,7 +155,13 @@ mod tests {
             Some(Duration::from_millis(42)),
         );
         assert_eq!(ok.len(), 1);
-        assert!(plain(&ok).contains("42ms") && !plain(&ok).contains("one"));
+        // A time under a tenth of a second is not shown; one a person would notice is.
+        assert!(!plain(&ok).contains("ms") && !plain(&ok).contains("one"));
+        let timed = |ms| plain(&tool_block_timed("bash", "make", true, "", None, Some(Duration::from_millis(ms))));
+        assert!(timed(99).ends_with("make") && timed(100).ends_with("make  100ms") && timed(1_250).ends_with("make  1.2s"));
+        // A result written for the model about what the person did is said to the person in a word.
+        let declined = tool_block("bash", "make", false, open_max_core::agent::DECLINED_MESSAGE, None);
+        assert_eq!(plain(&declined[1..]), "  declined");
         let fail = tool_block_timed(
             "bash",
             "cargo build",

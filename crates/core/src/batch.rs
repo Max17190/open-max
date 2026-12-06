@@ -26,8 +26,8 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
 pub const APPROVAL_TIMEOUT_MESSAGE: &str =
     "Approval request timed out with no response. Stop and summarize what you were about to do.";
-pub(crate) const USER_CANCELLED: &str = "The user cancelled this turn.";
-const DECLINED_MESSAGE: &str =
+pub const USER_CANCELLED: &str = "The user cancelled this turn.";
+pub const DECLINED_MESSAGE: &str =
     "The user declined this action. Ask them how to proceed instead of retrying.";
 const SAFE_ENV: &str = "LC_ALL|LANG|TZ|NO_COLOR|TERM|COLUMNS|GIT_OPTIONAL_LOCKS";
 #[derive(Clone, Debug, PartialEq, Eq)]
