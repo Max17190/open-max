@@ -550,7 +550,7 @@ impl EpochController {
         self.turns_since_fold.max(u32::try_from(t2).unwrap_or(u32::MAX))
     }
     #[cfg(test)]
-    fn metrics(&self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>) -> Metrics {
+    pub(crate) fn metrics(&self, ep: &ActiveEndpoint, (w, ed, keep_min): (usize, bool, usize), ms: &[Msg], f: f64, e: Est<'_>) -> Metrics {
         let t1 = t1_end(ms);
         let (tail, act, t_tok, c, _) = self.metrics_with_rd(ep, (w, ed, keep_min), ms, f, e, (t1, tier2_read_tokens(ms, t1, f, e)));
         (t1, tail, act, t_tok, c)
@@ -1746,6 +1746,26 @@ pub(crate) mod tests {
     use super::*;
     use crate::types::{ToolCall, ToolCallFunction};
     use std::time::Duration;
+
+    pub(crate) const MAX_SESSION_IMAGES_TEST: usize = MAX_SESSION_IMAGES;
+    pub(crate) const ARCHIVED_READ_STUB_TEST: &str = ARCHIVED_READ_STUB;
+    pub(crate) const OBS_PRUNE_ANTI_ROT_ACT_TEST: usize = OBS_PRUNE_ANTI_ROT_ACT;
+    pub(crate) fn plan_has_prune(p: &EpochPlan) -> bool { p.prune.is_some() }
+    pub(crate) fn spend_tokens(sp: &RequestSpend) -> usize { sp.tokens }
+    pub(crate) type TestPrunePick = (usize, usize, String, bool);
+    pub(crate) fn plan_stale_for_test(
+        root: &Path, ep: &ActiveEndpoint, ms: &[Msg], bounds: (usize, usize),
+        meta: (u32, bool), f: f64, est: Est<'_>,
+    ) -> Option<(Vec<TestPrunePick>, usize)> {
+        plan_stale_observations(root, ep, ms, bounds, meta, f, est)
+    }
+    pub(crate) fn apply_stale_for_test(
+        root: &Path, ms: &mut [Msg], t1: usize, picks: Vec<TestPrunePick>, rc: &mut crate::tools::ReadCache,
+    ) -> (usize, bool) {
+        apply_stale_observations(root, ms, t1, picks, rc)
+    }
+    pub(crate) fn tail_cap_tokens_for_test(act: usize, m: usize) -> usize { tail_cap_tokens(act, m) }
+    pub(crate) fn after_last_assistant_for_test(ms: &[Msg]) -> usize { after_last_assistant(ms) }
 
     const SCHEMAS: &str = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]"#;
 

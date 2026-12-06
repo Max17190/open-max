@@ -452,8 +452,53 @@ pub(super) async fn read(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn serialize_with_prefix_for_test(
+        client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
+        let (b, d, ch) = serialize_with_prefix(client, messages, limit, tools)?;
+        Ok((b, d.as_ref().to_vec(), ch))
+    }
+
+    pub(crate) fn fast_anth_delta_for_test(data: &[u8]) -> Option<(usize, u8, &str)> {
+        fast_anth_delta(data)
+    }
+
+    pub(crate) fn run_stream_events_for_test(
+        events: &[&[u8]],
+        prefix: Option<&ring::digest::Digest>,
+    ) -> Result<(CompletionResult, Vec<String>, Vec<String>, bool), String> {
+        let finder = memchr::memmem::Finder::new(b"\"content_block_delta\"");
+        let (mut st, mut reply, mut partial) = (StreamState::default(), CompletionResult::default(), false);
+        let (mut texts, mut thoughts) = (Vec::new(), Vec::new());
+        let mut on = |d: StreamDelta| match d {
+            StreamDelta::Content(s) => texts.push(s),
+            StreamDelta::Reasoning(s) => thoughts.push(s),
+            _ => {}
+        };
+        for &data in events {
+            let is_stop = match st.try_delta(data, &finder, &mut reply, &mut on, &mut partial)? {
+                true => false,
+                false if data == b"{\"type\":\"message_stop\"}" => true,
+                false => {
+                    let mut ev: Value = serde_json::from_slice(data).map_err(|_| "invalid Messages event")?;
+                    st.apply(&mut ev, &mut reply, &mut on, &mut partial)?;
+                    ev["type"] == "message_stop"
+                }
+            };
+            if is_stop {
+                if !st.started || st.blocks.iter().any(|b| !b.closed) {
+                    return Err("Messages stopped before blocks completed".into());
+                }
+                let mut done = complete(st.blocks.into_iter().map(|b| b.kind).collect(), st.reason.as_deref().unwrap_or(""), st.usage, prefix)?;
+                (done.dropped_cut_tool_use, done.dropped_cut_thinking) = (st.dropped_cut_tool_use, st.dropped_cut_thinking);
+                return Ok((done, texts, thoughts, partial));
+            }
+        }
+        Err("Messages stream ended before message_stop".into())
+    }
 
     fn fresh_client(model: &str, effort: Option<ReasoningEffort>) -> ChatClient {
         let mut c = ChatClient::new("https://api.anthropic.com/v1".into(), Some("k".into()), model.into(), Some(0.2), 1024);
