@@ -543,7 +543,7 @@ pub(super) async fn read(
     resp: reqwest::Response,
     cancelled: &CancelToken,
     idle: Duration,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut (dyn FnMut(StreamDelta) + Send),
     partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
     let req_id = header_str(&resp, "x-request-id").map(str::to_string);
@@ -556,7 +556,7 @@ pub(super) async fn read(
     static DELTA_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
     let finder = DELTA_FINDER.get_or_init(|| memchr::memmem::Finder::new(b".delta\""));
     let (mut output, mut ready_ids) = (std::collections::BTreeMap::new(), HashSet::<String>::new());
-    let on_ev = |data: &[u8], result: &mut CompletionResult, _: &mut SseCtrl| {
+    let mut on_ev = |data: &[u8], result: &mut CompletionResult, _: &mut SseCtrl| {
         let parsed = fast_resp_delta(data)
             .map(|(k, t)| (k, Cow::Borrowed(t)))
             .or_else(|| {
@@ -663,7 +663,7 @@ pub(super) async fn read(
         idle,
         "Responses stream ended before response.completed",
         true,
-        on_ev,
+        &mut on_ev,
     )
     .await
 }

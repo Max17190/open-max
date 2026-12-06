@@ -2184,7 +2184,7 @@ fn scan_session_and_env(
     probe: Option<(&[u8], Option<u64>)>,
 ) -> (bool, WakeList) {
     let (me, mut has_session, mut out) = (std::process::id(), false, Vec::new());
-    for_each_proc_while(proc, true, |pid, _, st| {
+    for_each_proc_while(proc, true, &mut |pid, _, st| {
         if session != 0 && !has_session && st.sid == session && st.pgrp != session {
             has_session = true;
             if probe.is_none() {
@@ -2911,7 +2911,7 @@ pub(crate) fn kill_session_and_tagged(pid: u32, tag_kv: Option<(&str, Option<u64
     let _ = tag_kv;
 }
 #[cfg(target_os = "linux")]
-fn cgroup_procs_walk(f: &mut impl FnMut(u32, &[u8], ProcStat) -> bool) -> Option<()> {
+fn cgroup_procs_walk(f: &mut dyn FnMut(u32, &[u8], ProcStat) -> bool) -> Option<()> {
     static CG: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     let (procs, stat) = CG
         .get_or_init(|| {
@@ -2964,14 +2964,14 @@ static PROC_SCAN_STATS: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::
 fn for_each_proc_while(
     proc: &Path,
     cg: bool,
-    mut f: impl FnMut(u32, &[u8], ProcStat) -> bool,
+    f: &mut dyn FnMut(u32, &[u8], ProcStat) -> bool,
 ) -> bool {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
     if proc == Path::new("/proc") {
         PROC_SCAN_STATS.0.fetch_add(1, Ordering::Relaxed);
     }
-    if cg && proc == Path::new("/proc") && cgroup_procs_walk(&mut f).is_some() {
+    if cg && proc == Path::new("/proc") && cgroup_procs_walk(f).is_some() {
         return true;
     }
     let Ok(cp) = std::ffi::CString::new(proc.as_os_str().as_bytes()) else {
@@ -3015,7 +3015,7 @@ fn for_each_proc_while(
 }
 #[cfg(target_os = "linux")]
 fn for_each_proc(proc: &Path, mut f: impl FnMut(u32, &[u8], ProcStat)) -> bool {
-    for_each_proc_while(proc, true, |pid, raw, ps| {
+    for_each_proc_while(proc, true, &mut |pid, raw, ps| {
         f(pid, raw, ps);
         true
     })
@@ -3170,14 +3170,14 @@ fn group_has_running_member(pid: Option<u32>) -> bool {
 #[cfg(target_os = "linux")]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
     let (mut found, mut alive) = (false, false);
-    if !for_each_proc_while(proc, false, |pid, _, st| {
+    if !for_each_proc_while(proc, false, &mut |pid, _, st| {
         if st.pgrp != group && st.sid != group {
             return true;
         }
         let mut ok = st.state == b'Z';
         if ok {
             found = true;
-            ok = for_each_proc_while(&proc.join(format!("{pid}/task")), false, |_, _, t| {
+            ok = for_each_proc_while(&proc.join(format!("{pid}/task")), false, &mut |_, _, t| {
                 ok = t.state == b'Z';
                 ok
             }) && ok;
