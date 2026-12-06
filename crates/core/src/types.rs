@@ -127,12 +127,16 @@ fn hash_opt(h: u64, s: Option<&str>) -> u64 {
 }
 fn sample_bytes_hash(b: &[u8]) -> u64 {
     let n = b.len();
-    let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b.as_ptr() as u64);
-    if n == 0 { return h; }
-    if n <= 256 { return hash_bytes(h, b); }
+    let mut h = (n as u64).wrapping_mul(HASH_P2) ^ (b.as_ptr() as u64);
+    if n == 0 {
+        return h;
+    }
+    if n <= 256 {
+        return hash_bytes(h, b);
+    }
     let (step, mut i) = ((n / 16).max(1), 0usize);
     while i + 8 <= n {
-        h = (h ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).wrapping_mul(HASH_P0);
         i += if i < 64 && step > 8 { 8 } else { step };
     }
     h ^ u64::from_le_bytes(b[n - 8..].try_into().unwrap())
@@ -208,19 +212,13 @@ impl ChatMessage {
         estimate_tokens(chars) + 8 + self.image_tokens()
     }
     pub(crate) fn cached_details_repeat_plaintext(
-        &self,
-        raw: &RawValue,
-        plaintext: &str,
-        allow_other: bool,
-        compute: impl FnOnce(&RawValue, &str, bool) -> bool,
+        &self, raw: &RawValue, plaintext: &str, allow_other: bool, compute: impl FnOnce(&RawValue, &str, bool) -> bool,
     ) -> bool {
-        let hr = sample_bytes_hash(raw.get().as_bytes());
-        let hp = sample_bytes_hash(plaintext.as_bytes());
-        let mut h = hr ^ hp.rotate_left(29).wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(allow_other);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 31;
-        let tag = (1u64 << 63) | (h & 0x7fff_ffff_ffff_fffe);
+        let mut h = sample_bytes_hash(raw.get().as_bytes())
+            ^ sample_bytes_hash(plaintext.as_bytes()).rotate_left(29).wrapping_mul(HASH_P1)
+            ^ u64::from(allow_other);
+        h = (h ^ (h >> 30)).wrapping_mul(HASH_P0);
+        let tag = (1u64 << 63) | ((h ^ (h >> 31)) & 0x7fff_ffff_ffff_fffe);
         let c = self.tok_cache.repeat.load(Ordering::Relaxed);
         if (c & !1u64) == tag { return (c & 1) != 0; }
         let v = compute(raw, plaintext, allow_other);
@@ -231,15 +229,9 @@ impl ChatMessage {
     pub(crate) fn wire_fp(&self) -> u64 {
         let mut h = hash_bytes(0x517c_c1b7_2722_0a95, self.role.as_bytes());
         for s in [
-            self.content.as_deref(),
-            self.tool_call_id.as_deref(),
-            self.reasoning_origin.as_deref(),
-            self.reasoning_content.as_deref(),
-            self.reasoning.as_deref(),
-            self.reasoning_details.as_deref().map(RawValue::get),
-        ] {
-            h = hash_opt(h, s);
-        }
+            self.content.as_deref(), self.tool_call_id.as_deref(), self.reasoning_origin.as_deref(),
+            self.reasoning_content.as_deref(), self.reasoning.as_deref(), self.reasoning_details.as_deref().map(RawValue::get),
+        ] { h = hash_opt(h, s); }
         if let Some(cs) = self.tool_calls.as_deref() {
             h = mix(h, cs.len() as u64 + 1);
             for c in cs {
@@ -254,10 +246,8 @@ impl ChatMessage {
                 h = hash_opt(h, i.label.as_deref());
             }
         } else { h = mix(h, 0); }
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = (h ^ (h >> 30)).wrapping_mul(HASH_P0);
+        h = (h ^ (h >> 27)).wrapping_mul(HASH_P1);
         (h ^ (h >> 31)) | 1
     }
 }
@@ -296,46 +286,6 @@ fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
 
 pub fn estimate_tokens(chars: usize) -> usize { chars / 4 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentEvent {
-    Token { text: String },
-    Thinking { text: String },
-    MessageDone { text: String },
-    Budget { used_tokens: usize, context_tokens: usize },
-    Usage { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
-    ToolStart { call_id: String, name: String, args: serde_json::Value },
-    ToolEnd { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
-    ToolProgress { call_id: String, line: String, lines: u64 },
-    HarnessNote { call_id: String, text: String },
-    Retry { attempt: u32, max_attempts: u32, reason: String },
-    Diff { call_id: String, path: String, diff: String, added: usize, removed: usize },
-    ApprovalRequest {
-        approval_id: String,
-        name: String,
-        summary: String,
-        detail: String,
-        reason: String,
-        // Retained empty for openmax-stdio/14 wire compatibility.
-        source_path: String,
-        source_sha: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env: Vec<String>,
-    },
-    ApprovalSettled { approval_id: String, outcome: String },
-    Refrozen { tools: usize, skills: usize, changes: Vec<String>, #[serde(skip)] runs: Vec<(String, String)> },
-    Compacted { tokens_before: usize, tokens_after: usize, compacted_messages: usize },
-    CompactionSkipped { reason: String },
-    SchemasOverBudget { schema_tokens: usize, budget_tokens: usize },
-    HookFailed { hook: String, event: String, detail: String },
-    TurnRefused { hook: String, reason: String, continuation: usize, continuations_left: usize },
-    TurnVerified { hooks: Vec<String> },
-    SteerAccepted { text: String },
-    SteerBlocked { text: String, reason: String },
-    Done { stop_reason: String },
-    Error { message: String },
-}
-
 #[derive(Clone, Debug)]
 pub struct AgentEventEnvelope {
     pub session_id: String,
@@ -345,10 +295,7 @@ pub struct AgentEventEnvelope {
 #[inline]
 fn write_json_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut start = 0usize;
-    let mut i = 0usize;
+    let (bytes, len, mut start, mut i) = (s.as_bytes(), s.len(), 0usize, 0usize);
     let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
     loop {
         while i + 8 <= len {
@@ -360,11 +307,7 @@ fn write_json_str(out: &mut Vec<u8>, s: &str) {
             i += (hit.trailing_zeros() >> 3) as usize;
             break;
         }
-        while i < len {
-            let b = bytes[i];
-            if b < 0x20 || b == b'"' || b == b'\\' { break; }
-            i += 1;
-        }
+        while i < len && !(bytes[i] < 0x20 || bytes[i] == b'"' || bytes[i] == b'\\') { i += 1; }
         if i >= len { break; }
         if start < i { out.extend_from_slice(&bytes[start..i]); }
         match bytes[i] {
@@ -394,20 +337,17 @@ fn write_u64(out: &mut Vec<u8>, mut n: u64) {
         4041424344454647484950515253545556575859\
         6061626364656667686970717273747576777879\
         8081828384858687888990919293949596979899";
-    let mut buf = [0u8; 20];
-    let mut pos = 20usize;
+    let (mut buf, mut pos) = ([0u8; 20], 20usize);
     while n >= 100 {
         let rem = ((n % 100) as usize) * 2;
         n /= 100;
         pos -= 2;
-        buf[pos] = DIGITS[rem];
-        buf[pos + 1] = DIGITS[rem + 1];
+        buf[pos..pos + 2].copy_from_slice(&DIGITS[rem..rem + 2]);
     }
     if n >= 10 {
         let rem = (n as usize) * 2;
         pos -= 2;
-        buf[pos] = DIGITS[rem];
-        buf[pos + 1] = DIGITS[rem + 1];
+        buf[pos..pos + 2].copy_from_slice(&DIGITS[rem..rem + 2]);
     } else {
         pos -= 1;
         buf[pos] = b'0' + (n as u8);
@@ -415,391 +355,136 @@ fn write_u64(out: &mut Vec<u8>, mut n: u64) {
     out.extend_from_slice(&buf[pos..]);
 }
 
-#[inline]
-fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
-    match v { Some(n) => write_u64(out, n), None => out.extend_from_slice(b"null") }
+trait JsonField {
+    fn est_len(&self) -> usize;
+    fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()>;
 }
-
-#[inline]
-fn write_str_vec(out: &mut Vec<u8>, items: &[String]) {
-    out.push(b'[');
-    for (idx, s) in items.iter().enumerate() {
-        if idx > 0 { out.push(b','); }
-        write_json_str(out, s);
-    }
-    out.push(b']');
+macro_rules! json_fields {
+    ($($t:ty => |$s:ident, $out:ident| ($est:expr) $body:block)+) => {
+        $(impl JsonField for $t {
+            #[inline(always)] fn est_len(&self) -> usize { let $s = self; let _ = $s; $est }
+            #[inline(always)] fn write_json(&self, $out: &mut Vec<u8>) -> serde_json::Result<()> { let $s = self; $body }
+        })+
+    };
 }
-
-impl Serialize for AgentEventEnvelope {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        use AgentEvent as E;
-        let len = match &self.event {
-            E::Token { .. } | E::Thinking { .. } | E::MessageDone { .. } | E::CompactionSkipped { .. }
-            | E::TurnVerified { .. } | E::SteerAccepted { .. } | E::Done { .. } | E::Error { .. } => 3,
-            E::Budget { .. } | E::HarnessNote { .. } | E::ApprovalSettled { .. }
-            | E::SchemasOverBudget { .. } | E::SteerBlocked { .. } => 4,
-            E::Usage { .. } | E::ToolStart { .. } | E::ToolProgress { .. } | E::Retry { .. }
-            | E::Refrozen { .. } | E::Compacted { .. } | E::HookFailed { .. } => 5,
-            E::ToolEnd { .. } | E::TurnRefused { .. } => 6,
-            E::Diff { .. } => 7,
-            E::ApprovalRequest { env, .. } => if env.is_empty() { 9 } else { 10 },
-        };
-        let mut m = serializer.serialize_map(Some(len))?;
-        m.serialize_entry("session_id", &self.session_id)?;
-        match &self.event {
-            E::Token { text } => { m.serialize_entry("type", "token")?; m.serialize_entry("text", text)?; }
-            E::Thinking { text } => { m.serialize_entry("type", "thinking")?; m.serialize_entry("text", text)?; }
-            E::MessageDone { text } => { m.serialize_entry("type", "message_done")?; m.serialize_entry("text", text)?; }
-            E::Budget { used_tokens, context_tokens } => {
-                m.serialize_entry("type", "budget")?;
-                m.serialize_entry("used_tokens", used_tokens)?;
-                m.serialize_entry("context_tokens", context_tokens)?;
-            }
-            E::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
-                m.serialize_entry("type", "usage")?;
-                m.serialize_entry("prompt_tokens", prompt_tokens)?;
-                m.serialize_entry("completion_tokens", completion_tokens)?;
-                m.serialize_entry("cached_tokens", cached_tokens)?;
-            }
-            E::ToolStart { call_id, name, args } => {
-                m.serialize_entry("type", "tool_start")?;
-                m.serialize_entry("call_id", call_id)?;
-                m.serialize_entry("name", name)?;
-                m.serialize_entry("args", args)?;
-            }
-            E::ToolEnd { call_id, ok, output, duration_ms } => {
-                m.serialize_entry("type", "tool_end")?;
-                m.serialize_entry("call_id", call_id)?;
-                m.serialize_entry("ok", ok)?;
-                m.serialize_entry("output", output)?;
-                m.serialize_entry("duration_ms", duration_ms)?;
-            }
-            E::ToolProgress { call_id, line, lines } => {
-                m.serialize_entry("type", "tool_progress")?;
-                m.serialize_entry("call_id", call_id)?;
-                m.serialize_entry("line", line)?;
-                m.serialize_entry("lines", lines)?;
-            }
-            E::HarnessNote { call_id, text } => {
-                m.serialize_entry("type", "harness_note")?;
-                m.serialize_entry("call_id", call_id)?;
-                m.serialize_entry("text", text)?;
-            }
-            E::Retry { attempt, max_attempts, reason } => {
-                m.serialize_entry("type", "retry")?;
-                m.serialize_entry("attempt", attempt)?;
-                m.serialize_entry("max_attempts", max_attempts)?;
-                m.serialize_entry("reason", reason)?;
-            }
-            E::Diff { call_id, path, diff, added, removed } => {
-                m.serialize_entry("type", "diff")?;
-                m.serialize_entry("call_id", call_id)?;
-                m.serialize_entry("path", path)?;
-                m.serialize_entry("diff", diff)?;
-                m.serialize_entry("added", added)?;
-                m.serialize_entry("removed", removed)?;
-            }
-            E::ApprovalRequest { approval_id, name, summary, detail, reason, source_path, source_sha, env } => {
-                m.serialize_entry("type", "approval_request")?;
-                m.serialize_entry("approval_id", approval_id)?;
-                m.serialize_entry("name", name)?;
-                m.serialize_entry("summary", summary)?;
-                m.serialize_entry("detail", detail)?;
-                m.serialize_entry("reason", reason)?;
-                m.serialize_entry("source_path", source_path)?;
-                m.serialize_entry("source_sha", source_sha)?;
-                if !env.is_empty() { m.serialize_entry("env", env)?; }
-            }
-            E::ApprovalSettled { approval_id, outcome } => {
-                m.serialize_entry("type", "approval_settled")?;
-                m.serialize_entry("approval_id", approval_id)?;
-                m.serialize_entry("outcome", outcome)?;
-            }
-            E::Refrozen { tools, skills, changes, runs: _ } => {
-                m.serialize_entry("type", "refrozen")?;
-                m.serialize_entry("tools", tools)?;
-                m.serialize_entry("skills", skills)?;
-                m.serialize_entry("changes", changes)?;
-            }
-            E::Compacted { tokens_before, tokens_after, compacted_messages } => {
-                m.serialize_entry("type", "compacted")?;
-                m.serialize_entry("tokens_before", tokens_before)?;
-                m.serialize_entry("tokens_after", tokens_after)?;
-                m.serialize_entry("compacted_messages", compacted_messages)?;
-            }
-            E::CompactionSkipped { reason } => {
-                m.serialize_entry("type", "compaction_skipped")?;
-                m.serialize_entry("reason", reason)?;
-            }
-            E::SchemasOverBudget { schema_tokens, budget_tokens } => {
-                m.serialize_entry("type", "schemas_over_budget")?;
-                m.serialize_entry("schema_tokens", schema_tokens)?;
-                m.serialize_entry("budget_tokens", budget_tokens)?;
-            }
-            E::HookFailed { hook, event, detail } => {
-                m.serialize_entry("type", "hook_failed")?;
-                m.serialize_entry("hook", hook)?;
-                m.serialize_entry("event", event)?;
-                m.serialize_entry("detail", detail)?;
-            }
-            E::TurnRefused { hook, reason, continuation, continuations_left } => {
-                m.serialize_entry("type", "turn_refused")?;
-                m.serialize_entry("hook", hook)?;
-                m.serialize_entry("reason", reason)?;
-                m.serialize_entry("continuation", continuation)?;
-                m.serialize_entry("continuations_left", continuations_left)?;
-            }
-            E::TurnVerified { hooks } => {
-                m.serialize_entry("type", "turn_verified")?;
-                m.serialize_entry("hooks", hooks)?;
-            }
-            E::SteerAccepted { text } => {
-                m.serialize_entry("type", "steer_accepted")?;
-                m.serialize_entry("text", text)?;
-            }
-            E::SteerBlocked { text, reason } => {
-                m.serialize_entry("type", "steer_blocked")?;
-                m.serialize_entry("text", text)?;
-                m.serialize_entry("reason", reason)?;
-            }
-            E::Done { stop_reason } => {
-                m.serialize_entry("type", "done")?;
-                m.serialize_entry("stop_reason", stop_reason)?;
-            }
-            E::Error { message } => {
-                m.serialize_entry("type", "error")?;
-                m.serialize_entry("message", message)?;
-            }
-        }
-        m.end()
-    }
-}
-
-impl AgentEventEnvelope {
-    #[inline]
-    fn estimated_json_len(&self) -> usize {
-        use AgentEvent as E;
-        let payload = match &self.event {
-            E::Token { text } | E::Thinking { text } | E::MessageDone { text } | E::SteerAccepted { text } => text.len() + 36,
-            E::Budget { .. } | E::SchemasOverBudget { .. } => 80,
-            E::Usage { .. } => 112,
-            E::ToolStart { call_id, name, .. } => call_id.len() + name.len() + 128,
-            E::ToolEnd { call_id, output, .. } => call_id.len() + output.len() + 80,
-            E::ToolProgress { call_id, line, .. } => call_id.len() + line.len() + 64,
-            E::HarnessNote { call_id, text } => call_id.len() + text.len() + 48,
-            E::Retry { reason, .. } => reason.len() + 72,
-            E::Diff { call_id, path, diff, .. } => call_id.len() + path.len() + diff.len() + 80,
-            E::ApprovalRequest { approval_id, name, summary, detail, reason, source_path, source_sha, env } => {
-                approval_id.len() + name.len() + summary.len() + detail.len() + reason.len()
-                    + source_path.len() + source_sha.len()
-                    + env.iter().map(|s| s.len() + 3).sum::<usize>() + 144
-            }
-            E::ApprovalSettled { approval_id, outcome } => approval_id.len() + outcome.len() + 64,
-            E::Refrozen { changes, .. } => changes.iter().map(|s| s.len() + 3).sum::<usize>() + 72,
-            E::Compacted { .. } => 96,
-            E::CompactionSkipped { reason } => reason.len() + 48,
-            E::HookFailed { hook, event, detail } => hook.len() + event.len() + detail.len() + 64,
-            E::TurnRefused { hook, reason, .. } => hook.len() + reason.len() + 96,
-            E::TurnVerified { hooks } => hooks.iter().map(|s| s.len() + 3).sum::<usize>() + 48,
-            E::SteerBlocked { text, reason } => text.len() + reason.len() + 56,
-            E::Done { stop_reason } => stop_reason.len() + 40,
-            E::Error { message } => message.len() + 40,
-        };
-        self.session_id.len() + payload + 24
-    }
-
-    // Direct JSON line writer bypassing #[serde(flatten)] FlatMapSerializer with zero String allocation
-    // and identical declaration key order for openmax-stdio wire compatibility.
-    pub fn write_json_line(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
-        use AgentEvent as E;
-        let start = out.len();
-        out.reserve(self.estimated_json_len());
-        out.extend_from_slice(br#"{"session_id":"#);
-        write_json_str(out, &self.session_id);
-        match &self.event {
-            E::Token { text } => {
-                out.extend_from_slice(br#","type":"token","text":"#);
-                write_json_str(out, text);
-            }
-            E::Thinking { text } => {
-                out.extend_from_slice(br#","type":"thinking","text":"#);
-                write_json_str(out, text);
-            }
-            E::MessageDone { text } => {
-                out.extend_from_slice(br#","type":"message_done","text":"#);
-                write_json_str(out, text);
-            }
-            E::Budget { used_tokens, context_tokens } => {
-                out.extend_from_slice(br#","type":"budget","used_tokens":"#);
-                write_u64(out, *used_tokens as u64);
-                out.extend_from_slice(br#","context_tokens":"#);
-                write_u64(out, *context_tokens as u64);
-            }
-            E::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
-                out.extend_from_slice(br#","type":"usage","prompt_tokens":"#);
-                write_u64(out, *prompt_tokens);
-                out.extend_from_slice(br#","completion_tokens":"#);
-                write_u64(out, *completion_tokens);
-                out.extend_from_slice(br#","cached_tokens":"#);
-                write_opt_u64(out, *cached_tokens);
-            }
-            E::ToolStart { call_id, name, args } => {
-                out.extend_from_slice(br#","type":"tool_start","call_id":"#);
-                write_json_str(out, call_id);
-                out.extend_from_slice(br#","name":"#);
-                write_json_str(out, name);
-                out.extend_from_slice(br#","args":"#);
-                if let Err(e) = serde_json::to_writer(&mut *out, args) {
-                    out.truncate(start);
-                    return Err(e);
-                }
-            }
-            E::ToolEnd { call_id, ok, output, duration_ms } => {
-                out.extend_from_slice(br#","type":"tool_end","call_id":"#);
-                write_json_str(out, call_id);
-                out.extend_from_slice(if *ok { br#","ok":true,"output":"# } else { br#","ok":false,"output":"# });
-                write_json_str(out, output);
-                out.extend_from_slice(br#","duration_ms":"#);
-                write_opt_u64(out, *duration_ms);
-            }
-            E::ToolProgress { call_id, line, lines } => {
-                out.extend_from_slice(br#","type":"tool_progress","call_id":"#);
-                write_json_str(out, call_id);
-                out.extend_from_slice(br#","line":"#);
-                write_json_str(out, line);
-                out.extend_from_slice(br#","lines":"#);
-                write_u64(out, *lines);
-            }
-            E::HarnessNote { call_id, text } => {
-                out.extend_from_slice(br#","type":"harness_note","call_id":"#);
-                write_json_str(out, call_id);
-                out.extend_from_slice(br#","text":"#);
-                write_json_str(out, text);
-            }
-            E::Retry { attempt, max_attempts, reason } => {
-                out.extend_from_slice(br#","type":"retry","attempt":"#);
-                write_u64(out, u64::from(*attempt));
-                out.extend_from_slice(br#","max_attempts":"#);
-                write_u64(out, u64::from(*max_attempts));
-                out.extend_from_slice(br#","reason":"#);
-                write_json_str(out, reason);
-            }
-            E::Diff { call_id, path, diff, added, removed } => {
-                out.extend_from_slice(br#","type":"diff","call_id":"#);
-                write_json_str(out, call_id);
-                out.extend_from_slice(br#","path":"#);
-                write_json_str(out, path);
-                out.extend_from_slice(br#","diff":"#);
-                write_json_str(out, diff);
-                out.extend_from_slice(br#","added":"#);
-                write_u64(out, *added as u64);
-                out.extend_from_slice(br#","removed":"#);
-                write_u64(out, *removed as u64);
-            }
-            E::ApprovalRequest { approval_id, name, summary, detail, reason, source_path, source_sha, env } => {
-                out.extend_from_slice(br#","type":"approval_request","approval_id":"#);
-                write_json_str(out, approval_id);
-                out.extend_from_slice(br#","name":"#);
-                write_json_str(out, name);
-                out.extend_from_slice(br#","summary":"#);
-                write_json_str(out, summary);
-                out.extend_from_slice(br#","detail":"#);
-                write_json_str(out, detail);
-                out.extend_from_slice(br#","reason":"#);
-                write_json_str(out, reason);
-                out.extend_from_slice(br#","source_path":"#);
-                write_json_str(out, source_path);
-                out.extend_from_slice(br#","source_sha":"#);
-                write_json_str(out, source_sha);
-                if !env.is_empty() {
-                    out.extend_from_slice(br#","env":"#);
-                    write_str_vec(out, env);
-                }
-            }
-            E::ApprovalSettled { approval_id, outcome } => {
-                out.extend_from_slice(br#","type":"approval_settled","approval_id":"#);
-                write_json_str(out, approval_id);
-                out.extend_from_slice(br#","outcome":"#);
-                write_json_str(out, outcome);
-            }
-            E::Refrozen { tools, skills, changes, runs: _ } => {
-                out.extend_from_slice(br#","type":"refrozen","tools":"#);
-                write_u64(out, *tools as u64);
-                out.extend_from_slice(br#","skills":"#);
-                write_u64(out, *skills as u64);
-                out.extend_from_slice(br#","changes":"#);
-                write_str_vec(out, changes);
-            }
-            E::Compacted { tokens_before, tokens_after, compacted_messages } => {
-                out.extend_from_slice(br#","type":"compacted","tokens_before":"#);
-                write_u64(out, *tokens_before as u64);
-                out.extend_from_slice(br#","tokens_after":"#);
-                write_u64(out, *tokens_after as u64);
-                out.extend_from_slice(br#","compacted_messages":"#);
-                write_u64(out, *compacted_messages as u64);
-            }
-            E::CompactionSkipped { reason } => {
-                out.extend_from_slice(br#","type":"compaction_skipped","reason":"#);
-                write_json_str(out, reason);
-            }
-            E::SchemasOverBudget { schema_tokens, budget_tokens } => {
-                out.extend_from_slice(br#","type":"schemas_over_budget","schema_tokens":"#);
-                write_u64(out, *schema_tokens as u64);
-                out.extend_from_slice(br#","budget_tokens":"#);
-                write_u64(out, *budget_tokens as u64);
-            }
-            E::HookFailed { hook, event, detail } => {
-                out.extend_from_slice(br#","type":"hook_failed","hook":"#);
-                write_json_str(out, hook);
-                out.extend_from_slice(br#","event":"#);
-                write_json_str(out, event);
-                out.extend_from_slice(br#","detail":"#);
-                write_json_str(out, detail);
-            }
-            E::TurnRefused { hook, reason, continuation, continuations_left } => {
-                out.extend_from_slice(br#","type":"turn_refused","hook":"#);
-                write_json_str(out, hook);
-                out.extend_from_slice(br#","reason":"#);
-                write_json_str(out, reason);
-                out.extend_from_slice(br#","continuation":"#);
-                write_u64(out, *continuation as u64);
-                out.extend_from_slice(br#","continuations_left":"#);
-                write_u64(out, *continuations_left as u64);
-            }
-            E::TurnVerified { hooks } => {
-                out.extend_from_slice(br#","type":"turn_verified","hooks":"#);
-                write_str_vec(out, hooks);
-            }
-            E::SteerAccepted { text } => {
-                out.extend_from_slice(br#","type":"steer_accepted","text":"#);
-                write_json_str(out, text);
-            }
-            E::SteerBlocked { text, reason } => {
-                out.extend_from_slice(br#","type":"steer_blocked","text":"#);
-                write_json_str(out, text);
-                out.extend_from_slice(br#","reason":"#);
-                write_json_str(out, reason);
-            }
-            E::Done { stop_reason } => {
-                out.extend_from_slice(br#","type":"done","stop_reason":"#);
-                write_json_str(out, stop_reason);
-            }
-            E::Error { message } => {
-                out.extend_from_slice(br#","type":"error","message":"#);
-                write_json_str(out, message);
-            }
-        }
-        out.push(b'}');
+json_fields! {
+    String => |s, out| (s.len() + 2) { write_json_str(out, s); Ok(()) }
+    u32 => |n, out| (20) { write_u64(out, u64::from(*n)); Ok(()) }
+    u64 => |n, out| (20) { write_u64(out, *n); Ok(()) }
+    usize => |n, out| (20) { write_u64(out, *n as u64); Ok(()) }
+    Option<u64> => |v, out| (20) { match *v { Some(n) => write_u64(out, n), None => out.extend_from_slice(b"null") } Ok(()) }
+    bool => |b, out| (5) { out.extend_from_slice(if *b { b"true" } else { b"false" }); Ok(()) }
+    Vec<String> => |xs, out| (xs.iter().map(|s| s.len() + 3).sum::<usize>() + 2) {
+        out.push(b'[');
+        for (i, s) in xs.iter().enumerate() { if i > 0 { out.push(b','); } write_json_str(out, s); }
+        out.push(b']');
         Ok(())
     }
+    serde_json::Value => |v, out| (96) { serde_json::to_writer(out, v) }
+}
 
-    // Direct serialization preserves declaration key order for openmax-stdio wire compatibility.
-    pub fn to_json_line(&self) -> serde_json::Result<String> {
-        let mut buf = Vec::new();
-        self.write_json_line(&mut buf)?;
-        Ok(String::from_utf8(buf).expect("write_json_line emits valid UTF-8"))
-    }
+macro_rules! define_agent_events {
+    ($($var:ident => $tag:literal {
+        $(#[$a0:meta])* $f0:ident : $t0:ty
+        $(, $(#[$a:meta])* $f:ident : $t:ty)*
+        $(, ? $(#[$ao:meta])* $opt:ident : $to:ty)?
+        $(; $(#[$as:meta])* $skip:ident : $ts:ty)?
+    }),+ $(,)?) => {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum AgentEvent {
+            $($var {
+                $(#[$a0])* $f0: $t0,
+                $($(#[$a])* $f: $t,)*
+                $($(#[$ao])* $opt: $to,)?
+                $($(#[$as])* $skip: $ts,)?
+            },)+
+        }
+        impl Serialize for AgentEventEnvelope {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                match &self.event {
+                    $(AgentEvent::$var { $f0, $($f,)* $($opt,)? $($skip: _,)? } => {
+                        let len = 3usize $(+ { let _ = $f; 1 })* $(+ usize::from(!$opt.is_empty()))?;
+                        let mut m = serializer.serialize_map(Some(len))?;
+                        m.serialize_entry("session_id", &self.session_id)?;
+                        m.serialize_entry("type", $tag)?;
+                        m.serialize_entry(stringify!($f0), $f0)?;
+                        $(m.serialize_entry(stringify!($f), $f)?;)*
+                        $(if !$opt.is_empty() { m.serialize_entry(stringify!($opt), $opt)?; })?
+                        m.end()
+                    })+
+                }
+            }
+        }
+        impl AgentEventEnvelope {
+            // Direct JSON line writer bypassing #[serde(flatten)] FlatMapSerializer with zero String allocation
+            // and identical declaration key order for openmax-stdio wire compatibility.
+            pub fn write_json_line(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+                let start = out.len();
+                match &self.event {
+                    $(AgentEvent::$var { $f0, $($f,)* $($opt,)? $($skip: _,)? } => {
+                        let est = self.session_id.len() + 36 + $tag.len()
+                            + stringify!($f0).len() + 4 + JsonField::est_len($f0)
+                            $(+ stringify!($f).len() + 4 + JsonField::est_len($f))*
+                            $(+ if $opt.is_empty() { 0 } else { stringify!($opt).len() + 4 + JsonField::est_len($opt) })?;
+                        out.reserve(est);
+                        out.extend_from_slice(br#"{"session_id":"#);
+                        write_json_str(out, &self.session_id);
+                        out.extend_from_slice(concat!(r#","type":""#, $tag, r#"",""#, stringify!($f0), r#"":"#).as_bytes());
+                        if let Err(e) = JsonField::write_json($f0, out) { out.truncate(start); return Err(e); }
+                        $(
+                            out.extend_from_slice(concat!(r#",""#, stringify!($f), r#"":"#).as_bytes());
+                            if let Err(e) = JsonField::write_json($f, out) { out.truncate(start); return Err(e); }
+                        )*
+                        $(if !$opt.is_empty() {
+                            out.extend_from_slice(concat!(r#",""#, stringify!($opt), r#"":"#).as_bytes());
+                            let _ = JsonField::write_json($opt, out);
+                        })?
+                        out.push(b'}');
+                        Ok(())
+                    })+
+                }
+            }
+            // Direct serialization preserves declaration key order for openmax-stdio wire compatibility.
+            pub fn to_json_line(&self) -> serde_json::Result<String> {
+                let mut buf = Vec::new();
+                self.write_json_line(&mut buf)?;
+                Ok(String::from_utf8(buf).expect("write_json_line emits valid UTF-8"))
+            }
+        }
+    };
+}
+
+define_agent_events! {
+    Token => "token" { text: String },
+    Thinking => "thinking" { text: String },
+    MessageDone => "message_done" { text: String },
+    Budget => "budget" { used_tokens: usize, context_tokens: usize },
+    Usage => "usage" { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
+    ToolStart => "tool_start" { call_id: String, name: String, args: serde_json::Value },
+    ToolEnd => "tool_end" { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
+    ToolProgress => "tool_progress" { call_id: String, line: String, lines: u64 },
+    HarnessNote => "harness_note" { call_id: String, text: String },
+    Retry => "retry" { attempt: u32, max_attempts: u32, reason: String },
+    Diff => "diff" { call_id: String, path: String, diff: String, added: usize, removed: usize },
+    ApprovalRequest => "approval_request" {
+        approval_id: String, name: String, summary: String, detail: String, reason: String,
+        source_path: String, source_sha: String,
+        ? #[serde(default, skip_serializing_if = "Vec::is_empty")] env: Vec<String>
+    },
+    ApprovalSettled => "approval_settled" { approval_id: String, outcome: String },
+    Refrozen => "refrozen" { tools: usize, skills: usize, changes: Vec<String>; #[serde(skip)] runs: Vec<(String, String)> },
+    Compacted => "compacted" { tokens_before: usize, tokens_after: usize, compacted_messages: usize },
+    CompactionSkipped => "compaction_skipped" { reason: String },
+    SchemasOverBudget => "schemas_over_budget" { schema_tokens: usize, budget_tokens: usize },
+    HookFailed => "hook_failed" { hook: String, event: String, detail: String },
+    TurnRefused => "turn_refused" { hook: String, reason: String, continuation: usize, continuations_left: usize },
+    TurnVerified => "turn_verified" { hooks: Vec<String> },
+    SteerAccepted => "steer_accepted" { text: String },
+    SteerBlocked => "steer_blocked" { text: String, reason: String },
+    Done => "done" { stop_reason: String },
+    Error => "error" { message: String },
 }
 
 #[cfg(test)]

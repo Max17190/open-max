@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::Path;
 use std::rc::Rc;
@@ -7,6 +8,7 @@ use crate::sessions;
 use crate::state::Core;
 use crate::text::{ceil_char_boundary, floor_char_boundary};
 use crate::types::estimate_tokens;
+use crate::util::{plural, truncate_bytes};
 const DEFAULT_K: usize = 8;
 const DEFAULT_BUDGET_TOKENS: usize = 2_000;
 const MAX_K: usize = 50;
@@ -20,12 +22,7 @@ const PAGE_OVERLAP: usize = 200;
 const EPISODE_COV_P: f64 = 0.5;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.4;
-const STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
-    "had", "has", "have", "how", "i", "if", "in", "is", "it", "of", "on", "or", "our", "so",
-    "that", "the", "then", "this", "to", "was", "we", "were", "what", "when", "where", "which",
-    "who", "why", "will", "with", "you",
-];
+const STOPWORDS: &str = "a an and are as at be but by did do does for from had has have how i if in is it of on or our so that the then this to was we were what when where which who why will with you";
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RecallHit {
     pub score: f64,
@@ -60,6 +57,7 @@ pub struct RecallReport {
     pub elapsed_ms: u128,
 }
 fn usize_is_zero(n: &usize) -> bool { *n == 0 }
+#[derive(Clone)]
 struct Chunk {
     kind: &'static str,
     role: Option<Cow<'static, str>>,
@@ -70,6 +68,11 @@ struct Chunk {
     line: Option<usize>,
     text: String,
     paths: Vec<String>,
+}
+impl Chunk {
+    fn new(kind: &'static str, age_hours: u64, source: Rc<str>) -> Self {
+        Self { kind, role: None, session: None, title: None, age_hours, source, line: None, text: String::new(), paths: Vec::new() }
+    }
 }
 struct Query {
     terms: Vec<String>,
@@ -86,41 +89,37 @@ fn parse_query(raw: &str) -> Result<Query, String> {
     let (mut clamped, mut terms, mut path_filters, mut session_filters) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut k, mut budget, mut excerpt) = (DEFAULT_K, DEFAULT_BUDGET_TOKENS, EXCERPT_CHARS);
     for word in raw.split_whitespace() {
-        if let Some(p) = word.strip_prefix("path:") {
-            if !p.is_empty() { path_filters.push(p.to_lowercase()); }
-        } else if let Some(s) = word.strip_prefix("session:") {
-            if !s.is_empty() { session_filters.push(s.to_lowercase()); }
+        if let Some((v, dst)) = [("path:", &mut path_filters), ("session:", &mut session_filters)]
+            .into_iter().find_map(|(p, d)| word.strip_prefix(p).map(|v| (v, d)))
+        {
+            if !v.is_empty() { dst.push(v.to_lowercase()); }
         } else if let Some((tag, n, dst)) = [("k:", &mut k), ("budget:", &mut budget), ("excerpt:", &mut excerpt)]
             .into_iter().find_map(|(tag, dst)| word.strip_prefix(tag).map(|n| (tag, n, dst)))
         {
-            *dst = n.parse::<usize>().map_err(|_| format!("{tag} wants a number, got '{n}'"))?;
+            *dst = n.parse().map_err(|_| format!("{tag} wants a number, got '{n}'"))?;
         } else {
-            for tok in tokenize(word) {
-                if !terms.contains(&tok) { terms.push(tok); }
-            }
+            for_each_token(word, |tok| if !terms.iter().any(|t| t == tok) { terms.push(tok.to_owned()); });
         }
     }
-    let content: Vec<_> = terms.iter().filter(|t| !STOPWORDS.contains(&t.as_str())).cloned().collect();
-    if !content.is_empty() { terms = content; }
+    if terms.iter().any(|t| !STOPWORDS.split(' ').any(|s| s == t)) {
+        terms.retain(|t| !STOPWORDS.split(' ').any(|s| s == t));
+    }
     if terms.is_empty() && path_filters.is_empty() && session_filters.is_empty() {
         return Err("recall wants search terms, e.g. openmax --recall \"deploy port path:infra/\"".into());
     }
-    let mut clamp = |knob: &'static str, requested: usize, low: usize, high: usize| {
+    let mut clamp = |knob, requested: usize, low, high| {
         let applied = requested.clamp(low, high);
         if applied != requested { clamped.push(Clamp { knob, requested, applied }); }
         applied
     };
     Ok(Query {
         terms, path_filters, session_filters,
-        k: clamp("k", k, 1, MAX_K),
-        budget_tokens: clamp("budget", budget, 100, MAX_BUDGET_TOKENS),
-        excerpt_chars: clamp("excerpt", excerpt, 120, PAGE_CHARS),
-        clamped,
+        k: clamp("k", k, 1, MAX_K), budget_tokens: clamp("budget", budget, 100, MAX_BUDGET_TOKENS),
+        excerpt_chars: clamp("excerpt", excerpt, 120, PAGE_CHARS), clamped,
     })
 }
 const ASCII_CLASS: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut b = 0usize;
+    let (mut t, mut b) = ([0u8; 256], 0usize);
     while b < 256 {
         t[b] = if b >= 0x80 {
             4
@@ -138,68 +137,55 @@ const ASCII_CLASS: [u8; 256] = {
 // Higher rank = rarer in English/code logs => fewer SIMD false hits in `find_ci`.
 const BYTE_RARITY: [u8; 256] = {
     let mut t = [15u8; 256];
-    t[b' ' as usize] = 1;
-    t[b'e' as usize] = 2; t[b'E' as usize] = 2;
-    let common = b"taoinshr";
-    let mut i = 0;
-    while i < common.len() {
-        let c = common[i];
-        t[c as usize] = 3; t[(c - 32) as usize] = 3;
-        i += 1;
-    }
-    t[b'/' as usize] = 4;
-    let med = b"ldcum";
-    let mut i = 0;
-    while i < med.len() {
-        let c = med[i];
-        t[c as usize] = 5; t[(c - 32) as usize] = 5;
-        i += 1;
-    }
-    t[b'.' as usize] = 6; t[b',' as usize] = 6; t[b':' as usize] = 6; t[b';' as usize] = 6;
-    let mid = b"pfgwyb";
-    let mut i = 0;
-    while i < mid.len() {
-        let c = mid[i];
-        t[c as usize] = 7; t[(c - 32) as usize] = 7;
-        i += 1;
-    }
-    t[b'_' as usize] = 10; t[b'-' as usize] = 9;
-    let rare = b"vk";
-    let mut i = 0;
-    while i < rare.len() {
-        let c = rare[i];
-        t[c as usize] = 11; t[(c - 32) as usize] = 11;
-        i += 1;
-    }
-    let mut d = b'0';
-    while d <= b'9' { t[d as usize] = 12; d += 1; }
-    let vrare = b"xjqz";
-    let mut i = 0;
-    while i < vrare.len() {
-        let c = vrare[i];
-        t[c as usize] = 14; t[(c - 32) as usize] = 14;
-        i += 1;
+    let groups: &[(&[u8], u8)] = &[
+        (b" ", 1), (b"e", 2), (b"taoinshr", 3), (b"/", 4), (b"ldcum", 5), (b".,:;", 6),
+        (b"pfgwyb", 7), (b"-", 9), (b"_", 10), (b"vk", 11), (b"0123456789", 12), (b"xjqz", 14),
+    ];
+    let mut g = 0;
+    while g < groups.len() {
+        let (bs, rank) = groups[g];
+        let mut i = 0;
+        while i < bs.len() {
+            let c = bs[i];
+            t[c as usize] = rank;
+            if c.is_ascii_lowercase() {
+                t[(c - 32) as usize] = rank;
+            }
+            i += 1;
+        }
+        g += 1;
     }
     t
 };
+#[cold]
+fn scan_unicode_tail(text: &str, mut i: usize) -> usize {
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        match ASCII_CLASS[bytes[i] as usize] {
+            0 => break,
+            4 => {
+                let next = text[i..].chars().next().unwrap();
+                if !next.is_alphanumeric() { break; }
+                i += next.len_utf8();
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+#[cold]
 fn emit_unicode_segment(seg: &str, emit: &mut impl FnMut(&str)) {
     if seg.len() < 2 { return; }
-    let mut run = [('\0', 0usize); 64];
-    let mut run_len = 0usize;
-    let mut end_byte = seg.len();
+    let (mut run, mut run_len, mut end_byte) = ([('\0', 0usize); 64], 0usize, seg.len());
     for (idx, ch) in seg.char_indices() {
-        if run_len == 64 {
-            end_byte = idx;
-            break;
-        }
+        if run_len == 64 { end_byte = idx; break; }
         run[run_len] = (ch, idx);
         run_len += 1;
     }
     if run_len < 2 { return; }
     let run = &run[..run_len];
     let whole = seg[..end_byte].to_lowercase();
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0usize;
+    let (mut parts, mut start) = (Vec::<String>::new(), 0usize);
     for i in 1..run_len {
         let (prev, cur) = (run[i - 1].0, run[i].0);
         let boundary = (cur.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()))
@@ -209,42 +195,31 @@ fn emit_unicode_segment(seg: &str, emit: &mut impl FnMut(&str)) {
             start = i;
         }
     }
-    if start > 0 && run_len - start >= 2 { parts.push(seg[run[start].1..end_byte].to_lowercase()); }
+    if start > 0 && run_len - start >= 2 {
+        parts.push(seg[run[start].1..end_byte].to_lowercase());
+    }
     if !parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str())) {
         emit(&whole);
     }
     for p in &parts { emit(p); }
 }
 fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut lower_buf = [0u8; 64];
-    while i < len {
+    let (bytes, len, mut i, mut lower_buf) = (text.as_bytes(), text.len(), 0usize, [0u8; 64]);
+    'outer: while i < len {
         while i < len && ASCII_CLASS[bytes[i] as usize] == 0 { i += 1; }
         if i >= len { break; }
         let c0 = ASCII_CLASS[bytes[i] as usize];
+        let seg_start = i;
         if c0 == 4 {
             let ch = text[i..].chars().next().unwrap();
-            if !ch.is_alphanumeric() { i += ch.len_utf8(); continue; }
-            let seg_start = i;
             i += ch.len_utf8();
-            while i < len {
-                let cls = ASCII_CLASS[bytes[i] as usize];
-                if cls == 0 { break; }
-                if cls == 4 {
-                    let next = text[i..].chars().next().unwrap();
-                    if !next.is_alphanumeric() { break; }
-                    i += next.len_utf8();
-                } else { i += 1; }
+            if ch.is_alphanumeric() {
+                i = scan_unicode_tail(text, i);
+                emit_unicode_segment(&text[seg_start..i], &mut emit);
             }
-            emit_unicode_segment(&text[seg_start..i], &mut emit);
             continue;
         }
-        let seg_start = i;
-        let first_upper = c0 == 2;
-        let mut cls_after = 0u8;
-        let mut is_unicode = false;
+        let (first_upper, mut cls_after) = (c0 == 2, 0u8);
         i += 1;
         while i < len {
             let cls = ASCII_CLASS[bytes[i] as usize];
@@ -252,31 +227,18 @@ fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
             if cls == 4 {
                 let next = text[i..].chars().next().unwrap();
                 if next.is_alphanumeric() {
-                    is_unicode = true;
-                    i += next.len_utf8();
-                    while i < len {
-                        let cls2 = ASCII_CLASS[bytes[i] as usize];
-                        if cls2 == 0 { break; }
-                        if cls2 == 4 {
-                            let c2 = text[i..].chars().next().unwrap();
-                            if !c2.is_alphanumeric() { break; }
-                            i += c2.len_utf8();
-                        } else { i += 1; }
-                    }
+                    i = scan_unicode_tail(text, i + next.len_utf8());
+                    emit_unicode_segment(&text[seg_start..i], &mut emit);
+                    continue 'outer;
                 }
                 break;
             }
             cls_after |= cls;
             i += 1;
         }
-        if is_unicode {
-            emit_unicode_segment(&text[seg_start..i], &mut emit);
-            continue;
-        }
-        let has_upper_after = (cls_after & 2) != 0;
         let seg_len = i - seg_start;
         if seg_len < 2 { continue; }
-        let tok_len = seg_len.min(64);
+        let (tok_len, has_upper_after) = (seg_len.min(64), (cls_after & 2) != 0);
         if !first_upper && !has_upper_after {
             emit(&text[seg_start..seg_start + tok_len]);
             continue;
@@ -292,15 +254,11 @@ fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
             *dst = b.to_ascii_lowercase();
         }
         let whole = std::str::from_utf8(&lower_buf[..tok_len]).unwrap();
-        let mut part_ranges = [(0u8, 0u8); 32];
-        let mut n_parts = 0usize;
-        let mut start = 0usize;
+        let (mut part_ranges, mut n_parts, mut start) = ([(0u8, 0u8); 32], 0usize, 0usize);
         for j in 1..tok_len {
             let (prev, cur) = (run[j - 1], run[j]);
             let boundary = (cur.is_ascii_uppercase() && (prev.is_ascii_lowercase() || prev.is_ascii_digit()))
-                || (prev.is_ascii_uppercase()
-                    && cur.is_ascii_uppercase()
-                    && run.get(j + 1).is_some_and(u8::is_ascii_lowercase));
+                || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && run.get(j + 1).is_some_and(u8::is_ascii_lowercase));
             if boundary {
                 if j - start >= 2 {
                     part_ranges[n_parts] = (start as u8, j as u8);
@@ -313,14 +271,15 @@ fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
             part_ranges[n_parts] = (start as u8, tok_len as u8);
             n_parts += 1;
         }
-        let suppress_whole = part_ranges[..n_parts].iter().any(|&(a, b)| {
+        let suppress = part_ranges[..n_parts].iter().any(|&(a, b)| {
             let (a, b) = (a as usize, b as usize);
             (b - a) >= 5 && lower_buf[..tok_len].starts_with(&lower_buf[a..b])
         });
-        if !suppress_whole { emit(whole); }
+        if !suppress { emit(whole); }
         for &(a, b) in &part_ranges[..n_parts] { emit(&whole[a as usize..b as usize]); }
     }
 }
+#[cfg(test)]
 fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for_each_token(text, |tok| out.push(tok.to_owned()));
@@ -453,12 +412,6 @@ fn pages(text: &str) -> Vec<&str> {
     for_each_page(text, |p| out.push(p));
     out
 }
-fn bounded_slice(text: &str) -> &str {
-    if text.len() <= MAX_CHUNK_BYTES { text } else { &text[..floor_char_boundary(text, MAX_CHUNK_BYTES)] }
-}
-fn bounded(text: String) -> String {
-    if text.len() <= MAX_CHUNK_BYTES { text } else { text[..floor_char_boundary(&text, MAX_CHUNK_BYTES)].to_string() }
-}
 #[derive(serde::Deserialize)]
 struct RecallToolFn<'a> {
     #[serde(borrow)]
@@ -485,161 +438,134 @@ struct RecallMsg<'a> {
     reasoning: Option<Cow<'a, str>>,
 }
 fn role_cow(role: &str) -> Cow<'static, str> {
-    match role {
-        "user" => Cow::Borrowed("user"),
-        "assistant" => Cow::Borrowed("assistant"),
-        "tool" => Cow::Borrowed("tool"),
-        "system" => Cow::Borrowed("system"),
-        other => Cow::Owned(other.to_owned()),
-    }
+    ["user", "assistant", "tool", "system"]
+        .into_iter()
+        .find(|&r| r == role)
+        .map_or_else(|| Cow::Owned(role.to_owned()), Cow::Borrowed)
 }
-fn read_bounded_file(path: &Path, io_budget: usize, buf: &mut Vec<u8>) -> Option<bool> {
+fn scan_jsonl(
+    source: &str, io_budget: usize, buf: &mut Vec<u8>,
+    any_file: &mut bool, cut: &mut bool, mut on_line: impl FnMut(usize, &[u8], &Rc<str>) -> bool,
+) {
     buf.clear();
-    let file = std::fs::File::open(path).ok()?;
-    file.take(io_budget as u64 + 1).read_to_end(buf).ok()?;
-    let tail_cut = buf.len() > io_budget;
-    if tail_cut { buf.truncate(io_budget); }
-    Some(tail_cut)
-}
-fn for_each_jsonl_line(buf: &[u8], mut f: impl FnMut(usize, &[u8]) -> bool) {
-    let mut start = 0usize;
-    let mut line_no = 0usize;
+    let Ok(file) = std::fs::File::open(source) else { return };
+    if file.take(io_budget as u64 + 1).read_to_end(buf).is_err() {
+        return;
+    }
+    *any_file = true;
+    if buf.len() > io_budget {
+        buf.truncate(io_budget);
+        *cut = true;
+    }
+    let src: Rc<str> = Rc::from(source);
+    let (mut start, mut line_no) = (0usize, 0usize);
+    let mut step = |raw: &[u8]| {
+        line_no += 1;
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        line.trim_ascii().is_empty() || on_line(line_no, line, &src)
+    };
     for nl in memchr::memchr_iter(b'\n', buf) {
-        line_no += 1;
-        let mut line = &buf[start..nl];
-        if let Some(s) = line.strip_suffix(b"\r") { line = s; }
+        let ok = step(&buf[start..nl]);
         start = nl + 1;
-        if !line.trim_ascii().is_empty() && !f(line_no, line) { return; }
+        if !ok { return; }
     }
-    if start < buf.len() {
-        line_no += 1;
-        let mut line = &buf[start..];
-        if let Some(s) = line.strip_suffix(b"\r") { line = s; }
-        if !line.trim_ascii().is_empty() { let _ = f(line_no, line); }
-    }
+    if start < buf.len() { let _ = step(&buf[start..]); }
+}
+fn push_pages(chunks: &mut Vec<Chunk>, text: &str, base: Chunk) {
+    for_each_page(text, |page| chunks.push(Chunk { text: page.into(), ..base.clone() }));
 }
 fn message_recall_text<'a>(m: &'a RecallMsg<'a>) -> Option<Cow<'a, str>> {
     let content = m.content.as_deref().filter(|s| !s.trim().is_empty());
     let calls = m.tool_calls.as_deref().unwrap_or(&[]);
     let thought = m.reasoning_content.as_deref().or(m.reasoning.as_deref()).map(str::trim).filter(|s| !s.is_empty());
-    if calls.is_empty() && thought.is_none() {
-        return content.map(Cow::Borrowed);
-    }
-    let cap = content.map_or(0, |s| s.len() + 1)
-        + calls.iter().map(|c| c.function.name.len() + c.function.arguments.len() + 10).sum::<usize>()
-        + thought.map_or(0, |t| t.len() + 12);
-    let mut out = String::with_capacity(cap);
+    if calls.is_empty() && thought.is_none() { return content.map(Cow::Borrowed); }
+    let mut out = String::with_capacity(
+        content.map_or(0, |s| s.len() + 1)
+            + calls.iter().map(|c| c.function.name.len() + c.function.arguments.len() + 10).sum::<usize>()
+            + thought.map_or(0, |t| t.len() + 12),
+    );
     if let Some(s) = content { out.push_str(s); }
     for c in calls {
         if !out.is_empty() { out.push('\n'); }
-        out.push_str("[call ");
-        out.push_str(&c.function.name);
-        out.push_str("] ");
-        out.push_str(&c.function.arguments);
+        let _ = write!(out, "[call {}] {}", c.function.name, c.function.arguments);
     }
     if let Some(t) = thought {
         if !out.is_empty() { out.push('\n'); }
-        out.push_str("[thought] ");
-        out.push_str(t);
+        let _ = write!(out, "[thought] {t}");
     }
     (!out.is_empty()).then_some(Cow::Owned(out))
 }
+#[derive(Default)]
 struct Collected { chunks: Vec<Chunk>, scanned: usize, skipped: usize, partial: usize, unreadable: usize, bytes: usize }
 fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usize, session_filters: &[String]) -> Collected {
     let hours = |ts: u64| now.saturating_sub(ts) / 3600;
-    let (mut chunks, mut bytes, root) = (Vec::new(), 0usize, project_root.display().to_string());
-    let mut read_buf = Vec::new();
+    let (mut col, mut read_buf) = (Collected::default(), Vec::new());
     let mem_cap = if session_filters.is_empty() { scan_ceiling.min(MEMORY_SCAN_BYTES) } else { 0 };
     let mem_dir = project_root.join(crate::memory::MEMORY_DIR);
     if let Some((mem_root, rd)) = crate::memory::project_memory_dir(project_root)
         .and_then(|(r, d)| std::fs::read_dir(d).ok().map(|rd| (r, rd)))
     {
         for entry in rd.flatten() {
-            if bytes >= mem_cap { break; }
+            if col.bytes >= mem_cap { break; }
             let path = entry.path();
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") || name.starts_with('.') { continue; }
-            let Some(target) = crate::memory::local_path(&mem_root, &path) else { continue };
-            let Ok((file, meta)) = crate::tools::open_regular(&target) else { continue };
+            let hidden = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().starts_with('.');
+            if path.extension().and_then(|e| e.to_str()) != Some("md") || hidden { continue; }
+            let Some((file, meta)) = crate::memory::local_path(&mem_root, &path).and_then(|t| crate::tools::open_regular(&t).ok()) else { continue };
             read_buf.clear();
             if file.take(MAX_CHUNK_BYTES as u64).read_to_end(&mut read_buf).is_err() { continue; }
             let text = String::from_utf8_lossy(&read_buf);
             let ts = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| d.as_secs());
-            bytes += text.len();
-            let source: Rc<str> = Rc::from(mem_dir.join(entry.file_name()).display().to_string());
+            col.bytes += text.len();
+            let src = Rc::from(mem_dir.join(entry.file_name()).display().to_string());
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-            let age = hours(ts);
-            for_each_page(&text, |page| {
-                chunks.push(Chunk {
-                    kind: "memory", role: None, session: None, title: None, age_hours: age,
-                    source: Rc::clone(&source), line: None, text: page.into(), paths: vec![stem.clone()],
-                });
-            });
+            let base = Chunk { paths: vec![stem], ..Chunk::new("memory", hours(ts), src) };
+            push_pages(&mut col.chunks, &text, base);
         }
     }
-    let mut metas = sessions::list(core, &root).unwrap_or_default();
     let mut seen_ids = HashSet::new();
-    metas.retain(|m| seen_ids.insert(m.id.clone()));
-    let (mut scanned, mut skipped, mut partial, mut unreadable) = (0, 0, 0, 0);
-    for meta in &metas {
-        if !session_filters.is_empty() && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str())) {
-            continue;
-        }
-        if bytes >= scan_ceiling { skipped += 1; continue; }
+    for meta in sessions::list(core, &project_root.display().to_string()).unwrap_or_default() {
+        let filtered = !session_filters.is_empty() && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str()));
+        if !seen_ids.insert(meta.id.clone()) || filtered { continue; }
+        if col.bytes >= scan_ceiling { col.skipped += 1; continue; }
         let stores = [
-            sessions::messages_display(core, &meta.id),
-            sessions::archive_display(core, &meta.id),
-            sessions::compaction_display(core, &meta.id),
+            ("digest", sessions::compaction_display(core, &meta.id)),
+            ("message", sessions::messages_display(core, &meta.id)),
+            ("archive", sessions::archive_display(core, &meta.id)),
         ];
-        let (mut any_file, mut cut, age) = (false, false, hours(meta.updated_at));
-        let session_rc: Rc<str> = Rc::from(meta.id.as_str());
-        let title_rc: Rc<str> = Rc::from(meta.title.as_str());
-        let io_budget = |b: usize| scan_ceiling.saturating_sub(b).saturating_add(MAX_CHUNK_BYTES);
-        if let Some(tail_cut) = read_bounded_file(Path::new(&stores[2]), io_budget(bytes), &mut read_buf) {
-            any_file = true;
-            cut |= tail_cut;
-            let source_rc: Rc<str> = Rc::from(stores[2].as_str());
-            for_each_jsonl_line(&read_buf, |line, raw| {
-                let Ok(r) = serde_json::from_slice::<sessions::CompactionRecord>(raw) else { return true };
-                if bytes >= scan_ceiling { cut = true; return false; }
-                let text = bounded(format!("{} {}", r.digest, r.paths.join(" ")));
-                bytes += text.len();
-                chunks.push(Chunk {
-                    kind: "digest", role: None, session: Some(Rc::clone(&session_rc)),
-                    title: Some(Rc::clone(&title_rc)), age_hours: hours(r.ts),
-                    source: Rc::clone(&source_rc), line: Some(line), text, paths: r.paths,
-                });
+        let (mut any_file, mut cut, mut line_cut, age) = (false, false, false, hours(meta.updated_at));
+        let (sid, title): (Rc<str>, Rc<str>) = (Rc::from(meta.id.as_str()), Rc::from(meta.title.as_str()));
+        let mk = |kind, age_h, src: &Rc<str>, line| Chunk {
+            session: Some(Rc::clone(&sid)), title: Some(Rc::clone(&title)), line: Some(line),
+            ..Chunk::new(kind, age_h, Rc::clone(src))
+        };
+        for (kind, source) in &stores {
+            let budget = scan_ceiling.saturating_sub(col.bytes).saturating_add(MAX_CHUNK_BYTES);
+            scan_jsonl(source, budget, &mut read_buf, &mut any_file, &mut cut, |line, raw, src| {
+                if *kind == "digest" {
+                    let Ok(r) = serde_json::from_slice::<sessions::CompactionRecord>(raw) else { return true };
+                    if col.bytes >= scan_ceiling { line_cut = true; return false; }
+                    let joined = format!("{} {}", r.digest, r.paths.join(" "));
+                    let text = truncate_bytes(&joined, MAX_CHUNK_BYTES).to_owned();
+                    col.bytes += text.len();
+                    col.chunks.push(Chunk { text, paths: r.paths, ..mk("digest", hours(r.ts), src, line) });
+                } else {
+                    let Ok(msg) = serde_json::from_slice::<RecallMsg<'_>>(raw) else { return true };
+                    if col.bytes >= scan_ceiling { line_cut = true; return false; }
+                    if *kind == "message" && msg.role == "system" { return true; }
+                    let Some(content) = message_recall_text(&msg) else { return true };
+                    let content = truncate_bytes(&content, MAX_CHUNK_BYTES);
+                    col.bytes += content.len();
+                    let base = Chunk { role: Some(role_cow(&msg.role)), ..mk(kind, age, src, line) };
+                    push_pages(&mut col.chunks, content, base);
+                }
                 true
             });
         }
-        for (kind, source) in [("message", &stores[0]), ("archive", &stores[1])] {
-            let Some(tail_cut) = read_bounded_file(Path::new(source), io_budget(bytes), &mut read_buf) else { continue };
-            any_file = true;
-            cut |= tail_cut;
-            let source_rc: Rc<str> = Rc::from(source.as_str());
-            for_each_jsonl_line(&read_buf, |line, raw| {
-                let Ok(msg) = serde_json::from_slice::<RecallMsg<'_>>(raw) else { return true };
-                if bytes >= scan_ceiling { cut = true; return false; }
-                if kind == "message" && msg.role == "system" { return true; }
-                let Some(content) = message_recall_text(&msg) else { return true };
-                let content = bounded_slice(&content);
-                bytes += content.len();
-                let role = role_cow(&msg.role);
-                for_each_page(content, |page| {
-                    chunks.push(Chunk {
-                        kind, role: Some(role.clone()), session: Some(Rc::clone(&session_rc)),
-                        title: Some(Rc::clone(&title_rc)), age_hours: age,
-                        source: Rc::clone(&source_rc), line: Some(line), text: page.into(), paths: Vec::new(),
-                    });
-                });
-                true
-            });
-        }
-        if !any_file && !stores.iter().any(|p| Path::new(p).exists()) { unreadable += 1; continue; }
-        scanned += 1;
-        if cut { partial += 1; }
+        if !any_file && !stores.iter().any(|(_, p)| Path::new(p).exists()) { col.unreadable += 1; continue; }
+        col.scanned += 1;
+        if cut || line_cut { col.partial += 1; }
     }
-    Collected { chunks, scanned, skipped, partial, unreadable, bytes }
+    col
 }
 fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String {
     let hit = terms_by_rarity.iter().find_map(|t| find_ci(text, t)).unwrap_or(0);
@@ -657,42 +583,34 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     }
     let Collected { chunks, scanned, skipped, partial, unreadable, bytes } =
         collect_chunks(core, project_root, sessions::unix_now(), MAX_SCAN_BYTES, &query.session_filters);
-    let path_pass: Vec<bool> = if query.path_filters.is_empty() {
-        vec![true; chunks.len()]
-    } else {
+    let path_pass: Option<Vec<bool>> = (!query.path_filters.is_empty()).then(|| {
         let hit = |c: &Chunk, f: &str| c.paths.iter().any(|p| find_ci(p, f).is_some()) || find_ci(&c.text, f).is_some();
-        let mut matched: Option<HashSet<&str>> = None;
-        for f in &query.path_filters {
+        let matched = query.path_filters.iter().fold(None::<HashSet<&str>>, |acc, f| {
             let set: HashSet<&str> = chunks.iter().filter(|c| hit(c, f)).filter_map(|c| c.session.as_deref()).collect();
-            matched = Some(matched.map_or(set.clone(), |prev| prev.intersection(&set).copied().collect()));
-        }
-        let matched = matched.unwrap_or_default();
+            Some(acc.map_or(set.clone(), |prev| prev.intersection(&set).copied().collect()))
+        }).unwrap_or_default();
         chunks.iter().map(|c| match c.session.as_deref() {
             Some(id) => matched.contains(id),
             None => query.path_filters.iter().all(|f| hit(c, f)),
         }).collect()
-    };
-    let n_terms = query.terms.len();
-    let matcher = QueryMatcher::new(&query.terms);
+    });
+    let (n_terms, matcher) = (query.terms.len(), QueryMatcher::new(&query.terms));
     let (mut df, mut tf_buf, mut doc_tfs) = (vec![0usize; n_terms], vec![0usize; n_terms], Vec::with_capacity(chunks.len()));
     let (mut total_len, mut candidates, mut episode_terms) = (0usize, 0usize, HashMap::<&str, HashSet<usize>>::new());
     fn ep_key(c: &Chunk) -> &str { c.session.as_deref().unwrap_or(c.source.as_ref()) }
     for (idx, chunk) in chunks.iter().enumerate() {
-        if !path_pass[idx] { doc_tfs.push(None); continue; }
+        if path_pass.as_ref().is_some_and(|p| !p[idx]) { doc_tfs.push(None); continue; }
         candidates += 1;
-        let mut tok_count = 0usize;
-        let mut any_hit = false;
-        if n_terms == 0 {
-            for_each_token(&chunk.text, |_| tok_count += 1);
-        } else {
-            for_each_token(&chunk.text, |tok| {
-                tok_count += 1;
+        let (mut tok_count, mut any_hit) = (0usize, false);
+        for_each_token(&chunk.text, |tok| {
+            tok_count += 1;
+            if n_terms > 0 {
                 if let Some(i) = matcher.find_match(tok) {
                     tf_buf[i] += 1;
                     any_hit = true;
                 }
-            });
-        }
+            }
+        });
         total_len += tok_count;
         if any_hit {
             let mut tf = Vec::new();
@@ -701,13 +619,12 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
                 if *c > 0 {
                     df[i] += 1;
                     ep.insert(i);
-                    tf.push((i, *c));
-                    *c = 0;
+                    tf.push((i, std::mem::take(c)));
                 }
             }
             doc_tfs.push(Some((tf, tok_count)));
         } else {
-            doc_tfs.push(query.terms.is_empty().then_some((Vec::new(), tok_count)));
+            doc_tfs.push((n_terms == 0).then_some((Vec::new(), tok_count)));
         }
     }
     let n_docs = candidates.max(1) as f64;
@@ -720,8 +637,7 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         let sum: f64 = m.iter().map(|&i| term_idf[i]).sum();
         (ep, if idf_total > 0.0 { (sum / idf_total).powf(EPISODE_COV_P) } else { 1.0 })
     }).collect();
-    let mut scored = Vec::new();
-    let mut max_lex = 0.0f64;
+    let (mut scored, mut max_lex) = (Vec::new(), 0.0f64);
     for (i, entry) in doc_tfs.iter().enumerate() {
         let Some((tf, len)) = entry else { continue };
         let (mut lex, mut idf_matched, norm) = (0.0, 0.0, 1.0 - BM25_B + BM25_B * (*len as f64 / avg_len));
@@ -741,7 +657,7 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         *score = lex_norm + 0.25 * (chunks[*i].age_hours.max(1) as f64).powf(-0.5);
     }
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+        b.0.total_cmp(&a.0)
             .then_with(|| chunks[a.1].source.as_ref().cmp(chunks[b.1].source.as_ref()))
             .then_with(|| a.1.cmp(&b.1))
     });
@@ -749,14 +665,14 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     order.sort_by_key(|&i| if df[i] == 0 { usize::MAX } else { df[i] });
     let terms_by_rarity: Vec<&str> = order.into_iter().map(|i| query.terms[i].as_str()).collect();
     let matched = scored.len();
-    let (mut hits, mut seen_excerpts, mut per_doc, mut spent) = (Vec::new(), Vec::<String>::new(), HashSet::<(&str, Option<usize>)>::new(), 0usize);
+    let (mut hits, mut seen_excerpts, mut per_doc, mut spent) = (Vec::new(), HashSet::<String>::new(), HashSet::<(&str, Option<usize>)>::new(), 0usize);
     for (score, i) in scored {
         if hits.len() >= query.k { break; }
         let chunk = &chunks[i];
         let doc_key = (chunk.source.as_ref(), chunk.line);
         if per_doc.contains(&doc_key) { continue; }
         let mut excerpt = excerpt_around(&chunk.text, &terms_by_rarity, query.excerpt_chars);
-        if seen_excerpts.iter().any(|e| e == &excerpt) { continue; }
+        if seen_excerpts.contains(&excerpt) { continue; }
         let mut cost = estimate_tokens(excerpt.len() + chunk.source.len() + 48);
         if spent + cost > query.budget_tokens {
             if !hits.is_empty() { break; }
@@ -766,7 +682,7 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
             cost = estimate_tokens(excerpt.len() + chunk.source.len() + 48);
         }
         spent += cost;
-        seen_excerpts.push(excerpt.clone());
+        seen_excerpts.insert(excerpt.clone());
         per_doc.insert(doc_key);
         hits.push(RecallHit {
             score, kind: chunk.kind, role: chunk.role.as_deref().map(str::to_owned), line: chunk.line,
@@ -774,9 +690,8 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
             age_hours: chunk.age_hours, source: chunk.source.as_ref().to_owned(), excerpt,
         });
     }
-    let truncated = matched.saturating_sub(hits.len());
     Ok(RecallReport {
-        query: raw_query.into(), hits, matched, truncated,
+        query: raw_query.into(), matched, truncated: matched.saturating_sub(hits.len()), hits,
         sessions_scanned: scanned, sessions_skipped: skipped, sessions_unreadable: unreadable,
         sessions_partial: partial, clamped: query.clamped, candidates, bytes_scanned: bytes,
         elapsed_ms: started.elapsed().as_millis(),
@@ -785,51 +700,51 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
 pub fn render(report: &RecallReport) -> String {
     let mut notes = String::new();
     for c in &report.clamped {
-        notes.push_str(&format!(", {}:{} answered as {}", c.knob, c.requested, c.applied));
+        let _ = write!(notes, ", {}:{} answered as {}", c.knob, c.requested, c.applied);
         if c.knob == "excerpt" && c.applied < c.requested {
             notes.push_str(" (one page is the largest excerpt; read a hit's address for the whole record)");
         }
     }
     if report.truncated > 0 {
-        notes.push_str(&format!(
-            ", {} more match{} not shown (raise k:/budget: for more matches; read a hit's address for one whole record)",
-            report.truncated, if report.truncated == 1 { "" } else { "es" }
-        ));
+        let _ = write!(
+            notes,
+            ", {} more {} not shown (raise k:/budget: for more matches; read a hit's address for one whole record)",
+            report.truncated, plural(report.truncated, "match", "matches")
+        );
     }
     for (n, label) in [
         (report.sessions_skipped, "older skipped past the scan cap"),
         (report.sessions_partial, "partly scanned (scan cap)"),
         (report.sessions_unreadable, "listed but unreadable (files missing)"),
     ] {
-        if n > 0 { notes.push_str(&format!(", {n} {label}")); }
+        if n > 0 { let _ = write!(notes, ", {n} {label}"); }
     }
-    let pl = |n: usize| if n == 1 { "" } else { "s" };
     let mut out = format!(
-        "recall: {} result{} for \"{}\" ({} session{} scanned{}, {} KB in {} ms)\n",
-        report.hits.len(), pl(report.hits.len()), crate::text::one_line(&report.query),
-        report.sessions_scanned, pl(report.sessions_scanned), notes,
+        "recall: {} {} for \"{}\" ({} {} scanned{}, {} KB in {} ms)\n",
+        report.hits.len(), plural(report.hits.len(), "result", "results"),
+        crate::text::one_line(&report.query), report.sessions_scanned,
+        plural(report.sessions_scanned, "session", "sessions"), notes,
         report.bytes_scanned / 1024, report.elapsed_ms,
     );
     for (i, hit) in report.hits.iter().enumerate() {
         let age = if hit.age_hours < 48 { format!("{}h", hit.age_hours) } else { format!("{}d", hit.age_hours / 24) };
         let who = match (&hit.session, &hit.title) {
-            (Some(id), Some(title)) => format!("session {} \"{title}\"", &id[..floor_char_boundary(id, 8)]),
+            (Some(id), Some(title)) => format!("session {} \"{title}\"", truncate_bytes(id, 8)),
             _ => "project memory".into(),
         };
         let address = hit.line.map_or_else(|| hit.source.clone(), |l| format!("{}:{l}", hit.source));
         let what = hit.role.as_deref().map_or_else(|| hit.kind.into(), |r| format!("{}/{r}", hit.kind));
-        out.push('\n');
-        out.push_str(&crate::text::one_line(&format!("[{}] {what} {who} ({age} ago) - {address}", i + 1)));
-        out.push_str(&format!("\n    {}\n", crate::text::one_line(&hit.excerpt)));
+        let hdr = crate::text::one_line(&format!("[{}] {what} {who} ({age} ago) - {address}", i + 1));
+        let _ = write!(out, "\n{hdr}\n    {}\n", crate::text::one_line(&hit.excerpt));
     }
     if report.hits.is_empty() {
-        let filtered = report.query.split_whitespace()
-            .filter(|w| w.starts_with("path:") || w.starts_with("session:"))
-            .collect::<Vec<_>>().join(" ");
+        let filtered: Vec<_> = report.query.split_whitespace().filter(|w| w.starts_with("path:") || w.starts_with("session:")).collect();
         if report.candidates == 0 && !filtered.is_empty() {
-            out.push_str(&format!(
-                "nothing matched: {filtered} selected none of what was searched. path: keeps history that touched a matching file path; session: takes an id prefix. Without it the search widens to everything scanned."
-            ));
+            let _ = write!(
+                out,
+                "nothing matched: {} selected none of what was searched. path: keeps history that touched a matching file path; session: takes an id prefix. Without it the search widens to everything scanned.",
+                filtered.join(" ")
+            );
         } else {
             out.push_str("nothing matched; try fewer or different terms, or read the addresses under ~/.openmax/sessions");
         }
@@ -838,7 +753,7 @@ pub fn render(report: &RecallReport) -> String {
             (report.sessions_skipped, "past the scan cap"),
             (report.sessions_partial, "partly scanned"),
         ].into_iter().filter(|&(n, _)| n > 0).map(|(n, l)| format!("{n} {l}")).collect();
-        if !omitted.is_empty() { out.push_str(&format!(" Not searched: {}.", omitted.join(", "))); }
+        if !omitted.is_empty() { let _ = write!(out, " Not searched: {}.", omitted.join(", ")); }
         out.push('\n');
     }
     out
