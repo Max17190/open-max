@@ -224,7 +224,11 @@ async fn mcp_req(w: &mut Worker, method: &str, params: Value) -> StrRes<StrRes<V
 enum Op { Ndjson(Value), Shell(String, String, String), Mcp(String, Value) }
 enum Resp { Ndjson(i32, String, String, Option<PathBuf>), Mcp(StrRes<Value>) }
 #[cfg(test)]
-fn shell_nonce() -> String { uuid::Uuid::new_v4().simple().to_string() }
+pub(crate) fn shell_nonce() -> String { uuid::Uuid::new_v4().simple().to_string() }
+#[cfg(test)]
+pub(crate) fn shell_framing_bad_for_test(cwd: &Path, path: &str, image_dir: &str, stdin: &str) -> bool {
+    shell_framing_bad(cwd, path, image_dir, stdin)
+}
 fn shell_framing_bad(cwd: &Path, path: &str, image_dir: &str, stdin: &str) -> bool {
     [cwd.to_string_lossy().as_ref(), path, image_dir, stdin].into_iter().any(|s| s.contains(['\n', '\r']))
 }

@@ -435,26 +435,27 @@ fn hygiene_findings(root: &Path, data: &Path, tools: &[(String, PathBuf)], skill
 fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, root: &Path, cons: &str, wild: bool) -> Option<String> {
     if (wild && tool == "*") || !path.starts_with(root) || known.iter().any(|k| k == tool) { return None; }
     let hint = known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
-    Some(format!("no tool named '{tool}' exists in this project, so {cons}{hint}"))
+    Some(format!("no tool named '{}' exists in this project, so {cons}{hint}", one_line(tool)))
 }
 pub(crate) fn missing_command_reason(command: &str, root: &Path) -> Option<(String, String)> {
     let cmd = command.trim();
     if cmd.is_empty() { return None; }
+    let shown = one_line(cmd);
     if cmd.contains('/') {
         let path = root.join(cmd);
-        if !path.is_file() { return Some(("create it".into(), format!("command '{cmd}' does not exist from the project root"))); }
+        if !path.is_file() { return Some(("create it".into(), format!("command '{shown}' does not exist from the project root"))); }
         if !fs::metadata(&path).is_ok_and(|m| registry::is_exec(&m)) {
-            return Some((format!("run `chmod +x {}`", shell_quote(Path::new(cmd))), format!("command '{cmd}' exists but is not executable")));
+            return Some((format!("run `chmod +x {}`", shell_quote(Path::new(cmd))), format!("command '{shown}' exists but is not executable")));
         }
         return None;
     }
     let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()));
-    (!found).then(|| ("install it".into(), format!("command '{cmd}' is not on PATH")))
+    (!found).then(|| ("install it".into(), format!("command '{shown}' is not on PATH")))
 }
 fn missing_target_reason(command: &str, args: &[String], root: &Path) -> Option<(String, String)> {
     missing_command_reason(command, root).or_else(|| {
         let s = hooks::missing_interpreter_script(command, args, root)?;
-        Some(("create it".into(), format!("command '{}' runs '{s}', which does not exist from the project root", command.trim())))
+        Some(("create it".into(), format!("command '{}' runs '{}', which does not exist from the project root", one_line(command.trim()), one_line(s))))
     })
 }
 fn clamped(val: Option<&serde_json::Value>, key: &str, what: &str, min: u64, max: u64) -> Option<String> {

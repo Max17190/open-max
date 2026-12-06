@@ -168,11 +168,12 @@ fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
     for (orig_idx, ch) in text.char_indices() {
         for lc in ch.to_lowercase() {
             let start = lowered.len();
-            lowered.push(lc);
+            lowered.push(if lc == 'ς' { 'σ' } else { lc });
             back.resize(back.len() + lowered.len() - start, orig_idx);
         }
     }
-    lowered.find(needle_lower).map(|i| back[i])
+    let folded: std::borrow::Cow<'_, str> = if needle_lower.contains('ς') { needle_lower.replace('ς', "σ").into() } else { needle_lower.into() };
+    lowered.find(folded.as_ref()).map(|i| back[i])
 }
 fn pages(text: &str) -> Vec<&str> {
     if text.len() <= PAGE_CHARS + PAGE_CHARS / 2 { return vec![text]; }
@@ -447,7 +448,7 @@ pub fn render(report: &RecallReport) -> String {
     let pl = |n: usize| if n == 1 { "" } else { "s" };
     let mut out = format!(
         "recall: {} result{} for \"{}\" ({} session{} scanned{}, {} KB in {} ms)\n",
-        report.hits.len(), pl(report.hits.len()), report.query,
+        report.hits.len(), pl(report.hits.len()), crate::text::one_line(&report.query),
         report.sessions_scanned, pl(report.sessions_scanned), notes,
         report.bytes_scanned / 1024, report.elapsed_ms,
     );
@@ -461,7 +462,7 @@ pub fn render(report: &RecallReport) -> String {
         let what = hit.role.as_deref().map_or_else(|| hit.kind.into(), |r| format!("{}/{r}", hit.kind));
         out.push('\n');
         out.push_str(&crate::text::one_line(&format!("[{}] {what} {who} ({age} ago) - {address}", i + 1)));
-        out.push_str(&format!("\n    {}\n", hit.excerpt));
+        out.push_str(&format!("\n    {}\n", crate::text::one_line(&hit.excerpt)));
     }
     if report.hits.is_empty() {
         let filtered = report.query.split_whitespace()
@@ -483,6 +484,22 @@ pub fn render(report: &RecallReport) -> String {
         out.push('\n');
     }
     out
+}
+#[cfg(test)]
+pub(crate) fn find_ci_for_test(text: &str, needle_lower: &str) -> Option<usize> {
+    find_ci(text, needle_lower)
+}
+#[cfg(test)]
+pub(crate) fn pages_for_test(text: &str) -> Vec<&str> {
+    pages(text)
+}
+#[cfg(test)]
+pub(crate) fn tokenize_for_test(text: &str) -> Vec<String> {
+    tokenize(text)
+}
+#[cfg(test)]
+pub(crate) fn excerpt_around_for_test(text: &str, terms: &[&str], width: usize) -> String {
+    excerpt_around(text, terms, width)
 }
 #[cfg(test)]
 mod quality;
