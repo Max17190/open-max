@@ -348,8 +348,19 @@ pub(super) async fn read(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn serialize_for_test(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
+        serialize(client, messages, limit, tools)
+    }
+    pub(crate) fn complete_for_test(v: &Value) -> Result<CompletionResult, String> { complete(v) }
+    pub(crate) fn cut_for_test(items: Value, streamed: String, usage: &Value) -> CompletionResult { cut(items, streamed, usage) }
+    pub(crate) fn fast_resp_delta_for_test(data: &[u8]) -> Option<(u8, &str)> { fast_resp_delta(data) }
+    pub(crate) fn failure_for_test(v: &Value) -> (String, bool, bool, bool) {
+        let f = failure(v);
+        (f.message, f.retryable, f.limited, f.gateway)
+    }
 
     async fn endpoint(replies: Vec<(u16, String)>) -> (ChatClient, Arc<std::sync::Mutex<Vec<Vec<u8>>>>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

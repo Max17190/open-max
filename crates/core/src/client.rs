@@ -1,5 +1,5 @@
 pub(crate) mod anthropic;
-mod responses;
+pub(crate) mod responses;
 use std::collections::HashMap;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -952,6 +952,7 @@ fn finish_chat_result(mut r: CompletionResult, refusal: String, mut partials: Ve
 }
 type OpenDetails = HashMap<(u64, &'static str), usize>;
 fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part: Value) {
+    if !part.is_object() { return; }
     let tk = match part["type"].as_str() { Some("reasoning.text") => "text", Some("reasoning.summary") => "summary", _ => { details.push(part); return; } };
     let Some(idx) = part["index"].as_u64() else { details.push(part); return; };
     let cont = open.get(&(idx, tk)).map(|&at| &mut details[at]).filter(|e| e["id"].is_null() || part["id"].is_null() || e["id"] == part["id"]);
@@ -982,14 +983,14 @@ async fn read_body(resp: reqwest::Response, cancelled: &CancelToken, idle: Durat
     }
 }
 pub(crate) fn strip_leading_think(content: &str) -> Option<String> {
-    let trimmed = content.trim_start();
-    for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
-        if let Some(body) = trimmed.strip_prefix(open) {
-            let rest = body.find(close).map_or("", |i| &body[i + close.len()..]);
-            return Some(rest.trim_start().to_string());
-        }
+    let mut rest = content.trim_start();
+    let mut stripped = false;
+    while let Some((open, close)) = [("<think>", "</think>"), ("<thinking>", "</thinking>")].into_iter().find(|(o, _)| rest.starts_with(o)) {
+        stripped = true;
+        let body = &rest[open.len()..];
+        rest = body.find(close).map_or("", |i| body[i + close.len()..].trim_start());
     }
-    None
+    stripped.then(|| rest.to_string())
 }
 pub(super) fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
@@ -1067,7 +1068,10 @@ fn parse_complete_response(v: &Value, on_delta: &mut impl FnMut(StreamDelta)) ->
         extra_content: opaque(&tc["extra_content"]),
         ..Default::default()
     }).collect();
-    let rd = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
+    let rd = msg["reasoning_details"].as_array().filter(|a| !a.is_empty()).and_then(|a| {
+        if a.iter().all(Value::is_object) { opaque(&msg["reasoning_details"]) }
+        else { let objs: Vec<&Value> = a.iter().filter(|v| v.is_object()).collect(); (!objs.is_empty()).then(|| serde_json::value::to_raw_value(&objs).ok()).flatten() }
+    });
     let base = CompletionResult {
         content, reasoning_content: msg["reasoning_content"].as_str().map(str::to_string),
         reasoning: msg["reasoning"].as_str().map(str::to_string), reasoning_details: rd,
@@ -1199,6 +1203,40 @@ fn naming_wait(mut err: String, beyond_cap: Option<u64>) -> String {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    pub(crate) fn set_wire_api(c: &mut ChatClient, w: WireApi) { c.wire_api = w; }
+    pub(crate) fn set_prefer_reasoning_details(c: &mut ChatClient, v: bool) { c.prefer_reasoning_details = v; }
+    pub(crate) fn set_idle_timeout(c: &mut ChatClient, d: Duration) { c.idle_timeout = d; }
+    pub(crate) fn request_headers_for_test(c: &ChatClient, key: Option<&str>, beta: Option<&str>) -> Vec<(String, String)> { c.request_headers(key, beta) }
+    pub(crate) fn cache_marks_for_test(c: &ChatClient) -> bool { c.cache_marks() }
+    pub(crate) fn sends_credential_for_test(c: &ChatClient) -> bool { c.sends_credential() }
+    pub(crate) fn plain_http_refusal_for_test(base_url: &str) -> Option<String> { plain_http_refusal(base_url) }
+    pub(crate) fn serialize_chat_for_test(c: &ChatClient, msgs: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
+        serialize_chat_request_body(c, msgs, limit, tools)
+    }
+    pub(crate) fn parse_usage_for_test(v: &Value) -> Option<Usage> { parse_usage(v) }
+    pub(crate) fn parse_complete_for_test(v: &Value) -> Result<(CompletionResult, Vec<String>), String> {
+        let mut texts = Vec::new();
+        let r = parse_complete_response(v, &mut |d| if let StreamDelta::Content(s) = d { texts.push(s); })?;
+        Ok((r, texts))
+    }
+    pub(crate) fn merge_reasoning_details_for_test(parts: Vec<Value>) -> Vec<Value> {
+        let (mut details, mut open) = (Vec::new(), OpenDetails::new());
+        for p in parts { merge_reasoning_detail(&mut details, &mut open, p); }
+        details
+    }
+    pub(crate) fn wire_prefix_roundtrip(origin: &str, flags: u8, init: &[ChatMessage], mutated: &[ChatMessage]) -> (usize, bool, usize) {
+        let mut wp = WirePrefix::default();
+        let s0 = wp.prepare(origin, flags, init, &[]);
+        wp.fps = init.iter().map(ChatMessage::wire_fp).collect();
+        let hit = prefix_hit(&wp.fps, mutated);
+        let s1 = wp.prepare(origin, flags, mutated, &[]);
+        (s0, hit, s1)
+    }
+    pub(crate) fn is_retryable_status_for_test(c: u16) -> bool { is_retryable_status(c) }
+    pub(crate) fn is_gateway_status_for_test(c: u16) -> bool { is_gateway_status(c) }
+    pub(crate) fn cut_retries_for_test() -> u32 { CUT_RETRIES }
+    pub(crate) fn max_attempts_for_test() -> u32 { MAX_ATTEMPTS }
 
     const FINISHED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"all of it\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     const SILENT_FOR: std::time::Duration = std::time::Duration::from_millis(250);

@@ -772,9 +772,20 @@ fn map_name(name: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tools::BASH_DESCRIPTION;
+
+    pub(crate) fn inspect_manifests_for_test(root: &Path, venv: bool) -> (Option<&'static str>, (Option<String>, Option<&'static str>)) {
+        inspect_manifests(root, None, venv)
+    }
+    pub(crate) fn project_map_for_test(root: &Path) -> Option<String> { project_map(root) }
+    pub(crate) fn project_map_with_scan_for_test(root: &Path) -> Option<String> {
+        let scan = RootScan::read(root);
+        project_map_with_tests(root, Some(&scan)).0
+    }
+    pub(crate) fn system_prompt_for_test(root: &Path, reg: &Registry) -> String { system_prompt(root, reg) }
+    pub(crate) const MAX_MAP_BYTES_TEST: usize = MAX_MAP_BYTES;
 
     struct TempProj(std::path::PathBuf);
     impl TempProj {

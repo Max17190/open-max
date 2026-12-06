@@ -710,9 +710,13 @@ pub fn expand_headers(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
     map.iter().filter(|(k, _)| !k.trim().is_empty()).filter_map(|(k, v)| Some((k.trim().to_string(), expand_secret(v)?))).collect()
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{ReasoningEffort, Settings};
+
+    pub(crate) fn remember_ceiling_for_test(base_url: &str, model: &str, cap: usize) {
+        remember_ceiling(base_url, model, cap);
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
