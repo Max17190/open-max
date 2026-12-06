@@ -49,3 +49,5 @@ mod bug_props_wire_compaction;
 mod bug_props_tools_exec_gates;
 #[cfg(test)]
 mod bug_props_sessions_ext_notes;
+#[cfg(test)]
+mod formal_invariants_proofs;

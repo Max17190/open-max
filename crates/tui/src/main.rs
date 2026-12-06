@@ -17,6 +17,7 @@ mod theme;
 mod ui;
 mod update;
 #[cfg(test)] mod bug_props_tui;
+#[cfg(test)] mod tui_property_proofs;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
