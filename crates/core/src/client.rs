@@ -1244,20 +1244,23 @@ async fn read_sse(
                 break;
             }
             PollItem::Item(None) => {
-                // CE-9B: flush any trailing line buffered without a final newline at EOF.
+                // CE-9B: flush any complete trailing line buffered without a final newline at EOF;
+                // leave incomplete mid-line TCP cuts for the normal `stream ended` truncation path.
                 if !buf.is_empty() {
                     let rem = std::mem::take(&mut buf);
                     let line = rem.trim_ascii();
                     if !line.is_empty() && line.first() != Some(&b':') {
                         if let Some(data) = data_line(line) {
-                            if matches!(
-                                process_sse_data(
-                                    data, rem.len(), idle, &mut res, &mut refusal, &mut details, &mut open_details,
-                                    &mut partials, &mut saw_term, &mut deadline, &mut unfinished, &mut drain_it, on_delta,
-                                ),
-                                SseLineFlow::Return
-                            ) {
-                                return (res, None);
+                            if data == b"[DONE]" || serde_json::from_slice::<serde::de::IgnoredAny>(data).is_ok() {
+                                if matches!(
+                                    process_sse_data(
+                                        data, rem.len(), idle, &mut res, &mut refusal, &mut details, &mut open_details,
+                                        &mut partials, &mut saw_term, &mut deadline, &mut unfinished, &mut drain_it, on_delta,
+                                    ),
+                                    SseLineFlow::Return
+                                ) {
+                                    return (res, None);
+                                }
                             }
                         }
                     }
