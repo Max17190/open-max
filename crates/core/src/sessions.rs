@@ -89,7 +89,7 @@ pub(crate) struct StoreMemo {
     usage: HashMap<String, (Stamp, File)>, manifests: HashMap<String, Vec<u8>>,
 }
 #[derive(Default)]
-struct EventBuf { lines: String, stamp: Option<Stamp>, file: Option<File> }
+struct EventBuf { lines: Vec<u8>, stamp: Option<Stamp>, file: Option<File> }
 #[derive(Default)]
 pub(crate) struct EventLog { pending: HashMap<String, EventBuf> }
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
@@ -105,8 +105,13 @@ pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) ->
     }
     receipts
 }
-fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
-    if let Ok(line) = envelope.to_json_line() { lines.push_str(&line); lines.push('\n'); }
+fn push_event(lines: &mut Vec<u8>, envelope: &AgentEventEnvelope) {
+    let start = lines.len();
+    if envelope.write_json_line(lines).is_ok() {
+        lines.push(b'\n');
+    } else {
+        lines.truncate(start);
+    }
 }
 fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
     if buf.lines.is_empty() { return; }
@@ -114,7 +119,7 @@ fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
     let mut clean = buf.stamp.is_some_and(|prev| stamp(&path).is_some_and(|s| s == prev && s.2 > 0));
     if clean {
         if let (Some(f), Some(prev)) = (buf.file.as_mut(), buf.stamp) {
-            if let Ok(st) = write_append_rollback(f, prev.2, buf.lines.as_bytes()) {
+            if let Ok(st) = write_append_rollback(f, prev.2, &buf.lines) {
                 buf.stamp = st;
                 buf.lines.clear();
                 return;
@@ -125,27 +130,41 @@ fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
     } else {
         buf.file = None;
     }
-    let res = append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, clean)
-        .or_else(|_| if clean { append_records_open(&path, EVENTS_HEADER, buf.lines.as_bytes(), false, false) } else { Err(String::new()) });
+    let res = append_records_open(&path, EVENTS_HEADER, &buf.lines, false, clean)
+        .or_else(|_| if clean { append_records_open(&path, EVENTS_HEADER, &buf.lines, false, false) } else { Err(String::new()) });
     buf.lines.clear();
-    (buf.stamp, buf.file) = match res { Ok((s, f)) => (s, Some(f)), Err(_) => (None, None) };
+    (buf.stamp, buf.file) = match res { Ok((s, f, _)) => (s, Some(f)), Err(_) => (None, None) };
 }
 #[inline(always)]
 fn scan_json_str(b: &[u8], mut i: usize) -> Option<usize> {
+    let start = i;
+    let mut high = 0u64;
     let has = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
     while i < b.len() {
         while i + 8 <= b.len() {
             let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-            let hit = ((x | x.wrapping_sub(0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080)
+            high |= x;
+            let hit = (!x & x.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080)
                 | has(x ^ 0x2222_2222_2222_2222) | has(x ^ 0x5c5c_5c5c_5c5c_5c5c);
             if hit == 0 { i += 8; continue; }
             i += (hit.trailing_zeros() >> 3) as usize;
             break;
         }
         match *b.get(i)? {
-            b'"' => return Some(i + 1),
-            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => i += 2,
+            b'"' => {
+                return ((high & 0x8080_8080_8080_8080) == 0
+                    || std::str::from_utf8(&b[start..i]).is_ok())
+                    .then_some(i + 1);
+            }
+            b'\\' => {
+                if matches!(b.get(i + 1), Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) {
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
             0x20..=0x7F => i += 1,
+            0x80..=0xFF => { high |= 0x80; i += 1; }
             _ => return None,
         }
     }
@@ -207,7 +226,8 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     }
     let slow_ok = |rec: &[u8]| {
         let t = rec.trim_ascii_start();
-        t.first() == Some(&b'{') && serde_json::from_slice::<serde::de::IgnoredAny>(t).is_ok()
+        t.first() == Some(&b'{')
+            && std::str::from_utf8(t).is_ok_and(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok())
     };
     let mut number = 2usize;
     loop {
@@ -463,18 +483,52 @@ pub(crate) fn commit_compaction(
     let Ok(Some(mut metas)) = read_index(core) else { return Err("compaction requires a readable session index".into()); };
     let pos = metas.iter().position(|m| m.id == id).ok_or("compaction session was deleted")?;
     load_messages_locked(core, id)?;
-    if !archive.is_empty() { append_records_open(&session_file(core, id, "archive.jsonl"), "", &serialize_jsonl(archive)?, true, false)?; }
-    if let Some(record) = record {
-        let mut line = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    let rollback_append = |entry: Option<(PathBuf, File, u64, bool)>| {
+        if let Some((path, file, keep, existed)) = entry {
+            #[expect(clippy::disallowed_methods, reason = "rolls back uncommitted compaction append on transaction failure")]
+            let _ = file.set_len(keep);
+            if !existed && keep == 0 {
+                drop(file);
+                let _ = fs::remove_file(&path);
+            } else {
+                let _ = sync(&file, &path);
+            }
+            let _ = sync_dir(parent_dir(&path));
+        }
+    };
+    let arch_rb = if !archive.is_empty() {
+        let path = session_file(core, id, "archive.jsonl");
+        let existed = path.exists();
+        let (_, file, keep) = append_records_open(&path, "", &serialize_jsonl(archive)?, true, false)?;
+        Some((path, file, keep, existed))
+    } else { None };
+    let comp_rb = if let Some(record) = record {
+        let path = session_file(core, id, "compaction.jsonl");
+        let existed = path.exists();
+        let mut line = match serde_json::to_vec(record) {
+            Ok(v) => v,
+            Err(e) => { rollback_append(arch_rb); return Err(e.to_string()); }
+        };
         line.push(b'\n');
-        append_records_open(&session_file(core, id, "compaction.jsonl"), "", &line, true, false)?;
-    }
+        match append_records_open(&path, "", &line, true, false) {
+            Ok((_, file, keep)) => Some((path, file, keep, existed)),
+            Err(e) => { rollback_append(arch_rb); return Err(e); }
+        }
+    } else { None };
     let before = (metas[pos].resume_points.clone(), metas[pos].turn_ends.clone());
     metas[pos].resume_points = shifted_resume_points(&before.0, before_len, messages.len(), head);
     metas[pos].turn_ends = before.1.as_deref().map(|e| shifted_resume_points(e, before_len, messages.len(), head));
     #[cfg(test)]
-    if FAIL_COMPACTION_INDEX_WRITE.with(|f| f.replace(false)) { return Err("injected compaction index failure".into()); }
-    save_index(core, &metas)?;
+    if FAIL_COMPACTION_INDEX_WRITE.with(|f| f.replace(false)) {
+        rollback_append(comp_rb);
+        rollback_append(arch_rb);
+        return Err("injected compaction index failure".into());
+    }
+    if let Err(e) = save_index(core, &metas) {
+        rollback_append(comp_rb);
+        rollback_append(arch_rb);
+        return Err(e);
+    }
     memo.transcripts.remove(id);
     let msg_path = session_file(core, id, "messages.json");
     #[cfg(test)]
@@ -482,6 +536,8 @@ pub(crate) fn commit_compaction(
     #[cfg(not(test))]
     let pre: Result<(), String> = Ok(());
     if let Err(error) = pre.and_then(|()| write_atomic(&msg_path, serialize_jsonl(messages)?)) {
+        rollback_append(comp_rb);
+        rollback_append(arch_rb);
         (metas[pos].resume_points, metas[pos].turn_ends) = before;
         return Err(match save_index(core, &metas) {
             Ok(()) => error,
@@ -494,7 +550,7 @@ pub(crate) fn commit_compaction(
 fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     replace_atomic(path, bytes.as_ref(), 0o666, |_| Ok(())).map_err(|e| e.to_string())?;
-    let _ = sync_dir(parent_dir(path));
+    sync_dir(parent_dir(path)).map_err(|e| e.to_string())?;
     Ok(())
 }
 pub(crate) fn replace_atomic(
@@ -556,7 +612,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     let synced = FAIL_DIR_SYNC.with(|f| f.get()).map_or(synced, |c| Err(io::Error::from_raw_os_error(c)));
     #[cfg(unix)]
-    let unsupported = [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP];
+    let unsupported = [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM, libc::EROFS];
     #[cfg(not(unix))]
     let unsupported: [i32; 0] = [];
     match synced {
@@ -564,8 +620,46 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         _ => Ok(()),
     }
 }
+fn estimate_jsonl_bytes(messages: &[ChatMessage]) -> usize {
+    messages.iter().fold(0usize, |acc, m| {
+        let str_bytes = m.role.len()
+            .saturating_add(m.content.as_deref().map_or(0, str::len))
+            .saturating_add(m.tool_call_id.as_deref().map_or(0, str::len))
+            .saturating_add(m.reasoning_content.as_deref().map_or(0, str::len))
+            .saturating_add(m.reasoning.as_deref().map_or(0, str::len))
+            .saturating_add(m.reasoning_origin.as_deref().map_or(0, str::len))
+            .saturating_add(m.effort.as_deref().map_or(0, str::len))
+            .saturating_add(m.archived_tool_output.as_deref().map_or(0, str::len))
+            .saturating_add(m.tool_calls.as_deref().map_or(0, |cs| {
+                cs.iter().fold(0usize, |a, c| {
+                    a.saturating_add(c.id.len())
+                        .saturating_add(c.kind.len())
+                        .saturating_add(c.function.name.len())
+                        .saturating_add(c.function.arguments.len())
+                })
+            }));
+        let raw_bytes = m.reasoning_details.as_deref().map_or(0, |r| r.get().len())
+            .saturating_add(m.tool_calls.as_deref().map_or(0, |cs| {
+                cs.iter().filter_map(|c| c.extra_content.as_deref()).map(|e| e.get().len()).sum()
+            }))
+            .saturating_add(m.images.as_deref().map_or(0, |imgs| {
+                imgs.iter().fold(0usize, |a, im| {
+                    a.saturating_add(64)
+                        .saturating_add(im.mime.len())
+                        .saturating_add(im.data.len())
+                        .saturating_add(im.label.as_deref().map_or(0, str::len))
+                })
+            }));
+        let tc_overhead = m.tool_calls.as_deref().map_or(0, |cs| 24 + cs.len() * 72);
+        acc.saturating_add(160)
+            .saturating_add(tc_overhead)
+            .saturating_add(str_bytes)
+            .saturating_add(str_bytes >> 3)
+            .saturating_add(raw_bytes)
+    })
+}
 fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(messages.len() * 256);
+    let mut out = Vec::with_capacity(estimate_jsonl_bytes(messages));
     for msg in messages {
         serde_json::to_writer(&mut out, msg).map_err(|e| e.to_string())?;
         out.push(b'\n');
@@ -582,18 +676,25 @@ fn write_append_bytes(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 }
 fn write_append_rollback(file: &mut File, keep: u64, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     #[cfg(test)]
-    let wrote = write_append_bytes(file, bytes);
+    let res = write_append_bytes(file, bytes).and_then(|()| {
+        if FAIL_APPEND_META.with(|f| f.replace(false)) {
+            return Err(io::Error::other("injected post-append metadata failure"));
+        }
+        file.metadata()
+    });
     #[cfg(not(test))]
-    let wrote = file.write_all(bytes);
-    if let Err(e) = wrote {
-        #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
-        let _ = file.set_len(keep);
-        return Err(e);
+    let res = file.write_all(bytes).and_then(|()| file.metadata());
+    match res {
+        Ok(meta) => Ok(stamp_meta(&meta)),
+        Err(e) => {
+            #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
+            let _ = file.set_len(keep);
+            Err(e)
+        }
     }
-    Ok(stamp_meta(&file.metadata()?))
 }
-fn append_records_open(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(Option<Stamp>, File), String> {
-    (|| -> io::Result<(Option<Stamp>, File)> {
+fn append_records_open(path: &Path, opening: &str, text: &[u8], ordered: bool, clean: bool) -> Result<(Option<Stamp>, File, u64), String> {
+    (|| -> io::Result<(Option<Stamp>, File, u64)> {
         let mut file = OpenOptions::new().create(!clean).append(true).read(true).open(path)?;
         let len = file.metadata()?.len();
         let (mut keep, mut need_nl) = (len, false);
@@ -630,7 +731,7 @@ fn append_records_open(path: &Path, opening: &str, text: &[u8], ordered: bool, c
             write_append_rollback(&mut file, keep, &buf)?
         };
         if ordered { sync(&file, path)?; sync_dir(parent_dir(path))?; }
-        Ok((st, file))
+        Ok((st, file, keep))
     })().map_err(|e| e.to_string())
 }
 fn is_torn(line: &[u8]) -> bool {
@@ -873,7 +974,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
             Some(bytes) if whole => write_atomic(&path, bytes).map(|()| (stamp(&path), None)),
             Some(bytes) => match cached {
                 Some(mut f) => write_append_rollback(&mut f, cur_st.map_or(0, |s| s.2), &bytes).map(|st| (st, Some(f))).map_err(|e| e.to_string()),
-                None => append_records_open(&path, "", &bytes, false, clean == Some(true)).map(|(st, f)| (st, Some(f))),
+                None => append_records_open(&path, "", &bytes, false, clean == Some(true)).map(|(st, f, _)| (st, Some(f))),
             }.or_else(|a| {
                 serialize_jsonl(messages).and_then(|b| write_atomic(&path, b)).map(|()| (stamp(&path), None))
                     .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
@@ -952,6 +1053,7 @@ thread_local! {
     static FAIL_COMPACTION_TRANSCRIPT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_DIR_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_APPEND_META: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRANSCRIPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
@@ -1529,5 +1631,169 @@ mod tests {
         fs::remove_file(session_file(&env.core, &id, "usage.jsonl")).unwrap();
         append_usage(&env.core, &id, &u3);
         assert_eq!(load_usage(&env.core, &id), vec![u3]);
+    }
+
+    #[test]
+    fn scan_json_str_utf8_swar_parity_and_malformed_fallback() {
+        // Valid UTF-8 symbols (…, ✓, ❯, café, CJK, emoji) across every 8-byte SWAR alignment offset 0..8.
+        for pad in 0..9 {
+            let s = format!("\"{}building café … ✓ ❯ 修复 🦀 end\"", "a".repeat(pad));
+            assert_eq!(scan_json_str(s.as_bytes(), 1), Some(s.len()), "pad={pad}");
+            let obj = format!("{{\"session_id\":\"s1\",\"type\":\"token\",\"text\":{s}}}\n");
+            assert_eq!(fast_json(obj.as_bytes(), 0, 0), Some(obj.len() - 1), "fast_json pad={pad}");
+        }
+        // Raw control bytes 0x00..=0x1F MUST fail scan_json_str at every alignment (including after space & UTF-8).
+        for ctrl in 0x00u8..=0x1Fu8 {
+            for prefix in [&b"aaaaaaaa"[..], b"       ", "café … ".as_bytes(), b""] {
+                let mut buf = vec![b'"'];
+                buf.extend_from_slice(prefix);
+                buf.push(ctrl);
+                buf.extend_from_slice(b"tail\"");
+                assert_eq!(scan_json_str(&buf, 1), None, "ctrl={ctrl:#x} prefix={prefix:?}");
+            }
+        }
+        // Invalid UTF-8 sequences MUST fail scan_json_str & replay_events.
+        for bad in [&b"\"bad \xff\xfe\""[..], b"\"aaaaaaaa\xc3\x28tail\"", b"\"trunc\xe2\x80\"", b"\"surr\xed\xa0\x80\""] {
+            assert_eq!(scan_json_str(bad, 1), None, "bad={bad:?}");
+        }
+        // DEL (0x7F) and valid escapes pass; \uXXXX and invalid \z return None so replay_events falls back to serde_json.
+        assert_eq!(scan_json_str(b"\"a\x7fb\\\"\\\\\\/\\n\\t\"", 1), Some(15));
+        assert_eq!(scan_json_str(b"\"esc\\u001b\"", 1), None);
+        assert_eq!(scan_json_str(b"\"bad\\z\"", 1), None);
+
+        // replay_events handles valid UTF-8 fast-path, \uXXXX slow-path, and rejects invalid UTF-8 / malformed JSON.
+        let env = TestEnv::new("swar-replay");
+        let log = env.dir.join("events.jsonl");
+        let l1 = AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Token { text: "ok … ✓ ❯ café".into() } }.to_json_line().unwrap();
+        let l2 = "{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"ansi\\u001b[0m\"}";
+        fs::write(&log, format!("{EVENTS_HEADER}{l1}\n{l2}\n")).unwrap();
+        let mut out = Vec::new();
+        replay_events(&log, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{l1}\n{l2}\n"));
+
+        // Invalid UTF-8 on line 3 is rejected after flushing valid line 2.
+        let mut bad_log = format!("{EVENTS_HEADER}{l1}\n").into_bytes();
+        bad_log.extend_from_slice(b"{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad \xff\xfe\"}\n");
+        fs::write(&log, &bad_log).unwrap();
+        let mut partial = Vec::new();
+        let err = replay_events(&log, &mut partial).unwrap_err();
+        assert!(err.contains("damaged at line 3"), "{err}");
+        assert_eq!(String::from_utf8(partial).unwrap(), format!("{l1}\n"));
+
+        // Malformed JSON & invalid escapes on line 3 are rejected.
+        for bad_line in ["{broken}", "{\"session_id\":\"s1\",\"type\":\"token\",\"text\":\"bad\\z\"}"] {
+            fs::write(&log, format!("{EVENTS_HEADER}{l1}\n{bad_line}\n")).unwrap();
+            let err2 = replay_events(&log, &mut io::sink()).unwrap_err();
+            assert!(err2.contains("damaged at line 3"), "{bad_line}: {err2}");
+        }
+    }
+
+    #[test]
+    fn ce3_compaction_rollback_post_append_meta_rollback_and_write_atomic_dir_sync() {
+        // CE-3A: commit_compaction rolls back archive.jsonl & compaction.jsonl on Step 3 & Step 4 failures.
+        let env = TestEnv::new("ce3a-rollback");
+        let id = env.session("/proj/ce3a");
+        let orig: Vec<ChatMessage> = (0..6).map(|i| ChatMessage::user(format!("m{i}"))).collect();
+        assert!(save_messages(&env.core, &id, &orig, &mut 0, true));
+        let cand = vec![orig[0].clone(), ChatMessage::user("digest"), orig[5].clone()];
+
+        // 1) Failure when archive.jsonl / compaction.jsonl did not exist leaves zero records behind.
+        FAIL_COMPACTION_INDEX_WRITE.with(|f| f.set(true));
+        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(1, 4, "phantom-idx")), orig.len(), 1).is_err());
+        assert!(load_archive(&env.core, &id).is_empty(), "archive must roll back on Step 3 failure");
+        assert!(last_compaction(&env.core, &id).is_none(), "compaction.jsonl must roll back on Step 3 failure");
+
+        FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.set(true));
+        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(2, 4, "phantom-tx")), orig.len(), 1).is_err());
+        assert!(load_archive(&env.core, &id).is_empty(), "archive must roll back on Step 4 failure");
+        assert!(last_compaction(&env.core, &id).is_none(), "compaction.jsonl must roll back on Step 4 failure");
+
+        // 2) Failure with pre-existing archive & compaction records restores exact pre-append state without duplicates.
+        assert!(append_archive(&env.core, &id, &[ChatMessage::user("pre-existing")]));
+        append_compaction(&env.core, &id, &comp_rec(10, 1, "d0"));
+        FAIL_COMPACTION_INDEX_WRITE.with(|f| f.set(true));
+        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(11, 4, "d-fail-idx")), orig.len(), 1).is_err());
+        assert_eq!(load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect::<Vec<_>>(), vec!["pre-existing"]);
+        assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d0");
+
+        FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.set(true));
+        assert!(commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(12, 4, "d-fail-tx")), orig.len(), 1).is_err());
+        assert_eq!(load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect::<Vec<_>>(), vec!["pre-existing"]);
+        assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d0");
+
+        // Final commit succeeds with zero duplicates.
+        commit_compaction(&env.core, &id, &cand, &orig[1..5], Some(&comp_rec(13, 4, "d-ok")), orig.len(), 1).unwrap();
+        let archived: Vec<String> = load_archive(&env.core, &id).into_iter().filter_map(|m| m.content).collect();
+        assert_eq!(archived, vec!["pre-existing", "m1", "m2", "m3", "m4"]);
+        assert_eq!(last_compaction(&env.core, &id).unwrap().digest, "d-ok");
+
+        // CE-3B: write_append_rollback rolls back bytes when file.metadata() fails after write_all succeeded.
+        let p = env.dir.join("ce3b.jsonl");
+        fs::write(&p, b"line1\n").unwrap();
+        let mut f = OpenOptions::new().append(true).read(true).open(&p).unwrap();
+        FAIL_APPEND_META.with(|m| m.set(true));
+        assert!(write_append_rollback(&mut f, 6, b"uncommitted-line2\n").is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"line1\n", "failed post-write metadata must roll back appended bytes");
+
+        // Also verify append_usage rolls back & retries cleanly without duplicating records.
+        let u1 = TokenUsage { ts: 1, prompt_tokens: 100, completion_tokens: 10, cached_tokens: None, cache_write_tokens: None };
+        let u2 = TokenUsage { ts: 2, prompt_tokens: 200, completion_tokens: 20, cached_tokens: None, cache_write_tokens: None };
+        append_usage(&env.core, &id, &u1);
+        FAIL_APPEND_META.with(|m| m.set(true));
+        append_usage(&env.core, &id, &u2);
+        assert_eq!(load_usage(&env.core, &id), vec![u1, u2]);
+
+        // CE-3C: write_atomic propagates EIO from sync_dir while ignoring unsupported FS errnos.
+        #[cfg(unix)]
+        {
+            let target = env.dir.join("ce3c.dat");
+            for ok_err in [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM, libc::EROFS] {
+                FAIL_DIR_SYNC.with(|s| s.set(Some(ok_err)));
+                assert!(write_atomic(&target, b"ok").is_ok(), "errno={ok_err} should be tolerated");
+            }
+            FAIL_DIR_SYNC.with(|s| s.set(Some(libc::EIO)));
+            assert!(write_atomic(&target, b"fail").is_err(), "EIO from sync_dir must propagate");
+            FAIL_DIR_SYNC.with(|s| s.set(None));
+        }
+    }
+
+    #[test]
+    fn push_event_and_serialize_jsonl_presize_parity() {
+        let envs = [
+            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Token { text: "tok … ✓ ❯".into() } },
+            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Usage { prompt_tokens: 42, completion_tokens: 7, cached_tokens: None } },
+            AgentEventEnvelope { session_id: "s1".into(), event: AgentEvent::Done { stop_reason: "stop".into() } },
+        ];
+        let mut eb = EventBuf::default();
+        let mut expected = String::new();
+        for e in &envs {
+            push_event(&mut eb.lines, e);
+            expected.push_str(&e.to_json_line().unwrap());
+            expected.push('\n');
+        }
+        assert_eq!(String::from_utf8(eb.lines).unwrap(), expected);
+
+        let rd = serde_json::value::RawValue::from_string(format!(r#"[{{"type":"reasoning","encrypted_content":"{}"}}]"#, "B".repeat(4_096))).unwrap();
+        let msgs: Vec<ChatMessage> = (0..16).map(|i| {
+            let mut m = ChatMessage::assistant(
+                Some(format!("turn {i}: {}", "fn step(x: usize) -> usize { x + 1 }\n".repeat(40))),
+                Some(vec![crate::types::ToolCall {
+                    id: format!("call_{i}"),
+                    kind: "function".into(),
+                    function: crate::types::ToolCallFunction { name: "edit_file".into(), arguments: format!(r#"{{"path":"src/m{i}.rs","old":"a","new":"b"}}"#) },
+                    extra_content: None,
+                }]),
+            );
+            m.reasoning_content = Some("step reasoning ".repeat(30));
+            m.reasoning_details = Some(rd.clone());
+            m
+        }).collect();
+        let est = estimate_jsonl_bytes(&msgs);
+        let bytes = serialize_jsonl(&msgs).unwrap();
+        assert!(est >= bytes.len(), "pre-size estimate {est} < actual {}", bytes.len());
+        let decoded: Vec<ChatMessage> = std::str::from_utf8(&bytes).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(decoded.len(), msgs.len());
+        assert_eq!(decoded[0].content, msgs[0].content);
+        assert_eq!(decoded[0].reasoning_content, msgs[0].reasoning_content);
     }
 }
