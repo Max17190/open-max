@@ -1838,7 +1838,11 @@ mod tests {
             let tout = tout.unwrap();
             assert!(!tout.ok && tout.output.contains("timed out") && tout.output.contains("started-then-hung"));
 
-            let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13][..], b"IHDR", &160u32.to_be_bytes(), &90u32.to_be_bytes()].concat();
+            let mut png = Vec::new();
+            let mut enc = png::Encoder::new(&mut png, 160, 90);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&vec![0u8; 160 * 90 * 3]).unwrap();
             std::fs::write(proj.join("f.png"), png).unwrap();
             let out = run("plot", serde_json::json!({}), tools::OutputCaps { images: true, ..caps }).await;
             assert!(out.ok && out.images.len() == 1 && out.images[0].width == 160 && out.output.contains("not a regular file"));

@@ -1969,7 +1969,11 @@ async fn apex_v14a_warm_shell_worker_speed_hot_reload_and_safe_fallback() {
         ".openmax/tools/sh_slow.sh",
         "# @openmax {\"description\":\"slow shell tool\",\"timeout\":1}\nsleep 5\n",
     );
-    let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13][..], b"IHDR", &64u32.to_be_bytes(), &48u32.to_be_bytes()].concat();
+    let mut png = Vec::new();
+    let mut enc = png::Encoder::new(&mut png, 64, 48);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&vec![0u8; 64 * 48 * 3]).unwrap();
     fs::write(t.root.join("img.png"), png).unwrap();
 
     let reg = t.registry();

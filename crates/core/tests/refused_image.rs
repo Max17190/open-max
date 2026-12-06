@@ -39,8 +39,29 @@ fn reply(message: Value, finish: &str) -> Value {
     json!({"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":10,"completion_tokens":5}})
 }
 
+fn png_sized(target_len: Option<usize>) -> Vec<u8> {
+    let encode = |pad: Option<usize>| {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 9, 9);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Some(n) = pad {
+            enc.add_text_chunk("p".into(), "a".repeat(n)).unwrap();
+        }
+        enc.write_header().unwrap().write_image_data(&vec![0u8; 9 * 9 * 3]).unwrap();
+        out
+    };
+    let base = encode(None);
+    let Some(target) = target_len else { return base; };
+    // A tEXt chunk adds 12 (len+type+crc) + key(1) + NUL(1) + value(n) bytes.
+    let need = target.checked_sub(base.len() + 14).expect("target_len exceeds base PNG");
+    let out = encode(Some(need));
+    assert_eq!(out.len(), target);
+    out
+}
+
 fn png_header() -> Vec<u8> {
-    [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13][..], b"IHDR", &[0, 0, 0, 9, 0, 0, 0, 9]].concat()
+    png_sized(None)
 }
 
 fn read(id: &str, path: &str) -> Value {
@@ -53,9 +74,7 @@ fn read_at(id: &str, path: &str, offset: usize) -> Value {
 
 fn sized_workspace(url: &str) -> TempWorkspace {
     let ws = TempWorkspace::new("oversized");
-    let mut png = png_header();
-    png.resize(20_000, 7);
-    ws.write_project("a.png", &png);
+    ws.write_project("a.png", &png_sized(Some(20_000)));
     ws.write_project("notes.txt", "a line of notes\n".repeat(1_000));
     for i in 1..=5 {
         ws.write_project(&format!("short{i}.txt"), "a short line of fixture text\n".repeat(300));
