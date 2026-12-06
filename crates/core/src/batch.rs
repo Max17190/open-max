@@ -565,6 +565,23 @@ fn hash4_lines(ls: &[&str]) -> u64 {
     for l in ls { l.hash(&mut h); b'\n'.hash(&mut h); }
     h.finish()
 }
+fn is_grep_body_line(line: &str) -> bool {
+    if line.starts_with([' ', '\t']) || line == "--" { return true; }
+    if (line.starts_with("[in ") || (line.starts_with("[+") && line.contains(" more in "))) && line.ends_with(']') {
+        return true;
+    }
+    let d = line.bytes().take_while(u8::is_ascii_digit).count();
+    d > 0 && line.get(d..).is_some_and(|r| r.starts_with(": ") || r.starts_with("- "))
+}
+fn is_grep_file_header(line: &str) -> bool {
+    line.len() > 1
+        && line.ends_with(':')
+        && !line.starts_with([' ', '\t', '[', '…'])
+        && !line.starts_with("---")
+        && !line.starts_with("===")
+        && line != "--"
+        && !is_grep_body_line(line)
+}
 fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -> Vec<Option<String>> {
     let mut raw_cl: Vec<Option<String>> = vec![None; grp.len()];
     if grp.len() < 2 { return raw_cl; }
@@ -655,6 +672,8 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                 let mut out_lines: Vec<&str> = Vec::with_capacity(lines.len());
                 let mut i = 0usize;
                 let mut span_changed = false;
+                let mut cur_hdr: Option<&str> = None;
+                let mut emitted_hdr: Option<&str> = None;
                 while i < lines.len() {
                     let mut best_len = 0usize;
                     let mut best_bytes = 0usize;
@@ -668,6 +687,10 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                                     bytes += lines[i + d].len() + 1;
                                     d += 1;
                                 }
+                                while d > 0 && is_grep_file_header(lines[i + d - 1]) {
+                                    d -= 1;
+                                    bytes -= lines[i + d].len() + 1;
+                                }
                                 if d >= 4 && bytes >= B4_MIN_BYTES && (bytes > best_bytes || (bytes == best_bytes && d > best_len)) {
                                     (best_len, best_bytes) = (d, bytes);
                                 }
@@ -675,11 +698,33 @@ fn dedup_wave_outputs(calls: &[ToolCall], grp: &[usize], outs: &mut [WaveOut]) -
                         }
                     }
                     if best_len >= 4 && best_bytes >= B4_MIN_BYTES {
+                        for &l in &lines[i..i + best_len] {
+                            if is_grep_file_header(l) { cur_hdr = Some(l); }
+                            else if !is_grep_body_line(l) { cur_hdr = None; }
+                        }
                         if out_lines.last().copied() != Some(B4_BACKREF) { out_lines.push(B4_BACKREF); }
+                        emitted_hdr = None;
                         i += best_len;
                         span_changed = true;
                     } else {
-                        out_lines.push(lines[i]);
+                        let l = lines[i];
+                        if is_grep_file_header(l) {
+                            cur_hdr = Some(l);
+                            emitted_hdr = Some(l);
+                            out_lines.push(l);
+                        } else if is_grep_body_line(l) {
+                            if emitted_hdr != cur_hdr {
+                                if let Some(hdr) = cur_hdr {
+                                    out_lines.push(hdr);
+                                    emitted_hdr = Some(hdr);
+                                }
+                            }
+                            out_lines.push(l);
+                        } else {
+                            cur_hdr = None;
+                            emitted_hdr = None;
+                            out_lines.push(l);
+                        }
                         i += 1;
                     }
                 }
@@ -1007,7 +1052,9 @@ impl ToolRoundCtx<'_, '_> {
         if tools::verify_command(&nargs) != Some(vc) { return false; }
         if clean_write_paths(rn, &nargs, (self.root, self.canon, c_data), true).is_none() { return false; }
         let perm = tools::evaluate_permissions(self.perms, rn, &nargs);
-        !matches!(perm, PermissionDecision::Deny { .. }) && !(matches!(perm, PermissionDecision::Ask) && *self.mode != ApprovalMode::Auto)
+        !matches!(perm, PermissionDecision::Deny { .. })
+            && (*self.mode == ApprovalMode::Auto
+                || (*self.mode != ApprovalMode::Readonly && matches!(perm, PermissionDecision::Allow)))
     }
     async fn run_one_verify(&mut self, call_id: String, vc: &str, timeout: Option<u64>) -> (Value, ToolOutcome, String, String, bool) {
         let mut va = json!({"command": vc});
@@ -1031,24 +1078,38 @@ impl ToolRoundCtx<'_, '_> {
             let mut va = json!({"command": vc});
             if let Some(t) = timeout { va["timeout_secs"] = t.into(); }
             let perm = tools::evaluate_permissions(self.perms, "bash", &va);
-            let allowed = match (mode, &perm) {
-                (ApprovalMode::Readonly, _) => false,
-                (_, PermissionDecision::Deny { .. }) => false,
-                (ApprovalMode::Ask, p) if !matches!(p, PermissionDecision::Allow) => false,
-                _ => true,
+            let skip_reason = match (mode, &perm) {
+                (ApprovalMode::Readonly, _) => Some("session is read-only".to_string()),
+                (_, PermissionDecision::Deny { reason }) => Some(reason.clone()),
+                (ApprovalMode::Ask, p) if !matches!(p, PermissionDecision::Allow) => Some("command requires approval".to_string()),
+                _ => None,
             };
-            if !allowed { continue; }
+            if let Some(reason) = skip_reason {
+                let tag = format!("\n[verify skipped: {reason}]");
+                if let Some(o) = attach_to.as_deref_mut().filter(|o| !o.ok) {
+                    o.output.push_str(&tag);
+                } else {
+                    notes::append_and_emit_note(self.core, self.sid, self.msgs, tag.trim_start());
+                }
+                continue;
+            }
             let pre = self.cl.before_bash("bash", &va);
             let t0 = Instant::now();
-            let (_, mut sub, lbl, b, ok) = self.run_one_verify(call_id, &vc, timeout).await;
+            let (_, mut sub, _, _, ok) = self.run_one_verify(call_id, &vc, timeout).await;
             let dt = t0.elapsed();
             ran_any = true;
             self.refresh_creds();
+            if !ok && self.hooks.is_empty() && !self.cancel.is_cancelled() {
+                let d = &self.core.data_dir;
+                self.rc.append_bash_error_context(&mut sub, d, self.caps.large_window, Some(self.perms), self.cancel).await;
+            }
             redact_outcome(&mut sub, self.creds);
             let mutated = self.cl.record("bash", &va, true, ok, &sub.output, pre);
             if !mutated { self.cl.observe_bash_time(dt, if ok { "" } else { &sub.output }); }
             st.edited |= mutated;
             st.ran |= st.edited;
+            let (h, b) = if sub.ok { ("exit 0", sub.output.as_str()) } else { sub.output.split_once('\n').unwrap_or((&sub.output, "")) };
+            let lbl = h.strip_prefix("exit code ").map_or_else(|| h.to_string(), |x| format!("exit {x}"));
             let tag = format!("\n[verify {lbl}]\n{b}");
             if !self.hooks.is_empty() {
                 let fs = self.hooks.post_tool_use(self.sid, "bash", &va, self.root, &sub, self.cancel).await;
@@ -1057,8 +1118,13 @@ impl ToolRoundCtx<'_, '_> {
             }
             if let Some(o) = attach_to.as_deref_mut().filter(|o| !o.ok) {
                 o.output.push_str(&tag);
+                o.read_snapshots.extend(sub.read_snapshots);
             } else {
-                notes::append_and_emit_note(self.core, self.sid, self.msgs, tag.trim_start());
+                if !sub.read_snapshots.is_empty() {
+                    let mut dummy = ToolOutcome { ok: false, read_snapshots: std::mem::take(&mut sub.read_snapshots), ..ToolOutcome::default() };
+                    self.rc.observe("bash", &va, &mut dummy, false);
+                }
+                notes::append_and_emit_multiline_note(self.core, self.sid, self.msgs, tag.trim_start());
             }
         }
         if ran_any { self.reload_policy(st).await; }
@@ -2661,5 +2727,134 @@ mod tests {
         for d in [dir1, dir_hk, dir_dp, dir_cut, dir_ch] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[tokio::test]
+    async fn v15_blind_challenger_deferred_verifies_ask_multiline_and_b4_grep_headers() {
+        // #12a: In Ask mode (default permissions), Wave 1 edit MUST NOT defer its verify to a Wave 2 edit
+        // that requires approval (and might be declined)!
+        let mut h_ask = RoundHarness::new("bc12-ask", ApprovalMode::Ask);
+        std::fs::write(h_ask.root.join("src/ask.rs"), "fn a() { 1 }\nfn b() { 2 }\n").unwrap();
+        let v_log = h_ask.root.join("ask_verify.log");
+        let vcmd = format!("echo ASK_VERIFIED >> {}", v_log.display());
+        let mut rx = std::mem::replace(&mut h_ask.rx, tokio::sync::mpsc::unbounded_channel().1);
+        let core_r = h_ask.core.clone();
+        let responder = tokio::spawn(async move {
+            let mut seen = 0usize;
+            while let Some(env) = rx.recv().await {
+                if let AgentEvent::ApprovalRequest { approval_id, .. } = env.event {
+                    seen += 1;
+                    let allow = seen == 1;
+                    if let Some(tx) = crate::lock(&core_r.approvals).remove(&approval_id) {
+                        let _ = tx.send(allow);
+                    }
+                    if seen >= 2 { break; }
+                }
+            }
+        });
+        let mut msgs_ask = Vec::new();
+        assert!(!h_ask.run(&[
+            mk_call("a1", "edit_file", json!({"path": "src/ask.rs", "old_string": "{ 1 }", "new_string": "{ 10 }", "verify": vcmd})),
+            mk_call("a2", "edit_file", json!({"path": "src/ask.rs", "old_string": "{ 2 }", "new_string": "{ 20 }", "verify": vcmd})),
+        ], &mut msgs_ask).await);
+        let _ = responder.await;
+        assert_eq!(std::fs::read_to_string(&v_log).unwrap().lines().count(), 1, "#12a: Ask mode Wave 1 verify must run immediately, not defer to declined Wave 2");
+        assert!(msgs_ask[0].content.as_deref().unwrap().contains("[verify exit 0]"), "msgs_ask[0]={:?}", msgs_ask[0].content);
+        assert!(msgs_ask[1].content.as_deref().unwrap().contains(DECLINED_MESSAGE), "msgs_ask[1]={:?}", msgs_ask[1].content);
+
+        // #12b: flush_deferred_verifies emits `[verify skipped: ...]` when !allowed (Readonly & Ask modes).
+        for (mode, want) in [(ApprovalMode::Readonly, "read-only"), (ApprovalMode::Ask, "requires approval")] {
+            let mut h_skip = RoundHarness::new("bc12-skip", mode);
+            let mut closing = ClosingCheck::new(&h_skip.root);
+            let mut creds = Vec::new();
+            let mut msgs = vec![ChatMessage::tool("t1", "edited src/a.rs")];
+            let mut st = RoundState {
+                deferred_verifies: vec![("echo SHOULD_NOT_RUN".into(), None, "t1".into())],
+                c_data: h_skip.canon_data.clone(),
+                ..Default::default()
+            };
+            let mut ctx = ToolRoundCtx {
+                core: &h_skip.core, sid: "s-skip", reg: &h_skip.registry, root: &h_skip.root, canon: &h_skip.canon_root,
+                caps: tools::OutputCaps::default(), cancel: &h_skip.cancelled, hooks: &mut h_skip.hooks,
+                perms: &mut h_skip.permissions, mode: &mut h_skip.policy_mode, par: 4, usage: &mut h_skip.usage,
+                rc: &mut h_skip.read_cache, cl: &mut closing, chg: &mut h_skip.changes, creds: &mut creds, cut: None, msgs: &mut msgs,
+            };
+            assert!(!ctx.flush_deferred_verifies(&mut st, None).await);
+            let body = msgs[0].content.as_deref().unwrap();
+            assert!(body.contains("[verify skipped:") && body.contains(want), "mode={mode:?} body={body}");
+        }
+
+        // #12c: flush_deferred_verifies preserves multi-line verify failure output (no one_line flattening!)
+        //       AND runs append_bash_error_context on failure!
+        let mut h_ml = RoundHarness::new("bc12-ml", ApprovalMode::Auto);
+        std::fs::write(h_ml.root.join("src/boom.py"), "x = 1\ndef explode():\n    raise RuntimeError('MULTILINE_CTX_MARKER')\n").unwrap();
+        let fail_cmd = "python3 -c \"import sys; print('FAIL_LINE_1'); print('src/boom.py:3: error: bad'); print('FAIL_LINE_3'); sys.exit(1)\"";
+        let mut closing = ClosingCheck::new(&h_ml.root);
+        let mut creds = Vec::new();
+        let mut msgs_ml = vec![ChatMessage::tool("tm1", "edited src/boom.py")];
+        let mut st_ml = RoundState {
+            deferred_verifies: vec![(fail_cmd.into(), None, "tm1".into())],
+            c_data: h_ml.canon_data.clone(),
+            ..Default::default()
+        };
+        {
+            let mut ctx = ToolRoundCtx {
+                core: &h_ml.core, sid: "s-ml", reg: &h_ml.registry, root: &h_ml.root, canon: &h_ml.canon_root,
+                caps: tools::OutputCaps::default(), cancel: &h_ml.cancelled, hooks: &mut h_ml.hooks,
+                perms: &mut h_ml.permissions, mode: &mut h_ml.policy_mode, par: 4, usage: &mut h_ml.usage,
+                rc: &mut h_ml.read_cache, cl: &mut closing, chg: &mut h_ml.changes, creds: &mut creds, cut: None, msgs: &mut msgs_ml,
+            };
+            assert!(ctx.flush_deferred_verifies(&mut st_ml, None).await);
+        }
+        let ml_body = msgs_ml[0].content.as_deref().unwrap();
+        assert!(ml_body.contains("[verify exit 1]\nFAIL_LINE_1\nsrc/boom.py:3: error: bad\nFAIL_LINE_3"),
+            "#12c: multi-line verify output must preserve newlines: {ml_body:?}");
+        assert!(ml_body.contains("[error context: src/boom.py:3]") && ml_body.contains("MULTILINE_CTX_MARKER"),
+            "#12c: flush_deferred_verifies must run append_bash_error_context: {ml_body}");
+
+        // #15a: Overlapping same-file grep dedup MUST re-emit `path:` header immediately after B4_BACKREF!
+        let mut h_g = RoundHarness::new("bc15-grep", ApprovalMode::Auto);
+        let mut same_file = String::new();
+        for i in 1..=25 { let _ = std::fmt::Write::write_fmt(&mut same_file, format_args!("pub fn part_one_{i:02}() -> usize {{ {i} }} // padding-padding-padding\n")); }
+        for i in 26..=40 { let _ = std::fmt::Write::write_fmt(&mut same_file, format_args!("pub fn part_two_{i:02}() -> usize {{ {i} }} // padding-padding-padding\n")); }
+        std::fs::write(h_g.root.join("src/split.rs"), &same_file).unwrap();
+        let mut g_msgs = Vec::new();
+        assert!(!h_g.run(&[
+            mk_call("g1", "grep", json!({"pattern": "part_one_"})),
+            mk_call("g2", "grep", json!({"pattern": "part_(one|two)_"})),
+        ], &mut g_msgs).await);
+        let g2 = g_msgs[1].content.as_deref().unwrap();
+        assert!(g2.contains(&format!("{B4_BACKREF}\nsrc/split.rs:\n")),
+            "#15a: deduped same-file grep must re-emit src/split.rs: header after B4_BACKREF: {g2}");
+        assert!(g2.contains("part_two_26"), "unique matches must be kept: {g2}");
+
+        // #15b: Two-file grep where second file header sits at the tail of the shared span MUST NOT swallow second header!
+        let mut h_g2 = RoundHarness::new("bc15-twofile", ApprovalMode::Auto);
+        let fa: String = (1..=25).map(|i| format!("pub fn shared_a_{i:02}() -> usize {{ {i} }} // padding-padding-padding\n")).collect();
+        let fb = "pub fn tail_one() -> usize { 1 }\npub fn tail_two() -> usize { 2 }\n";
+        std::fs::write(h_g2.root.join("src/a_first.rs"), &fa).unwrap();
+        std::fs::write(h_g2.root.join("src/b_second.rs"), fb).unwrap();
+        let mut g2_msgs = Vec::new();
+        assert!(!h_g2.run(&[
+            mk_call("tf1", "grep", json!({"pattern": "shared_a_|tail_one"})),
+            mk_call("tf2", "grep", json!({"pattern": "shared_a_|tail_two"})),
+        ], &mut g2_msgs).await);
+        let tf2 = g2_msgs[1].content.as_deref().unwrap();
+        assert!(tf2.contains(&format!("{B4_BACKREF}\nsrc/b_second.rs:\n")) && tf2.contains("tail_two"),
+            "#15b: second file header at tail of shared span must stay attached to its matches: {tf2}");
+
+        // #15c: Indented match lines under a `path:` header are NEVER left orphaned after B4_BACKREF!
+        let mut ind1 = String::from("src/indented.rs:\n");
+        for i in 1..=20 { let _ = std::fmt::Write::write_fmt(&mut ind1, format_args!("  {i}: let item_{i:02} = \"padding_padding_padding\";\n")); }
+        let mut ind2 = ind1.clone();
+        for i in 21..=24 { let _ = std::fmt::Write::write_fmt(&mut ind2, format_args!("  {i}: let uniq_{i:02} = \"unique_tail\";\n")); }
+        let d_calls = vec![mk_call("i1", "grep", json!({"pattern": "item"})), mk_call("i2", "grep", json!({"pattern": "item|uniq"}))];
+        let mut d_outs: Vec<WaveOut> = vec![
+            (ToolOutcome::ok(ind1), Some((None, Duration::from_millis(1)))),
+            (ToolOutcome::ok(ind2), Some((None, Duration::from_millis(1)))),
+        ];
+        let _ = dedup_wave_outputs(&d_calls, &[0, 1], &mut d_outs);
+        assert!(d_outs[1].0.output.contains(&format!("{B4_BACKREF}\nsrc/indented.rs:\n  21: let uniq_21")),
+            "#15c: indented match lines must re-emit enclosing header after B4_BACKREF: {}", d_outs[1].0.output);
     }
 }

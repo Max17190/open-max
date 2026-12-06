@@ -70,8 +70,8 @@ pub(crate) fn insert_note(core: &Arc<Core>, sid: &str, m: &mut Msgs, at: usize, 
     m.insert(at, ChatMessage::note(text.clone()));
     emit_note(core, sid, text);
 }
-pub(crate) fn append_and_emit_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMessage], note: &str) {
-    let text = crate::prompt::defuse_note_header(&one_line(note)).into_owned();
+pub(crate) fn append_and_emit_multiline_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMessage], note: &str) {
+    let text = crate::prompt::defuse_note_header(note).into_owned();
     let mut call_id = String::new();
     if let Some(last) = m.iter_mut().rev().find(|m| m.role == "tool") {
         call_id = last.tool_call_id.clone().unwrap_or_default();
@@ -80,6 +80,9 @@ pub(crate) fn append_and_emit_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMes
         c.push_str(&text);
     }
     core.send_agent(sid, AgentEvent::HarnessNote { call_id, text });
+}
+pub(crate) fn append_and_emit_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMessage], note: &str) {
+    append_and_emit_multiline_note(core, sid, m, &one_line(note));
 }
 pub(crate) fn store_note(msgs: &mut Msgs, note: Option<&str>) {
     let (hdr, sep) = (crate::prompt::NOTE_HEADER, crate::prompt::NOTE_SEPARATOR);
@@ -948,7 +951,7 @@ fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&
             scan_one_dir(&sctx, r, root_rc, 0, init_levels)?;
         if root_nested { return None; }
         let mut all_dirs = Vec::new();
-        if let Some(rcd) = root_cd { all_dirs.push(rcd); }
+        if let Some(rcd) = root_cd { all_dirs.push(rcd); } else { gi_all_cold = false; }
         if let Some((gp, st)) = root_gi {
             match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
         }
@@ -956,12 +959,16 @@ fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&
             let mut stack: Vec<_> = first_children.into_iter().map(|(p, c, l)| (p, c, 1usize, l)).collect();
             while let Some((dir, rc, depth, lvls)) = stack.pop() {
                 let Some(ScanDirOut { dir: cd_opt, children: chs, gi: gi_rec, nested }) =
-                    scan_one_dir(&sctx, &dir, rc, depth, lvls) else { continue };
+                    scan_one_dir(&sctx, &dir, rc, depth, lvls)
+                else {
+                    gi_all_cold = false;
+                    continue;
+                };
                 if nested { return None; }
                 if let Some((gp, st)) = gi_rec {
                     match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
                 }
-                if let Some(d_rec) = cd_opt { all_dirs.push(d_rec); }
+                if let Some(d_rec) = cd_opt { all_dirs.push(d_rec); } else { gi_all_cold = false; }
                 for (cp, cc, cl) in chs { stack.push((cp, cc, depth + 1, cl)); }
             }
         } else {
@@ -977,11 +984,12 @@ fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&
                 Condvar::new(),
             ));
             let nested_f = Arc::new(AtomicBool::new(false));
+            let saw_unreadable = Arc::new(AtomicBool::new(false));
             let res_dirs = Arc::new(Mutex::new(Vec::<CachedDir>::new()));
             let res_gis = Arc::new(Mutex::new(Vec::<(PathBuf, Opt<FileMetaStamp>)>::new()));
             let top_arc = Arc::new(top.to_path_buf());
-            let (q2, nf2, rd2, rg2, ta2, ex2, rw2) = (
-                Arc::clone(&q), Arc::clone(&nested_f), Arc::clone(&res_dirs), Arc::clone(&res_gis),
+            let (q2, nf2, su2, rd2, rg2, ta2, ex2, rw2) = (
+                Arc::clone(&q), Arc::clone(&nested_f), Arc::clone(&saw_unreadable), Arc::clone(&res_dirs), Arc::clone(&res_gis),
                 Arc::clone(&top_arc), exclude.clone(), Arc::clone(&rows),
             );
             crate::tools::par_pool_run(n_init.min(6), Arc::new(move || {
@@ -1001,15 +1009,16 @@ fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&
                     };
                     let (dir, rc, depth, lvls) = task;
                     let mut next_tasks = Vec::new();
-                    if let Some(ScanDirOut { dir: cd_opt, children: chs, gi: gi_rec, nested }) =
-                        scan_one_dir(&wctx, &dir, rc, depth, lvls)
-                    {
-                        if nested { nf2.store(true, Relaxed); }
-                        else {
-                            if let Some(gr) = gi_rec { lgis.push(gr); }
-                            if let Some(dr) = cd_opt { ldirs.push(dr); }
-                            for (cp, cc, cl) in chs { next_tasks.push((cp, cc, depth + 1, cl)); }
+                    match scan_one_dir(&wctx, &dir, rc, depth, lvls) {
+                        Some(ScanDirOut { dir: cd_opt, children: chs, gi: gi_rec, nested }) => {
+                            if nested { nf2.store(true, Relaxed); }
+                            else {
+                                if let Some(gr) = gi_rec { lgis.push(gr); }
+                                if let Some(dr) = cd_opt { ldirs.push(dr); } else { su2.store(true, Relaxed); }
+                                for (cp, cc, cl) in chs { next_tasks.push((cp, cc, depth + 1, cl)); }
+                            }
                         }
+                        None => { su2.store(true, Relaxed); }
                     }
                     let mut gq = crate::lock(&q2.0);
                     gq.active -= 1;
@@ -1026,6 +1035,7 @@ fn fast_git_snap_opt(r: &Path, d: &GitDirs, t: &Stamps, s: &mut Stamps, g: Opt<&
                 if !lgis.is_empty() { crate::lock(&rg2).extend(lgis); }
             }));
             if nested_f.load(Relaxed) { return None; }
+            if saw_unreadable.load(Relaxed) { gi_all_cold = false; }
             all_dirs.extend(crate::lock(&res_dirs).drain(..));
             for (gp, st) in crate::lock(&res_gis).drain(..) {
                 match st { Some(s) => gi_stamps.push((gp, s)), None => gi_all_cold = false }
@@ -4686,5 +4696,60 @@ mod tests {
 
         println!("SNAP_BENCH (3000 files, 300 dirs): git_status={git_ms:.2}ms  fast_cold={cold_ms:.2}ms  fast_warm={warm_ms:.2}ms  speedup={:.1}x", git_ms / warm_ms);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v15_blind_challenger_snap_dir_cache_unreadable_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        for (tag, extra_dirs) in [("seq", &[][..]), ("par", &["sib_a", "sib_b"][..])] {
+            let repo = temp_ws(&format!("v15-bc9-{tag}"));
+            let git = |a: &[&str]| {
+                let out = std::process::Command::new("git").current_dir(&repo).args(a)
+                    .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                    .output().unwrap();
+                assert!(out.status.success(), "git {a:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            git(&["init", "-q"]);
+            fs::write(repo.join("root.txt"), "ok\n").unwrap();
+            let sub = repo.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            for d in extra_dirs {
+                let p = repo.join(d);
+                fs::create_dir_all(&p).unwrap();
+                fs::write(p.join("keep.txt"), "k\n").unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "init"]);
+
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+
+            let canon = fs::canonicalize(&repo).unwrap();
+            let dirs = resolve_git_dirs(&canon).unwrap();
+            let sig: Sig = Mutex::default();
+            let tr = Stamps::new();
+
+            let mut snap1 = Stamps::new();
+            assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut snap1, Some(&sig)).is_some());
+            assert!(crate::lock(&sig).2.is_none(), "{tag}: SnapDirCache MUST NOT populate when a subdir was unreadable");
+
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(sub.join("new.txt"), "hello\n").unwrap();
+
+            let mut snap2 = Stamps::new();
+            assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut snap2, Some(&sig)).is_some());
+            assert!(snap2.contains_key(&canon.join("sub/new.txt")), "{tag}: sub/new.txt MUST be detected after chmod 755");
+
+            // Once all dirs are readable and cold, SnapDirCache populates normally again.
+            std::thread::sleep(Duration::from_millis(120));
+            let mut snap3 = Stamps::new();
+            assert!(fast_git_snap_opt(&canon, &dirs, &tr, &mut snap3, Some(&sig)).is_some());
+            assert!(crate::lock(&sig).2.is_some(), "{tag}: SnapDirCache should populate once all subdirs are readable & cold");
+
+            let _ = fs::remove_dir_all(&repo);
+        }
     }
 }
