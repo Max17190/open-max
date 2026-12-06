@@ -8211,7 +8211,13 @@ fn commit_prepared_edits(
             }
             if let Some(pm) = &edit.new_perms {
                 if let Err(e) = fs::set_permissions(&edit.path, pm.clone()) {
-                    if !edit.existed {
+                    if edit.existed {
+                        let bytes = edit.old_bytes.as_deref().unwrap_or(edit.old.as_bytes());
+                        let _ = write_regular(&edit.path, &edit.rel, bytes, 0o666);
+                        if let Some(opm) = &edit.old_perms {
+                            let _ = fs::set_permissions(&edit.path, opm.clone());
+                        }
+                    } else {
                         let _ = fs::remove_file(&edit.path);
                     }
                     for d in &dirs {
