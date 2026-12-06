@@ -1385,14 +1385,86 @@ async fn drive_quit_signals(
         }
         None => first,
     };
+    force_exit_on_signal(tui, signals[last].0);
+}
+
+#[cfg(unix)]
+fn write_nonblocking_stdout(mut bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // SAFETY: `STDOUT_FILENO` flags are queried, temporarily toggled to `O_NONBLOCK`, and restored
+    // before returning; `libc::write` reads strictly within `bytes`.
+    unsafe {
+        let orig_flags = libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL);
+        if orig_flags < 0 {
+            return;
+        }
+        let already_nonblock = (orig_flags & libc::O_NONBLOCK) != 0;
+        let toggled = !already_nonblock
+            && libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) == 0;
+        if already_nonblock || toggled {
+            while !bytes.is_empty() {
+                let n = libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len());
+                if n > 0 {
+                    bytes = &bytes[n as usize..];
+                } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        if toggled {
+            let _ = libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, orig_flags);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn force_exit_on_signal(tui: bool, sig: libc::c_int) -> ! {
+    let code = 128 + sig;
+    let _ = std::thread::Builder::new()
+        .name("force-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: `_exit` terminates immediately without acquiring stdio locks.
+            unsafe { libc::_exit(code) };
+        });
     execution::kill_process_groups();
     let _setup_input = setup::restore_input();
-    let _stdout = tui.then(|| {
-        let stdout = io::stdout().lock();
-        restore_terminal();
-        stdout
-    });
-    std::process::exit(128 + signals[last].0);
+    if tui {
+        let mut buf = Vec::with_capacity(128);
+        let restored = write_restore(&mut buf, &TERM_MODES);
+        write_nonblocking_stdout(&buf);
+        if restored & MODE_RAW != 0 {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    std::process::exit(code);
+}
+
+#[cfg(unix)]
+fn cleanup_failed_signal_watcher(
+    installed: &[libc::c_int],
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+) {
+    QUIT_PIPE_WRITE.store(-1, Ordering::Release);
+    for &number in installed {
+        // SAFETY: `act` is zero-initialized with `SIG_DFL` and an empty `sa_mask`.
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut act.sa_mask);
+            let _ = libc::sigaction(number, &act, std::ptr::null_mut());
+        }
+    }
+    // SAFETY: watcher thread did not start and handlers are restored; close both pipe fds once.
+    unsafe {
+        libc::close(read_fd);
+        libc::close(write_fd);
+    }
 }
 
 #[cfg(unix)]
@@ -1507,7 +1579,7 @@ fn watch_quit_signals(tui: bool) -> Arc<Notify> {
         return quit;
     };
     QUIT_PIPE_WRITE.store(write_fd, Ordering::Release);
-    let mut installed = false;
+    let mut installed = Vec::with_capacity(QUIT_SIGNALS.len());
     for number in QUIT_SIGNALS {
         if ignored(number) {
             continue;
@@ -1520,17 +1592,12 @@ fn watch_quit_signals(tui: bool) -> Arc<Notify> {
             libc::sigemptyset(&mut act.sa_mask);
             act.sa_flags = libc::SA_RESTART;
             if libc::sigaction(number, &act, std::ptr::null_mut()) == 0 {
-                installed = true;
+                installed.push(number);
             }
         }
     }
-    if !installed {
-        QUIT_PIPE_WRITE.store(-1, Ordering::Release);
-        // SAFETY: no signal handlers were installed; close both newly opened descriptors once.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
+    if installed.is_empty() {
+        cleanup_failed_signal_watcher(&installed, read_fd, write_fd);
         return quit;
     }
     if std::thread::Builder::new()
@@ -1560,19 +1627,11 @@ fn watch_quit_signals(tui: bool) -> Arc<Notify> {
                 }
                 None => first,
             };
-            execution::kill_process_groups();
-            let _setup_input = setup::restore_input();
-            let _stdout = tui.then(|| {
-                let stdout = io::stdout().lock();
-                restore_terminal();
-                stdout
-            });
-            std::process::exit(128 + last);
+            force_exit_on_signal(tui, last);
         })
         .is_err()
     {
-        // SAFETY: thread failed to start; close `read_fd` so it does not leak.
-        unsafe { libc::close(read_fd) };
+        cleanup_failed_signal_watcher(&installed, read_fd, write_fd);
     }
     quit
 }
@@ -2509,6 +2568,79 @@ mod tests {
             return;
         }
         let c = spawn_self("tests::a_signal_held_back_until_its_watcher_starts_reaches_the_quit", K);
+        assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).contains("1 passed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_quit_signal_never_deadlocks_on_locked_or_full_stdout() {
+        const K: &str = "OPENMAX_TEST_SECOND_SIGNAL_WEDGED_STDOUT";
+        let slp = Duration::from_secs(10);
+        if std::env::var_os(K).is_some() {
+            let quit = watch_quit_signals(true);
+            TERM_MODES.store(MODE_ALT_SCREEN | MODE_TITLE, Ordering::SeqCst);
+            // 1st signal triggers graceful notify.
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+            test_rt().block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), quit.notified())
+                    .await
+                    .unwrap();
+            });
+            // Wedge stdout: hold Rust's stdout lock AND replace fd 1 with a completely full pipe.
+            let (rfd, wfd) = open_signal_pipe().unwrap();
+            let fill = [b'x'; 4096];
+            loop {
+                let n = unsafe { libc::write(wfd, fill.as_ptr().cast(), fill.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            unsafe {
+                let flags = libc::fcntl(wfd, libc::F_GETFL);
+                let _ = libc::fcntl(wfd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                assert_eq!(libc::dup2(wfd, libc::STDOUT_FILENO), libc::STDOUT_FILENO);
+            }
+            let _held = io::stdout().lock();
+            // 2nd signal MUST force-exit without deadlocking on stdout lock or wedged fd 1.
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+            std::thread::sleep(slp);
+            unsafe {
+                libc::close(rfd);
+                libc::close(wfd);
+            }
+            return;
+        }
+        let t0 = Instant::now();
+        let c = spawn_self("tests::second_quit_signal_never_deadlocks_on_locked_or_full_stdout", K);
+        assert_eq!(c.status.code(), Some(128 + libc::SIGTERM));
+        assert!(t0.elapsed() < Duration::from_secs(3), "force exit hung: {:?}", t0.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_signal_watcher_cleanup_restores_sig_dfl_and_closes_fds() {
+        const K: &str = "OPENMAX_TEST_CLEANUP_FAILED_WATCHER";
+        if std::env::var_os(K).is_some() {
+            let (rfd, wfd) = open_signal_pipe().unwrap();
+            QUIT_PIPE_WRITE.store(wfd, Ordering::Release);
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = quit_signal_handler as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut act.sa_mask);
+                assert_eq!(libc::sigaction(libc::SIGUSR1, &act, std::ptr::null_mut()), 0);
+            }
+            cleanup_failed_signal_watcher(&[libc::SIGUSR1], rfd, wfd);
+            assert_eq!(QUIT_PIPE_WRITE.load(Ordering::Acquire), -1);
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur), 0);
+                assert_eq!(cur.sa_sigaction, libc::SIG_DFL);
+                assert_eq!(libc::fcntl(rfd, libc::F_GETFD), -1);
+                assert_eq!(libc::fcntl(wfd, libc::F_GETFD), -1);
+            }
+            return;
+        }
+        let c = spawn_self("tests::failed_signal_watcher_cleanup_restores_sig_dfl_and_closes_fds", K);
         assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).contains("1 passed"));
     }
 

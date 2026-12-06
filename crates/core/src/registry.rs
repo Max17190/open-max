@@ -310,7 +310,7 @@ mod inotify_script_cache {
 
     struct InotifyScriptCache {
         fd: OwnedFd,
-        dirs: HashMap<PathBuf, i32>,
+        dirs: HashMap<PathBuf, (i32, u64, u64)>,
         by_wd: HashMap<i32, PathBuf>,
         entries: HashMap<(PathBuf, u8), (RawStat, bool)>,
         gen: u64,
@@ -339,6 +339,15 @@ mod inotify_script_cache {
             self.gen = self.gen.wrapping_add(1);
         }
 
+        fn evict_dir(&mut self, dir: &Path) {
+            if let Some((wd, _, _)) = self.dirs.remove(dir) {
+                unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd); }
+                self.by_wd.remove(&wd);
+                self.entries.retain(|(p, _), _| p.parent() != Some(dir));
+                self.gen = self.gen.wrapping_add(1);
+            }
+        }
+
         fn drain(&mut self) {
             let mut buf = std::mem::MaybeUninit::<[u64; 64]>::uninit();
             let raw = self.fd.as_raw_fd();
@@ -353,9 +362,12 @@ mod inotify_script_cache {
                         let ev = unsafe { &*(bytes.as_ptr().add(off).cast::<libc::inotify_event>()) };
                         let step = ev_sz + ev.len as usize;
                         if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-                            self.entries.clear();
+                            self.clear_watches();
                         } else if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_UNMOUNT) != 0 {
                             if let Some(dir) = self.by_wd.remove(&ev.wd) {
+                                if ev.mask & libc::IN_MOVE_SELF != 0 && ev.mask & libc::IN_IGNORED == 0 {
+                                    unsafe { libc::inotify_rm_watch(raw, ev.wd); }
+                                }
                                 self.dirs.remove(&dir);
                                 self.entries.retain(|(p, _), _| p.parent() != Some(dir.as_path()));
                             }
@@ -380,30 +392,46 @@ mod inotify_script_cache {
                     match std::io::Error::last_os_error().raw_os_error() {
                         Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => break,
                         Some(libc::EINTR) => continue,
-                        _ => { self.entries.clear(); break; }
+                        _ => { self.clear_watches(); break; }
                     }
                 }
             }
         }
 
-        fn ensure_dir(&mut self, dir: &Path) -> bool {
-            if self.dirs.contains_key(dir) { return true; }
+        fn ensure_dir(&mut self, dir: &Path) -> Option<bool> {
+            let Ok(dm) = fs::symlink_metadata(dir) else {
+                self.evict_dir(dir);
+                return None;
+            };
+            if !dm.is_dir() {
+                self.evict_dir(dir);
+                return None;
+            }
+            let id = (dm.dev(), dm.ino());
+            if let Some(&(_, dev, ino)) = self.dirs.get(dir) {
+                if (dev, ino) == id {
+                    return Some(false);
+                }
+                self.evict_dir(dir);
+            }
             let non_empty = |p: &Path| !p.as_os_str().is_empty();
             if !dir.parent().is_some_and(|p| self.dirs.contains_key(p))
                 && dir.ancestors().skip(1).take(16).any(|a| non_empty(a) && fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
             {
-                return false;
+                return None;
             }
-            if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { return false; }
             if self.dirs.len() >= 128 { self.clear_watches(); }
-            let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+            let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return None };
             let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), INOTIFY_MASK) };
-            if wd < 0 { return false; }
+            if wd < 0 { return None; }
             if let Some(old) = self.by_wd.insert(wd, dir.to_path_buf()) {
-                if old != dir { self.dirs.remove(&old); }
+                if old != dir {
+                    self.dirs.remove(&old);
+                    self.entries.retain(|(p, _), _| p.parent() != Some(old.as_path()));
+                }
             }
-            self.dirs.insert(dir.to_path_buf(), wd);
-            true
+            self.dirs.insert(dir.to_path_buf(), (wd, id.0, id.1));
+            Some(true)
         }
     }
 
@@ -420,11 +448,11 @@ mod inotify_script_cache {
         let gen_before = {
             let mut g = crate::lock(mutex);
             g.drain();
+            let added = g.ensure_dir(par)?;
+            if added { g.drain(); }
             if let Some(&(cst, ok)) = g.entries.get(&key) {
                 if cst == st { return Some(ok.then_some(sm)); }
             }
-            if !g.ensure_dir(par) { return None; }
-            g.drain();
             g.gen
         };
         let mut f = fs::File::open(&abs).ok()?;
@@ -436,11 +464,22 @@ mod inotify_script_cache {
         let post_m = f.metadata().ok()?;
         let mut g = crate::lock(mutex);
         g.drain();
-        if g.gen == gen_before && raw_stat(&post_m) == st && post_m.nlink() <= 1 && g.dirs.contains_key(par) {
+        let par_ok = g.dirs.get(par).is_some_and(|&(_, dev, ino)| {
+            fs::symlink_metadata(par).is_ok_and(|m| m.is_dir() && m.dev() == dev && m.ino() == ino)
+        });
+        if g.gen == gen_before && raw_stat(&post_m) == st && post_m.nlink() <= 1 && par_ok {
             if g.entries.len() >= 256 && !g.entries.contains_key(&key) { g.entries.clear(); }
             g.entries.insert(key, (st, safe));
         }
         Some(safe.then_some(sm))
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_watch_state(dir: &Path) -> Option<(bool, usize, usize)> {
+        let mutex = CACHE.get()?.as_ref()?;
+        let mut g = crate::lock(mutex);
+        g.drain();
+        Some((g.dirs.contains_key(dir), g.dirs.len(), g.by_wd.len()))
     }
 }
 type WarmSafeMap = HashMap<(PathBuf, u8), (StatStamp, bool)>;
@@ -1085,6 +1124,7 @@ impl Registry {
         r
     }
 }
+pub const APPROVAL_DETAIL_KEYS: &[&str] = tools::APPROVAL_DETAIL_KEYS;
 pub fn summarize_call(name: &str, args: &Value) -> String {
     if tools::TOOL_NAMES.contains(&name) { return tools::summarize_call(name, args); }
     ["command", "path", "pattern"].into_iter().find_map(|k| args[k].as_str())
@@ -2304,5 +2344,59 @@ mod tests {
             let u1 = reg.execute("bash_unsafe", &json!({}), &data, &proj, caps, no_cancel()).await;
             assert!(u1.ok && u1.output.trim() == "fallback_ok:42", "unsafe bash fallback failed: ok={} out={:?}", u1.ok, u1.output);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v15_inotify_script_cache_ancestor_rename_and_move_self() {
+        let root = TempDir::new("inotify-ancestor-rename");
+        let proj = root.join("proj");
+        let v_ok  = "import os\nprint(os.getpid())   \n";
+        let v_bad = "import os\nimport subprocess    \n";
+        assert_eq!(v_ok.len(), v_bad.len());
+
+        // 1. Ancestor directory rename: `mv .openmax .openmax.old && mv .openmax.new .openmax`.
+        let script_rel = ".openmax/scripts/gate.py";
+        write_file(proj.join(script_rel), v_ok);
+        assert!(script_warm_safe_meta(&proj, script_rel, 0, python_src_is_warm_safe).is_some());
+
+        // Prepare replacement ancestor tree with a safe script, then swap `.openmax`.
+        write_file(proj.join(".openmax.new/scripts/gate.py"), v_ok);
+        fs::rename(proj.join(".openmax"), proj.join(".openmax.old")).unwrap();
+        fs::rename(proj.join(".openmax.new"), proj.join(".openmax")).unwrap();
+
+        // Re-check attaches watch to the NEW `.openmax/scripts` (dev, ino) rather than reusing stale watch on `.openmax.old/scripts`.
+        assert!(script_warm_safe_meta(&proj, script_rel, 0, python_src_is_warm_safe).is_some());
+        // Same-ms, same-length in-place overwrite in the new directory MUST invalidate immediately!
+        fs::write(proj.join(script_rel), v_bad).unwrap();
+        assert!(
+            script_warm_safe_meta(&proj, script_rel, 0, python_src_is_warm_safe).is_none(),
+            "same-ms overwrite after ancestor rename must not serve stale cached entry"
+        );
+
+        // Swap ancestor directly from safe -> unsafe without touching the leaf after swap.
+        write_file(proj.join(".openmax.safe/scripts/gate.py"), v_ok);
+        write_file(proj.join(".openmax.unsafe/scripts/gate.py"), v_bad);
+        fs::rename(proj.join(".openmax"), proj.join(".openmax.old2")).unwrap();
+        fs::rename(proj.join(".openmax.safe"), proj.join(".openmax")).unwrap();
+        assert!(script_warm_safe_meta(&proj, script_rel, 0, python_src_is_warm_safe).is_some());
+        fs::rename(proj.join(".openmax"), proj.join(".openmax.old3")).unwrap();
+        fs::rename(proj.join(".openmax.unsafe"), proj.join(".openmax")).unwrap();
+        assert!(
+            script_warm_safe_meta(&proj, script_rel, 0, python_src_is_warm_safe).is_none(),
+            "swapping ancestor dir to unsafe script must invalidate immediately"
+        );
+
+        // 2. Direct watched directory rename (`IN_MOVE_SELF`) removes kernel watch and evicts cached dir cleanly.
+        let watched_dir = proj.join("moved_dir");
+        write_file(watched_dir.join("s.py"), v_ok);
+        assert!(script_warm_safe_meta(&proj, "moved_dir/s.py", 0, python_src_is_warm_safe).is_some());
+        let (has_before, d_before, w_before) = inotify_script_cache::debug_watch_state(&watched_dir).unwrap();
+        assert!(has_before && d_before == w_before);
+        fs::rename(&watched_dir, proj.join("moved_dir_elsewhere")).unwrap();
+        let (has_after, d_after, w_after) = inotify_script_cache::debug_watch_state(&watched_dir).unwrap();
+        assert!(!has_after && d_after == w_after, "IN_MOVE_SELF must drop watch cleanly");
+        write_file(watched_dir.join("s.py"), v_bad);
+        assert!(script_warm_safe_meta(&proj, "moved_dir/s.py", 0, python_src_is_warm_safe).is_none());
     }
 }

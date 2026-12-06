@@ -187,6 +187,7 @@ impl Permissions {
             reason: format!("permission rule denied tool {tool}{via} (rule {} in {})", r.index, display_source(&r.source, &self.project_root, home_dir().as_deref())),
         };
         let (mut haystacks, mut bash_policy) = (None, None::<&Rule>);
+        let mut py_match: Option<(&Rule, bool)> = None;
         for rule in &self.rules {
             if tool == "py" && bash_policy.is_none() && rule.blanket_bash {
                 bash_policy = Some(rule);
@@ -205,34 +206,77 @@ impl Permissions {
                     continue;
                 }
             }
-            if tool == "py" {
-                if let Some(bp) = bash_policy {
-                    let explicit_py = rule.tools.iter().any(|t| t == "py");
-                    match (bp.effect, rule.effect) {
-                        (Effect::Deny, Effect::Deny) => return deny_of(rule, ""),
-                        (Effect::Deny, Effect::Allow) if explicit_py && rule.tier <= bp.tier => return PermissionDecision::Allow,
-                        (Effect::Deny, _) => return deny_of(bp, " via bash deny"),
-                        (Effect::Ask, Effect::Deny) => return deny_of(rule, ""),
-                        (Effect::Ask, Effect::Allow) if explicit_py && rule.tier <= bp.tier => return PermissionDecision::Allow,
-                        (Effect::Ask, _) => return PermissionDecision::Ask,
-                        (Effect::Allow, _) => {}
-                    }
-                }
+            if tool != "py" {
+                return match rule.effect {
+                    Effect::Allow => PermissionDecision::Allow,
+                    Effect::Ask => PermissionDecision::Ask,
+                    Effect::Deny => deny_of(rule, ""),
+                };
             }
-            return match rule.effect {
-                Effect::Allow => PermissionDecision::Allow,
-                Effect::Ask => PermissionDecision::Ask,
-                Effect::Deny => deny_of(rule, ""),
-            };
+            py_match = Some((rule, rule.tools.iter().any(|t| t == "py")));
+            break;
         }
         if tool == "py" {
-            if let Some(bp) = bash_policy {
-                return match bp.effect {
+            let mut base = match (py_match, bash_policy) {
+                (Some((rule, explicit_py)), Some(bp)) => match (bp.effect, rule.effect) {
+                    (Effect::Deny, Effect::Deny) => deny_of(rule, ""),
+                    (Effect::Deny, Effect::Allow) if explicit_py && rule.tier <= bp.tier => PermissionDecision::Allow,
+                    (Effect::Deny, _) => deny_of(bp, " via bash deny"),
+                    (Effect::Ask, Effect::Deny) => deny_of(rule, ""),
+                    (Effect::Ask, Effect::Allow) if explicit_py && rule.tier <= bp.tier => PermissionDecision::Allow,
+                    (Effect::Ask, _) => PermissionDecision::Ask,
+                    (Effect::Allow, Effect::Allow) => PermissionDecision::Allow,
+                    (Effect::Allow, Effect::Ask) => PermissionDecision::Ask,
+                    (Effect::Allow, Effect::Deny) => deny_of(rule, ""),
+                },
+                (Some((rule, _)), None) => match rule.effect {
+                    Effect::Allow => PermissionDecision::Allow,
+                    Effect::Ask => PermissionDecision::Ask,
+                    Effect::Deny => deny_of(rule, ""),
+                },
+                (None, Some(bp)) => match bp.effect {
                     Effect::Deny => deny_of(bp, " via bash deny"),
                     Effect::Ask => PermissionDecision::Ask,
                     Effect::Allow => PermissionDecision::Default,
-                };
+                },
+                (None, None) => PermissionDecision::Default,
+            };
+            if matches!(base, PermissionDecision::Deny { .. }) {
+                return base;
             }
+            // Enforce non-blanket (targeted arg_regex) `bash` Deny/Ask rules on `py` code
+            // (including normalized subprocess argv lists/tuples) unless overridden by an
+            // explicit `py` allow rule at a higher tier (or scoped explicit `py` allow at <= tier).
+            let max_tier: Option<u8> = match py_match {
+                Some((rule, true)) if rule.effect == Effect::Allow && rule.arg_regex.is_some() => rule.tier.checked_sub(1),
+                Some((rule, true)) if rule.effect == Effect::Allow => Some(rule.tier),
+                _ => Some(u8::MAX),
+            };
+            if let Some(max_tier) = max_tier {
+                let mut py_bash_hs = None;
+                let mut targeted_ask = false;
+                for rule in &self.rules {
+                    if rule.tier > max_tier { break; }
+                    if rule.blanket_bash && rule.effect == Effect::Allow { break; }
+                    if rule.blanket_bash || rule.effect == Effect::Allow { continue; }
+                    if !rule.tools.iter().any(|t| t == "bash") { continue; }
+                    let Some(re) = &rule.arg_regex else { continue };
+                    let hs = py_bash_hs.get_or_insert_with(|| {
+                        py_command_haystacks(args["code"].as_str().unwrap_or_default())
+                    });
+                    if hs.iter().any(|h| re.is_match(h)) {
+                        match rule.effect {
+                            Effect::Deny => return deny_of(rule, " via bash deny"),
+                            Effect::Ask => targeted_ask = true,
+                            Effect::Allow => {}
+                        }
+                    }
+                }
+                if targeted_ask {
+                    base = PermissionDecision::Ask;
+                }
+            }
+            return base;
         }
         PermissionDecision::Default
     }
@@ -366,6 +410,199 @@ fn display_source(path: &Path, project_root: &Path, home: Option<&Path>) -> Stri
     path.display().to_string()
 }
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
+fn parse_py_string(code: &str, quote_pos: usize, raw: bool) -> (String, usize) {
+    let bytes = code.as_bytes();
+    let q = bytes[quote_pos];
+    let triple = bytes.get(quote_pos + 1) == Some(&q) && bytes.get(quote_pos + 2) == Some(&q);
+    let mut i = quote_pos + if triple { 3 } else { 1 };
+    let mut out = String::new();
+    while i < bytes.len() {
+        if triple && bytes[i..].starts_with(&[q, q, q]) {
+            return (out, i + 3);
+        }
+        if !triple && (bytes[i] == q || bytes[i] == b'\n') {
+            return (out, i + 1);
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if raw {
+                out.push('\\');
+                i += 1;
+                if let Some(ch) = code[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            i += 1;
+            match bytes[i] {
+                b'\n' => i += 1,
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+                b'n' => { out.push('\n'); i += 1; }
+                b'r' => { out.push('\r'); i += 1; }
+                b't' => { out.push('\t'); i += 1; }
+                b'\\' => { out.push('\\'); i += 1; }
+                b'\'' => { out.push('\''); i += 1; }
+                b'"' => { out.push('"'); i += 1; }
+                b'x' if i + 2 < bytes.len() => {
+                    if let Some(val) = code.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                        out.push(val as char);
+                        i += 3;
+                    } else {
+                        out.push('x');
+                        i += 1;
+                    }
+                }
+                _ => {
+                    if let Some(ch) = code[i..].chars().next() {
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(ch) = code[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, i)
+}
+fn py_command_haystacks(code: &str) -> Vec<String> {
+    const MAX_HAYSTACKS: usize = 256;
+    const MAX_DEPTH: usize = 16;
+    struct Frame {
+        tokens: Vec<String>,
+        concat: bool,
+        kw_value: bool,
+        kw_lit: Option<String>,
+    }
+    let mut out = vec![code.to_owned()];
+    let push_hay = |out: &mut Vec<String>, s: String| {
+        if !s.is_empty() && out.len() < MAX_HAYSTACKS && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let flush_frame = |out: &mut Vec<String>, f: Frame| {
+        if let Some(kw) = f.kw_lit { push_hay(out, kw); }
+        if f.tokens.len() >= 2 { push_hay(out, f.tokens.join(" ")); }
+        for tok in f.tokens { push_hay(out, tok); }
+    };
+    let bytes = code.as_bytes();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut root_lit: Option<String> = None;
+    let mut root_concat = false;
+    let mut i = 0usize;
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < bytes.len() && out.len() < MAX_HAYSTACKS {
+        let c = bytes[i];
+        if c == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        let str_start = if matches!(c, b'\'' | b'"') {
+            Some((i, false))
+        } else if is_id(c) {
+            let s = i;
+            while i < bytes.len() && is_id(bytes[i]) { i += 1; }
+            let word = &bytes[s..i];
+            let pfx = matches!(word, [x] if matches!(x | 32, b'r' | b'u' | b'b' | b'f'))
+                || matches!(word, [x, y] if matches!((x | 32, y | 32), (b'r', b'f' | b'b') | (b'f' | b'b', b'r')));
+            if pfx && matches!(bytes.get(i), Some(b'\'' | b'"')) {
+                Some((i, word.iter().any(|x| x | 32 == b'r')))
+            } else {
+                if let Some(f) = frames.last_mut() {
+                    if !f.kw_value { f.concat = false; }
+                } else {
+                    if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+                    root_concat = false;
+                }
+                continue;
+            }
+        } else {
+            None
+        };
+        if let Some((qpos, raw)) = str_start {
+            let (lit, next_i) = parse_py_string(code, qpos, raw);
+            i = next_i;
+            if let Some(f) = frames.last_mut() {
+                if f.kw_value {
+                    if f.concat {
+                        if let Some(kw) = f.kw_lit.as_mut() { kw.push_str(&lit); } else { f.kw_lit = Some(lit); }
+                    } else {
+                        if let Some(prev) = f.kw_lit.replace(lit) { push_hay(&mut out, prev); }
+                        f.concat = true;
+                    }
+                } else if f.concat {
+                    if let Some(last) = f.tokens.last_mut() { last.push_str(&lit); } else { f.tokens.push(lit); }
+                } else {
+                    f.tokens.push(lit);
+                    f.concat = true;
+                }
+            } else if root_concat {
+                if let Some(r) = root_lit.as_mut() { r.push_str(&lit); } else { root_lit = Some(lit); }
+            } else {
+                if let Some(prev) = root_lit.replace(lit) { push_hay(&mut out, prev); }
+                root_concat = true;
+            }
+            continue;
+        }
+        i += if c < 0x80 { 1 } else { code[i..].chars().next().map_or(1, char::len_utf8) };
+        match c {
+            b'[' | b'(' => {
+                if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+                root_concat = false;
+                if frames.len() < MAX_DEPTH {
+                    frames.push(Frame { tokens: Vec::new(), concat: false, kw_value: false, kw_lit: None });
+                }
+            }
+            b']' | b')' => {
+                if let Some(f) = frames.pop() { flush_frame(&mut out, f); }
+            }
+            b',' => {
+                if let Some(f) = frames.last_mut() {
+                    if let Some(kw) = f.kw_lit.take() { push_hay(&mut out, kw); }
+                    f.concat = false;
+                    f.kw_value = false;
+                } else {
+                    if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+                    root_concat = false;
+                }
+            }
+            b'+' => {
+                if let Some(f) = frames.last_mut() { f.concat = true; } else { root_concat = true; }
+            }
+            b'=' if bytes.get(i) != Some(&b'=') => {
+                if let Some(f) = frames.last_mut() {
+                    if let Some(kw) = f.kw_lit.take() { push_hay(&mut out, kw); }
+                    f.kw_value = true;
+                    f.concat = false;
+                } else {
+                    if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+                    root_concat = false;
+                }
+            }
+            _ => {
+                if let Some(f) = frames.last_mut() {
+                    if let Some(kw) = f.kw_lit.take() { push_hay(&mut out, kw); }
+                    f.concat = false;
+                } else {
+                    if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+                    root_concat = false;
+                }
+            }
+        }
+    }
+    if let Some(lit) = root_lit.take() { push_hay(&mut out, lit); }
+    for f in frames { flush_frame(&mut out, f); }
+    out
+}
 enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), OriginalPath(String), ExternalPath(String) }
 fn arg_haystacks(root: &Path, root_canon: Option<&Path>, tool: &str, args: &Value) -> Vec<RuleArgument> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
@@ -750,5 +987,86 @@ tool = \"*\"
             let pf = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
             assert!(pf.fail_closed_reason().is_some(), "expected fail-closed JSON for: {bad_j}");
         }
+    }
+
+    #[test]
+    fn v15_py_enforces_targeted_bash_deny_and_ask_rules() {
+        let tmp = TempDir::new();
+        let data = tmp.join("data");
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(proj.join(".openmax")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let pp = proj.join(".openmax/permissions.toml");
+        let gp = data.join("permissions.toml");
+
+        // 1. Targeted `deny bash arg_regex = "git push"` denies `py` subprocess list, string, tuple, concat, and hex-escape variants.
+        write_perms(&pp, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"(rm -rf|git push|curl|sudo)\"\n");
+        let p = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        for code in [
+            "import subprocess; subprocess.run(['git', 'push', '--force'])",
+            "import subprocess; subprocess.Popen((\"rm\", \"-rf\", \"/tmp/x\"))",
+            "import os; os.system('curl https://evil.example')",
+            "import subprocess; subprocess.run(['su' + 'do', 'id'])",
+            "import os; os.system('\\x72m -rf /tmp/x')",
+            "import subprocess; subprocess.run(args='git ' + 'push origin main', shell=True)",
+        ] {
+            assert!(
+                matches!(p.evaluate("py", &json!({"code": code})), PermissionDecision::Deny { ref reason } if reason.contains("via bash deny")),
+                "py must be denied by targeted bash deny for code: {code}"
+            );
+        }
+        // Safe python code stays Default.
+        assert_eq!(p.evaluate("py", &json!({"code": "print(1 + 1)"})), PermissionDecision::Default);
+
+        // 2. Anchored `^git\\s+push` matches normalized argv list `['git', 'push', '--force']`!
+        write_perms(&pp, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"^git\\\\s+push\"\n[[rules]]\neffect = \"allow\"\ntool = \"*\"\n");
+        let p_anc = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p_anc.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'push', '--force'])"})),
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(p_anc.evaluate("py", &json!({"code": "print('ok')"})), PermissionDecision::Allow);
+
+        // 3. Targeted `ask bash` escalates `py` to Ask, and `deny bash` beats `ask bash` in a multi-command py call.
+        write_perms(&pp, concat!(
+            "[[rules]]\neffect = \"ask\"\ntool = \"bash\"\narg_regex = \"git status\"\n",
+            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"git push\"\n",
+            "[[rules]]\neffect = \"allow\"\ntool = \"*\"\n",
+        ));
+        let p_mix = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert_eq!(
+            p_mix.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'status'])"})),
+            PermissionDecision::Ask
+        );
+        assert!(matches!(
+            p_mix.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'status']); subprocess.run(['git', 'push'])"})),
+            PermissionDecision::Deny { .. }
+        ));
+
+        // 4. Tier precedence: project targeted `deny bash` beats global `allow py`, and project unscoped `allow py` still obeys project targeted `deny bash`, while project `allow py` beats global targeted `deny bash`.
+        write_perms(&pp, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"git push\"\n");
+        write_perms(&gp, "[[rules]]\neffect = \"allow\"\ntool = \"py\"\n");
+        let m1 = Permissions::from_files_for_mode(&proj, &[pp.clone(), gp.clone()], &data, ApprovalMode::Auto);
+        assert!(matches!(
+            m1.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'push', '--force'])"})),
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(m1.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Allow);
+
+        write_perms(&pp, "[[rules]]\neffect = \"allow\"\ntool = \"py\"\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"git push\"\n");
+        let m2 = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            m2.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'push', '--force'])"})),
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(m2.evaluate("py", &json!({"code": "1 + 1"})), PermissionDecision::Allow);
+
+        write_perms(&pp, "[[rules]]\neffect = \"allow\"\ntool = \"py\"\n");
+        write_perms(&gp, "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"git push\"\n");
+        let m3 = Permissions::from_files_for_mode(&proj, &[pp, gp], &data, ApprovalMode::Auto);
+        assert_eq!(
+            m3.evaluate("py", &json!({"code": "import subprocess; subprocess.run(['git', 'push'])"})),
+            PermissionDecision::Allow
+        );
     }
 }
