@@ -1,45 +1,54 @@
-use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ApprovalMode { Auto, Ask, Readonly }
+pub enum ApprovalMode {
+    Auto,
+    Ask,
+    Readonly,
+}
 impl ApprovalMode {
+    const NAMES: [&str; 3] = ["auto", "ask", "readonly"];
     pub fn as_str(self) -> &'static str {
-        match self { Self::Auto => "auto", Self::Ask => "ask", Self::Readonly => "readonly" }
+        Self::NAMES[self as usize]
     }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim() { "auto" => Some(Self::Auto), "ask" => Some(Self::Ask), "readonly" => Some(Self::Readonly), _ => None }
+        [Self::Auto, Self::Ask, Self::Readonly].into_iter().find(|m| m.as_str() == s.trim())
     }
     pub fn stricter(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Readonly, _) | (_, Self::Readonly) => Self::Readonly,
-            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
-            _ => Self::Auto,
-        }
+        if (self as u8) >= (other as u8) { self } else { other }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort { None, Minimal, Low, Medium, High, XHigh, Max }
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
 impl ReasoningEffort {
     pub const LEVELS: [&'static str; 8] = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
     pub fn parse(value: &str) -> Result<Option<Self>, String> {
-        if value == "default" { return Ok(None); }
-        serde_json::from_value(serde_json::Value::String(value.into())).map(Some)
+        if value == "default" {
+            return Ok(None);
+        }
+        serde_json::from_value(serde_json::Value::String(value.into()))
+            .map(Some)
             .map_err(|_| format!("invalid reasoning effort {value:?}; choose {}", Self::LEVELS.join(", ")))
     }
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none", Self::Minimal => "minimal", Self::Low => "low",
-            Self::Medium => "medium", Self::High => "high", Self::XHigh => "xhigh", Self::Max => "max",
-        }
+        Self::LEVELS[self as usize + 1]
     }
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    #[serde(default)]
     pub provider: Option<String>,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -64,10 +73,8 @@ pub struct Settings {
     pub compaction_max_resets: Option<u32>,
     pub max_agent_tokens: Option<usize>,
     #[serde(skip)]
-    pub max_agent_output_tokens: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
-    #[serde(default = "default_max_agent_iterations")]
+    pub max_agent_output_tokens: Option<(usize, Arc<std::sync::atomic::AtomicUsize>)>,
     pub max_agent_iterations: usize,
-    #[serde(default = "default_max_parallel_tools")]
     pub max_parallel_tools: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_budget: Option<usize>,
@@ -78,15 +85,6 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stuck_command_secs: Option<u64>,
 }
-
-fn default_max_agent_iterations() -> usize {
-    300
-}
-
-fn default_max_parallel_tools() -> usize {
-    12
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -107,8 +105,8 @@ impl Default for Settings {
             compaction_max_resets: None,
             max_agent_tokens: None,
             max_agent_output_tokens: None,
-            max_agent_iterations: default_max_agent_iterations(),
-            max_parallel_tools: default_max_parallel_tools(),
+            max_agent_iterations: 300,
+            max_parallel_tools: 12,
             request_budget: None,
             request_budget_cycles: None,
             agents_md_bytes: None,
@@ -116,11 +114,9 @@ impl Default for Settings {
         }
     }
 }
-
 pub fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("settings.json")
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyFlags {
     pub provider: Option<String>,
@@ -132,110 +128,89 @@ pub struct KeyFlags {
     pub max_agent_tokens: Option<usize>,
     pub max_agent_iterations: Option<usize>,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
     pub written: Vec<&'static str>,
     pub overridden: Vec<&'static str>,
     pub withheld_key: bool,
 }
-
 fn selected(provider: &Option<String>) -> Option<&str> {
     provider.as_deref().map(str::trim).filter(|p| !p.is_empty())
 }
-
 impl KeyFlags {
     pub fn problem(&self) -> Option<String> {
-        if let Some(url) = &self.base_url {
-            let http =
-                reqwest::Url::parse(url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-            if !http {
-                return Some(format!(
-                    "--base-url takes the http or https root of the model server's API, such as http://127.0.0.1:11434/v1 (got '{url}')"
-                ));
+        if let Some(u) = &self.base_url {
+            if !reqwest::Url::parse(u.trim()).is_ok_and(|p| matches!(p.scheme(), "http" | "https")) {
+                return Some(format!("--base-url takes the http or https root of the model server's API, such as http://127.0.0.1:11434/v1 (got '{u}')"));
             }
         }
-        for (flag, value) in [("--provider", &self.provider), ("--api-key", &self.api_key), ("--model", &self.model)] {
-            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-                return Some(format!("{flag} takes a non-empty value"));
+        for (f, v) in [("--provider", &self.provider), ("--api-key", &self.api_key), ("--model", &self.model)] {
+            if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Some(format!("{f} takes a non-empty value"));
             }
         }
         if self.model.as_deref() == Some("MODEL") {
             return Some("--model takes the model id the server expects, not the placeholder MODEL".into());
         }
-        if let Some(key) = self.api_key.as_deref().filter(|k| crate::providers::expand_secret(k).is_none()) {
-            return Some(format!(
-                "--api-key '{key}' reads an environment variable that is not set here: export it first, or leave --api-key out for a server that checks no key"
-            ));
+        if let Some(k) = self.api_key.as_deref().filter(|k| crate::providers::expand_secret(k).is_none()) {
+            return Some(format!("--api-key '{k}' reads an environment variable that is not set here: export it first, or leave --api-key out for a server that checks no key"));
         }
         if self.context_tokens == Some(0) {
             return Some("--context-tokens takes the model's context window, a positive number of tokens".into());
         }
-        if let Some((flag, _)) = [
-            ("--max-agent-tokens", self.max_agent_tokens),
-            ("--max-agent-iterations", self.max_agent_iterations),
-        ]
-        .iter()
-        .find(|(_, v)| *v == Some(0))
-        {
-            return Some(format!("{flag} takes a positive number"));
+        for (f, v) in [("--max-agent-tokens", self.max_agent_tokens), ("--max-agent-iterations", self.max_agent_iterations)] {
+            if v == Some(0) {
+                return Some(format!("{f} takes a positive number"));
+            }
         }
         None
     }
-
     pub fn conflict(&self, file: &Settings) -> Option<String> {
         if self.api_key.is_none() || self.base_url.is_some() {
             return None;
         }
-        let provider = selected(&self.provider).or(selected(&file.provider))?;
-        Some(format!(
-            "--api-key is the key for settings.json's base_url, but this run uses provider '{provider}', whose key is in ~/.openmax/providers.json; pass --base-url as well to use the key with that server instead"
-        ))
+        let p = selected(&self.provider).or(selected(&file.provider))?;
+        Some(format!("--api-key is the key for settings.json's base_url, but this run uses provider '{p}', whose key is in ~/.openmax/providers.json; pass --base-url as well to use the key with that server instead"))
     }
-
     pub fn apply(&self, file: &mut Settings) -> (Settings, Applied) {
-        let mut run = file.clone();
-        let mut applied = Applied::default();
+        let (mut run, mut applied) = (file.clone(), Applied::default());
         match (&self.provider, &self.base_url) {
             (Some(name), _) => run.provider = Some(name.clone()),
             (None, Some(_)) => run.provider = None,
             (None, None) => {}
         }
-        let same_provider = selected(&run.provider) == selected(&file.provider);
-        if !same_provider {
+        let same_p = selected(&run.provider) == selected(&file.provider);
+        if !same_p {
             applied.overridden.push("provider");
         }
-        let same_server = self
-            .base_url
-            .as_ref()
-            .is_none_or(|url| file.base_url.trim().is_empty() || file.base_url == *url);
-        let write = same_provider && same_server;
+        let same_s = self.base_url.as_ref().is_none_or(|u| file.base_url.trim().is_empty() || file.base_url == *u);
+        let write = same_p && same_s;
         let blank = |v: &String| v.trim().is_empty();
-        place(&mut applied, "base_url", self.base_url.clone(), write, blank, &mut file.base_url, &mut run.base_url);
+        let blank_opt = |v: &Option<String>| v.as_deref().is_none_or(|k| k.trim().is_empty());
+        macro_rules! place {
+            ($key:ident, $flag:expr, $unset:expr) => {
+                if let Some(val) = $flag {
+                    if write && ($unset)(&file.$key) {
+                        file.$key = val.clone();
+                        applied.written.push(stringify!($key));
+                    } else if file.$key != val {
+                        applied.overridden.push(stringify!($key));
+                    }
+                    run.$key = val;
+                }
+            };
+        }
+        place!(base_url, self.base_url.clone(), blank);
         let withheld = self.api_key.is_none()
-            && file.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
-            && self.base_url.as_ref().is_some_and(|url| !crate::providers::same_server(url, &file.base_url));
+            && !blank_opt(&file.api_key)
+            && self.base_url.as_ref().is_some_and(|u| !crate::providers::same_server(u, &file.base_url));
         applied.withheld_key = withheld;
-        place(
-            &mut applied,
-            "api_key",
-            self.api_key.clone().map(Some).or(withheld.then_some(None)),
-            write,
-            |v| v.as_deref().is_none_or(|k| k.trim().is_empty()),
-            &mut file.api_key,
-            &mut run.api_key,
-        );
-        place(&mut applied, "model", self.model.clone(), write, blank, &mut file.model, &mut run.model);
-        place(&mut applied, "context_tokens", self.context_tokens.map(Some), write, Option::is_none, &mut file.context_tokens, &mut run.context_tokens);
-        place(
-            &mut applied,
-            "reasoning_effort",
-            self.reasoning_effort.filter(|v| *v != file.reasoning_effort),
-            write,
-            Option::is_none,
-            &mut file.reasoning_effort,
-            &mut run.reasoning_effort,
-        );
+        let api = self.api_key.clone().map(Some).or(withheld.then_some(None));
+        let eff = self.reasoning_effort.filter(|v| *v != file.reasoning_effort);
+        place!(api_key, api, blank_opt);
+        place!(model, self.model.clone(), blank);
+        place!(context_tokens, self.context_tokens.map(Some), Option::is_none);
+        place!(reasoning_effort, eff, Option::is_none);
         if let Some(cap) = self.max_agent_tokens {
             run.max_agent_tokens = Some(cap);
             applied.overridden.push("max_agent_tokens");
@@ -247,26 +222,6 @@ impl KeyFlags {
         (run, applied)
     }
 }
-
-fn place<T: Clone + PartialEq>(
-    applied: &mut Applied,
-    key: &'static str,
-    flag: Option<T>,
-    write: bool,
-    unset: impl Fn(&T) -> bool,
-    file: &mut T,
-    run: &mut T,
-) {
-    let Some(value) = flag else { return };
-    if write && unset(file) {
-        *file = value.clone();
-        applied.written.push(key);
-    } else if *file != value {
-        applied.overridden.push(key);
-    }
-    *run = value;
-}
-
 #[derive(Clone, Debug)]
 pub struct RunOnly {
     file: Settings,
@@ -274,53 +229,35 @@ pub struct RunOnly {
     pub(crate) keys: Vec<&'static str>,
     session_effort: Option<Option<ReasoningEffort>>,
 }
-
 impl RunOnly {
     pub fn new(file: Settings, run: Settings, applied: &Applied) -> Option<Self> {
-        (!applied.overridden.is_empty()).then(|| RunOnly {
-            file,
-            run,
-            keys: applied.overridden.clone(),
-            session_effort: None,
-        })
+        (!applied.overridden.is_empty()).then(|| Self { file, run, keys: applied.overridden.clone(), session_effort: None })
     }
-
-    pub(crate) fn holds_endpoint(&self, settings: &Settings) -> bool {
-        self.keys.contains(&"provider")
-            || (selected(&settings.provider).is_none() && self.keys.contains(&"base_url"))
+    pub(crate) fn holds_endpoint(&self, s: &Settings) -> bool {
+        self.keys.contains(&"provider") || (selected(&s.provider).is_none() && self.keys.contains(&"base_url"))
     }
-
     pub(crate) fn hold_session_effort(held: &mut Option<RunOnly>, live: &Settings) {
-        let run_only = held.get_or_insert_with(|| RunOnly {
-            file: live.clone(),
-            run: live.clone(),
-            keys: Vec::new(),
-            session_effort: None,
-        });
-        run_only.session_effort.get_or_insert(live.reasoning_effort);
+        let ro = held.get_or_insert_with(|| Self { file: live.clone(), run: live.clone(), keys: Vec::new(), session_effort: None });
+        ro.session_effort.get_or_insert(live.reasoning_effort);
     }
-
     pub(crate) fn reset_session_effort(&mut self, live: &mut Settings) {
         if let Some(effort) = self.session_effort.take() {
             live.reasoning_effort = effort;
         }
     }
-
-    pub(crate) fn select_effort(&self, settings: &Settings) -> (Settings, RunOnly) {
-        let mut selected = self.clone();
-        selected.session_effort = None;
-        selected.keys.retain(|key| *key != "reasoning_effort");
-        let (saved, mut next) = selected.save(settings);
-        if next.holds_endpoint(settings) {
-            next.run.reasoning_effort = settings.reasoning_effort;
+    pub(crate) fn select_effort(&self, s: &Settings) -> (Settings, RunOnly) {
+        let mut sel = self.clone();
+        sel.session_effort = None;
+        sel.keys.retain(|k| *k != "reasoning_effort");
+        let (saved, mut next) = sel.save(s);
+        if next.holds_endpoint(s) {
+            next.run.reasoning_effort = s.reasoning_effort;
             next.keys.push("reasoning_effort");
         }
         (saved, next)
     }
-
     pub fn save(&self, settings: &Settings) -> (Settings, RunOnly) {
-        let mut saved = settings.clone();
-        let mut next = RunOnly { keys: Vec::new(), ..self.clone() };
+        let (mut saved, mut next) = (settings.clone(), Self { keys: Vec::new(), ..self.clone() });
         macro_rules! keep {
             ($($key:ident),*) => {$(
                 if self.keys.contains(&stringify!($key)) && settings.$key == self.run.$key {
@@ -329,7 +266,8 @@ impl RunOnly {
                 }
             )*};
         }
-        keep!(provider, base_url, api_key, model, context_tokens, max_agent_tokens, max_agent_iterations);
+        keep!(provider, base_url, api_key, model, context_tokens);
+        keep!(max_agent_tokens, max_agent_iterations);
         let effort = self.session_effort.unwrap_or(settings.reasoning_effort);
         if self.keys.contains(&"reasoning_effort") && effort == self.run.reasoning_effort {
             saved.reasoning_effort = self.file.reasoning_effort;
@@ -343,33 +281,43 @@ impl RunOnly {
         }
         if selected(&settings.provider) != selected(&self.run.provider) {
             saved.model = settings.model.clone();
-            next.keys.retain(|key| *key != "model");
+            next.keys.retain(|k| *k != "model");
         }
         (saved, next)
     }
 }
 
-pub fn load(data_dir: &Path) -> Result<Settings, String> {
+type SettingsEntry = Result<Settings, String>;
+pub(crate) type CachedSettings = Result<Option<(Arc<SettingsEntry>, [u8; 32])>, String>;
+static SETTINGS_CACHE: OnceLock<crate::util::StatCachedJson<SettingsEntry>> = OnceLock::new();
+fn settings_cache() -> &'static crate::util::StatCachedJson<SettingsEntry> {
+    SETTINGS_CACHE.get_or_init(|| crate::util::StatCachedJson::new(64, 16 * 1024 * 1024))
+}
+pub(crate) fn load_cached(data_dir: &Path) -> CachedSettings {
     let path = settings_path(data_dir);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    settings_cache().load_with(&path, |b| {
+        Ok(std::str::from_utf8(b)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))
+            .and_then(|t| serde_json::from_str::<Settings>(t).map_err(|e| format!("invalid settings file {}: {e}", path.display()))))
+    })
+}
+pub fn load(data_dir: &Path) -> Result<Settings, String> {
+    let settings = match load_cached(data_dir)? {
+        None => return Ok(Settings::default()),
+        Some((res, _)) => (*res).clone()?,
     };
-    let settings: Settings = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid settings file {}: {e}", path.display()))?;
     // Primes provider image_input cache for registries built later.
     let _ = crate::providers::resolve(&settings, data_dir);
     Ok(settings)
 }
-
 pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
     save_bytes(data_dir, settings).map(|_| ())
 }
-
 pub(crate) fn save_bytes(data_dir: &Path, settings: &Settings) -> Result<Vec<u8>, String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    crate::sessions::write_atomic(&settings_path(data_dir), json.clone())?;
+    let path = settings_path(data_dir);
+    crate::sessions::write_atomic(&path, &json)?;
+    settings_cache().invalidate(&path);
     crate::providers::invalidate_providers_cache();
     Ok(json.into_bytes())
 }

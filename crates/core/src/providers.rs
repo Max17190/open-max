@@ -1,9 +1,11 @@
-use crate::config::Settings;
+use crate::config::{ReasoningEffort, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
+pub(crate) use setup::{acquire_lock, save_private};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -19,12 +21,18 @@ pub struct CompatFlags {
     #[serde(deserialize_with = "flag::<false, _>")]
     pub reports_cuts: bool,
 }
-fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(flag: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(flag)?.unwrap_or(OMITTED))
+fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(OMITTED))
 }
 impl Default for CompatFlags {
     fn default() -> Self {
-        Self { use_max_completion_tokens: false, send_stream_options: true, omit_temperature: false, prefer_reasoning_details: false, reports_cuts: false }
+        Self {
+            use_max_completion_tokens: false,
+            send_stream_options: true,
+            omit_temperature: false,
+            prefer_reasoning_details: false,
+            reports_cuts: false,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,12 +45,12 @@ pub enum WireApi {
 }
 impl WireApi {
     fn reports_cuts(self, base: &str, declared: bool) -> bool {
-        (declared && self != Self::ChatCompletions)
-            || same_server(base, match self {
-                Self::Responses => crate::chatgpt::API,
-                Self::Anthropic => "https://api.anthropic.com",
-                Self::ChatCompletions => return false,
-            })
+        let host = match self {
+            Self::Responses => crate::chatgpt::API,
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::ChatCompletions => return false,
+        };
+        declared || same_server(base, host)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,10 +86,16 @@ pub struct Prices {
 impl Prices {
     pub(crate) fn is_valid(&self) -> bool {
         let fin = |v: f64, lo: f64| v.is_finite() && v >= lo;
-        fin(self.input, 0.0) && self.cached_input.is_finite() && self.cached_input > 0.0 && fin(self.output, 0.0)
-            && self.cache_write.is_none_or(|c| fin(c, 0.0)) && self.long_multiplier.is_none_or(|m| fin(m, 1.0))
+        fin(self.input, 0.0)
+            && self.cached_input.is_finite()
+            && self.cached_input > 0.0
+            && fin(self.output, 0.0)
+            && self.cache_write.is_none_or(|c| fin(c, 0.0))
+            && self.long_multiplier.is_none_or(|m| fin(m, 1.0))
     }
-    pub(crate) fn new_input(&self) -> f64 { self.cache_write.unwrap_or(self.input) }
+    pub(crate) fn new_input(&self) -> f64 {
+        self.cache_write.unwrap_or(self.input)
+    }
     pub(crate) fn cache_ratio(&self) -> f64 {
         if self.is_valid() { (self.new_input() / self.cached_input).max(1.0) } else { DEFAULT_CACHE_RATIO }
     }
@@ -91,14 +105,17 @@ impl Prices {
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum ApiKeyEnv { One(String), Many(Vec<String>) }
-fn api_key_env<'de, D: serde::Deserializer<'de>>(names: D) -> Result<Vec<String>, D::Error> {
-    let names = match Option::<ApiKeyEnv>::deserialize(names)? {
+enum ApiKeyEnv {
+    One(String),
+    Many(Vec<String>),
+}
+fn api_key_env<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let raw = match Option::<ApiKeyEnv>::deserialize(d)? {
         Some(ApiKeyEnv::One(s)) => vec![s],
         Some(ApiKeyEnv::Many(v)) => v,
         None => Vec::new(),
     };
-    Ok(names.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+    Ok(raw.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProviderConfig {
@@ -142,7 +159,7 @@ pub struct ActiveEndpoint {
     pub(crate) reports_cuts: bool,
     pub compaction_tokens: usize,
     pub temperature: Option<f32>,
-    pub reasoning_effort: Option<crate::config::ReasoningEffort>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub compat: CompatFlags,
     pub idle_timeout_secs: Option<u64>,
     pub key_hint: Option<String>,
@@ -156,50 +173,45 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
 }
 pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 49_152;
 pub(crate) const THOUGHT_MAX_ASK: usize = 131_072;
-pub(crate) fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
-    use crate::config::ReasoningEffort as E;
+pub(crate) fn is_soft_effort(effort: Option<ReasoningEffort>) -> bool {
+    use ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
-fn reasoning_step_down_floor_for(
-    context_tokens: usize,
-    model: &str,
-    effort: Option<crate::config::ReasoningEffort>,
-    prefer_reasoning_details: bool,
-) -> usize {
-    if context_tokens < 128_000 { return 0; }
-    let m = model.to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or("");
+fn model_tail(model: &str) -> String {
+    model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase()
+}
+fn reasoning_step_down_floor_for(ctx: usize, model: &str, effort: Option<ReasoningEffort>, prefer_details: bool) -> usize {
+    if ctx < 128_000 {
+        return 0;
+    }
+    let m = model_tail(model);
     const PFX: &str = "gpt-5|gpt-6|glm-5|glm-4.5|glm-z|deepseek-r|deepseek-v3.2|deepseek-v4|claude-opus-4|claude-opus-5|claude-sonnet-4|claude-sonnet-5|claude-haiku-5|claude-fable|claude-mythos|grok-4|grok-3-mini|qwen3|qwen4|qwq|kimi-k2|gemini-2.5|gemini-3|gemini-4|o1-|o3-|o4-";
-    let r = is_soft_effort(effort) || prefer_reasoning_details
+    let r = is_soft_effort(effort)
+        || prefer_details
         || PFX.split('|').any(|p| m.starts_with(p))
-        || matches!(m, "o1" | "o3" | "o4") || m.contains("reasoner") || m.contains("thinking");
+        || matches!(m.as_str(), "o1" | "o3" | "o4")
+        || m.contains("reasoner")
+        || m.contains("thinking");
     usize::from(r) * 16_384
 }
-fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validated: bool, reasoning_floor: usize) -> (usize, usize, usize, usize) {
-    let default = Settings::default().max_tokens;
-    let pinned = settings.max_tokens != default;
-    let (base_ask, reserve) = reply_limits(context, settings.max_tokens.min(entry.unwrap_or(settings.max_tokens)));
-    let soft = is_soft_effort(settings.reasoning_effort);
-    let default_ceiling = if soft { (default * 8).max(THOUGHT_MAX_ASK) } else { default * 4 };
-    let ceiling = if pinned {
-        base_ask
-    } else {
-        reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
+fn reply_asks(ctx: usize, s: &Settings, entry: Option<usize>, val: bool, rfloor: usize) -> (usize, usize, usize, usize) {
+    let def = Settings::default().max_tokens;
+    let (pinned, soft) = (s.max_tokens != def, is_soft_effort(s.reasoning_effort));
+    let (base, reserve) = reply_limits(ctx, s.max_tokens.min(entry.unwrap_or(s.max_tokens)));
+    let def_ceil = if soft { (def * 8).max(THOUGHT_MAX_ASK) } else { def * 4 };
+    let cap = entry.unwrap_or(if val { (ctx / 4).max(def_ceil) } else { def_ceil });
+    let ceil = if pinned { base } else { reply_limits(ctx, cap).0 };
+    let ask = match (pinned, soft, s.reasoning_effort.is_none() && rfloor >= 16_384) {
+        (false, true, _) => entry.map_or_else(|| ceil.min(65_536), |_| ceil),
+        (false, false, true) => base.max(16_384).min(ceil),
+        _ => base,
     };
-    let ask = if !pinned && soft {
-        if entry.is_some() { ceiling } else { ceiling.min(65_536) }
-    } else if !pinned && settings.reasoning_effort.is_none() && reasoning_floor >= 16_384 {
-        base_ask.max(16_384).min(ceiling)
-    } else {
-        base_ask
-    };
-    let mult = if !pinned && soft { 2 } else { 4 };
-    (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
+    (ask, reserve, ceil.min(ask.saturating_mul(if !pinned && soft { 2 } else { 4 })), ceil)
 }
 pub(crate) fn is_limit_400(err: &str) -> bool {
     let lo = err.to_ascii_lowercase();
-    ["max_tokens", "max_completion_tokens", "max_output_tokens", "output token", "token limit", "maximum", "too large", "exceed", "at most", "range", "context", "length"]
-        .iter()
+    "max_tokens|max_completion_tokens|max_output_tokens|output token|token limit|maximum|too large|exceed|at most|range|context|length"
+        .split('|')
         .any(|k| lo.contains(k))
 }
 static STEPPED_DOWN_CEILINGS: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
@@ -207,47 +219,54 @@ pub(crate) fn remembered_ceiling(base_url: &str, model: &str) -> Option<usize> {
     STEPPED_DOWN_CEILINGS.get()?.lock().ok()?.get(&(base_url.to_string(), model.to_string())).copied()
 }
 fn remember_ceiling(base_url: &str, model: &str, cap: usize) {
-    let m = STEPPED_DOWN_CEILINGS.get_or_init(Default::default);
-    if let Ok(mut g) = m.lock() {
-        if g.len() >= 128 { g.clear(); }
-        let e = g.entry((base_url.to_string(), model.to_string())).or_insert(cap);
-        *e = (*e).min(cap);
+    let mut g = crate::lock(STEPPED_DOWN_CEILINGS.get_or_init(Default::default));
+    if g.len() >= 128 {
+        g.clear();
     }
+    let e = g.entry((base_url.to_string(), model.to_string())).or_insert(cap);
+    *e = (*e).min(cap);
 }
 impl ActiveEndpoint {
-    fn headroom(&self) -> usize { (self.context_tokens / 32).clamp(1024, 8192) }
+    fn headroom(&self) -> usize {
+        (self.context_tokens / 32).clamp(1024, 8192)
+    }
+    fn avail(&self, prompt: usize) -> usize {
+        self.context_tokens.saturating_sub(self.headroom() + prompt)
+    }
     pub(crate) fn tariff_cliff_tokens(&self) -> Option<usize> {
-        let lo = self.prices.and_then(|p| p.long_above).filter(|&t| t > 28_000);
-        lo.or_else(|| self.model.to_ascii_lowercase().contains("gpt-6").then_some(272_000))
+        self.prices.and_then(|p| p.long_above).filter(|&t| t > 28_000)
+            .or_else(|| self.model.to_ascii_lowercase().contains("gpt-6").then_some(272_000))
     }
     pub(crate) fn reasoning_step_down_floor(&self) -> usize {
-        reasoning_step_down_floor_for(
-            self.context_tokens,
-            &self.model,
-            self.reasoning_effort,
-            self.compat.prefer_reasoning_details,
-        )
+        reasoning_step_down_floor_for(self.context_tokens, &self.model, self.reasoning_effort, self.compat.prefer_reasoning_details)
     }
-    pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
+    pub(crate) fn reply_limit(&self, prompt: usize) -> usize {
+        self.raised_limit(prompt, 0)
+    }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
-        let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX)).min(self.reply_ceiling).max(self.max_tokens);
-        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_reserve, ask)
+        let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX))
+            .min(self.reply_ceiling).max(self.max_tokens);
+        self.avail(prompt).clamp(self.reply_reserve, ask)
     }
     pub(crate) fn reply_room(&self, prompt: usize) -> usize {
-        self.context_tokens.saturating_sub(self.headroom() + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
+        self.avail(prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
     }
-    pub(crate) fn keeps_base_ask(&self) -> bool { is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens }
+    pub(crate) fn keeps_base_ask(&self) -> bool {
+        is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens
+    }
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
     pub(crate) fn step_down_half(&mut self, limit: usize, bound: &mut usize) -> bool {
-        let rfloor = self.reasoning_step_down_floor();
-        let soft_floor = self.reply_reserve.max(rfloor);
-        let hard_floor = self.reply_reserve.max(rfloor.min(8_192));
-        if limit < 16_384 || limit <= hard_floor { return false; }
-        let half = if limit > soft_floor { (limit / 2).max(soft_floor) } else { (limit / 2).max(hard_floor) };
-        if half >= limit { return false; }
-        (self.max_tokens, self.reply_ceiling, self.reply_room, *bound) = (self.max_tokens.min(half), self.reply_ceiling.min(half), self.reply_room.min(half), (*bound).min(half));
+        let r = self.reasoning_step_down_floor();
+        let (soft, hard) = (self.reply_reserve.max(r), self.reply_reserve.max(r.min(8_192)));
+        let half = (limit / 2).max(if limit > soft { soft } else { hard });
+        if limit < 16_384 || limit <= hard || half >= limit {
+            return false;
+        }
+        for v in [&mut self.max_tokens, &mut self.reply_ceiling, &mut self.reply_room, bound] {
+            *v = (*v).min(half);
+        }
         remember_ceiling(&self.base_url, &self.model, half);
         true
     }
@@ -265,7 +284,9 @@ pub(crate) struct CutState {
     pub floor: usize,
 }
 impl CutState {
-    pub fn on_cut(&mut self) { self.total_cuts += 1; }
+    pub fn on_cut(&mut self) {
+        self.total_cuts += 1;
+    }
     fn is_thought_loop(&self, ceiling: usize) -> bool {
         self.thought_cuts >= 2 && self.thought_tokens >= ceiling.clamp(1, THOUGHT_LOOP_EVICT_TOKENS)
     }
@@ -275,33 +296,33 @@ impl CutState {
             self.thought_tokens = self.thought_tokens.saturating_add(limit);
             self.thought_evictions += usize::from(self.is_thought_loop(ceiling));
         } else {
-            (self.thought_cuts, self.thought_tokens, self.thought_evictions) = (0, 0, 0);
+            self.thought_cuts = 0;
+            self.thought_tokens = 0;
+            self.thought_evictions = 0;
         }
         self.is_thought_loop(ceiling)
     }
     pub fn on_uncut(&mut self, no_room: bool, keeps_base: bool) {
-        let next = if keeps_base {
-            u32::from(self.total_cuts >= 2)
-        } else {
-            u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2)
-        };
+        let next = u32::from(self.total_cuts >= 2)
+            .max(u32::from(!keeps_base && (self.cuts > 1 || self.total_cuts >= 3)) * 2);
         let base_raise = if no_room { 0 } else { self.base_raise.max(self.raise).max(next) };
         *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
-    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept_thought: bool) -> Option<u32> {
-        let (keeps, evicted) = (ep.keeps_base_ask(), self.is_thought_loop(ep.reply_ceiling));
-        let cap = thought && keeps;
-        let limit = if cap { ep.max_tokens.saturating_mul(8).min(THOUGHT_MAX_ASK).min(ep.reply_ceiling) } else { usize::MAX };
+    pub(crate) fn advance(&mut self, ep: &ActiveEndpoint, p: usize, capped: bool, th: bool, no_room: bool, kept: bool) -> Option<u32> {
+        let (keeps, evicted, ceil) = (ep.keeps_base_ask(), self.is_thought_loop(ep.reply_ceiling), ep.reply_ceiling);
+        let cap = th && keeps;
+        let lim = if cap { ep.max_tokens.saturating_mul(8).min(THOUGHT_MAX_ASK).min(ceil) } else { usize::MAX };
         if capped && cap {
-            self.raise = self.raise.min((0..=3u32).rfind(|&r| ep.max_tokens.saturating_mul(1 << r).min(ep.reply_ceiling) <= limit).unwrap_or(0));
+            let top = (0..=3u32).rfind(|&r| ep.max_tokens.saturating_mul(1 << r).min(ceil) <= lim);
+            self.raise = self.raise.min(top.unwrap_or(0));
         }
-        let first_jump = self.raise == 0 && if keeps { self.cuts >= 1 } else { self.cuts > 1 };
-        let jump = usize::from(first_jump) * ep.reply_room(prompt).min(limit).saturating_sub(1);
-        let min = ep.raised_limit(prompt, self.raise).max(if thought { 0 } else { self.floor }).max(jump);
-        let allow = capped && !no_room && (self.cuts > 1 || (self.cuts >= 1 && keeps) || self.base_raise > 0 || (self.floor > 0 && !thought));
-        let up = allow.then(|| (self.raise + 1..self.raise + 32).find(|&r| (min + 1..=limit).contains(&ep.raised_limit(prompt, r)))).flatten();
+        let jump_ok = self.raise == 0 && if keeps { self.cuts >= 1 } else { self.cuts > 1 };
+        let jump = usize::from(jump_ok) * ep.reply_room(p).min(lim).saturating_sub(1);
+        let min = ep.raised_limit(p, self.raise).max(if th { 0 } else { self.floor }).max(jump);
+        let allow = capped && !no_room && (self.cuts > 1 || (self.cuts >= 1 && keeps) || self.base_raise > 0 || (self.floor > 0 && !th));
+        let up = allow.then(|| (self.raise + 1..self.raise + 32).find(|&r| (min + 1..=lim).contains(&ep.raised_limit(p, r)))).flatten();
         self.raise = up.unwrap_or(self.raise);
-        let stalled = if cap && kept_thought && self.thought_cuts > 0 {
+        let stalled = if cap && kept && self.thought_cuts > 0 {
             self.thought_evictions > 1 || (!evicted && up.is_none() && self.cuts > 3)
         } else {
             up.is_none() && self.cuts > 1
@@ -309,172 +330,145 @@ impl CutState {
         self.stalled += usize::from(capped && stalled);
         up
     }
-    pub fn on_refused(&mut self) { (self.raise, self.base_raise) = (0, 0); }
-    pub fn step_down(&mut self, endpoint: &mut ActiveEndpoint, prompt: usize, limit: usize, accepted: usize) -> Option<usize> {
-        let lower = (self.raise > 1).then(|| endpoint.raised_limit(prompt, self.raise - 1))?;
-        let lo = accepted.max(endpoint.reply_limit(prompt));
-        (lower < limit && lower > lo && lower >= endpoint.reasoning_step_down_floor()).then(|| {
+    pub fn on_refused(&mut self) {
+        (self.raise, self.base_raise) = (0, 0);
+    }
+    pub fn step_down(&mut self, ep: &mut ActiveEndpoint, prompt: usize, limit: usize, accepted: usize) -> Option<usize> {
+        let lower = (self.raise > 1).then(|| ep.raised_limit(prompt, self.raise - 1))?;
+        let lo = accepted.max(ep.reply_limit(prompt));
+        (lower < limit && lower > lo && lower >= ep.reasoning_step_down_floor()).then(|| {
             self.raise -= 1;
             self.base_raise = self.base_raise.min(self.raise);
-            endpoint.reply_ceiling = endpoint.reply_ceiling.min(lower);
-            endpoint.reply_room = endpoint.reply_room.min(lower);
+            ep.reply_ceiling = ep.reply_ceiling.min(lower);
+            ep.reply_room = ep.reply_room.min(lower);
             lower
         })
     }
 }
 
-pub fn providers_path(data_dir: &Path) -> PathBuf { data_dir.join("providers.json") }
-use std::sync::{Arc, Mutex, OnceLock};
-#[derive(Default)]
-struct ProvidersCache {
-    data_dir: Option<PathBuf>,
-    stat: Option<crate::tools::StatStamp>,
-    content_hash: Option<u64>,
-    map: Arc<BTreeMap<String, ProviderConfig>>,
-    parse_error: Option<String>,
+pub fn providers_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("providers.json")
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProvidersStatus {
     pub count: usize,
     pub names: Vec<String>,
     pub parse_error: Option<String>,
     pub content_hash: Option<u64>,
 }
-static PROVIDERS_CACHE: OnceLock<Mutex<ProvidersCache>> = OnceLock::new();
-pub fn invalidate_providers_cache() {
-    if let Some(Ok(mut cache)) = PROVIDERS_CACHE.get().map(|l| l.lock()) { *cache = ProvidersCache::default(); }
+type ProvEntry = Result<BTreeMap<String, ProviderConfig>, String>;
+static PROVIDERS_CACHE: OnceLock<crate::util::StatCachedJson<ProvEntry>> = OnceLock::new();
+fn pcache() -> &'static crate::util::StatCachedJson<ProvEntry> {
+    PROVIDERS_CACHE.get_or_init(|| crate::util::StatCachedJson::new(16, 16 * 1024 * 1024))
 }
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
+pub fn invalidate_providers_cache() {
+    if let Some(c) = PROVIDERS_CACHE.get() {
+        c.clear();
+    }
 }
 fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, String> {
     let mut map = serde_json::from_str::<ProvidersFile>(text).map_err(|e| e.to_string())?.providers;
-    for p in map.values_mut() { p.base_url = p.base_url.trim().to_string(); }
+    for p in map.values_mut() {
+        p.base_url = p.base_url.trim().to_string();
+    }
     Ok(map)
 }
+fn load_entry(data_dir: &Path) -> Option<(Arc<ProvEntry>, u64)> {
+    let parse = |b: &[u8]| Ok(std::str::from_utf8(b).map_err(|e| e.to_string()).and_then(parse_providers_file));
+    let (entry, sha) = pcache().load_with(&providers_path(data_dir), parse).ok()??;
+    Some((entry, u64::from_le_bytes(sha[..8].try_into().unwrap())))
+}
+pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> {
+    load_entry(data_dir).and_then(|(e, _)| (*e).as_ref().ok().cloned()).unwrap_or_default()
+}
+pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
+    let Some((entry, hash)) = load_entry(data_dir) else { return ProvidersStatus::default() };
+    match entry.as_ref() {
+        Ok(m) => ProvidersStatus { count: m.len(), names: m.keys().cloned().collect(), parse_error: None, content_hash: Some(hash) },
+        Err(e) => ProvidersStatus { parse_error: Some(e.clone()), content_hash: Some(hash), ..Default::default() },
+    }
+}
 pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(Err(format!("cannot read: {e}"))),
-    };
-    Some(check_providers_text(&text))
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(check_providers_text(&t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(Err(format!("cannot read: {e}"))),
+    }
 }
 fn check_providers_text(text: &str) -> Result<(usize, Vec<String>), String> {
     let file = serde_json::from_str::<ProvidersFile>(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let raw: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    let bail = |cond: bool, msg: String| if cond { Err(msg) } else { Ok(()) };
+    let trimmed = |what: &str, s: &str, empty: &str| {
+        if s.trim().is_empty() {
+            Err(empty.into())
+        } else if s != s.trim() {
+            Err(format!("{what} '{s}' cannot have surrounding whitespace"))
+        } else {
+            Ok(())
+        }
+    };
     for (n, p) in &file.providers {
-        bail(n.trim().is_empty(), "provider name cannot be empty".into())?;
-        bail(n != n.trim(), format!("provider name '{n}' cannot have surrounding whitespace"))?;
+        trimmed("provider name", n, "provider name cannot be empty")?;
         if p.chatgpt_account.is_some() {
             let extra = p.api_key.is_some() || !raw["providers"][n]["api_key_env"].is_null() || !p.headers.is_empty();
             validate_chatgpt(&p.base_url, p.wire_api, extra)?;
         }
         let u = p.base_url.trim();
-        bail(u.is_empty(), format!("provider '{n}' has an empty base_url"))?;
-        let parsed = reqwest::Url::parse(u).map_err(|e| format!("provider '{n}' has an invalid base_url: {e}"))?;
-        bail(!matches!(parsed.scheme(), "http" | "https"), format!("provider '{n}' base_url must use http or https"))?;
-        bail(p.idle_timeout_secs == Some(0), format!("provider '{n}' has zero idle_timeout_secs"))?;
+        if u.is_empty() {
+            return Err(format!("provider '{n}' has an empty base_url"));
+        }
+        let url = reqwest::Url::parse(u).map_err(|e| format!("provider '{n}' has an invalid base_url: {e}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!("provider '{n}' base_url must use http or https"));
+        }
+        if p.idle_timeout_secs == Some(0) {
+            return Err(format!("provider '{n}' has zero idle_timeout_secs"));
+        }
         for (h, v) in &p.headers {
-            bail(reqwest::header::HeaderName::from_bytes(h.as_bytes()).is_err(), format!("provider '{n}' has an invalid header name '{h}'"))?;
-            bail(reqwest::header::HeaderValue::from_str(v).is_err(), format!("provider '{n}' header '{h}' has an invalid value"))?;
+            reqwest::header::HeaderName::from_bytes(h.as_bytes()).map_err(|_| format!("provider '{n}' has an invalid header name '{h}'"))?;
+            reqwest::header::HeaderValue::from_str(v).map_err(|_| format!("provider '{n}' header '{h}' has an invalid value"))?;
         }
         for m in &p.models {
             let id = &m.id;
-            bail(id.trim().is_empty(), format!("provider '{n}' contains a model with an empty id"))?;
-            bail(id != id.trim(), format!("provider '{n}' model id '{id}' cannot have surrounding whitespace"))?;
-            bail(m.context_tokens == Some(0), format!("provider '{n}' model '{id}' has zero context_tokens"))?;
-            bail(m.max_tokens == Some(0), format!("provider '{n}' model '{id}' has zero max_tokens"))?;
+            trimmed(&format!("provider '{n}' model id"), id, &format!("provider '{n}' contains a model with an empty id"))?;
+            for (k, v) in [("context_tokens", m.context_tokens), ("max_tokens", m.max_tokens)] {
+                if v == Some(0) {
+                    return Err(format!("provider '{n}' model '{id}' has zero {k}"));
+                }
+            }
         }
     }
     Ok((file.providers.len(), unknown_key_warnings(&raw)))
 }
 fn unknown_key_warnings(val: &serde_json::Value) -> Vec<String> {
+    use serde_json::{Map, Value};
     let mut out = Vec::new();
     let Some(top) = val.as_object() else { return out };
-    let mut chk = |obj: &serde_json::Map<String, serde_json::Value>, known: &str, place: &str| {
-        for key in obj.keys().filter(|k| !known.split('|').any(|n| n == *k)) {
-            let hint = known.split('|').find(|k| crate::doctor::near(k, key)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
-            out.push(format!("unknown key '{key}' {place} configures nothing{hint}"));
+    let mut chk = |obj: Option<&Map<String, Value>>, known: &str, place: &str| {
+        for k in obj.into_iter().flat_map(Map::keys).filter(|k| !known.split('|').any(|n| n == *k)) {
+            let h = known.split('|').find(|n| crate::doctor::near(n, k))
+                .map_or(String::new(), |n| format!(", did you mean '{n}'"));
+            out.push(format!("unknown key '{k}' {place} configures nothing{h}"));
         }
     };
-    chk(top, "providers", "at the top level");
-    const PROV: &str = "base_url|api_key|api_key_env|headers|models|compat|idle_timeout_secs|wire_api|chatgpt_account";
-    const COMPAT: &str = "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts";
-    const MODEL: &str = "id|name|context_tokens|max_tokens|compaction_tokens|image_input|prices";
-    const PRICES: &str = "input|cached_input|output|cache_write|long_above|long_multiplier";
-    for (name, p) in top.get("providers").and_then(|v| v.as_object()).into_iter().flatten() {
+    const K: [&str; 4] = [
+        "base_url|api_key|api_key_env|headers|models|compat|idle_timeout_secs|wire_api|chatgpt_account",
+        "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts",
+        "id|name|context_tokens|max_tokens|compaction_tokens|image_input|prices",
+        "input|cached_input|output|cache_write|long_above|long_multiplier",
+    ];
+    chk(Some(top), "providers", "at the top level");
+    for (name, p) in top.get("providers").and_then(Value::as_object).into_iter().flatten() {
         let Some(p) = p.as_object() else { continue };
-        chk(p, PROV, &format!("in provider '{name}'"));
-        if let Some(c) = p.get("compat").and_then(|v| v.as_object()) { chk(c, COMPAT, &format!("in provider '{name}' compat")); }
-        for m in p.get("models").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_object()) {
-            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            chk(m, MODEL, &format!("in provider '{name}' model '{id}'"));
-            if let Some(pr) = m.get("prices").and_then(|v| v.as_object()) { chk(pr, PRICES, &format!("in provider '{name}' model '{id}' prices")); }
+        chk(Some(p), K[0], &format!("in provider '{name}'"));
+        chk(p.get("compat").and_then(Value::as_object), K[1], &format!("in provider '{name}' compat"));
+        for m in p.get("models").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("?");
+            chk(Some(m), K[2], &format!("in provider '{name}' model '{id}'"));
+            chk(m.get("prices").and_then(Value::as_object), K[3], &format!("in provider '{name}' model '{id}' prices"));
         }
     }
     out
-}
-pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { (*load_snapshot(data_dir).0).clone() }
-fn load_snapshot(data_dir: &Path) -> (Arc<BTreeMap<String, ProviderConfig>>, Option<String>) {
-    let cache = refreshed_cache(data_dir);
-    (Arc::clone(&cache.map), cache.parse_error.clone())
-}
-fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersCache> {
-    let mut cache = PROVIDERS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let path = providers_path(data_dir);
-    let meta = std::fs::metadata(&path);
-    let cur_stat = meta.as_ref().ok().and_then(crate::tools::stat_stamp);
-    if cache.data_dir.as_deref() == Some(data_dir) {
-        if let Some(st) = cur_stat {
-            if cache.stat == Some(st) { return cache; }
-        } else if matches!(&meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            && cache.stat.is_none()
-            && cache.content_hash.is_none()
-            && cache.parse_error.is_none()
-        {
-            return cache;
-        }
-    }
-    let (bytes, post_stat) = match meta {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
-        _ => match std::fs::File::open(&path) {
-            Ok(mut f) => {
-                let pre = f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp);
-                let mut b = Vec::new();
-                if std::io::Read::read_to_end(&mut f, &mut b).is_ok() {
-                    let st = pre.filter(|s| f.metadata().ok().as_ref().and_then(crate::tools::stat_stamp) == Some(*s));
-                    (Some(b), st)
-                } else {
-                    (None, None)
-                }
-            }
-            Err(_) => (None, None),
-        },
-    };
-    let hash = bytes.as_deref().map(content_hash);
-    if cache.data_dir.as_deref() == Some(data_dir) && cache.content_hash == hash {
-        cache.stat = post_stat;
-        return cache;
-    }
-    let (map, parse_error) = match bytes {
-        None => (BTreeMap::new(), None),
-        Some(b) => match std::str::from_utf8(&b).map_err(|e| e.to_string()).and_then(parse_providers_file) {
-            Ok(m) => (m, None),
-            Err(e) => (BTreeMap::new(), Some(e)),
-        },
-    };
-    (cache.data_dir, cache.stat, cache.content_hash, cache.map, cache.parse_error) =
-        (Some(data_dir.to_path_buf()), post_stat, hash, Arc::new(map), parse_error);
-    cache
-}
-pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
-    let c = refreshed_cache(data_dir);
-    ProvidersStatus { count: c.map.len(), names: c.map.keys().cloned().collect(), parse_error: c.parse_error.clone(), content_hash: c.content_hash }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
@@ -497,14 +491,25 @@ impl std::fmt::Display for ResolveError {
             Self::MissingContextTokens => write!(f, "no context window configured: pass --context-tokens or set context_tokens in ~/.openmax/settings.json (read at launch; restart after editing) or in the model's entry in ~/.openmax/providers.json (hot) to what the endpoint actually serves; nothing is queried from the server"),
             Self::Unconfigured { endpoint, model, context_tokens, provider } => {
                 let (mut what, mut cmd) = (Vec::new(), vec!["openmax"]);
-                if *endpoint { what.push("endpoint"); cmd.push("--base-url URL"); }
-                if *model { what.push("model"); cmd.push("--model MODEL"); }
-                if *endpoint { cmd.push("--api-key '$MY_API_KEY'"); }
-                if *context_tokens { what.push("context window"); cmd.push("--context-tokens TOKENS"); }
+                for (on, w, a) in [
+                    (*endpoint, Some("endpoint"), "--base-url URL"),
+                    (*model, Some("model"), "--model MODEL"),
+                    (*endpoint, None, "--api-key '$MY_API_KEY'"),
+                    (*context_tokens, Some("context window"), "--context-tokens TOKENS"),
+                ] {
+                    if on {
+                        what.extend(w);
+                        cmd.push(a);
+                    }
+                }
                 writeln!(f, "no {} configured: {CONNECT}.", join_list(&what, "or"))?;
                 write!(f, "To set it by hand, start openmax with your server's values for the capitals, which are written to ~/.openmax/settings.json where it leaves them unset:\n  {}", cmd.join(" "))?;
-                if *endpoint { write!(f, "\nPass --api-key only for a server that checks one; '$NAME' reads that environment variable when a request is sent.")?; }
-                if *provider { write!(f, "\nA model's context_tokens can instead go in its entry in ~/.openmax/providers.json, which is read hot.")?; }
+                if *endpoint {
+                    write!(f, "\nPass --api-key only for a server that checks one; '$NAME' reads that environment variable when a request is sent.")?;
+                }
+                if *provider {
+                    write!(f, "\nA model's context_tokens can instead go in its entry in ~/.openmax/providers.json, which is read hot.")?;
+                }
                 Ok(())
             }
             Self::UnknownProvider(n) => write!(f, "unknown provider '{n}': add it to ~/.openmax/providers.json or clear settings.provider"),
@@ -525,75 +530,84 @@ pub fn resolve(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, R
     Ok(ep)
 }
 pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, ResolveError> {
-    let (providers, parse_error) = load_snapshot(data_dir);
-    let provider = settings.provider.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let entry = load_entry(data_dir);
+    let provider = settings.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let model = settings.model.trim();
-    let (wire_api, chatgpt, base_url, api_key, key_hint, headers, compat, idle_timeout_secs, me) =
-        if let Some(ref name) = provider {
-            let p = providers.get(name).ok_or_else(|| {
-                parse_error.map_or_else(|| ResolveError::UnknownProvider(name.clone()), ResolveError::InvalidProvidersFile)
-            })?;
-            let chatgpt = match &p.chatgpt_account {
-                Some(acct) => {
-                    validate_chatgpt(&p.base_url, p.wire_api, p.api_key.is_some() || !p.api_key_env.is_empty() || !p.headers.is_empty()).map_err(ResolveError::Authentication)?;
-                    Some(crate::chatgpt::connection(data_dir, acct).map_err(ResolveError::Authentication)?)
-                }
-                None => None,
-            };
-            let base = p.base_url.trim();
-            if base.is_empty() { return Err(ResolveError::MissingEndpoint); }
-            validate_reasoning_effort(base, p.wire_api, model, settings.reasoning_effort).map_err(ResolveError::ReasoningEffort)?;
-            if model.is_empty() {
-                return Err(if settings.context_tokens.is_none() && p.models.iter().all(|m| m.context_tokens.is_none()) {
-                    ResolveError::Unconfigured { endpoint: false, model: true, context_tokens: true, provider: true }
-                } else {
-                    ResolveError::MissingModel
-                });
+    let p = match &provider {
+        Some(name) => match entry.as_ref().map(|(e, _)| e.as_ref()) {
+            Some(Ok(map)) => Some(map.get(name).ok_or_else(|| ResolveError::UnknownProvider(name.clone()))?),
+            Some(Err(e)) => return Err(ResolveError::InvalidProvidersFile(e.clone())),
+            None => return Err(ResolveError::UnknownProvider(name.clone())),
+        },
+        None => None,
+    };
+    let chatgpt = match p.and_then(|p| p.chatgpt_account.as_deref().map(|a| (p, a))) {
+        Some((p, acct)) => {
+            let extra = p.api_key.is_some() || !p.api_key_env.is_empty() || !p.headers.is_empty();
+            validate_chatgpt(&p.base_url, p.wire_api, extra).map_err(ResolveError::Authentication)?;
+            Some(crate::chatgpt::connection(data_dir, acct).map_err(ResolveError::Authentication)?)
+        }
+        None => None,
+    };
+    let (base, wire_api) = p.map_or((settings.base_url.trim(), WireApi::ChatCompletions), |p| (p.base_url.trim(), p.wire_api));
+    if p.is_some() && base.is_empty() {
+        return Err(ResolveError::MissingEndpoint);
+    }
+    validate_reasoning_effort(base, wire_api, model, settings.reasoning_effort).map_err(ResolveError::ReasoningEffort)?;
+    let no_ctx = settings.context_tokens.is_none() && p.is_none_or(|p| p.models.iter().all(|m| m.context_tokens.is_none()));
+    match [base.is_empty(), model.is_empty(), no_ctx] {
+        m @ ([true, true, _] | [true, _, true] | [_, true, true]) => {
+            return Err(ResolveError::Unconfigured { endpoint: m[0], model: m[1], context_tokens: m[2], provider: p.is_some() });
+        }
+        [true, false, false] => return Err(ResolveError::MissingEndpoint),
+        [false, true, false] => return Err(ResolveError::MissingModel),
+        _ => {}
+    }
+    let (api_key, key_hint) = if chatgpt.is_some() {
+        (None, None)
+    } else if let Some(k) = p.and_then(|p| provider_key(p.api_key.as_deref(), &p.api_key_env)) {
+        (Some(k), None)
+    } else {
+        match (settings_key(settings.api_key.as_deref()), p) {
+            (Some(_), Some(p)) if !same_server(base, &settings.base_url) => {
+                (None, Some(withheld_key_hint(provider.as_deref().unwrap(), p)))
             }
-            let (key, hint) = if chatgpt.is_some() {
-                (None, None)
-            } else if let Some(k) = provider_key(p.api_key.as_deref(), &p.api_key_env) {
-                (Some(k), None)
-            } else {
-                match settings_key(settings.api_key.as_deref()) {
-                    Some(k) if same_server(base, &settings.base_url) => (Some(k), None),
-                    Some(_) => (None, Some(withheld_key_hint(name, p))),
-                    None => (None, None),
-                }
-            };
-            let me = p.models.iter().find(|m| m.id == model).cloned();
-            (p.wire_api, chatgpt, base.to_string(), key, hint, expand_headers(&p.headers), p.compat.clone(), p.idle_timeout_secs, me)
-        } else {
-            let base = settings.base_url.trim();
-            validate_reasoning_effort(base, WireApi::ChatCompletions, model, settings.reasoning_effort).map_err(ResolveError::ReasoningEffort)?;
-            let missing = [base.is_empty(), model.is_empty(), settings.context_tokens.is_none()];
-            if missing.iter().filter(|m| **m).count() > 1 {
-                return Err(ResolveError::Unconfigured { endpoint: missing[0], model: missing[1], context_tokens: missing[2], provider: false });
-            }
-            if base.is_empty() { return Err(ResolveError::MissingEndpoint); }
-            if model.is_empty() { return Err(ResolveError::MissingModel); }
-            (WireApi::ChatCompletions, None, base.to_string(), settings_key(settings.api_key.as_deref()), None, Vec::new(), CompatFlags::default(), None, None)
-        };
-    let me = me.as_ref();
-    let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
-    let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
-    let rfloor = reasoning_step_down_floor_for(context_tokens, model, settings.reasoning_effort, compat.prefer_reasoning_details);
-    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts, rfloor);
-    let mut ep = ActiveEndpoint {
-        wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
-        context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
-        compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| context_tokens.saturating_mul(4) / 5),
+            (k, _) => (k, None),
+        }
+    };
+    let me = p.and_then(|p| p.models.iter().find(|m| m.id == model));
+    let compat = p.map_or_else(CompatFlags::default, |p| p.compat.clone());
+    let ctx = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
+    let reports_cuts = p.is_some() && chatgpt.is_none() && wire_api.reports_cuts(base, compat.reports_cuts);
+    let rfloor = reasoning_step_down_floor_for(ctx, model, settings.reasoning_effort, compat.prefer_reasoning_details);
+    let (mut max_tokens, reply_reserve, mut reply_room, mut reply_ceiling) =
+        reply_asks(ctx, settings, me.and_then(|m| m.max_tokens), reports_cuts, rfloor);
+    if let Some(c) = remembered_ceiling(base, model).map(|c| c.max(reply_reserve.max(rfloor.min(8_192)))) {
+        (max_tokens, reply_room, reply_ceiling) = (max_tokens.min(c), reply_room.min(c), reply_ceiling.min(c));
+    }
+    Ok(ActiveEndpoint {
+        wire_api,
+        chatgpt,
+        provider,
+        base_url: base.to_string(),
+        api_key,
+        headers: p.map_or_else(Vec::new, |p| expand_headers(&p.headers)),
+        model: model.to_string(),
+        context_tokens: ctx,
+        max_tokens,
+        reply_reserve,
+        reply_room,
+        reply_ceiling,
+        reports_cuts,
+        compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| ctx.saturating_mul(4) / 5),
         temperature: (!compat.omit_temperature).then_some(settings.temperature).flatten(),
-        reasoning_effort: settings.reasoning_effort, compat, idle_timeout_secs, key_hint,
+        reasoning_effort: settings.reasoning_effort,
+        compat,
+        idle_timeout_secs: p.and_then(|p| p.idle_timeout_secs),
+        key_hint,
         image_input: settings.image_input.unwrap_or(me.is_some_and(|m| m.image_input)),
         prices: me.and_then(|m| m.prices),
-    };
-    if let Some(cap) = remembered_ceiling(&ep.base_url, &ep.model) {
-        let floor = ep.reply_reserve.max(ep.reasoning_step_down_floor().min(8_192));
-        let cap = cap.max(floor);
-        (ep.max_tokens, ep.reply_room, ep.reply_ceiling) = (ep.max_tokens.min(cap), ep.reply_room.min(cap), ep.reply_ceiling.min(cap));
-    }
-    Ok(ep)
+    })
 }
 pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
@@ -601,11 +615,9 @@ pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
 ];
 pub(crate) fn is_modal_or_deepseek_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    matches!(h.as_str(), "modal.run" | "modal.direct" | "modal.com" | "deepseek.com")
-        || h.ends_with(".modal.run")
-        || h.ends_with(".modal.direct")
-        || h.ends_with(".modal.com")
-        || h.ends_with(".deepseek.com")
+    "modal.run|modal.direct|modal.com|deepseek.com"
+        .split('|')
+        .any(|d| h == d || h.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 pub(crate) fn cache_route_header(base: &str, model: &str) -> Option<&'static str> {
     if let Some((.., name)) = CACHE_ROUTES.iter().find(|(h, p, _)| serves(base, model, h, p)) {
@@ -613,15 +625,17 @@ pub(crate) fn cache_route_header(base: &str, model: &str) -> Option<&'static str
     }
     let m = model.to_ascii_lowercase();
     let is_ds = m.starts_with("deepseek/deepseek-") || m.starts_with("deepseek-");
-    (is_ds && url_host(base).is_some_and(|h| is_modal_or_deepseek_host(&h)))
-        .then_some("modal-routing-affinity-key")
+    (is_ds && url_host(base).is_some_and(|h| is_modal_or_deepseek_host(&h))).then_some("modal-routing-affinity-key")
 }
 pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
-pub(crate) fn url_host(url: &str) -> Option<String> { reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned) }
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned)
+}
 pub(crate) fn is_loopback_host(host: &str, any: bool) -> bool {
     let h = host.trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified()))
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified()))
 }
 pub const EFFORT_UPDATES: &[(WireApi, &str)] = &[
     (WireApi::Responses, "gpt-6"), (WireApi::Anthropic, "claude-opus-5"), (WireApi::Anthropic, "claude-sonnet-5-5"),
@@ -629,11 +643,11 @@ pub const EFFORT_UPDATES: &[(WireApi, &str)] = &[
 ];
 pub const EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
 pub(crate) fn route_supports_effort_updates(wire: WireApi, model: &str, chatgpt: bool) -> bool {
-    let m = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let m = model_tail(model);
     !chatgpt && EFFORT_UPDATES.iter().any(|(w, p)| *w == wire && m.starts_with(p))
 }
 pub(crate) fn route_supports_text_verbosity(model: &str) -> bool {
-    let m = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let m = model_tail(model);
     m.starts_with("gpt-5") || m.starts_with("gpt-6")
 }
 pub const EFFORT_LEVELS: &[(&str, &str, &[&str])] = &[("api.x.ai", "grok-4.", &["default", "low", "medium", "high", "xhigh"])];
@@ -642,21 +656,21 @@ pub fn effort_levels(base: &str, wire: WireApi, model: &str) -> &'static [&'stat
         Some((.., levels)) => levels,
         None if wire == WireApi::Anthropic => &["default", "low", "medium", "high", "xhigh", "max"],
         None if url_host(base).as_deref() == Some("api.anthropic.com") => &["default"],
-        None => &crate::config::ReasoningEffort::LEVELS,
+        None => &ReasoningEffort::LEVELS,
     }
 }
-pub fn validate_reasoning_effort(base: &str, wire: WireApi, model: &str, effort: Option<crate::config::ReasoningEffort>) -> Result<(), String> {
+pub fn validate_reasoning_effort(base: &str, wire: WireApi, model: &str, effort: Option<ReasoningEffort>) -> Result<(), String> {
     let levels = effort_levels(base, wire, model);
-    match effort.map(crate::config::ReasoningEffort::as_str) {
+    match effort.map(ReasoningEffort::as_str) {
         Some(_) if levels == ["default"] => Err("this endpoint ignores reasoning effort; choose /effort default or --effort default".into()),
-        Some(level) if !levels.contains(&level) => Err(format!("this endpoint does not take reasoning effort {level}; choose {}", join_list(levels, "or"))),
+        Some(l) if !levels.contains(&l) => Err(format!("this endpoint does not take reasoning effort {l}; choose {}", join_list(levels, "or"))),
         _ => Ok(()),
     }
 }
 pub(crate) fn serves(base: &str, model: &str, host: &str, prefix: &str) -> bool {
-    let (m, whole) = (model.to_ascii_lowercase(), prefix.contains('/'));
-    (!host.is_empty() && url_host(base).as_deref() == Some(host))
-        || (if whole { m.as_str() } else { m.rsplit('/').next().unwrap_or_default() }).starts_with(prefix)
+    let m = model.to_ascii_lowercase();
+    let tail = if prefix.contains('/') { m.as_str() } else { m.rsplit('/').next().unwrap_or_default() };
+    (!host.is_empty() && url_host(base).as_deref() == Some(host)) || tail.starts_with(prefix)
 }
 fn validate_chatgpt(base: &str, wire: WireApi, extra: bool) -> Result<(), String> {
     if base != crate::chatgpt::API || wire != WireApi::Responses || extra {
@@ -664,12 +678,15 @@ fn validate_chatgpt(base: &str, wire: WireApi, extra: bool) -> Result<(), String
     }
     Ok(())
 }
-fn provider_key(key: Option<&str>, env: &[String]) -> Option<String> {
-    key.and_then(expand_secret).filter(|v| !v.is_empty()).or_else(|| {
-        env.iter().find_map(|n| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
-    })
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
-fn settings_key(key: Option<&str>) -> Option<String> { provider_key(key, &["OPENMAX_API_KEY".into()]) }
+fn provider_key(key: Option<&str>, env: &[impl AsRef<str>]) -> Option<String> {
+    key.and_then(expand_secret).or_else(|| env.iter().find_map(|n| env_nonempty(n.as_ref())))
+}
+fn settings_key(key: Option<&str>) -> Option<String> {
+    provider_key(key, &["OPENMAX_API_KEY"])
+}
 pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Vec<(String, String)> {
     let mut found: Vec<_> = std::env::vars_os()
         .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
@@ -677,13 +694,17 @@ pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Ve
         .collect();
     found.extend(settings_key(settings_api_key).map(|k| ("settings api_key".into(), k)));
     found.extend(crate::chatgpt::stored_tokens(data_dir));
-    for (name, p) in load_snapshot(data_dir).0.iter() {
-        found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
-        found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
-        for (h, v) in expand_headers(&p.headers) {
-            let lbl = format!("provider {name} header {h}");
-            if let Some((_, tok)) = v.split_once(' ') { found.push((lbl.clone(), tok.into())); }
-            found.push((lbl, v));
+    if let Some((e, _)) = load_entry(data_dir) {
+        for (name, p) in e.iter().flatten() {
+            found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
+            found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
+            for (h, v) in expand_headers(&p.headers) {
+                let lbl = format!("provider {name} header {h}");
+                if let Some((_, tok)) = v.split_once(' ') {
+                    found.push((lbl.clone(), tok.into()));
+                }
+                found.push((lbl, v));
+            }
         }
     }
     found
@@ -702,62 +723,55 @@ pub(crate) struct Redactor {
 }
 impl Redactor {
     pub(crate) fn new(raw: Vec<(String, String)>) -> Self {
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
-        for (l, v) in &raw {
-            let w = v.trim();
-            if w.len() >= 12 { pairs.push((l.as_str(), w)); }
-            for p in v.split(['\n', '\r']).map(str::trim) {
-                if p != w && p.len() >= 12 { pairs.push((l.as_str(), p)); }
-            }
-        }
+        let mut pairs: Vec<_> = raw.iter().flat_map(|(l, v)| {
+            std::iter::once(v.trim())
+                .chain(v.split(['\n', '\r']).map(str::trim))
+                .filter(|p| p.len() >= 12)
+                .map(move |p| (l.as_str(), p))
+        }).collect();
         pairs.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
         let mut seen = std::collections::HashSet::with_capacity(pairs.len());
-        let entries: Vec<(String, String)> = pairs
-            .into_iter()
-            .filter(|(_, p)| seen.insert(*p))
-            .map(|(l, p)| (p.to_owned(), format!("[redacted {}]", crate::text::one_line(l))))
-            .collect();
-        let regex = if entries.is_empty() {
-            None
-        } else {
-            let mut pat = String::with_capacity(entries.iter().map(|(s, _)| s.len() + 4).sum());
-            for (i, (s, _)) in entries.iter().enumerate() {
-                if i > 0 { pat.push('|'); }
-                pat.push_str(&regex::escape(s));
-            }
-            regex::bytes::RegexBuilder::new(&pat).unicode(false).build().ok()
-        };
+        let entries: Vec<_> = pairs.into_iter().filter(|(_, p)| seen.insert(*p))
+            .map(|(l, p)| (p.to_owned(), format!("[redacted {}]", crate::text::one_line(l)))).collect();
+        let pat = entries.iter().map(|(s, _)| regex::escape(s)).collect::<Vec<_>>().join("|");
+        let regex = (!pat.is_empty())
+            .then(|| regex::bytes::RegexBuilder::new(&pat).unicode(false).build().ok())
+            .flatten();
         Self { raw, entries, regex }
     }
-    pub(crate) fn credentials_vec(&self) -> Vec<(String, String)> { self.raw.clone() }
+    pub(crate) fn credentials_vec(&self) -> Vec<(String, String)> {
+        self.raw.clone()
+    }
     pub(crate) fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.entries.is_empty() || text.len() < 12 { return text.into(); }
-        if let Some(re) = &self.regex {
-            if !re.is_match(text.as_bytes()) { return text.into(); }
+        if self.entries.is_empty()
+            || text.len() < 12
+            || self.regex.as_ref().is_some_and(|re| !re.is_match(text.as_bytes()))
+        {
+            return text.into();
         }
-        let mut out: Option<String> = None;
-        for (secret, repl) in &self.entries {
-            let cur = out.as_deref().unwrap_or(text);
-            if cur.contains(secret.as_str()) {
-                out = Some(cur.replace(secret.as_str(), repl));
-            }
-        }
-        match out {
-            Some(s) => s.into(),
-            None => text.into(),
-        }
+        self.entries
+            .iter()
+            .fold(None::<String>, |out, (s, r)| {
+                let cur = out.as_deref().unwrap_or(text);
+                cur.contains(s.as_str()).then(|| cur.replace(s.as_str(), r)).or(out)
+            })
+            .map_or_else(|| text.into(), Into::into)
     }
 }
 static REDACTOR_CACHE: OnceLock<Mutex<Vec<Arc<Redactor>>>> = OnceLock::new();
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    if found.is_empty() || text.len() < 12 { return text.into(); }
+    if found.is_empty() || text.len() < 12 {
+        return text.into();
+    }
     let redactor = {
-        let mut cache = REDACTOR_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = crate::lock(REDACTOR_CACHE.get_or_init(Default::default));
         if let Some(hit) = cache.iter().find(|r| r.raw.as_slice() == found) {
             Arc::clone(hit)
         } else {
             let r = Arc::new(Redactor::new(found.to_vec()));
-            if cache.len() >= 4 { cache.remove(0); }
+            if cache.len() >= 4 {
+                cache.remove(0);
+            }
             cache.push(Arc::clone(&r));
             r
         }
@@ -765,8 +779,8 @@ pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borr
     redactor.redact(text)
 }
 pub(crate) fn same_server(a: &str, b: &str) -> bool {
-    let srv = |u: &str| { let u = reqwest::Url::parse(u.trim()).ok()?; Some((u.scheme().to_string(), u.host_str()?.to_string(), u.port_or_known_default()?)) };
-    srv(a).is_some_and(|x| srv(b) == Some(x))
+    let o = |u: &str| reqwest::Url::parse(u.trim()).ok().map(|u| u.origin());
+    o(a).is_some_and(|x| x.is_tuple() && o(b) == Some(x))
 }
 fn withheld_key_hint(name: &str, p: &ProviderConfig) -> String {
     let fix = match p.api_key_env.first() {
@@ -777,13 +791,15 @@ fn withheld_key_hint(name: &str, p: &ProviderConfig) -> String {
 }
 pub(crate) fn expand_secret(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() { return None; }
-    if let Some(rest) = s.strip_prefix("$$") { return Some(format!("${rest}")); }
-    if let Some(rest) = s.strip_prefix('$') {
-        let n = rest.trim();
-        return (!n.is_empty()).then(|| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())).flatten();
+    if s.is_empty() {
+        None
+    } else if let Some(rest) = s.strip_prefix("$$") {
+        Some(format!("${rest}"))
+    } else if let Some(n) = s.strip_prefix('$').map(str::trim) {
+        (!n.is_empty()).then(|| env_nonempty(n)).flatten()
+    } else {
+        Some(s.into())
     }
-    Some(s.to_string())
 }
 pub fn expand_headers(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
     map.iter().filter(|(k, _)| !k.trim().is_empty()).filter_map(|(k, v)| Some((k.trim().to_string(), expand_secret(v)?))).collect()
