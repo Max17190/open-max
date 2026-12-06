@@ -18,7 +18,9 @@ use std::os::{
     fd::{AsRawFd, FromRawFd, OwnedFd},
     unix::{ffi::OsStrExt, fs::MetadataExt},
 };
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 pub const MAX_EXTERNAL_DESC_CHARS: usize = 200;

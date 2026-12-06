@@ -220,14 +220,14 @@ impl<T> StatCachedJson<T> {
         }
         let (sha, fm2) = (sha256_bytes(&buf), rd.into_inner().metadata().ok());
         let post = pre.filter(|&s| fm2.as_ref().and_then(StatStamp::from_metadata) == Some(s));
-        if post.is_some() {
+        if fmeta.is_file() {
             if let Some(slot) = lock(&self.entries).get_mut(p).filter(|e| e.1 == sha) {
                 slot.0 = post;
                 return Ok(Some((Arc::clone(&slot.2), sha)));
             }
         }
         let arc = Arc::new(parse(&buf)?);
-        if post.is_some() {
+        if fmeta.is_file() {
             let mut g = lock(&self.entries);
             if g.len() >= self.max_entries && !g.contains_key(p) {
                 g.clear();

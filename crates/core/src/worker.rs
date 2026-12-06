@@ -640,131 +640,112 @@ async fn run_guarded(
         }
     }
     let deadline = tokio::time::Instant::now() + to;
-    for attempt in 0..2 {
-        let pooled = (attempt == 0)
-            .then(|| {
-                lock(&POOL).get_mut(&key).and_then(|v| loop {
-                    let mut w = v.pop()?;
-                    if matches!(w.child.try_wait(), Ok(None)) {
-                        break Some(w);
-                    }
-                    w.kill_now();
-                })
-            })
-            .flatten();
-        let fresh = pooled.is_none();
-        let mut w = match pooled {
-            Some(w) => w,
-            None => spawn_worker(&key).map_err(|e| (false, e))?,
-        };
-        let img_str = if let Some(data) = img {
-            if w.image_dir
-                .as_ref()
-                .is_none_or(|d| !d.starts_with(data.join("tool-images")))
-            {
-                if let Some(old) = w.image_dir.take() {
-                    let _ = fs::remove_dir_all(&old);
-                }
-                w.image_dir = create_image_dir(data);
-            }
-            let ds = w.image_dir.as_deref().map(|d| d.display().to_string());
-            if matches!(&op, Op::Shell(..))
-                && ds.as_deref().is_some_and(|s| s.contains(['\n', '\r']))
-            {
-                w.kill_now();
-                return Err((false, SH_FRAME_ERR.into()));
-            }
-            ds
-        } else {
-            None
-        };
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            w.kill_now();
-            return Err((false, format!("timed out after {}s", to.as_secs())));
+    let pooled = lock(&POOL).get_mut(&key).and_then(|v| loop {
+        let mut w = v.pop()?;
+        if matches!(w.child.try_wait(), Ok(None)) {
+            break Some(w);
         }
-        let work = async {
-            if fresh {
-                match &key.0 {
-                    Python | PythonBin(_) => expect_ready(&mut w.stdout, PY_HANDSHAKE_ERR).await?,
-                    Shell | Bash => expect_ready(&mut w.stdout, SH_HANDSHAKE_ERR).await?,
-                    Mcp(..) => {
-                        let p = json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}});
-                        let ver = mcp_req(&mut w, "initialize", &p).await??["protocolVersion"]
-                            .as_str()
-                            .ok_or("MCP missing protocolVersion")?
-                            .to_owned();
-                        if !MCP_VERS.contains(&ver.as_str()) {
-                            return Err(format!("unsupported MCP protocolVersion '{ver}'"));
-                        }
-                        send_json(
-                            &mut w,
-                            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                        )
-                        .await?;
+        w.kill_now();
+    });
+    let fresh = pooled.is_none();
+    let mut w = match pooled {
+        Some(w) => w,
+        None => spawn_worker(&key).map_err(|e| (false, e))?,
+    };
+    let img_str = if let Some(data) = img {
+        if w.image_dir
+            .as_ref()
+            .is_none_or(|d| !d.starts_with(data.join("tool-images")))
+        {
+            if let Some(old) = w.image_dir.take() {
+                let _ = fs::remove_dir_all(&old);
+            }
+            w.image_dir = create_image_dir(data);
+        }
+        let ds = w.image_dir.as_deref().map(|d| d.display().to_string());
+        if matches!(&op, Op::Shell(..)) && ds.as_deref().is_some_and(|s| s.contains(['\n', '\r'])) {
+            w.kill_now();
+            return Err((false, SH_FRAME_ERR.into()));
+        }
+        ds
+    } else {
+        None
+    };
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        w.kill_now();
+        return Err((false, format!("timed out after {}s", to.as_secs())));
+    }
+    let work = async {
+        if fresh {
+            match &key.0 {
+                Python | PythonBin(_) => expect_ready(&mut w.stdout, PY_HANDSHAKE_ERR).await?,
+                Shell | Bash => expect_ready(&mut w.stdout, SH_HANDSHAKE_ERR).await?,
+                Mcp(..) => {
+                    let p = json!({"protocolVersion": MCP_VERS[0], "capabilities": {}, "clientInfo": {"name": "openmax", "version": env!("CARGO_PKG_VERSION")}});
+                    let ver = mcp_req(&mut w, "initialize", &p).await??["protocolVersion"]
+                        .as_str()
+                        .ok_or("MCP missing protocolVersion")?
+                        .to_owned();
+                    if !MCP_VERS.contains(&ver.as_str()) {
+                        return Err(format!("unsupported MCP protocolVersion '{ver}'"));
                     }
-                    _ => {}
+                    send_json(
+                        &mut w,
+                        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    )
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+        match &op {
+            Op::Mcp(t, a) => Ok(Resp::Mcp(
+                mcp_req(&mut w, "tools/call", &json!({"name": t, "arguments": a})).await?,
+            )),
+            Op::Shell(p, s, d) => {
+                run_shell_op(&mut w, p, s, img_str.as_deref().unwrap_or(d), img.is_some()).await
+            }
+            Op::Ndjson(raw) => run_ndjson_op(&mut w, raw, img_str.as_deref(), img.is_some()).await,
+        }
+    };
+    let res = tokio::select! {
+        biased;
+        _ = c.cancelled() => Err((true, "cancelled".into())),
+        r = tokio::time::timeout(rem, work) => r.map_or_else(|_| Err((false, format!("timed out after {}s", to.as_secs()))), |x| x.map_err(|e| (false, e))),
+    };
+    match res {
+        Ok(v) => {
+            let mut pool = lock(&POOL);
+            let (mut rt_n, mut tot) = (0, 0);
+            for (k, xs) in pool.iter() {
+                tot += xs.len();
+                if k.4 == key.4 {
+                    rt_n += xs.len();
                 }
             }
-            match &op {
-                Op::Mcp(t, a) => Ok(Resp::Mcp(
-                    mcp_req(&mut w, "tools/call", &json!({"name": t, "arguments": a})).await?,
-                )),
-                Op::Shell(p, s, d) => {
-                    run_shell_op(&mut w, p, s, img_str.as_deref().unwrap_or(d), img.is_some()).await
-                }
-                Op::Ndjson(raw) => {
-                    run_ndjson_op(&mut w, raw, img_str.as_deref(), img.is_some()).await
+            if rt_n >= 16 || tot >= 64 {
+                if let Some((_, xs)) = pool
+                    .iter_mut()
+                    .find(|(k, xs)| (k.4 == key.4) == (rt_n >= 16) && !xs.is_empty())
+                {
+                    xs.remove(0);
                 }
             }
-        };
-        let res = tokio::select! {
-            biased;
-            _ = c.cancelled() => Err((true, "cancelled".into())),
-            r = tokio::time::timeout(rem, work) => r.map_or_else(|_| Err((false, format!("timed out after {}s", to.as_secs()))), |x| x.map_err(|e| (false, e))),
-        };
-        match res {
-            Ok(v) => {
-                let mut pool = lock(&POOL);
-                let (mut rt_n, mut tot) = (0, 0);
-                for (k, xs) in pool.iter() {
-                    tot += xs.len();
-                    if k.4 == key.4 {
-                        rt_n += xs.len();
-                    }
-                }
-                if rt_n >= 16 || tot >= 64 {
-                    if let Some((_, xs)) = pool
-                        .iter_mut()
-                        .find(|(k, xs)| (k.4 == key.4) == (rt_n >= 16) && !xs.is_empty())
-                    {
-                        xs.remove(0);
-                    }
-                }
-                let list = pool.entry(key).or_default();
-                if list.len() < 4 {
-                    list.push(w);
-                }
-                return Ok(v);
+            let list = pool.entry(key).or_default();
+            if list.len() < 4 {
+                list.push(w);
             }
-            Err((false, e)) => {
-                w.kill_now();
-                let eof = e == WORKER_EOF
-                    || e.starts_with("worker write:")
-                    || e.starts_with("worker flush:")
-                    || e.starts_with("MCP exited on ");
-                if !fresh && attempt == 0 && !c.is_cancelled() && eof {
-                    continue;
-                }
-                return Err((false, e));
-            }
-            Err(err) => {
-                w.kill_now();
-                return Err(err);
-            }
+            Ok(v)
+        }
+        Err(err) => {
+            // Never retry after a request may have reached the worker: an
+            // NDJSON/Python/Node/Shell/MCP tool may have executed side effects
+            // before crashing with EOF/write/flush errors.
+            w.kill_now();
+            Err(err)
         }
     }
-    Err((false, WORKER_EOF.into()))
 }
 fn render_mcp(res: &Value, img_dir: Option<&Path>) -> StrRes<(bool, String)> {
     let items = match res.get("content") {
@@ -2930,6 +2911,76 @@ mod tests {
             Some(root.join(".venv/bin/python3"))
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pooled_worker_crash_never_retries_side_effects_twice() {
+        let dir = env::temp_dir().join(format!("omx-no-double-exec-{}", uuid::Uuid::new_v4()));
+        let (root, data) = (dir.join("proj"), dir.join("data"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let script = root.join("once.py");
+        let counter = root.join("calls.log");
+        fs::write(
+            &script,
+            format!(
+                "import os\ndef run(crash: bool = False) -> str:\n    with open({:?}, 'a') as f:\n        f.write('x\\n')\n    if crash:\n        os._exit(1)\n    return 'ok'\n",
+                counter.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+        // Warm the pooled worker first so the second call hits `!fresh`.
+        let r1 = call_tool(
+            WorkerKind::Python,
+            "once",
+            &script,
+            "c1",
+            &json!({"crash": false}),
+            &[],
+            &data,
+            &root,
+            15,
+            caps,
+            cancel.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(r1.ok && r1.output == "ok");
+        // Second call executes a side effect then crashes with EOF: must NOT retry!
+        let r2 = call_tool(
+            WorkerKind::Python,
+            "once",
+            &script,
+            "c2",
+            &json!({"crash": true}),
+            &[],
+            &data,
+            &root,
+            15,
+            caps,
+            cancel,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !r2.ok && r2.output.contains("EOF"),
+            "r2={}:{}",
+            r2.ok,
+            r2.output
+        );
+        let lines = fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(
+            lines, 2,
+            "expected 1 warm call + 1 crashing call (never retried)"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

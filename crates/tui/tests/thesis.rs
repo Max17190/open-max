@@ -852,13 +852,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // fast_git_snap, InotifyScriptCache, Teddy SIMD Redactor, and all formal
     // invariant / blind-challenger fixes, followed by 12-wave unification &
     // deletion (-10,710 formatted LOC across core + TUI), setting core
-    // baseline to 47,123 (ceiling 47,623).
-    const BASELINE: usize = 47_123;
+    // baseline to 47,106 (ceiling 47,606).
+    const BASELINE: usize = 47_106;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 47_623;
+    const CEILING: usize = 47_606;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

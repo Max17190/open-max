@@ -1496,11 +1496,12 @@ pub(crate) async fn wait_with_grace(
     pid: Option<u32>,
     mut check: impl FnMut(bool) -> GraceAction,
 ) {
-    let (mut dl, cap, mut silent_ext) = (
+    let (mut dl, cap) = (
         started + limit,
         gcap.filter(|&m| m > limit).map(|m| started + m),
-        false,
     );
+    #[cfg(target_os = "linux")]
+    let mut silent_ext = false;
     loop {
         tokio::time::sleep_until(dl).await;
         let Some(cap) = cap.filter(|&c| Instant::now() < c) else {
@@ -1536,7 +1537,10 @@ pub(crate) async fn wait_with_grace(
                 if !active {
                     break;
                 }
-                silent_ext = true;
+                #[cfg(target_os = "linux")]
+                {
+                    silent_ext = true;
+                }
                 check(true);
             }
         }
@@ -2111,13 +2115,9 @@ fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
                 let (g, comm) = rest.trim_start().split_once(char::is_whitespace)?;
                 let (p, g) = (p.parse().ok()?, g.parse::<u32>().ok()?);
                 let s = (g == leader).then(|| started(p))?;
-                s.is_none_or(|(_, z)| !z).then(|| {
-                    (
-                        p,
-                        s.map(|(t, _)| t),
-                        Path::new(comm.trim()).file_name()?.to_str()?.to_owned(),
-                    )
-                })
+                let name = Path::new(comm.trim()).file_name()?.to_str()?.to_owned();
+                s.is_none_or(|(_, z)| !z)
+                    .then(|| (p, s.map(|(t, _)| t), name))
             })
             .collect()
     }
