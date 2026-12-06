@@ -265,26 +265,29 @@ impl Serialize for WireMessages<'_> {
             let text_mark = mark && matches!(m.role.as_str(), "system" | "user");
             let no_tc =
                 m.role != "assistant" || m.tool_calls.as_deref().is_none_or(<[_]>::is_empty);
-            let text = m.content.as_deref().and_then(|t| {
-                if no_tc {
-                    Some(t)
-                } else {
-                    Some(t.trim_end()).filter(|t| !t.is_empty())
-                }
-            });
+            let text = match m.content.as_deref() {
+                Some(t) if no_tc => Some(t),
+                Some(t) => Some(t.trim_end()).filter(|t| !t.is_empty()),
+                None if m.role == "assistant" && no_tc => Some(""),
+                None => None,
+            };
             let msg = WireMessage {
                 role: &m.role,
                 content: text.map(|t| WireContent(t, text_mark)),
-                tool_calls: m.tool_calls.as_deref().map(|cs| {
-                    cs.iter()
-                        .map(|c| WireToolCall {
-                            id: &c.id,
-                            kind: &c.kind,
-                            function: &c.function,
-                            extra_content: c.extra_content.as_deref().filter(|_| replay),
-                        })
-                        .collect()
-                }),
+                tool_calls: m
+                    .tool_calls
+                    .as_deref()
+                    .filter(|cs| !cs.is_empty())
+                    .map(|cs| {
+                        cs.iter()
+                            .map(|c| WireToolCall {
+                                id: &c.id,
+                                kind: &c.kind,
+                                function: &c.function,
+                                extra_content: c.extra_content.as_deref().filter(|_| replay),
+                            })
+                            .collect()
+                    }),
                 tool_call_id: m.tool_call_id.as_deref(),
                 reasoning_content: m.reasoning_content.as_deref().filter(|_| plain),
                 reasoning: m.reasoning.as_deref().filter(|_| plain),
@@ -461,9 +464,10 @@ fn serialize_chat_request_body_clean(
         temperature: c.temperature,
         reasoning,
         reasoning_effort,
-        stream_options: c.send_stream_options.then_some(StreamOptions {
-            include_usage: true,
-        }),
+        stream_options: (c.send_stream_options && !c.drop_stream_options.load(Ordering::Relaxed))
+            .then_some(StreamOptions {
+                include_usage: true,
+            }),
         tool_choice: has_tools.then_some("auto"),
         parallel_tool_calls: (has_tools && c.parallel_tool_calls.load(Ordering::Relaxed))
             .then_some(true),
@@ -624,6 +628,7 @@ pub struct ChatClient {
     cache_key: Option<String>,
     pub(crate) reply_bounds: (usize, usize),
     parallel_tool_calls: Arc<std::sync::atomic::AtomicBool>,
+    drop_stream_options: Arc<std::sync::atomic::AtomicBool>,
     origin_cache: OriginSlot,
     anthropic_prefix: Arc<Mutex<anthropic::PrefixCache>>,
     responses_prefix: Arc<Mutex<WirePrefix>>,
@@ -755,6 +760,7 @@ impl ChatClient {
             cache_key: None,
             reply_bounds: (usize::MAX, usize::MAX),
             parallel_tool_calls: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            drop_stream_options: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             origin_cache: OriginSlot::default(),
             anthropic_prefix: Arc::default(),
             responses_prefix: Arc::default(),
@@ -1213,13 +1219,29 @@ impl ChatClient {
                     describe_backend(&text)
                 };
                 let low_msg = message.to_ascii_lowercase();
+                let low_text = text.to_ascii_lowercase();
                 if self.wire_api == WireApi::ChatCompletions
                     && matches!(code, 400 | 422)
                     && !tools.is_empty()
                     && tools != "[]"
                     && (low_msg.contains("parallel_tool_calls")
-                        || text.to_ascii_lowercase().contains("parallel_tool_calls"))
+                        || low_text.contains("parallel_tool_calls"))
                     && self.parallel_tool_calls.swap(false, Ordering::Relaxed)
+                {
+                    base_req =
+                        shared_http()
+                            .post(url.clone())
+                            .body(serialize_chat_request_body_clean(
+                                self, msgs, limit, tools, clean,
+                            )?);
+                    attempt -= 1;
+                    continue;
+                }
+                if self.wire_api == WireApi::ChatCompletions
+                    && matches!(code, 400 | 422)
+                    && self.send_stream_options
+                    && (low_msg.contains("stream_options") || low_text.contains("stream_options"))
+                    && !self.drop_stream_options.swap(true, Ordering::Relaxed)
                 {
                     base_req =
                         shared_http()
@@ -1250,6 +1272,14 @@ impl ChatClient {
                 let mut err = format!("backend returned {status}: {message}");
                 if let Some(sent) = self.temperature.filter(|_| low_msg.contains("temperature")) {
                     err.push_str(&format!(" (settings.json sets temperature {sent}; older versions wrote 0.2 there on every save, so if you did not choose it, delete the key and the server's default applies)"));
+                }
+                if matches!(code, 400 | 422)
+                    && self.reasoning_effort.is_some()
+                    && (low_msg.contains("reasoning_effort") || low_msg.contains("reasoning"))
+                {
+                    err.push_str(
+                        " (use /effort default or --effort default to omit reasoning_effort)",
+                    );
                 }
                 if let Some(h) = self.key_hint.as_deref().filter(|_| code == 401) {
                     err.push_str(h);
@@ -2521,7 +2551,11 @@ fn describe_backend(body: &str) -> String {
     )
 }
 fn thought_requires_text(m: &str) -> bool {
-    m.contains("content items of type 'thinking' must be followed by content items of type 'text'")
+    let low = m.to_ascii_lowercase();
+    low.contains(
+        "content items of type 'thinking' must be followed by content items of type 'text'",
+    ) || low.contains("assistant messages require `content`, `tool_calls`")
+        || low.contains("must have either content or tool_calls")
 }
 pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -4925,6 +4959,98 @@ pub(crate) mod tests {
         assert_eq!(
             c_std.message_estimator(&std_origin).1(&m_std),
             m_std.estimated_tokens_with_replay(true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn v21_wire_empty_content_stream_options_recovery_and_effort_hint() {
+        // 1. Reasoning-cut assistant turn (content: None, tool_calls: None, reasoning_details: Some)
+        //    emits "content": "" on the wire (fixes Liquid LFM3 HTTP 400), while normal tool-call turns still omit "content".
+        let c = ChatClient::new(
+            "https://openrouter.ai/api/v1".into(),
+            None,
+            "liquid/lfm-3-1.7b".into(),
+            None,
+            64,
+        );
+        let origin = c.origin();
+        let mut cut_turn = ChatMessage::assistant(None, None);
+        cut_turn.reasoning_origin = Some(origin);
+        cut_turn.reasoning_details = Some(
+            RawValue::from_string(r#"[{"type":"reasoning.text","text":"thinking"}]"#.into())
+                .unwrap(),
+        );
+        let tc_turn = ChatMessage::assistant(None, Some(vec![bash_call()]));
+        let body: Value = serde_json::from_slice(
+            &serialize_chat_request_body(
+                &c,
+                &[
+                    ChatMessage::user("hi"),
+                    cut_turn,
+                    ChatMessage::user("continue"),
+                    tc_turn,
+                ],
+                64,
+                "[]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["messages"][1]["content"], "");
+        assert!(body["messages"][1].get("reasoning_details").is_some());
+        assert!(body["messages"][3].get("content").is_none());
+        assert!(body["messages"][3].get("tool_calls").is_some());
+
+        // 2. ChatCompletions 400 rejecting stream_options transparently retries without stream_options and persists the flag.
+        let bad_so = status_response(
+            "400 Bad Request",
+            "Content-Type: application/json\r\n",
+            r#"{"error":{"message":"Unknown field: stream_options"}}"#,
+        );
+        let (url, served) = spawn_sse_sequence(vec![bad_so, FINISHED.into(), FINISHED.into()]);
+        let client = ChatClient::new(url, None, "local-lfm3".into(), None, 64);
+        assert!(client.send_stream_options);
+        let r1 = client
+            .stream_chat(
+                &[ChatMessage::user("hi")],
+                64,
+                "[]",
+                Arc::new(crate::state::CancelToken::default()),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.content, "all of it");
+        assert_eq!(*served.lock().unwrap(), 2);
+        let next_body: Value = serde_json::from_slice(
+            &serialize_chat_request_body(&client, &[ChatMessage::user("hi")], 64, "[]").unwrap(),
+        )
+        .unwrap();
+        assert!(next_body.get("stream_options").is_none());
+
+        // 3. 400 mentioning reasoning_effort includes /effort default hint.
+        let bad_eff = status_response(
+            "400 Bad Request",
+            "Content-Type: application/json\r\n",
+            r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#,
+        );
+        let (url2, _) = spawn_sse_sequence(vec![bad_eff]);
+        let mut c2 = ChatClient::new(url2, None, "local-lfm3".into(), None, 64);
+        c2.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+        let err = c2
+            .stream_chat(
+                &[ChatMessage::user("hi")],
+                64,
+                "[]",
+                Arc::new(crate::state::CancelToken::default()),
+                |_| {},
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("--effort default"),
+            "missing effort hint: {err}"
         );
     }
 }

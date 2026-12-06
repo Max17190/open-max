@@ -11,7 +11,7 @@ Inspect the project before answering the trust question: `y` = `auto`, `a` = `as
 
 ## Configure
 
-Endpoints must return structured API tool calls (markup in text is never executed; responses cap at 16 MiB and 128 tool calls). There is no default endpoint, model, or `context_tokens`: Open Max fails closed on missing or invalid settings (`~/.openmax/settings.json`).
+Endpoints must return structured API tool calls by default (markup in text is never executed unless `compat.parse_text_tool_calls: true` is set on a provider; responses cap at 16 MiB and 128 tool calls). There is no default endpoint, model, or `context_tokens`: Open Max fails closed on missing or invalid settings (`~/.openmax/settings.json`).
 
 Minimal `~/.openmax/settings.json` (or let first-run flags write unset keys automatically — see [Settings from the command line](configuration.md#settings-from-the-command-line)):
 

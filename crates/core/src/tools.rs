@@ -169,10 +169,20 @@ impl OutputCaps {
         self.explicit_output_bytes.map_or(cap, |b| b.min(cap))
     }
     pub(crate) fn read_bytes(self) -> usize {
-        self.cap_pair(64 * 1024, MAX_READ_BYTES)
+        let b = self.cap_pair(64 * 1024, MAX_READ_BYTES);
+        if self.prompt_scaled && self.command_bytes <= 10_240 {
+            b.min(32 * 1024)
+        } else {
+            b
+        }
     }
     pub(crate) fn batch_read_bytes(self) -> usize {
-        self.cap_pair(128 * 1024, 96 * 1024)
+        let b = self.cap_pair(128 * 1024, 96 * 1024);
+        if self.prompt_scaled && self.command_bytes <= 10_240 {
+            b.min(64 * 1024)
+        } else {
+            b
+        }
     }
     pub(crate) fn default_read_lines(self) -> usize {
         if self.large_window {
@@ -412,8 +422,81 @@ fn with_key(v: &Value, k: &str, val: Value) -> Value {
     }
     c
 }
+fn strip_json_trailing_commas(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut in_str, mut esc) = (0, false, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b',' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && matches!(b[j], b'}' | b']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+fn try_parse_json_object(s: &str) -> Option<Value> {
+    let t = s.trim();
+    let body = if let Some(rest) = t.strip_prefix("```") {
+        rest.split_once('\n')
+            .and_then(|(info, b)| {
+                matches!(info.trim(), "" | "json" | "JSON")
+                    .then(|| b.trim_end().strip_suffix("```"))
+            })
+            .flatten()
+            .map(str::trim)
+            .unwrap_or(t)
+    } else {
+        t
+    };
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .or_else(|| {
+            let cleaned = strip_json_trailing_commas(body);
+            (cleaned != body)
+                .then(|| serde_json::from_str::<Value>(&cleaned).ok())
+                .flatten()
+                .filter(Value::is_object)
+        })
+}
+pub(crate) fn parse_tool_args(raw: &str) -> Result<Value, serde_json::Error> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::String(inner)) => {
+            Ok(try_parse_json_object(&inner).unwrap_or(Value::String(inner)))
+        }
+        Ok(v) => Ok(v),
+        Err(orig) => try_parse_json_object(raw).ok_or(orig),
+    }
+}
 pub(crate) fn repair_tool_call<'a>(name: &'a str, args: &mut Value) -> Cow<'a, str> {
-    const KEYS: &str = "file_path=path|filepath=path|filename=path|oldText=old_string|old=old_string|newText=new_string|new=new_string|replaceAll=replace_all|cmd=command|timeout=timeout_secs";
+    const KEYS: &str = "file_path=path|filepath=path|filename=path|file=path|dir=path|directory=path|oldText=old_string|old_text=old_string|old=old_string|newText=new_string|new_text=new_string|new=new_string|replaceAll=replace_all|cmd=command|timeout=timeout_secs";
     let canonical = match name {
         "shell" | "exec" | "exec_command" | "run_shell_command" => "bash",
         "read" => "read_file",
@@ -457,7 +540,11 @@ pub(crate) fn repair_tool_call<'a>(name: &'a str, args: &mut Value) -> Cow<'a, s
             }
         }
         if !m.contains_key("timeout_secs") {
-            if let Some(ms) = m.remove("timeoutMs").and_then(|v| parse_usize_value(&v)) {
+            if let Some((k, ms)) = ["timeoutMs", "timeout_ms"]
+                .into_iter()
+                .find_map(|k| m.get(k).and_then(parse_usize_value).map(|ms| (k, ms)))
+            {
+                m.remove(k);
                 m.insert("timeout_secs".into(), json!(ms.div_ceil(1000).max(1)));
             }
         }
@@ -20724,5 +20811,60 @@ E   + and   expected = 99
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v21_parse_tool_args_repairs_and_cliff_read_caps() {
+        // 1. parse_tool_args recovers double-encoded JSON, fenced JSON, and trailing commas while preserving strings.
+        assert_eq!(
+            parse_tool_args(r#""{\"path\":\"a.rs\",\"offset\":1}""#).unwrap(),
+            json!({"path": "a.rs", "offset": 1})
+        );
+        assert_eq!(
+            parse_tool_args("```json\n{\"path\": \"a.rs\", \"arr\": [1, 2,],}\n```").unwrap(),
+            json!({"path": "a.rs", "arr": [1, 2]})
+        );
+        assert_eq!(
+            parse_tool_args(r#"{"code": "a = [1, ]", "x": 1,}"#).unwrap(),
+            json!({"code": "a = [1, ]", "x": 1})
+        );
+        // Genuinely broken JSON returns the original serde_json::Error column.
+        let bad = r#"{"path": bad}"#;
+        assert_eq!(
+            parse_tool_args(bad).unwrap_err().column(),
+            serde_json::from_str::<Value>(bad).unwrap_err().column()
+        );
+
+        // 2. repair_tool_call alias expansion and non-destructive timeout_ms fallback.
+        let mut a = json!({
+            "file": "a.rs",
+            "old_text": "foo",
+            "new_text": "bar",
+            "timeoutMs": "bad",
+            "timeout_ms": 2500
+        });
+        assert_eq!(repair_tool_call("edit_file", &mut a), "edit_file");
+        assert_eq!(a["path"], "a.rs");
+        assert_eq!(a["old_string"], "foo");
+        assert_eq!(a["new_string"], "bar");
+        assert_eq!(a["timeout_secs"], 3);
+        assert_eq!(a["timeoutMs"], "bad");
+
+        let mut ls_a = json!({"dir": "src"});
+        repair_tool_call("grep", &mut ls_a);
+        assert_eq!(ls_a["path"], "src");
+        let mut ls_b = json!({"directory": "crates"});
+        repair_tool_call("grep", &mut ls_b);
+        assert_eq!(ls_b["path"], "crates");
+
+        // 3. OutputCaps tightens read_bytes/batch_read_bytes near 220k+ prompt pressure.
+        let base = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
+        assert_eq!(base.read_bytes(), 64 * 1024);
+        assert_eq!(base.batch_read_bytes(), 128 * 1024);
+        let below = base.scaled_for_prompt(180_000);
+        assert_eq!(below.read_bytes(), 64 * 1024);
+        let cliff = base.scaled_for_prompt(225_000);
+        assert_eq!(cliff.read_bytes(), 32 * 1024);
+        assert_eq!(cliff.batch_read_bytes(), 64 * 1024);
     }
 }

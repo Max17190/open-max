@@ -415,7 +415,7 @@ fn is_cut_call(calls: &[ToolCall], idx: usize, cut: bool) -> bool {
 }
 fn repair_call(call: &ToolCall, cut: bool, reg: &Registry) -> Option<(String, Value)> {
     let mut args = (!cut)
-        .then(|| serde_json::from_str::<Value>(&call.function.arguments).ok())
+        .then(|| tools::parse_tool_args(&call.function.arguments).ok())
         .flatten()?;
     let raw = call.function.name.as_str();
     let keep = !tools::TOOL_NAMES.contains(&raw)
@@ -650,7 +650,7 @@ impl EagerPool {
         if self.saw_mutating || self.tasks.len() >= self.max_tasks || cancel.is_cancelled() {
             return;
         }
-        let Some(mut args) = serde_json::from_str::<Value>(&tc.function.arguments)
+        let Some(mut args) = tools::parse_tool_args(&tc.function.arguments)
             .ok()
             .filter(Value::is_object)
         else {
@@ -1817,7 +1817,7 @@ impl ToolRoundCtx<'_, '_> {
                     notes::cut_off_call_error(l, r)
                 ))
             } else {
-                serde_json::from_str::<Value>(raw).map_err(|e| {
+                tools::parse_tool_args(raw).map_err(|e| {
                     let snip = notes::malformed_args_snippet(raw, Some(&e));
                     format!("invalid JSON in tool arguments: {e}. The call did not run. Arguments sent: {snip}")
                 })
