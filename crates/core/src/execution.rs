@@ -1705,6 +1705,14 @@ async fn supervise_child_inner(
         }
     }
     terminate_process_group(child, pid).await?;
+    #[cfg(target_os = "linux")]
+    if let Some(l) = pid {
+        let kv = dprobe.map(|(t, s)| (format!("OPENMAX_CALL_ID={t}"), s));
+        let _ = tokio::task::spawn_blocking(move || {
+            kill_session_and_tagged(l, kv.as_ref().map(|(k, s)| (k.as_str(), *s)));
+        })
+        .await;
+    }
     Ok((
         termination,
         None,
@@ -1712,7 +1720,7 @@ async fn supervise_child_inner(
         None,
         spam_loop,
         false,
-        false,
+        cfg!(target_os = "linux"),
         false,
     ))
 }
@@ -2477,7 +2485,7 @@ impl GroupRecord {
         }
     }
 }
-fn record(pid: u32) {
+pub(crate) fn record(pid: u32) {
     let Some(run) = RUN_DIR.get() else { return };
     let rec = RECORDER.get_or_init(|| {
         let me = std::process::id();
@@ -2496,6 +2504,9 @@ fn record(pid: u32) {
     if let (Some(tx), Some(start)) = (rec, start_time(pid)) {
         let _ = tx.send(RecordChange::Add(pid, start));
     }
+}
+pub(crate) fn unrecord(pid: u32) {
+    change_record(RecordChange::Strike(pid));
 }
 #[cfg(unix)]
 static SERVES_LIFELINE: AtomicBool = AtomicBool::new(false);
@@ -5211,5 +5222,70 @@ mod tests {
                 "CE-4B: session_activity must not return None when PR_SET_DUMPABLE=0"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v24_bug_proc_2_timeout_reaps_setsid_workers_while_normal_exit_keeps_daemons() {
+        let dir = std::env::temp_dir().join(format!("omx-v24-setsid-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Timed-out command that spawns a setsid() worker must reap the setsid worker on timeout.
+        let pf_to = dir.join("timeout_worker.pid");
+        let mut req_to = request(
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}' ; sleep 30",
+                    pf_to.display()
+                ),
+            ],
+        );
+        req_to.cwd = dir.clone();
+        req_to.self_link = true;
+        req_to.timeout = Duration::from_millis(350);
+        let out_to = run_process(req_to, cancel.clone()).await.unwrap();
+        assert!(matches!(out_to.termination, Termination::TimedOut), "expected timeout");
+        let wpid: libc::pid_t = fs::read_to_string(&pf_to).unwrap().trim().parse().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(wpid, 0) == 0 } && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(
+            unsafe { libc::kill(wpid, 0) },
+            0,
+            "BUG-PROC-2: setsid worker {wpid} leaked after timeout"
+        );
+
+        // 2. Normal exit with intentional setsid() background daemon must let the daemon survive!
+        let pf_bg = dir.join("daemon.pid");
+        let mut req_bg = request(
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+                    pf_bg.display()
+                ),
+            ],
+        );
+        req_bg.cwd = dir.clone();
+        req_bg.self_link = true;
+        req_bg.timeout = Duration::from_secs(5);
+        let out_bg = run_process(req_bg, cancel).await.unwrap();
+        assert!(
+            matches!(out_bg.termination, Termination::Exited(s) if s.success()),
+            "expected clean exit"
+        );
+        let dpid: libc::pid_t = fs::read_to_string(&pf_bg).unwrap().trim().parse().unwrap();
+        let alive = unsafe { libc::kill(dpid, 0) == 0 };
+        unsafe {
+            libc::kill(-dpid, libc::SIGKILL);
+            libc::kill(dpid, libc::SIGKILL);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(alive, "intentional setsid daemon {dpid} must survive normal exit");
     }
 }
