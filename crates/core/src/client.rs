@@ -1100,6 +1100,7 @@ impl ChatClient {
                             )
                         }
                         Ok(Err(e)) => {
+                            let retryable = e.is_connect() || e.is_timeout() || e.is_request();
                             unreached =
                                 u32::from(e.is_connect() || e.is_timeout()) * (unreached + 1);
                             let last = if unreached == 0 {
@@ -1108,14 +1109,9 @@ impl ChatClient {
                                 budget.min(attempt + UNREACHED_ATTEMPTS - unreached)
                             };
                             let (m, r) = never_connected(&e).unwrap_or_else(|| {
-                                (format!("request failed: {}", describe_transport(&e)), "")
+                                (format!("request failed: {}", describe_transport(e)), "")
                             });
-                            (
-                                last,
-                                e.is_connect() || e.is_timeout() || e.is_request(),
-                                m,
-                                r,
-                            )
+                            (last, retryable, m, r)
                         }
                         Ok(Ok(_)) => unreachable!(),
                     };
@@ -1435,7 +1431,7 @@ pub(super) async fn drive_sse((resp, cancelled, idle): SseIn<'_>, eof_msg: &str,
                 unf = Some(Unfinished::Interrupted(if multiline {
                     eof_msg.into()
                 } else {
-                    describe_transport(&e)
+                    describe_transport(e)
                 }));
                 break;
             }
@@ -2075,7 +2071,7 @@ async fn read_body(
             Chunk::Eof => return Ok(Some(body)),
             Chunk::Cancelled => return Ok(None),
             Chunk::Timeout => return Err(format!("response body failed: {}", silence(idle))),
-            Chunk::Err(e) => return Err(format!("response body failed: {e}")),
+            Chunk::Err(e) => return Err(format!("response body failed: {}", describe_transport(e))),
             Chunk::OverLimit => {
                 return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"))
             }
@@ -2295,11 +2291,32 @@ fn tool_slot(
     });
     Some(partials.len() - 1)
 }
-fn describe_transport(e: &reqwest::Error) -> String {
+fn sanitized_url(u: &reqwest::Url) -> String {
+    let scheme = u.scheme();
+    match (u.host_str(), u.port()) {
+        (Some(h), Some(p)) => format!("{scheme}://{h}:{p}"),
+        (Some(h), None) => format!("{scheme}://{h}"),
+        _ => format!("{scheme}://"),
+    }
+}
+fn describe_transport(e: reqwest::Error) -> String {
     use std::error::Error;
-    let (mut out, mut src) = (e.to_string(), e.source());
+    let raw_url = e.url().map(|u| (u.as_str().to_owned(), sanitized_url(u)));
+    let e = e.without_url();
+    let mut out = e.to_string();
+    if let Some((_, ref clean)) = raw_url {
+        out.push_str(" (");
+        out.push_str(clean);
+        out.push(')');
+    }
+    let mut src = e.source();
     while let Some(c) = src {
-        let t = c.to_string();
+        let mut t = c.to_string();
+        if let Some((ref raw, ref clean)) = raw_url {
+            if t.contains(raw.as_str()) {
+                t = t.replace(raw.as_str(), clean);
+            }
+        }
         if !out.contains(&t) {
             out.push_str(": ");
             out.push_str(&t);
@@ -2331,12 +2348,14 @@ fn never_connected(e: &reqwest::Error) -> Option<(String, &'static str)> {
         })
     };
     let inner = || {
-        truncate(
-            &chain()
-                .last()
-                .map_or_else(|| e.to_string(), ToString::to_string),
-            600,
-        )
+        let raw = chain()
+            .last()
+            .map_or_else(|| "connection error".into(), ToString::to_string);
+        let clean = match e.url() {
+            Some(u) if raw.contains(u.as_str()) => raw.replace(u.as_str(), &sanitized_url(u)),
+            _ => raw,
+        };
+        truncate(&clean, 600)
     };
     let (cause, repair) = if e.is_timeout() {
         ("timed out".into(), "nothing answered; check that the host is up and that base_url names it (openmax --spec settings)")
@@ -4932,5 +4951,56 @@ pub(crate) mod tests {
         );
         assert_eq!(res_t.unwrap().finish_reason, "cancelled");
         assert_eq!(*served_t.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn describe_transport_and_read_body_strip_url_userinfo_and_query() {
+        // Bind and immediately drop a local listener so connection is refused cleanly without external network.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let url = format!("http://alice:super_secret_pw_999@127.0.0.1:{port}/v1/chat?api_key=query_secret_777");
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err();
+        let described = describe_transport(err);
+        assert!(described.contains(&format!("http://127.0.0.1:{port}")), "{described}");
+        for leak in ["alice", "super_secret_pw_999", "query_secret_777", "api_key", "@"] {
+            assert!(!described.contains(leak), "describe_transport leaked {leak:?}: {described}");
+        }
+
+        // Also test read_body error path with userinfo & query on a truncated chunked HTTP response.
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc");
+            }
+        });
+        let body_url = format!("http://bob:body_secret_pw_888@127.0.0.1:{srv_port}/v1/chat?token=body_query_secret_666");
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&body_url)
+            .send()
+            .await
+            .unwrap();
+        let cancel = crate::state::CancelToken::default();
+        let body_err = read_body(resp, &cancel, Duration::from_secs(5)).await.unwrap_err();
+        let _ = h.join();
+        assert!(body_err.starts_with("response body failed:"), "{body_err}");
+        for leak in ["bob", "body_secret_pw_888", "body_query_secret_666", "token=", "@"] {
+            assert!(!body_err.contains(leak), "read_body leaked {leak:?}: {body_err}");
+        }
     }
 }

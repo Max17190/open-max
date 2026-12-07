@@ -690,17 +690,51 @@ fn provider_key(key: Option<&str>, env: &[impl AsRef<str>]) -> Option<String> {
 fn settings_key(key: Option<&str>) -> Option<String> {
     provider_key(key, &["OPENMAX_API_KEY"])
 }
+fn push_url_creds(found: &mut Vec<(String, String)>, label: &str, raw_url: &str) {
+    if !raw_url.contains('@') {
+        return;
+    }
+    let Ok(u) = reqwest::Url::parse(raw_url.trim()) else {
+        return;
+    };
+    let user = u.username();
+    if let Some(pass) = u.password() {
+        if !pass.is_empty() {
+            found.push((format!("{label} password"), pass.into()));
+        }
+        if !user.is_empty() {
+            found.push((format!("{label} username"), user.into()));
+            if !pass.is_empty() {
+                found.push((format!("{label} userinfo"), format!("{user}:{pass}")));
+            }
+        }
+    } else if !user.is_empty() {
+        found.push((format!("{label} username"), user.into()));
+    }
+}
 pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Vec<(String, String)> {
     let mut found: Vec<_> = std::env::vars_os()
         .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(n, _)| secret_name(n))
         .collect();
     found.extend(settings_key(settings_api_key).map(|k| ("settings api_key".into(), k)));
+    if let Ok(Some((entry, _))) = crate::config::load_cached(data_dir) {
+        if let Ok(disk) = entry.as_ref() {
+            found.extend(
+                disk.api_key
+                    .as_deref()
+                    .and_then(expand_secret)
+                    .map(|k| ("settings api_key".into(), k)),
+            );
+            push_url_creds(&mut found, "settings base_url", &disk.base_url);
+        }
+    }
     found.extend(crate::chatgpt::stored_tokens(data_dir));
     if let Some((e, _)) = load_entry(data_dir) {
         for (name, p) in e.iter().flatten() {
             found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
             found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
+            push_url_creds(&mut found, &format!("provider {name} base_url"), &p.base_url);
             for (h, v) in expand_headers(&p.headers) {
                 let lbl = format!("provider {name} header {h}");
                 if let Some((_, tok)) = v.split_once(' ') {
@@ -1113,5 +1147,60 @@ pub(crate) mod tests {
         assert_eq!(got, "url=[redacted LONG] and [redacted SHORT] and [redacted PGPASSWORD]");
         assert_eq!(redact(dirty, &creds), got);
         assert!(matches!(redact("clean", &creds), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[tokio::test]
+    async fn credentials_redacts_disk_settings_key_and_url_userinfo_and_setup_dir_0700() {
+        let base = TempDir::new();
+        let data = base.path().join("fresh-data");
+        // Disk settings.json with both api_key and URL userinfo.
+        let disk = Settings {
+            base_url: "https://svcuser_123456:settings-url-secret-pass@api.example.com/v1".into(),
+            api_key: Some("sk-disk-primary-key-999999".into()),
+            ..Default::default()
+        };
+        crate::config::save(&data, &disk).unwrap();
+        // Providers catalog with URL userinfo via edit_catalog (also tests H-16 dir mode).
+        let setup_dir = base.path().join("setup-data");
+        edit_catalog(&setup_dir, |m| {
+            m.insert(
+                "p1".into(),
+                serde_json::json!({
+                    "base_url": "https://provuser_987654:prov-url-secret-pass@proxy.example.com/v1"
+                }),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = std::fs::metadata(&setup_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "setup data dir must be 0700, got {dmode:o}");
+        }
+        std::fs::copy(providers_path(&setup_dir), providers_path(&data)).unwrap();
+        invalidate_providers_cache();
+
+        // Even when settings_api_key is None (withheld by --base-url), disk key and URL creds are registered.
+        let creds = credentials(None, &data);
+        let sample = "disk=sk-disk-primary-key-999999 su=svcuser_123456 sp=settings-url-secret-pass pu=provuser_987654 pp=prov-url-secret-pass";
+        let red = redact(sample, &creds);
+        for leak in [
+            "sk-disk-primary-key-999999",
+            "svcuser_123456",
+            "settings-url-secret-pass",
+            "provuser_987654",
+            "prov-url-secret-pass",
+        ] {
+            assert!(!red.contains(leak), "leaked {leak} in {red}");
+        }
+        // Overridden run key is ALSO registered alongside disk key.
+        let creds2 = credentials(Some("sk-override-run-key-888888"), &data);
+        let red2 = redact("a=sk-disk-primary-key-999999 b=sk-override-run-key-888888", &creds2);
+        assert!(
+            !red2.contains("sk-disk-primary-key-999999") && !red2.contains("sk-override-run-key-888888"),
+            "{red2}"
+        );
     }
 }

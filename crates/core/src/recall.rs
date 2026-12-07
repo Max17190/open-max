@@ -448,7 +448,7 @@ fn scan_jsonl(
     any_file: &mut bool, cut: &mut bool, mut on_line: impl FnMut(usize, &[u8], &Rc<str>) -> bool,
 ) {
     buf.clear();
-    let Ok(file) = std::fs::File::open(source) else { return };
+    let Ok(file) = sessions::open_regular_nofollow(Path::new(source)) else { return };
     if file.take(io_budget as u64 + 1).read_to_end(buf).is_err() {
         return;
     }
@@ -524,6 +524,7 @@ fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usiz
     }
     let mut seen_ids = HashSet::new();
     for meta in sessions::list(core, &project_root.display().to_string()).unwrap_or_default() {
+        if !sessions::valid_session_id(&meta.id) { continue; }
         let filtered = !session_filters.is_empty() && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str()));
         if !seen_ids.insert(meta.id.clone()) || filtered { continue; }
         if col.bytes >= scan_ceiling { col.skipped += 1; continue; }
@@ -1111,5 +1112,28 @@ mod tests {
         assert_eq!(crlf_rep.hits[0].line, Some(2));
         // Generous sanity bound (well above the ~1-2ms steady state, catches accidental O(N^2) regressions).
         assert!(elapsed < std::time::Duration::from_secs(2), "recall took {elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_jsonl_ignores_symlinks_and_non_regular_files() {
+        let env = Env::new();
+        let sid = env.seed("sym-test", vec![ChatMessage::user("hello")]);
+        let secret = env.dir.join("outside-secret.jsonl");
+        std::fs::write(&secret, "{\"role\":\"user\",\"content\":\"TOP_SECRET_OUTSIDE_TOKEN_999\"}\n").unwrap();
+        let msg_path = sessions::messages_display(&env.core, &sid);
+        std::fs::remove_file(&msg_path).unwrap();
+        std::os::unix::fs::symlink(&secret, &msg_path).unwrap();
+
+        let rep = recall(&env.core, &env.project, "TOP_SECRET_OUTSIDE_TOKEN_999").unwrap();
+        assert!(rep.hits.is_empty(), "recall must not follow symlinked session transcript: {:?}", rep.hits);
+
+        // FIFO in session file slot must not block scan_jsonl.
+        let fifo = env.dir.join("fifo.jsonl");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let (mut buf, mut any, mut cut) = (Vec::new(), false, false);
+        scan_jsonl(fifo.to_str().unwrap(), 4096, &mut buf, &mut any, &mut cut, |_, _, _| true);
+        assert!(!any, "FIFO must not be scanned as a regular JSONL file");
     }
 }

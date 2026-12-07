@@ -316,7 +316,8 @@ pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
 pub(crate) fn save_bytes(data_dir: &Path, settings: &Settings) -> Result<Vec<u8>, String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     let path = settings_path(data_dir);
-    crate::sessions::write_atomic(&path, &json)?;
+    crate::sessions::create_dir_private(data_dir).map_err(|e| e.to_string())?;
+    crate::sessions::write_atomic_private(&path, &json)?;
     settings_cache().invalidate(&path);
     crate::providers::invalidate_providers_cache();
     Ok(json.into_bytes())
@@ -480,5 +481,26 @@ mod tests {
         assert!(KeyFlags { provider: Some("q".into()), ..kflag.clone() }.conflict(&Settings::default()).is_some());
         assert_eq!(kflag.conflict(&Settings { provider: Some(" ".into()), ..Settings::default() }), None);
         assert_eq!(KeyFlags { base_url: Some("http://h/v1".into()), ..kflag }.conflict(&pfile), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_bytes_creates_private_data_dir_and_0600_settings_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("omx-cfg-perm-{}", uuid::Uuid::new_v4()));
+        let data = base.join("data");
+        let s = Settings { api_key: Some("sk-secret-key-value-1234".into()), ..Settings::default() };
+        save_bytes(&data, &s).unwrap();
+        let dmode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        let fmode = std::fs::metadata(settings_path(&data)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700, "data dir must be 0700, got {dmode:o}");
+        assert_eq!(fmode, 0o600, "settings.json must be 0600, got {fmode:o}");
+
+        // Overwriting a loose 0644 settings.json tightens it back to 0600 atomically.
+        std::fs::set_permissions(settings_path(&data), std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_bytes(&data, &s).unwrap();
+        let fmode2 = std::fs::metadata(settings_path(&data)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fmode2, 0o600, "re-saved settings.json must stay 0600, got {fmode2:o}");
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -31,7 +31,7 @@ fn open(path: &Path, lock: bool) -> std::io::Result<File> {
     o.open(path)
 }
 pub(crate) async fn acquire_lock(dir: &Path, name: &str, secs: u64, what: &str) -> Result<File, String> {
-    std::fs::create_dir_all(dir).map_err(|_| format!("cannot create {what} directory"))?;
+    crate::sessions::create_dir_private(dir).map_err(|_| format!("cannot create {what} directory"))?;
     let file = open(&dir.join(name), true).map_err(|_| format!("cannot open {what} lock"))?;
     regular_owned(&file, what)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
