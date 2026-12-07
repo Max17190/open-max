@@ -1471,12 +1471,14 @@ pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt
             let ok = ne(&segs[i]) && matches!(segs[i].1, ShellOp::Semi | ShellOp::Newline | ShellOp::And);
             let t = ok.then(|| probe_at(i)).flatten()?;
             let tail = &segs[i + 1..];
-            let ro_tail = tail.iter().all(|&(s, op)| {
+            let ro_tail = tail.iter().enumerate().all(|(k, &(s, op))| {
                 let c = clean_seg(s);
+                let h = cmd_head(c).0;
+                let cmp_ok = has_tok("cmp|diff", h) && (k + 1 == tail.len() || op == ShellOp::And);
                 !matches!(op, ShellOp::Bg | ShellOp::Or)
                     && !has_file_redir(s)
                     && !has_heredoc(s)
-                    && (c.is_empty() || is_triv(c) || has_tok("cmp|wc|cat|head|tail|diff|echo|printf", cmd_head(c).0))
+                    && (c.is_empty() || is_triv(c) || cmp_ok || has_tok("wc|cat|head|tail|echo|printf", h))
             });
             (ro_tail || scan_verify_segs(tail, tail.len(), false).is_some_and(|x| x.2.is_none())).then_some((i, t))
         })
@@ -2507,6 +2509,13 @@ fn scan_py_code(code: &str) -> (bool, Vec<String>) {
         let is_call = b.get(j) == Some(&b'(');
         triv &= !(!dot && has_tok(KW, w)) && !(is_call && !has_tok(INSPECT, w));
         let true = (!dot && is_call && matches!(w, "sh" | "par")) else { continue };
+        let ls = memchr::memrchr(b'\n', &b[..s]).map_or(0, |p| p + 1);
+        let pfx_line = &code[ls..s];
+        let top_uncond = !b.get(ls).is_some_and(|c| matches!(c, b' ' | b'\t'))
+            && !pfx_line.contains("lambda")
+            && !pfx_line.split_whitespace().next().is_some_and(|h| {
+                has_tok("def|class|if|elif|else|for|while|try|except|finally|with|match|case|async", h.trim_end_matches(':'))
+            });
         let (mut d, is_par) = (1usize, w == "par");
         j += 1;
         while j < b.len() && d > 0 {
@@ -2519,7 +2528,7 @@ fn scan_py_code(code: &str) -> (bool, Vec<String>) {
                     let Some((lit, nj)) = py_str_lit(code, j) else { j = b.len(); break };
                     j = nj;
                     let nx = b[j..].iter().find(|&&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')).copied();
-                    if (d == 1 || (is_par && d == 2)) && matches!(nx, Some(b')' | b',' | b']')) {
+                    if top_uncond && (d == 1 || (is_par && d == 2)) && matches!(nx, Some(b')' | b',' | b']')) {
                         cmds.push(lit);
                         if !is_par { break; }
                     } else if !is_par && d == 1 {
@@ -6826,9 +6835,11 @@ mod tests {
             fs::write(dir.join("output.toml"), "score = 1\n").unwrap();
         });
         assert!(!tcc.is_dirty(), "writing output.toml artifact during verify must NOT re-dirty");
-        let post_cmd = "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt; wc -l out.txt; head -5 out.txt; tail -3 out.txt; diff -u a b; cat out.txt";
+        let post_cmd = "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt && diff -u a b && wc -l out.txt; head -5 out.txt; tail -3 out.txt; cat out.txt";
         assert_eq!(verify_exit_probe(post_cmd, "exit=0\n10 out.txt\n", false), Some(true));
         assert_eq!(verify_exit_probe(post_cmd, "exit=1\n10 out.txt\n", false), Some(false));
+        let masked_cmp = "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt; cat out.txt";
+        assert_eq!(verify_exit_probe(masked_cmp, "exit=0\nfoo\n", false), None, "masked cmp/diff before ; cat must NOT count as verified");
         let mut fcc = ClosingCheck::new(&dir);
         fcc.st.executed_rounds = 3;
         fs::write(&app, "x = 14\n").unwrap();
@@ -6872,6 +6883,10 @@ mod tests {
         rec_bash(&mut ppipe, "pytest tests/a.py", false, "1 failed", || {});
         rec_py(&mut ppipe, "sh('pytest ' + target)", true, "1 passed in 0.05s");
         assert_eq!(ppipe.st.failed_test_cmds.len(), 1, "concatenated sh('pytest ' + target) must not masquerade as full-suite pass");
+        rec_py(&mut ppipe, "def check_all():\n    return sh('pytest -q')\nprint(sh('pytest tests/b.py'))", true, "1 passed in 0.05s");
+        assert_eq!(ppipe.st.failed_test_cmds.len(), 1, "uncalled def helper sh('pytest -q') must not clear tests/a.py failure");
+        rec_py(&mut ppipe, "def f(): return sh('pytest -q')\nprint(sh('pytest tests/b.py'))", true, "1 passed in 0.05s");
+        assert_eq!(ppipe.st.failed_test_cmds.len(), 1, "single-line def helper sh('pytest -q') must not clear tests/a.py failure");
         assert!(is_trivial_py("x = r'\\—\\é\\×'"), "escaped multi-byte UTF-8 in py_str_lit must not panic");
         let mut reg0 = ClosingCheck::new(&dir);
         reg0.st.executed_rounds = 4;

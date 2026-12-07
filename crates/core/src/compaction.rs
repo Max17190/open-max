@@ -2527,7 +2527,7 @@ pub(crate) async fn recover_request_error(
         let lo = msg.to_ascii_lowercase();
         let text_only = has_sub(&lo, "does not support image|not support image|support image input|images are not supported|image input is not supported|vision is not supported|vision not supported|multimodal is not supported|cannot read image|cannot process image|image_url is not supported");
         let pref_old = !text_only
-            && (has_sub(&lo, "too many image|image limit|images limit|max image|max_image|maximum image|maximum number of image|number of image|images per|image count|provider returned error|upstream error")
+            && (has_sub(&lo, "too many image|image limit|images limit|max image|max_image|maximum image|maximum number of image|number of image|images per|image count")
                 || (lo.contains("image") && has_sub(&lo, "at most|exceed|limit|maximum|too many|too large|too big")));
         if pref_old && drop_images(m, &msg, true) {
             (true, true)
@@ -8027,7 +8027,7 @@ pub(crate) mod tests {
             &sid,
             &mut ms4,
             &mut rs4,
-            "backend reported an error (400): temperature must be between 0 and 2",
+            "backend reported an error (400): upstream error: invalid temperature",
         )
         .await;
         assert!(err4.is_some(), "non-image 400 with no new images must not recover by dropping old images");
