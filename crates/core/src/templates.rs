@@ -36,14 +36,14 @@ fn discover_in_watched(dirs: &[(&PathBuf, Option<&Path>)], mut guard: Option<&mu
         paths.sort();
         for path in paths {
             if let Some(g) = guard.as_deref_mut() { g.watch_file(&path); }
-            let read_path = match confine {
+            let text = match confine {
                 Some(rc) => match crate::util::confine_to_root(rc, &path) {
-                    Some(cp) => cp,
+                    Some(cp) => crate::util::read_regular_string(&cp, MAX_TEMPLATE_BYTES),
                     None => continue,
                 },
-                None => path.clone(),
+                None => crate::util::read_regular_string_follow(&path, MAX_TEMPLATE_BYTES),
             };
-            if let Ok(text) = crate::util::read_regular_string(&read_path, MAX_TEMPLATE_BYTES) {
+            if let Ok(text) = text {
                 if let Ok(spec) = parse_template_source(&path, &text) { by_name.insert(spec.name.clone(), spec); }
             }
         }
@@ -78,7 +78,7 @@ fn resolve(data_dir: &Path, project_root: &Path, name: &str) -> Option<(Template
         }
     }
     let gp = global_dir.join(&file);
-    let text = crate::util::read_regular_string(&gp, MAX_TEMPLATE_BYTES).ok()?;
+    let text = crate::util::read_regular_string_follow(&gp, MAX_TEMPLATE_BYTES).ok()?;
     let spec = parse_template_source(&gp, &text).ok()?;
     Some((spec, text))
 }
@@ -243,6 +243,20 @@ mod tests {
             assert!(expand_invocation(&data, &root, "leak").is_none(), "external symlink template expanded!");
             if std::process::Command::new("mkfifo").arg(prompts.join("hang.md")).status().is_ok_and(|s| s.success()) {
                 assert!(expand_invocation(&data, &root, "hang").is_none());
+            }
+            // Global dotfiles symlink to a regular file works for discovery and direct expansion,
+            // while a global symlink to a FIFO is still rejected without blocking.
+            let gprompts = data.join("prompts");
+            std::fs::create_dir_all(&gprompts).unwrap();
+            write_tmpl(&outside, "shared", "---\ndescription: Shared dotfiles prompt\n---\nReview $1\n");
+            std::os::unix::fs::symlink(outside.join("shared.md"), gprompts.join("shared.md")).unwrap();
+            let gfound = discover(&data, &root);
+            assert!(gfound.iter().any(|t| t.name == "shared"), "global symlink template must be discovered: {gfound:?}");
+            assert_eq!(expand_invocation(&data, &root, "shared pr").as_deref(), Some("Review pr\n"));
+            let gfifo = outside.join("gfifo.md");
+            if std::process::Command::new("mkfifo").arg(&gfifo).status().is_ok_and(|s| s.success()) {
+                std::os::unix::fs::symlink(&gfifo, gprompts.join("ghang.md")).unwrap();
+                assert!(expand_invocation(&data, &root, "ghang").is_none());
             }
         }
         for d in [root, data, outside] {

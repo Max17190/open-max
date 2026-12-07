@@ -1428,12 +1428,7 @@ fn read_bounded(mut file: fs::File, meta: &fs::Metadata, mut buf: Vec<u8>) -> Re
     Ok(buf)
 }
 fn open_confined_regular(p: &Path) -> Result<(fs::File, fs::Metadata), tools::NotRegular> {
-    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-        let canon = fs::canonicalize(p).map_err(tools::NotRegular::Io)?;
-        tools::open_regular(&canon)
-    } else {
-        tools::open_regular(p)
-    }
+    tools::open_regular_following_links(p)
 }
 fn read_regular_utf8(p: &Path) -> Result<String, String> {
     let (file, meta) = open_confined_regular(p).map_err(|e| match e {

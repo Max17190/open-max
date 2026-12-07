@@ -160,7 +160,7 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
             } else {
                 path.clone()
             };
-            let Some(bytes) = registry::read_ext_bytes(&read_path) else {
+            let Some(bytes) = registry::read_ext_bytes(&read_path, !is_proj_dir) else {
                 continue;
             };
             (&path, bytes.as_ref().ok()).hash(&mut h);
@@ -190,10 +190,17 @@ fn discover_and_fingerprint(dirs: &[PathBuf], root: Option<&Path>) -> (Hooks, u6
                         };
                         let (data, exec) = match target {
                             Some(ref tp) => (
-                                crate::util::read_regular_bounded(
-                                    tp,
-                                    registry::MAX_EXT_MANIFEST_BYTES,
-                                )
+                                if is_proj_dir {
+                                    crate::util::read_regular_bounded(
+                                        tp,
+                                        registry::MAX_EXT_MANIFEST_BYTES,
+                                    )
+                                } else {
+                                    crate::util::read_regular_bounded_follow(
+                                        tp,
+                                        registry::MAX_EXT_MANIFEST_BYTES,
+                                    )
+                                }
                                 .ok(),
                                 fs::metadata(tp).ok().map(|m| registry::is_exec(&m)),
                             ),
@@ -455,8 +462,10 @@ impl Hooks {
             let bad = !in_p
                 || self.invalid.iter().any(|(p, r)| {
                     r.starts_with("unknown event")
-                        || crate::util::read_regular_string(p, registry::MAX_EXT_MANIFEST_BYTES)
-                            .map_or(true, |x| !is_known_non_prompt_hook(&x))
+                        || resolve_for_repair(p).is_none_or(|rp| {
+                            crate::util::read_regular_string(&rp, registry::MAX_EXT_MANIFEST_BYTES)
+                                .map_or(true, |x| !is_known_non_prompt_hook(&x))
+                        })
                 });
             if bad {
                 return (PreToolResult::Block { reason }, vec![]);

@@ -248,9 +248,18 @@ pub(crate) fn confine_to_root(root_canon: &Path, path: &Path) -> Option<PathBuf>
     let canon = path.canonicalize().ok()?;
     canon.starts_with(root_canon).then_some(canon)
 }
-pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+fn read_regular_bounded_inner(
+    path: &Path,
+    max_bytes: u64,
+    follow_links: bool,
+) -> std::io::Result<Vec<u8>> {
     use crate::tools::NotRegular;
-    let (file, meta) = crate::tools::open_regular(path).map_err(|e| match e {
+    let opened = if follow_links {
+        crate::tools::open_regular_following_links(path)
+    } else {
+        crate::tools::open_regular(path)
+    };
+    let (file, meta) = opened.map_err(|e| match e {
         NotRegular::Io(io) => io,
         NotRegular::Directory => std::io::Error::new(ErrorKind::InvalidInput, "is a directory"),
         NotRegular::Special(k) => {
@@ -274,8 +283,19 @@ pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Resu
     }
     Ok(buf)
 }
+pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_regular_bounded_inner(path, max_bytes, false)
+}
+pub(crate) fn read_regular_bounded_follow(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_regular_bounded_inner(path, max_bytes, true)
+}
 pub(crate) fn read_regular_string(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "not valid UTF-8"))
+}
+pub(crate) fn read_regular_string_follow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_regular_bounded_follow(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "not valid UTF-8"))
 }

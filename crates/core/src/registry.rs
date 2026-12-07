@@ -1418,7 +1418,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
             } else {
                 p.clone()
             };
-            let Some(res) = read_ext_bytes(&read_p) else {
+            let Some(res) = read_ext_bytes(&read_p, di != 1) else {
                 continue;
             };
             let bs = match res {
@@ -1476,23 +1476,18 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
             if !p.is_file() {
                 continue;
             }
-            let read_p = if di == 1 {
+            let read_res = if di == 1 {
                 let Some(cp) = root_canon
                     .as_deref()
                     .and_then(|rc| crate::util::confine_to_root(rc, &p))
                 else {
                     continue;
                 };
-                cp
+                crate::util::read_regular_bounded(&cp, skills::MAX_SKILL_BYTES).ok()
             } else {
-                p.clone()
+                crate::util::read_regular_bounded_follow(&p, skills::MAX_SKILL_BYTES).ok()
             };
-            let Some(text) = record_file(
-                &p,
-                crate::util::read_regular_bounded(&read_p, skills::MAX_SKILL_BYTES).ok(),
-                &mut h,
-                &mut rp,
-            ) else {
+            let Some(text) = record_file(&p, read_res, &mut h, &mut rp) else {
                 continue;
             };
             let spec = match text.and_then(|t| skills::parse_skill_source(&p, &t)) {
@@ -2865,10 +2860,22 @@ pub(crate) fn is_unmarked_script(bs: &[u8]) -> bool {
             .any(|w| w == b"@openmax"),
     }
 }
+#[cfg(test)]
 pub(crate) fn read_script_if_marked(p: &Path) -> Option<Result<Vec<u8>, std::io::Error>> {
+    read_script_if_marked_mode(p, false)
+}
+fn read_script_if_marked_mode(
+    p: &Path,
+    follow_links: bool,
+) -> Option<Result<Vec<u8>, std::io::Error>> {
     use crate::tools::NotRegular;
     use std::io::ErrorKind;
-    let (mut f, meta) = match tools::open_regular(p) {
+    let opened = if follow_links {
+        tools::open_regular_following_links(p)
+    } else {
+        tools::open_regular(p)
+    };
+    let (mut f, meta) = match opened {
         Ok(x) => x,
         Err(NotRegular::Io(e)) => return Some(Err(e)),
         Err(NotRegular::Directory) => {
@@ -2915,9 +2922,17 @@ pub(crate) fn read_script_if_marked(p: &Path) -> Option<Result<Vec<u8>, std::io:
     }
     (!is_unmarked_script(&buf)).then_some(Ok(buf))
 }
-pub(crate) fn read_ext_bytes(p: &Path) -> Option<Result<Vec<u8>, std::io::Error>> {
+pub(crate) fn read_ext_bytes(
+    p: &Path,
+    follow_links: bool,
+) -> Option<Result<Vec<u8>, std::io::Error>> {
     if is_script_ext(p) {
-        read_script_if_marked(p)
+        read_script_if_marked_mode(p, follow_links)
+    } else if follow_links {
+        Some(crate::util::read_regular_bounded_follow(
+            p,
+            MAX_EXT_MANIFEST_BYTES,
+        ))
     } else {
         Some(crate::util::read_regular_bounded(p, MAX_EXT_MANIFEST_BYTES))
     }

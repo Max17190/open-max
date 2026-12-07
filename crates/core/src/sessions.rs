@@ -95,21 +95,59 @@ fn read_session_string(path: &Path) -> io::Result<String> {
     let bytes = read_session_bytes(path)?;
     String::from_utf8(bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
+#[cfg(unix)]
+fn tighten_dir_private(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(dir) else { return };
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || (meta.mode() & 0o077) == 0 || meta.uid() != euid {
+        return;
+    }
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    else {
+        return;
+    };
+    if let Ok(fm) = f.metadata() {
+        if fm.file_type().is_dir() && fm.uid() == euid && (fm.mode() & 0o077) != 0 {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+#[cfg(unix)]
+fn tighten_file_private(file: &File, meta: &fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if meta.is_file()
+        && (meta.mode() & 0o077) != 0
+        && meta.uid() == unsafe { libc::geteuid() }
+    {
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+}
+#[cfg(not(unix))]
+fn tighten_file_private(_: &File, _: &fs::Metadata) {}
 pub(crate) fn create_dir_private(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
+    b.create(dir)?;
+    #[cfg(unix)]
+    tighten_dir_private(dir);
+    Ok(())
 }
 fn open_lock_file(p: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(false);
     open_session_opts(&mut opts);
     let f = opts.open(p)?;
-    if !f.metadata()?.is_file() {
+    let meta = f.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
+    tighten_file_private(&f, &meta);
     Ok(f)
 }
 fn lock_wait(p: &Path) -> Result<FileLock, String> {
@@ -611,6 +649,7 @@ pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     if let Ok(mut f) = opts.open(&path) {
         if let Ok(m) = f.metadata() {
             if m.is_file() {
+                tighten_file_private(&f, &m);
                 if let Ok(Some(s)) = write_append_rollback(&mut f, m.len(), &buf) {
                     memo.usage.insert(id.into(), (s, f));
                 }
@@ -1109,6 +1148,7 @@ fn append_records_open(
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
+    tighten_file_private(&file, &meta);
     let len = meta.len();
     let (mut keep, mut need_nl) = (len, false);
     let fast_clean = clean && len > 0 && {
@@ -3179,6 +3219,43 @@ mod tests {
                 let fmode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
                 assert_eq!(fmode, 0o600, "{name} must be 0600, got {fmode:o}");
             }
+
+            // Existing 0755 dirs and 0644 session files are tightened on upgrade, while symlinks are untouched.
+            fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755)).unwrap();
+            let usage_p = sdir.join(format!("{valid_id}.usage.jsonl"));
+            let events_p = sdir.join(format!("{valid_id}.events.jsonl"));
+            let msgs_p = sdir.join(format!("{valid_id}.messages.json"));
+            for p in [&usage_p, &events_p, &msgs_p] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            lock(&env.core.sessions_lock).usage.clear();
+            lock(&env.core.sessions_lock).transcripts.clear();
+            assert_eq!(
+                fs::metadata(sessions_dir(&env.core)).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "existing 0755 sessions dir must be tightened to 0700"
+            );
+            append_usage(&env.core, &valid_id, &TokenUsage { ts: 2, prompt_tokens: 1, completion_tokens: 1, ..Default::default() });
+            record_receipts(&env.core, &valid_id, vec![AgentEvent::Token { text: "u".into() }]);
+            let mut persisted = msgs.len();
+            let mut extended = msgs.clone();
+            extended.push(ChatMessage::user("resumed"));
+            assert!(save_messages(&env.core, &valid_id, &extended, &mut persisted, false));
+            for p in [&usage_p, &events_p, &msgs_p] {
+                let m = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, 0o600, "existing 0644 {} must be tightened to 0600, got {m:o}", p.display());
+            }
+            let sym_target_dir = env.dir.join("outside-dir");
+            fs::create_dir(&sym_target_dir).unwrap();
+            fs::set_permissions(&sym_target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let sym_dir = env.dir.join("sym-dir");
+            std::os::unix::fs::symlink(&sym_target_dir, &sym_dir).unwrap();
+            let _ = create_dir_private(&sym_dir);
+            assert_eq!(
+                fs::metadata(&sym_target_dir).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "create_dir_private must not chmod through a symlink"
+            );
 
             // Symlink planted in session file slot is rejected by O_NOFOLLOW.
             let target = env.dir.join("outside.txt");

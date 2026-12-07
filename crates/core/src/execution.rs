@@ -3072,6 +3072,52 @@ fn signal_pgrp(g: u32, sig: libc::c_int) {
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn macos_pgrp_has_member(group: u32, min_start: Option<u64>, require_running: bool) -> bool {
+    let matches = |pids: &[libc::pid_t]| {
+        pids.iter().any(|&p| {
+            p > 0
+                && started(p as u32).is_some_and(|(t, z)| {
+                    (!require_running || !z) && min_start.is_none_or(|want| t >= want)
+                })
+        })
+    };
+    let mut stack = [0 as libc::pid_t; 128];
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            group as libc::pid_t,
+            stack.as_mut_ptr().cast(),
+            std::mem::size_of_val(&stack) as libc::c_int,
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let cnt = (n as usize) / std::mem::size_of::<libc::pid_t>();
+    if matches(&stack[..cnt.min(stack.len())]) {
+        return true;
+    }
+    if (n as usize) < std::mem::size_of_val(&stack) {
+        return false;
+    }
+    let need = unsafe { libc::proc_listpgrppids(group as libc::pid_t, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return false;
+    }
+    let mut heap = vec![0 as libc::pid_t; (need as usize) / std::mem::size_of::<libc::pid_t>() + 16];
+    let n2 = unsafe {
+        libc::proc_listpgrppids(
+            group as libc::pid_t,
+            heap.as_mut_ptr().cast(),
+            (heap.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if n2 <= 0 {
+        return false;
+    }
+    let cnt2 = (n2 as usize) / std::mem::size_of::<libc::pid_t>();
+    matches(&heap[..cnt2.min(heap.len())])
+}
 #[cfg(unix)]
 fn signal_session_verified(pid: u32, start: Option<u64>, sig: libc::c_int) {
     let now = start_time(pid);
@@ -3094,7 +3140,18 @@ fn signal_session_verified(pid: u32, start: Option<u64>, sig: libc::c_int) {
             signal_pgrp(g, sig);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let pgrp_ok = if now.is_some() || start.is_none() {
+            process_group_exists(Some(pid))
+        } else {
+            process_group_exists(Some(pid)) && macos_pgrp_has_member(pid, start, false)
+        };
+        if pgrp_ok {
+            signal_pgrp(pid, sig);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         if process_group_exists(Some(pid)) {
             signal_pgrp(pid, sig);
@@ -3422,7 +3479,19 @@ fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
     }
     !(only_exited_members(proc, g) && only_exited_members(proc, g))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
+    let Some(g) = pid else {
+        return false;
+    };
+    if let (Some(want), Some(cur)) = (start, start_time(g)) {
+        if cur != want {
+            return false;
+        }
+    }
+    process_group_exists(Some(g)) && macos_pgrp_has_member(g, start, true)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
     pid.is_some_and(|g| {
         process_group_exists(Some(g))

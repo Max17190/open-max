@@ -26,14 +26,14 @@ fn discover_confined(dirs: &[(&PathBuf, Option<&Path>)]) -> Vec<SkillSpec> {
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
         files.sort();
         for path in files {
-            let read_path = match confine {
+            let text = match confine {
                 Some(rc) => match crate::util::confine_to_root(rc, &path) {
-                    Some(cp) => cp,
+                    Some(cp) => crate::util::read_regular_string(&cp, MAX_SKILL_BYTES),
                     None => continue,
                 },
-                None => path.clone(),
+                None => crate::util::read_regular_string_follow(&path, MAX_SKILL_BYTES),
             };
-            if let Ok(text) = crate::util::read_regular_string(&read_path, MAX_SKILL_BYTES) {
+            if let Ok(text) = text {
                 if let Ok(spec) = parse_skill_source(&path, &text) { by_name.insert(spec.name.clone(), spec); }
             }
         }

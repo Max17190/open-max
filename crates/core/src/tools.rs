@@ -5524,6 +5524,17 @@ pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotR
     let meta = file.metadata().map_err(NotRegular::Io)?;
     not_regular(&meta).map_or(Ok((file, meta)), Err)
 }
+pub(crate) fn open_regular_following_links(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), NotRegular> {
+    match open_regular(path) {
+        Err(NotRegular::Special("symlink")) => {
+            let canon = fs::canonicalize(path).map_err(NotRegular::Io)?;
+            open_regular(&canon)
+        }
+        other => other,
+    }
+}
 fn not_regular(meta: &fs::Metadata) -> Option<NotRegular> {
     let k = meta.file_type();
     if k.is_file() {
