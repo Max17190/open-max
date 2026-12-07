@@ -76,6 +76,14 @@ enum Presence {
     NeedsApproval,
 }
 
+/// How many of the latest finished tool rows a running turn keeps in sight in a run that folds.
+const LIVE_ROWS: usize = 1;
+/// One report in the Program Status Protocol (OSC 7501): what this program is doing, under the
+/// name a terminal that shows many programs at once knows it by. The title says the same in
+/// words for a person; this says it in a form the terminal does not have to guess from.
+pub(crate) fn status_report(state: &str) -> String {
+    format!("\x1b]7501;state={state}:app=openmax\x07")
+}
 const HINT_LOGIN: &str = "no model connected: type /login to connect a provider";
 const NO_MODELS: &str = "no configured models; use /login to connect a provider";
 const WHY_FIRST: &str = "Open Max needs a model to work with. Choose how to connect.";
@@ -371,6 +379,8 @@ struct ChromeCache {
     start_seq: u64,
     deleted_while_starting: Vec<String>,
     term_focus: Option<bool>,
+    /// A turn ended while the terminal was not in focus, and the terminal was told so.
+    done_unseen: bool,
     effort_stepped: Option<&'static str>,
 }
 pub struct App {
@@ -1100,6 +1110,10 @@ impl App {
     }
     fn on_focus_change(&mut self, gained: bool) {
         self.chrome.term_focus = Some(gained);
+        // Back at the terminal, the reader has seen the turn that ended while they were away.
+        if gained && std::mem::take(&mut self.chrome.done_unseen) && self.chrome.presence == Presence::Idle {
+            self.write_term(&status_report("idle"));
+        }
     }
     async fn on_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         use KeyCode::*;
@@ -2887,6 +2901,11 @@ impl App {
                     said => said.to_owned(),
                 };
                 self.push_tool(card, output, diff, (ok, true));
+                // While the turn runs, the rows behind the latest fold as they pile up. A reader
+                // in the transcript keeps the rows as they are until they are back at its end.
+                if self.transcript.offset() == 0 && self.transcript.selected().is_none() && self.scroll_search.is_none() {
+                    self.transcript.fold_runs_behind(LIVE_ROWS);
+                }
                 let a = &mut self.aux;
                 a.running_tool = a.active_tools.last().and_then(|k| a.tool_meta.get(k)).map(|m| (m.name.clone(), m.summary.clone()));
                 if a.running_tool.is_none() || a.tool_progress.as_ref().is_some_and(|(k, ..)| *k == id) { a.tool_progress = None; }
@@ -3036,8 +3055,8 @@ impl App {
                     }
                     other => Some(format!("stopped: {other}")),
                 };
-                // A turn that ended as it meant to folds its runs of tool rows; one that was stopped
-                // keeps them in sight, where they say how far it got.
+                // A turn that ended as it meant to folds the rest of its runs of tool rows; one that
+                // was stopped keeps its latest in sight, where they say how far it got.
                 if matches!(stop_reason.as_str(), "stop" | "tool_calls") {
                     self.transcript.fold_runs();
                     // A fold moves the blocks after it, so an open find takes its match from where
@@ -3082,17 +3101,27 @@ impl App {
             && presence == Presence::Idle
             && self.chrome.term_focus == Some(false)
         {
-            let seq = format!("\x1b]9;{} · turn complete\x07\x07", self.chrome.project_label);
+            let seq = format!(
+                "\x1b]9;{} · turn complete\x07\x07{}",
+                self.chrome.project_label,
+                status_report("done")
+            );
             self.write_term(&seq);
+            self.chrome.done_unseen = true;
         }
     }
     fn emit_presence_title(&mut self) {
-        let (sfx, bell) = match self.chrome.presence {
-            Presence::Idle => ("", ""),
-            Presence::Working => (" · working", ""),
-            Presence::NeedsApproval => (" · needs approval", "\x07"),
+        let (sfx, bell, state) = match self.chrome.presence {
+            Presence::Idle => ("", "", "idle"),
+            Presence::Working => (" · working", "", "working"),
+            Presence::NeedsApproval => (" · needs approval", "\x07", "blocked:kind=permission"),
         };
-        let seq = format!("\x1b]0;{} · openmax{sfx}\x07{bell}", self.chrome.project_label);
+        self.chrome.done_unseen = false;
+        let seq = format!(
+            "\x1b]0;{} · openmax{sfx}\x07{}{bell}",
+            self.chrome.project_label,
+            status_report(state)
+        );
         self.write_term(&seq);
     }
     fn write_term(&mut self, seq: &str) {

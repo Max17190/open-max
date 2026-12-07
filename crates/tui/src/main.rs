@@ -1001,6 +1001,7 @@ const MODE_PASTE: u8 = 1 << 4;
 const MODE_MOUSE: u8 = 1 << 5;
 const MODE_FOCUS: u8 = 1 << 6;
 const POP_TITLE: &[u8] = b"\x1b[23;0t";
+const STATUS_CLEAR: &[u8] = b"\x1b]7501;state=clear\x07";
 fn enable_mode(mode: u8, cmd: impl crossterm::Command) {
     TERM_MODES.fetch_or(mode, Ordering::SeqCst);
     let _ = execute!(io::stdout(), cmd);
@@ -1042,6 +1043,8 @@ fn write_restore<W: Write>(out: &mut W, modes: &AtomicU8) -> u8 {
     q!(MODE_KEYBOARD => PopKeyboardEnhancementFlags);
     q!(MODE_ALT_SCREEN => LeaveAlternateScreen);
     if on & MODE_TITLE != 0 {
+        // The terminal keeps no status for a program that has left it.
+        let _ = out.write_all(STATUS_CLEAR);
         let _ = out.write_all(POP_TITLE);
     }
     let _ = out.flush();
