@@ -27,6 +27,62 @@ pub struct Options {
     pub readonly: bool,
     pub json: bool,
 }
+fn clean(s: &str) -> String {
+    one_line(&crate::ui::text::strip_escapes(s))
+}
+fn effective_mode(core: &Core, project: &Path, opts: Options) -> ApprovalMode {
+    if !opts.worktree || opts.readonly {
+        return ApprovalMode::Readonly;
+    }
+    let canon = open_max_core::state::canonical_root(project);
+    let mut mode = core
+        .approval_mode_canonical(&canon)
+        .stricter(core.approval_mode(&canon.join(DIR)));
+    if let Some(repo) = canon.ancestors().find(|d| d.join(".git").exists()) {
+        if repo != canon {
+            mode = mode.stricter(core.approval_mode(&repo.join(DIR)));
+        }
+    }
+    mode
+}
+fn prepare_worktree(
+    core: &Core,
+    project: &Path,
+    task: &str,
+    opts: Options,
+) -> Result<(ApprovalMode, Option<Worktree>), i32> {
+    let mode = effective_mode(core, project, opts);
+    let wt = if opts.worktree && mode == ApprovalMode::Auto {
+        match Worktree::create(project, task) {
+            Ok(w) => {
+                eprintln!(
+                    "openmax: sub-agent working in {} on branch {}",
+                    clean(&w.root.display().to_string()),
+                    clean(&w.branch),
+                );
+                Some(w)
+            }
+            Err((code, reason)) => {
+                eprintln!("openmax: {}", clean(&reason));
+                return Err(crate::signalled().then(crate::quit_status).unwrap_or(code));
+            }
+        }
+    } else if opts.worktree {
+        eprintln!(
+            "openmax: skipping --worktree because approval mode is {}; sub-agent working in {}",
+            mode.as_str(),
+            clean(&project.display().to_string()),
+        );
+        None
+    } else {
+        eprintln!(
+            "openmax: sub-agent working read-only in {}",
+            clean(&project.display().to_string()),
+        );
+        None
+    };
+    Ok((mode, wt))
+}
 pub async fn run(
     core: Arc<Core>,
     core_rx: mpsc::UnboundedReceiver<AgentEventEnvelope>,
@@ -35,34 +91,11 @@ pub async fn run(
     opts: Options,
     quit: Arc<Notify>,
 ) -> i32 {
-    let wt = if opts.worktree {
-        match Worktree::create(project, &task) {
-            Ok(w) => {
-                eprintln!(
-                    "openmax: sub-agent working in {} on branch {}",
-                    w.root.display(),
-                    w.branch
-                );
-                Some(w)
-            }
-            Err((code, reason)) => {
-                eprintln!("openmax: {}", one_line(&reason));
-                return crate::signalled().then(crate::quit_status).unwrap_or(code);
-            }
-        }
-    } else {
-        eprintln!(
-            "openmax: sub-agent working read-only in {}",
-            project.display()
-        );
-        None
+    let (mode, wt) = match prepare_worktree(&core, project, &task, opts) {
+        Ok(ready) => ready,
+        Err(code) => return code,
     };
     let dir = wt.as_ref().map_or(project, |w| &w.project);
-    let mode = if opts.worktree && !opts.readonly {
-        core.approval_mode(project)
-    } else {
-        ApprovalMode::Readonly
-    };
     core.hold_approval_mode(dir, mode);
     let code = if crate::signalled() {
         crate::quit_status()
@@ -89,7 +122,7 @@ pub async fn run(
                 let m = format!("the sub-agent's turn did not stop in time, so its work stays as it is in {} on branch {}", w.root.display(), w.branch);
                 (false, m)
             };
-            eprintln!("openmax: {}", one_line(&line));
+            eprintln!("openmax: {}", clean(&line));
             kept
         }
         None => true,
@@ -621,5 +654,73 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_dir_all(&base);
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_is_skipped_without_running_hooks_outside_auto_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        for (case_mode, wt_mode, readonly, expected) in [
+            (ApprovalMode::Readonly, None, false, ApprovalMode::Readonly),
+            (ApprovalMode::Ask, None, false, ApprovalMode::Ask),
+            (ApprovalMode::Auto, None, true, ApprovalMode::Readonly),
+            (ApprovalMode::Auto, Some(ApprovalMode::Readonly), false, ApprovalMode::Readonly),
+            (ApprovalMode::Auto, Some(ApprovalMode::Ask), false, ApprovalMode::Ask),
+        ] {
+            let base = crate::test_temp_dir("omx-subagent-no-wt");
+            let proj = base.join("proj");
+            let data = base.join("data");
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            let g = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&proj)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@e")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@e")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+            };
+            g(&["init", "-q"]);
+            std::fs::write(proj.join("a.txt"), "hello\n").unwrap();
+            g(&["add", "a.txt"]);
+            g(&["commit", "-qm", "init"]);
+            let marker = base.join("hook-ran");
+            let hook = proj.join(".git/hooks/post-checkout");
+            std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            open_max_core::trust::grant_trust(&data, &proj, case_mode).unwrap();
+            if let Some(wm) = wt_mode {
+                let canon = std::fs::canonicalize(&proj).unwrap();
+                let wt_dir = canon.join(DIR);
+                let mut v: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(data.join("trust.json")).unwrap()).unwrap();
+                v["approval_modes"][wt_dir.display().to_string()] = serde_json::json!(wm.as_str());
+                std::fs::write(data.join("trust.json"), v.to_string()).unwrap();
+            }
+            let (core, _rx) = Core::new(data.clone()).unwrap();
+            let (mode, wt) = prepare_worktree(
+                &core,
+                &proj,
+                "inspect",
+                Options {
+                    worktree: true,
+                    readonly,
+                    json: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(mode, expected);
+            assert!(wt.is_none(), "worktree must not be created for ({case_mode:?}, {wt_mode:?}, readonly={readonly})");
+            assert!(!marker.exists(), "post-checkout hook must not run for ({case_mode:?}, {wt_mode:?}, readonly={readonly})");
+            assert!(!proj.join(".worktrees").exists(), ".worktrees must not be created");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

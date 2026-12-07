@@ -72,7 +72,8 @@ SH
 }
 # awk finds the block as literal text (index, not a pattern) in one pass, and
 # reads both blocks from the environment, where -v would expand backslashes.
-tmp="$installer.patch-tmp"
+tmp=$(mktemp "${installer}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT INT TERM
 code=0
 OLD=$(old_end) NEW=$(new_end) awk '
   { text = text $0 "\n" }

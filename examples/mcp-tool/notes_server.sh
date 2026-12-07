@@ -34,9 +34,10 @@ quote() {
 
 # The note names, one per line, sorted, with no newline after the last.
 list() {
+  [ ! -L "$notes" ] || return 0
   first=1
   for path in "$notes"/*.md; do
-    [ -f "$path" ] || continue
+    [ ! -L "$path" ] && [ -f "$path" ] || continue
     [ "$first" = 1 ] || printf '\n'
     name=${path##*/}
     printf '%s' "${name%.md}"
@@ -62,9 +63,9 @@ call() {
       name=$(printf '%s\n' "$arguments" | field name)
       path=$notes/$name.md
       case $name in
-        '' | */*) path= ;;
+        '' | */* | . | ..) path= ;;
       esac
-      if [ -n "$path" ] && [ -f "$path" ]; then
+      if [ ! -L "$notes" ] && [ -n "$path" ] && [ ! -L "$path" ] && [ -f "$path" ]; then
         result false < "$path"
       else
         printf "no note named '%s'" "$name" | result true

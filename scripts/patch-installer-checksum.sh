@@ -9,8 +9,9 @@
 # earlier ship `shasum` but no `sha256sum`, so on those machines the installer
 # would install whatever archive it downloaded. The release workflow runs this
 # on the installer before it is uploaded: `sha256sum` is still used where it
-# exists, `shasum -a 256` where it does not, and the check is skipped, with a
-# message, only on a machine with neither.
+# exists, `shasum -a 256` or `openssl dgst -sha256` where it does not, and on a
+# machine with none of them the install fails closed rather than skipping the
+# check.
 #
 # The installer comes from a template inside the dist binary, so this replaces
 # the exact text of its sha256 check and fails, leaving the file as it was, if
@@ -42,21 +43,24 @@ new_check() {
   cat <<'SH'
         sha256)
             # Patched by scripts/patch-installer-checksum.sh in the release
-            # workflow: macOS 14 and earlier have `shasum` but no `sha256sum`.
+            # workflow: macOS 14 and earlier have `shasum` but no `sha256sum`,
+            # and missing hashers must fail closed.
             if check_cmd sha256sum; then
                 _calculated_checksum="$(sha256sum -b "$_file" | awk '{printf $1}')"
             elif check_cmd shasum; then
                 _calculated_checksum="$(shasum -a 256 -b "$_file" | awk '{printf $1}')"
+            elif check_cmd openssl; then
+                _calculated_checksum="$(openssl dgst -sha256 "$_file" | awk '{printf $NF}')"
             else
-                say "skipping sha256 checksum verification (it requires the 'sha256sum' or 'shasum' command)"
-                return 0
+                err "cannot verify sha256 checksum (requires 'sha256sum', 'shasum', or 'openssl')"
             fi
             ;;
 SH
 }
 # awk finds the block as literal text (index, not a pattern) in one pass, and
 # reads both blocks from the environment, where -v would expand backslashes.
-tmp="$installer.patch-tmp"
+tmp=$(mktemp "${installer}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT INT TERM
 code=0
 OLD=$(old_check) NEW=$(new_check) awk '
   { text = text $0 "\n" }

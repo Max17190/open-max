@@ -5,14 +5,17 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
+import run_task  # noqa: E402
 import run_task_checks  # noqa: E402
 from scripted_endpoint import CHECK, DONE, FIX, TASK, endpoint, fixture, run  # noqa: E402
 
@@ -174,6 +177,9 @@ def a_call_that_cannot_be_held_to_its_checks_does_not_start(root, binary):
         assert "max_refusals bounds a completion gate" in call(binary, repo, env, out, "--check", CHECK, code=2)
         hook.write_text(hook.read_text().replace("max_refusals = 3\n", ""))
         assert "is not the hook this example ships" in call(binary, repo, env, out, "--check", CHECK, code=2)
+        repo, env, out = fixture(root, "missing-helper", binary, url)
+        (Path(env["HOME"]) / ".openmax" / "hooks" / "run_task_checks.py").unlink()
+        assert "gate helper" in call(binary, repo, env, out, "--check", CHECK, code=2)
         repo, env, out = fixture(root, "untrusted", binary, url, trust=False)
         call(binary, repo, env, out, "--check", CHECK, code=3)
         repo, env, out = fixture(root, "usage", binary, url)
@@ -247,6 +253,94 @@ def the_demo_shows_a_refused_end_and_a_replay_and_leaves_nothing_behind(root, bi
     assert all(step in text for step in steps), text
     assert [text.index(step) for step in steps] == sorted(text.index(step) for step in steps), text
     assert not any(home.iterdir()) and not any(temp.iterdir()), (list(home.iterdir()), list(temp.iterdir()))
+
+
+class TestRunTaskSecurity(unittest.TestCase):
+    def test_validate_task_dir_enforces_absolute_non_symlink_0700(self):
+        with tempfile.TemporaryDirectory(prefix="run-task-sec-") as tmp:
+            root = Path(tmp).resolve()
+            good = root / "good"
+            good.mkdir(mode=0o700)
+            os.chmod(good, 0o700)
+            self.assertEqual(run_task_checks.validate_task_dir(str(good)), good)
+
+            with self.assertRaises(ValueError):
+                run_task_checks.validate_task_dir("relative/path")
+
+            link = root / "link"
+            link.symlink_to(good)
+            with self.assertRaises(ValueError):
+                run_task_checks.validate_task_dir(str(link))
+
+            loose = root / "loose"
+            loose.mkdir()
+            os.chmod(loose, 0o755)
+            with self.assertRaises(PermissionError):
+                run_task_checks.validate_task_dir(str(loose))
+
+            group_w = root / "group-w"
+            group_w.mkdir()
+            os.chmod(group_w, 0o770)
+            with self.assertRaises(PermissionError):
+                run_task_checks.validate_task_dir(str(group_w))
+
+    def test_read_checks_rejects_symlinks_and_bad_shapes(self):
+        with tempfile.TemporaryDirectory(prefix="run-task-checks-") as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            target = root / "outside.json"
+            target.write_text('["echo ok"]')
+            (root / "checks.json").symlink_to(target)
+            with self.assertRaises(OSError):
+                run_task_checks.read_checks(root)
+
+            (root / "checks.json").unlink()
+            (root / "checks.json").write_text('["echo ok"]')
+            self.assertEqual(run_task_checks.read_checks(root), ["echo ok"])
+
+            (root / "checks.json").write_text('{"bad": true}')
+            with self.assertRaises(ValueError):
+                run_task_checks.read_checks(root)
+
+    def test_copy_session_events_validates_id_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix="run-task-sess-") as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            sessions = home / ".openmax" / "sessions"
+            sessions.mkdir(parents=True)
+            out = root / "out"
+            out.mkdir(mode=0o700)
+            secret = root / "secret.events.jsonl"
+            secret.write_text("SECRET\n")
+
+            for bad in [None, "", "../secret", "../../etc/passwd", "/etc/passwd", "a/b", "a" * 129, "bad id"]:
+                self.assertIsNone(run_task.copy_session_events(home, bad, out), bad)
+
+            # Symlinked source session log must be rejected.
+            (sessions / "sym-1.events.jsonl").symlink_to(secret)
+            self.assertIsNone(run_task.copy_session_events(home, "sym-1", out))
+            self.assertFalse((out / "events.jsonl").exists())
+
+            # Valid session log is copied with 0o600 mode.
+            (sessions / "good_1-ab").write_text("ignored")
+            (sessions / "good_1-ab.events.jsonl").write_text('{"type":"done"}\n')
+            copied = run_task.copy_session_events(home, "good_1-ab", out)
+            self.assertEqual(copied, out / "events.jsonl")
+            self.assertEqual(copied.read_text(), '{"type":"done"}\n')
+            self.assertEqual(stat.S_IMODE(os.lstat(copied).st_mode), 0o600)
+
+            # Pre-existing file or symlink at out/events.jsonl must be rejected (O_EXCL | O_NOFOLLOW).
+            self.assertIsNone(run_task.copy_session_events(home, "good_1-ab", out))
+            copied.unlink()
+            victim = root / "victim.txt"
+            victim.write_text("keep")
+            (out / "events.jsonl").symlink_to(victim)
+            self.assertIsNone(run_task.copy_session_events(home, "good_1-ab", out))
+            self.assertEqual(victim.read_text(), "keep")
+
+    def test_gate_timeout_and_refusal_formatting(self):
+        with tempfile.TemporaryDirectory(prefix="run-task-gate-") as tmp:
+            the_gate_names_a_check_that_outlasts_it_and_fits_what_the_model_is_sent(Path(tmp).resolve())
 
 
 if __name__ == "__main__":

@@ -46,16 +46,19 @@ pub fn ask<W: Write>(
     let mut typed = 0usize;
     // Since when the card has waited for a key with the frame after the last one drawn.
     let mut waiting = None::<std::time::Instant>;
+    // When the first frame became visible, so buffered typeahead cannot grant trust.
+    let mut shown_at = None::<std::time::Instant>;
     loop {
         crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate)?;
         terminal.draw(|frame| render(frame, project, selected))?;
         crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate)?;
         terminal.backend_mut().flush()?;
+        let shown = *shown_at.get_or_insert_with(std::time::Instant::now);
         // The pause before a key is the time spent waiting for it here, so
         // a slow frame between two keys of a run is not a pause.
         let since = *waiting.get_or_insert_with(std::time::Instant::now);
         let key = match next()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
             // Pasted text answers nothing, whatever it holds.
             // Nor does the wait for it count as a pause before a key that comes with it.
             Event::Paste(_) => {
@@ -65,6 +68,15 @@ pub fn ask<W: Write>(
             _ => continue,
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Char('c' | 'd') if ctrl => return Ok(None),
+            _ if shown.elapsed() < ALONE => {
+                (selected, typed, waiting) = (NO, 2, None);
+                continue;
+            }
+            _ => {}
+        }
         // A line typed ahead, or pasted, arrives in a run. A person choosing again pauses first.
         if since.elapsed() >= ALONE && matches!(key.code, KeyCode::Char(_)) {
             typed = 0;
@@ -74,8 +86,6 @@ pub fn ask<W: Write>(
             KeyCode::Enter => return Ok(ANSWERS[selected].3),
             // An Enter typed before the terminal left line mode arrives as a line feed.
             KeyCode::Char('j') if ctrl => return Ok(ANSWERS[selected].3),
-            KeyCode::Esc => return Ok(None),
-            KeyCode::Char('c' | 'd') if ctrl => return Ok(None),
             KeyCode::Up | KeyCode::BackTab => (selected, typed) = (selected.saturating_sub(1), 0),
             KeyCode::Down | KeyCode::Tab => (selected, typed) = ((selected + 1).min(NO), 0),
             KeyCode::Backspace => (selected, typed) = (NO, 0),
@@ -229,5 +239,69 @@ mod tests {
             }
             assert_eq!(text.contains("/permissions"), width >= 20 && height >= rows(project, NO, width as usize - 4, Fit::Full).len() as u16 + 2, "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn buffered_typeahead_before_settle_never_grants_trust() {
+        use crossterm::event::KeyEvent;
+        let press = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        let repeat = |code| Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat));
+        let cases: &[&[Event]] = &[
+            &[press(KeyCode::Char('y'), KeyModifiers::NONE), press(KeyCode::Enter, KeyModifiers::NONE)],
+            &[press(KeyCode::Char('y'), KeyModifiers::NONE), press(KeyCode::Char('j'), KeyModifiers::CONTROL)],
+            &[press(KeyCode::Char('a'), KeyModifiers::NONE), press(KeyCode::Enter, KeyModifiers::NONE)],
+            &[press(KeyCode::Char('r'), KeyModifiers::NONE), press(KeyCode::Enter, KeyModifiers::NONE)],
+            &[press(KeyCode::Up, KeyModifiers::NONE), press(KeyCode::Enter, KeyModifiers::NONE)],
+            &[press(KeyCode::BackTab, KeyModifiers::NONE), press(KeyCode::Enter, KeyModifiers::NONE)],
+            &[repeat(KeyCode::Char('y')), repeat(KeyCode::Enter)],
+            &[press(KeyCode::Esc, KeyModifiers::NONE)],
+            &[press(KeyCode::Char('c'), KeyModifiers::CONTROL)],
+            &[press(KeyCode::Char('d'), KeyModifiers::CONTROL)],
+        ];
+        for (idx, events) in cases.iter().enumerate() {
+            let mut term = Terminal::new(ShadowBackend::fixed(
+                crate::FrameWriter::new(Vec::<u8>::new(), 4096),
+                ratatui::layout::Size::new(80, 24),
+                false,
+            ))
+            .unwrap();
+            let mut it = events.iter().cloned();
+            let started = std::time::Instant::now();
+            let granted = ask(&mut term, Path::new("/tmp/safe"), || {
+                Ok(it.next().unwrap_or_else(|| press(KeyCode::Esc, KeyModifiers::NONE)))
+            })
+            .unwrap();
+            assert_eq!(granted, None, "case {idx} granted {granted:?} before settle");
+            assert!(started.elapsed() < ALONE, "case {idx} did not cancel immediately");
+        }
+    }
+
+    #[test]
+    fn deliberate_choice_after_settle_grants_and_ignores_repeat() {
+        use crossterm::event::KeyEvent;
+        let mut term = Terminal::new(ShadowBackend::fixed(
+            crate::FrameWriter::new(Vec::<u8>::new(), 4096),
+            ratatui::layout::Size::new(80, 24),
+            false,
+        ))
+        .unwrap();
+        let mut step = 0usize;
+        let granted = ask(&mut term, Path::new("/tmp/safe"), || {
+            step += 1;
+            if step == 1 {
+                std::thread::sleep(ALONE + std::time::Duration::from_millis(20));
+                Ok(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                )))
+            } else if step == 2 {
+                Ok(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)))
+            } else {
+                Ok(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)))
+            }
+        })
+        .unwrap();
+        assert_eq!(granted, Some(ApprovalMode::Ask));
     }
 }

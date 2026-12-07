@@ -450,7 +450,12 @@ fn main() -> io::Result<ExitCode> {
         Err(e) => usage_error(e),
     };
     let op = operation(&cli).unwrap_or_else(|r| usage_error(r));
-    hide_from_command_line(cli.prompt_words.iter().chain(&cli.subagent));
+    hide_from_command_line(
+        cli.prompt_words
+            .iter()
+            .chain(&cli.subagent)
+            .chain(&cli.keys.api_key),
+    );
     if let Some(file) = &cli.replay {
         let mut out = io::BufWriter::new(io::stdout().lock());
         std::process::exit(match sessions::replay_events(Path::new(file), &mut out) {
@@ -909,6 +914,14 @@ fn read_print_input(prompts: &mut Vec<String>) -> io::Result<()> {
     }
     Ok(())
 }
+fn withheld_key_notice(p: &Path, has_env_key: bool) -> String {
+    let p = p.display();
+    if has_env_key {
+        format!("openmax: the api_key in {p} is for the server its base_url names, and --base-url names another; this run uses OPENMAX_API_KEY from the environment instead")
+    } else {
+        format!("openmax: this run sends no api_key: the one in {p} is for the server its base_url names, and --base-url names another; pass --api-key to send one")
+    }
+}
 fn apply_endpoint_flags(core: &Core, cli: &CliArgs) -> Result<Vec<String>, String> {
     let mut flags = key_flags(cli);
     let sub_eff = cli
@@ -932,7 +945,8 @@ fn apply_endpoint_flags(core: &Core, cli: &CliArgs) -> Result<Vec<String>, Strin
         lines.push(format!("openmax: for this run only, the command line sets {ov}; they were not written to {p}, so save them there to keep them"));
     }
     if ap.withheld_key {
-        lines.push(format!("openmax: this run sends no api_key: the one in {p} is for the server its base_url names, and --base-url names another; pass --api-key to send one"));
+        let env_key = std::env::var("OPENMAX_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        lines.push(withheld_key_notice(&path, env_key));
     }
     if let Some(flag) = cli.keys.context_tokens {
         if let Ok(ep) = providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
@@ -1606,6 +1620,7 @@ fn print_usage_economics(data_dir: &Path) {
     let tot = bd.components.iter().map(|(_, c)| *c).sum::<usize>() + sc;
     println!("frozen prompt prefix (paid on every request):");
     for (n, c) in &bd.components {
+        let n = one_line(&ui::text::strip_escapes(n));
         println!("  {n:<26} {c:>7} chars  ~{} tok", c / 4);
     }
     println!("  {:<26} {sc:>7} chars  ~{} tok", "tool schemas", sc / 4);
@@ -1615,6 +1630,7 @@ fn print_usage_economics(data_dir: &Path) {
         return;
     }
     let row = |n: &str, k: &str, c: usize, e: Option<&sessions::UsageEntry>| {
+        let n = one_line(&ui::text::strip_escapes(n));
         let (ca, ok, er, ls) = e.map_or(("-".into(), "-".into(), "-".into(), "-".into()), |e| {
             (
                 e.calls.to_string(),
@@ -1722,7 +1738,8 @@ fn prompt_trust(
     const MSG: &str =
         "Open Max can execute repository code with your user authority.\nTrust project ";
     const TAIL: &str = "?\n  y  yes, in auto mode: tools and extensions run without asking (deny rules and hooks still apply)\n  a  yes, in ask mode: mutating calls wait for your approval\n  r  yes, in readonly mode: mutating calls are refused\n  N  no\nThe mode is saved for this project; change it later with /permissions.\n[y/a/r/N] ";
-    write!(prompt, "{MSG}{}{TAIL}", project.display())
+    let shown = one_line(&ui::text::strip_escapes(&project.display().to_string()));
+    write!(prompt, "{MSG}{shown}{TAIL}")
         .and_then(|()| prompt.flush())
         .map_err(|e| e.to_string())?;
     let mut ans = String::new();
@@ -2277,7 +2294,22 @@ mod tests {
 
         let att = b"--subagent=stop job";
         assert_eq!(hidden_part(att, &[b"stop job"]), Some(11..att.len()));
+        assert_eq!(hidden_part(b"--api-key=sk-secret", &[b"sk-secret"]), Some(10..19));
+        assert_eq!(hidden_part(b"sk-secret", &[b"sk-secret"]), Some(0..9));
         assert_eq!(hidden_part(b"--model=stop", &[b"stop job"]), None);
+
+        // L-03: withheld_key notice reflects OPENMAX_API_KEY accurately.
+        let with_env = withheld_key_notice(Path::new("/tmp/settings.json"), true);
+        assert!(with_env.contains("OPENMAX_API_KEY") && !with_env.contains("sends no api_key"), "{with_env}");
+        let without_env = withheld_key_notice(Path::new("/tmp/settings.json"), false);
+        assert!(without_env.contains("this run sends no api_key"), "{without_env}");
+
+        // M-12: prompt_trust must strip ANSI/OSC escapes from project path.
+        let mut out = Vec::new();
+        let mut inp = io::Cursor::new(b"n\n");
+        let _ = prompt_trust(&mut inp, &mut out, Path::new("/tmp"), Path::new("/tmp/p\x1b]52;c;abc\x07x"));
+        let txt = String::from_utf8_lossy(&out);
+        assert!(!txt.contains('\x1b') && !txt.contains("52;c;") && txt.contains("/tmp/px"), "{txt:?}");
         assert!(operation(&parse_args_from(["--mcp-list"]).unwrap()).is_err());
         let mt0 = parse_args_from(["--mcp-timeout", "0", "--mcp-list", "--", "s"]).unwrap();
         assert!(operation(&mt0).is_err());

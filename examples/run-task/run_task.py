@@ -12,9 +12,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ import run_task_checks  # noqa: E402
 HOOK = "run-task-checks"
 HERE = Path(__file__).resolve().parent
 USAGE, NOT_TRUSTED, NOT_VERIFIED = 2, 3, 4
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def stop(code, message):
@@ -72,9 +75,10 @@ def gate_is_ready(openmax, repo):
         if row["surface"] == "trust":
             stop(NOT_TRUSTED, row["message"])
     shipped = HERE / f"{HOOK}.toml"
+    shipped_py = HERE / "run_task_checks.py"
     gates = [row for row in rows if row["surface"] == "hook" and Path(row["path"]).stem == HOOK]
     if not gates:
-        stop(USAGE, f"the gate is not installed: cp '{shipped}' ~/.openmax/hooks/")
+        stop(USAGE, f"the gate is not installed: cp '{shipped}' '{shipped_py}' ~/.openmax/hooks/")
     for row in gates:
         if row["status"] != "ok":
             stop(USAGE, f"the gate {row['path']} does not load here: {row['message']}")
@@ -82,6 +86,9 @@ def gate_is_ready(openmax, repo):
         # `blocking = true` loads too, and could refuse nothing.
         if Path(row["path"]).read_bytes() != shipped.read_bytes():
             stop(USAGE, f"the gate {row['path']} is not the hook this example ships: cp '{shipped}' over it")
+        installed_py = Path(row["path"]).with_name("run_task_checks.py")
+        if installed_py.is_symlink() or not installed_py.is_file() or installed_py.read_bytes() != shipped_py.read_bytes():
+            stop(USAGE, f"the gate helper {installed_py} is missing or differs from the shipped script: cp '{shipped_py}' over it")
 
 
 def run_openmax(openmax, task, repo, out, timeout, ceilings):
@@ -136,6 +143,40 @@ def read_events(path):
     return [event for event in events if isinstance(event, dict)]
 
 
+def copy_session_events(home, session, out):
+    """Copy a validated session event log into out/events.jsonl without following symlinks."""
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
+        return None
+    log = Path(home) / ".openmax" / "sessions" / f"{session}.events.jsonl"
+    if log.is_symlink():
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        src_fd = os.open(str(log), os.O_RDONLY | nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        dest = out / "events.jsonl"
+        try:
+            dst_fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(src_fd, "rb") as src, os.fdopen(dst_fd, "wb") as dst:
+                src_fd = dst_fd = None
+                shutil.copyfileobj(src, dst)
+        finally:
+            if dst_fd is not None:
+                os.close(dst_fd)
+    finally:
+        if src_fd is not None:
+            os.close(src_fd)
+    return dest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("task", help="what to do, as you would type it into a session")
@@ -169,7 +210,10 @@ def main():
     repo = Path(args.repo).resolve()
     if not repo.is_dir() or Path(git(repo, "rev-parse", "--show-toplevel").strip()).resolve() != repo:
         stop(USAGE, f"{repo} is not the root of a git work tree")
-    out = Path(args.out).resolve() if args.out else None
+    out = Path(args.out) if args.out else None
+    if out is not None and out.is_symlink():
+        stop(USAGE, f"--out {out} must not be a symlink")
+    out = out.resolve() if out is not None else None
     if out is not None and (out == repo or repo in out.parents):
         stop(USAGE, f"--out {out} is inside the repository, where its files would join the diff")
     if out is not None and out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -177,13 +221,16 @@ def main():
     gate_is_ready(openmax, repo)
     if out is None:
         out = Path(tempfile.mkdtemp(prefix="run-task-")).resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    else:
+        out.mkdir(parents=True, exist_ok=True)
+        os.chmod(out, 0o700)
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop_on_signal)
-    (out / "checks.json").write_text(json.dumps(args.check))
-    for name in ("run_task_checks.py", f"{HOOK}.toml"):  # the checks read their time from the hook file
-        shutil.copyfile(HERE / name, out / name)
+    checks_fd = os.open(str(out / "checks.json"),
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(checks_fd, "w", encoding="utf-8") as checks_file:
+        checks_file.write(json.dumps(args.check))
     # Before the start tree is taken, so files the checks leave behind are in
     # both trees and stay out of the changes.
     before = run_task_checks.run_checks(args.check, repo, run_task_checks.GATE_SECONDS)
@@ -208,11 +255,8 @@ def main():
                    if event.get("type") == "approval_settled" and event.get("outcome") == "declined")
     usage = [event for event in events if event.get("type") == "usage"]
     replies = sum(1 for event in events if event.get("type") == "message_done")
-    log = Path(os.environ.get("HOME", repo)) / ".openmax" / "sessions" / f"{session}.events.jsonl"
-    replay = None
-    if session and log.is_file():
-        shutil.copyfile(log, out / "events.jsonl")
-        replay = shlex.join([openmax, "--replay", str(out / "events.jsonl"), "--json"])
+    copied_events = copy_session_events(os.environ.get("HOME", repo), session, out)
+    replay = shlex.join([openmax, "--replay", str(copied_events), "--json"]) if copied_events else None
 
     # The verdict: the checks as this process runs them, on the tree the run
     # left. A run stopped by a signal, or one that never started, gets none: an

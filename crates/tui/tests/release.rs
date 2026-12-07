@@ -405,21 +405,19 @@ fn the_size_gate_fails_a_binary_over_its_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every action CI runs, in every workflow but the Release workflow, which
-/// dist generates, is pinned to a full commit SHA, with the release it
-/// corresponds to in a trailing comment. A tag can be moved to other code
-/// after review, and these jobs run with the repository's token; a commit
-/// cannot change under its SHA.
+/// Every action CI runs, in every workflow including Release, is pinned to a
+/// full commit SHA, with the release it corresponds to in a trailing comment.
+/// A tag can be moved to other code after review, and these jobs run with the
+/// repository's token; a commit cannot change under its SHA.
 #[test]
 fn ci_pins_every_action_to_a_commit() {
     let mut workflows: Vec<String> = std::fs::read_dir(repo().join(".github/workflows"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "release.yml")
         .map(|name| format!(".github/workflows/{name}"))
         .collect();
     workflows.sort();
-    for expected in ["ci.yml", "gate-time.yml", "mutants.yml", "release-build.yml"] {
+    for expected in ["ci.yml", "gate-time.yml", "mutants.yml", "release-build.yml", "release.yml"] {
         assert!(workflows.contains(&format!(".github/workflows/{expected}")), "no {expected} among {workflows:?}");
     }
     for workflow in &workflows {
@@ -749,9 +747,11 @@ fn the_installer_checks_the_archive_with_sha256sum_or_shasum() {
     // (macOS 14 and earlier have no `sha256sum`, a Linux without perl no
     // `shasum`), and there the case it cannot run is skipped, saying so.
     let under_ci = std::env::var_os("CI").is_some();
-    for hasher in ["sha256sum", "shasum"] {
+    for hasher in ["sha256sum", "shasum", "openssl"] {
         if system_tool(hasher).is_none() {
-            assert!(!under_ci, "no `{hasher}` on this CI runner, so the installer's check with it goes untested");
+            if hasher != "openssl" {
+                assert!(!under_ci, "no `{hasher}` on this CI runner, so the installer's check with it goes untested");
+            }
             eprintln!("skipping the installer's check with only `{hasher}`: there is no `{hasher}` on this machine");
             continue;
         }
@@ -767,10 +767,10 @@ fn the_installer_checks_the_archive_with_sha256sum_or_shasum() {
         );
     }
     let (code, report) = check("neither", &[], &wrong);
-    assert_eq!(code, Some(0), "with neither hasher, the install stops: {report}");
+    assert_eq!(code, Some(1), "with no hasher, the install must fail closed: {report}");
     assert!(
-        report.contains("skipping sha256 checksum verification"),
-        "with neither hasher, the check is skipped without saying so: {report}"
+        report.contains("cannot verify sha256 checksum"),
+        "with no hasher, the refusal does not explain why: {report}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -789,7 +789,8 @@ fn release_notes_say_whether_the_built_in_prompt_changed() {
         job.iter().position(|line| wanted(line.trim())).unwrap_or_else(|| panic!("release.yml's host job has no {what}"))
     };
     let history = at("checkout of the whole history", &|line| line == "fetch-depth: 0");
-    let section = r#"run: scripts/prompt-record.sh "${{ needs.plan.outputs.tag }}" > "$RUNNER_TEMP/prompt-record.md""#;
+    let tag_env = at("env binding TAG from plan output", &|line| line == "TAG: ${{ needs.plan.outputs.tag }}");
+    let section = r#"run: scripts/prompt-record.sh "$TAG" > "$RUNNER_TEMP/prompt-record.md""#;
     let record = at("step that runs scripts/prompt-record.sh on the tag", &|line| line == section);
     let upload = at("upload", &|line| line.starts_with("dist host "));
     let append = at("append to the notes", &|line| {
@@ -797,9 +798,23 @@ fn release_notes_say_whether_the_built_in_prompt_changed() {
     });
     let create = at("release", &|line| line.starts_with("gh release create ") && line.contains("--notes-file \"$RUNNER_TEMP/notes.txt\""));
     assert!(
-        history < record && record < upload && upload < append && append < create,
-        "the host job does not fetch the history (line {history}), write the section (line {record}) before it uploads \
+        history < tag_env && tag_env < record && record < upload && upload < append && append < create,
+        "the host job does not fetch the history (line {history}), bind TAG (line {tag_env}), write the section (line {record}) before it uploads \
          (line {upload}), and append it (line {append}) to the notes it creates the release with (line {create})"
+    );
+    let plan = workflow_job(".github/workflows/release.yml", "plan");
+    assert!(
+        plan.iter().any(|l| l.trim() == "REF_NAME: ${{ github.ref_name }}")
+            && plan.iter().any(|l| l.contains(r#"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$"#)),
+        "release.yml's plan job must pass github.ref_name via env and validate tag syntax"
+    );
+    assert!(
+        !read(".github/workflows/release.yml").lines().any(|l| {
+            let t = l.trim();
+            (t.starts_with("dist ") || t.starts_with("gh release create ") || t.starts_with("run: scripts/prompt-record.sh "))
+                && (t.contains("github.ref_name") || t.contains("needs.plan.outputs.tag"))
+        }),
+        "release.yml must not interpolate tag/ref_name expressions directly into shell commands"
     );
     assert!(read("scripts/release.sh").contains("scripts/prompt-record.sh"), "scripts/release.sh does not print the section");
 

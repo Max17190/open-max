@@ -90,6 +90,7 @@ def fixture(root, name, binary, url, gate=True, trust=True):
         {"base_url": url, "model": "fixture", "context_tokens": 32768, "max_tokens": 8192}))
     if gate:
         shutil.copy(HERE / "run-task-checks.toml", home / ".openmax" / "hooks")
+        shutil.copy(HERE / "run_task_checks.py", home / ".openmax" / "hooks")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
     repo.mkdir()
     run(["git", "init", "-q"], repo, env)
