@@ -33,6 +33,7 @@ pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
 type AC = Arc<Core>;
+type PySh = (String, bool, bool);
 type CM = ChatMessage;
 type Msgs = Vec<CM>;
 pub(crate) type Opt<T> = Option<T>;
@@ -1947,10 +1948,10 @@ impl<'a> ClosingCheck<'a> {
     fn observe_test_cmd(&mut self, cmd: &str, st: (bool, bool, bool), out: &str) -> bool {
         self.observe_test(cmd, None, st, out)
     }
-    fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[(String, bool)])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
-        let srcs: Vec<(&str, bool)> = py.map_or_else(
-            || vec![(cmd, ok)],
-            |(_, cs)| cs.iter().map(|(c, rok)| (c.as_str(), *rok)).collect(),
+    fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[PySh])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
+        let srcs: Vec<(&str, bool, bool)> = py.map_or_else(
+            || vec![(cmd, ok, false)],
+            |(_, cs)| cs.iter().map(|(c, rok, tr)| (c.as_str(), *rok, *tr)).collect(),
         );
         fn test_key(c: &str) -> &str {
             let segs = split_shell_segments(c);
@@ -1966,22 +1967,22 @@ impl<'a> ClosingCheck<'a> {
             };
             s.trim_end_matches("2>&1").trim()
         }
-        let runs: Vec<_> = srcs.into_iter().flat_map(|(c, rok)| {
+        let runs: Vec<_> = srcs.into_iter().flat_map(|(c, rok, tr)| {
             let (d, t) = (ws_digest(test_key(c), true), c.trim().to_owned());
-            test_runner_segments(c).into_iter().map(move |(rn, nr, nm)| (rn, nr, nm, d, t.clone(), rok))
+            test_runner_segments(c).into_iter().map(move |(rn, nr, nm)| (rn, nr, nm, d, t.clone(), rok, tr))
         }).collect();
         let dig = runs.last().map_or_else(|| ws_digest(py.map_or(cmd, |x| x.0), true), |r| r.3);
         let counts = if py.is_some() { parse_test_counts(None, out) } else { runs.last().and_then(|r| parse_test_counts(Some(r.0), out)) };
         let s = &mut self.st;
         if !runs.is_empty() {
             let mut full = false;
-            for (rn, nr, nm, rd, raw, rok) in &runs {
+            for (rn, nr, nm, rd, raw, rok, tr) in &runs {
                 if !*rok {
                     (s.had_full_suite_pass, s.asked[3]) = (false, false);
-                    if !nr { s.failed_test_cmds.retain(|e| e.0 != *rn); }
+                    if !nr && !tr { s.failed_test_cmds.retain(|e| e.0 != *rn); }
                     let dup = s.failed_test_cmds.iter().any(|e| e.0 == *rn && (!e.1 || ws_digest(test_key(&e.2), true) == *rd));
-                    if s.failed_test_cmds.len() < 8 && !dup { s.failed_test_cmds.push((*rn, *nr, raw.clone())); }
-                } else if ok && clean {
+                    if s.failed_test_cmds.len() < 8 && !dup { s.failed_test_cmds.push((*rn, *nr || *tr, raw.clone())); }
+                } else if ok && clean && !*tr {
                     let n = s.failed_test_cmds.len();
                     s.failed_test_cmds.retain(|e| !(e.0 == *rn && (!nr || (e.1 && ws_digest(test_key(&e.2), true) == *rd))));
                     s.asked[3] &= s.failed_test_cmds.len() == n;
@@ -2167,7 +2168,7 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn record(&mut self, n: &str, a: &Val, r: bool, ok: bool, o: &str, p: Opt<BashSnapshot>) -> bool {
         self.record_with_sh(n, a, r, (ok, o, &[]), p)
     }
-    pub(crate) fn record_with_sh(&mut self, n: &str, a: &Val, r: bool, (ok, o, py_sh): (bool, &str, &[(String, bool)]), p: Opt<BashSnapshot>) -> bool {
+    pub(crate) fn record_with_sh(&mut self, n: &str, a: &Val, r: bool, (ok, o, py_sh): (bool, &str, &[PySh]), p: Opt<BashSnapshot>) -> bool {
         let true = r else { return false };
         self.st.round_executed = true;
         match n {
@@ -2178,7 +2179,7 @@ impl<'a> ClosingCheck<'a> {
         }
         self.st.dirty_cache.store(0, Relaxed);
         let is_py = n == "py";
-        let ok = ok && !(is_py && py_sh.iter().any(|(_, rok)| !rok));
+        let ok = ok && !(is_py && py_sh.iter().any(|(_, rok, _)| !rok));
         let py_code = if is_py { a["code"].as_str().unwrap_or("") } else { "" };
         let cmd = if is_py { String::new() } else { crate::tools::bash_commands_for_notes(a).join(" && ") };
         let segs = split_shell_segments(&cmd);
@@ -6665,7 +6666,7 @@ mod tests {
         let rec_py_sh = |cc: &mut ClosingCheck<'_>, code: &str, ok: bool, out: &str, sh: &[(&str, bool)]| {
             let args = serde_json::json!({"code": code});
             let pre = cc.before_bash("py", &args);
-            let runs: Vec<(String, bool)> = sh.iter().map(|&(c, rok)| (c.into(), rok)).collect();
+            let runs: Vec<(String, bool, bool)> = sh.iter().map(|&(c, rok)| (c.into(), rok, false)).collect();
             cc.record_with_sh("py", &args, true, (ok, out, &runs), pre)
         };
 
@@ -6794,6 +6795,12 @@ mod tests {
         // Silent failing sh() inside py (not even printed!) still fails verify via runtime py_sh!
         rec_py_sh(&mut pyc, "_ = sh('pytest tests/b.py')", true, "(no output)", &[("pytest tests/b.py", false)]);
         assert!(pyc.st.last_bash_failed && pyc.st.failed_test_cmds.len() == 2, "unprinted failing sh() must fail verify and record debt");
+        // Truncated passing py_sh record must NEVER clear earlier failed_test_cmds or set had_full_suite_pass!
+        let tr_args = serde_json::json!({"code": "sh('pytest ...')"});
+        let tr_pre = pyc.before_bash("py", &tr_args);
+        pyc.record_with_sh("py", &tr_args, true, (true, "1 passed", &[("pytest -q".into(), true, true)]), tr_pre);
+        assert_eq!(pyc.st.failed_test_cmds.len(), 2, "truncated py_sh record must NOT clear earlier failed_test_cmds");
+        assert!(!pyc.st.had_full_suite_pass);
 
         // 7. pytest -q / warnings / skipped / trailing line must NOT false-crash; make test ELF clears dirty.
         for ok_out in [

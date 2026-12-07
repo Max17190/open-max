@@ -770,6 +770,9 @@ fn redact_outcome(o: &mut ToolOutcome, creds: &[(String, String)]) {
     for (_, sub) in &mut o.shell_sub_outcomes {
         redact_str(&mut sub.output, creds);
     }
+    for (cmd, _, _) in &mut o.py_sh {
+        redact_str(cmd, creds);
+    }
 }
 fn verify_args(vc: &str, timeout: Option<u64>) -> Value {
     let mut va = json!({"command": vc});
@@ -5307,5 +5310,16 @@ mod tests {
         let (starts, ends) = watcher.await.unwrap();
         assert_eq!(starts, vec!["g0"]);
         assert_eq!(ends, vec!["g0"], "only started call g0 may emit ToolEnd");
+
+        // 3. redact_outcome must scrub configured credentials from o.py_sh before ClosingCheck stores commands.
+        let mut o_sec = ToolOutcome::ok("ok".into());
+        o_sec.py_sh.push(("pytest -o token=sk-supersecret-key-12345678".into(), false, false));
+        let creds = vec![("OPENMAX_API_KEY".into(), "sk-supersecret-key-12345678".into())];
+        redact_outcome(&mut o_sec, &creds);
+        assert!(
+            !o_sec.py_sh[0].0.contains("sk-supersecret-key-12345678"),
+            "redact_outcome must scrub credentials from py_sh: {:?}",
+            o_sec.py_sh[0].0
+        );
     }
 }
