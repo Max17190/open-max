@@ -5245,7 +5245,7 @@ mod tests {
         );
         req_to.cwd = dir.clone();
         req_to.self_link = true;
-        req_to.timeout = Duration::from_millis(350);
+        req_to.timeout = Duration::from_millis(500);
         let out_to = run_process(req_to, cancel.clone()).await.unwrap();
         assert!(matches!(out_to.termination, Termination::TimedOut), "expected timeout");
         let wpid: libc::pid_t = fs::read_to_string(&pf_to).unwrap().trim().parse().unwrap();
@@ -5266,7 +5266,7 @@ mod tests {
             &[
                 "-c",
                 &format!(
-                    "setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+                    "setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; sleep 0.15",
                     pf_bg.display()
                 ),
             ],

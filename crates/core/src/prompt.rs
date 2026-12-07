@@ -614,11 +614,12 @@ fn parse_git_head(head_path: &Path) -> Option<String> {
 }
 const GIT_DIRTY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 fn wait_cmd_bounded(mut child: std::process::Child, to: std::time::Duration) -> Option<(std::process::ExitStatus, bool)> {
-    use std::io::{ErrorKind::Interrupted, Read};
+    use std::io::Read;
     let kill = |c: &mut std::process::Child| { let _ = c.kill(); let _ = c.wait(); None };
     let (dl, mut out, mut got) = (std::time::Instant::now() + to, child.stdout.take()?, false);
     #[cfg(unix)]
     {
+        use std::io::ErrorKind::Interrupted;
         let (fd, mut buf) = (std::os::unix::io::AsRawFd::as_raw_fd(&out), [0u8; 4096]);
         loop {
             let rem = dl.saturating_duration_since(std::time::Instant::now());

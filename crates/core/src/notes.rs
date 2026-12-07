@@ -1946,12 +1946,17 @@ impl<'a> ClosingCheck<'a> {
     fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[String])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
         let srcs: Vec<&str> = py.map_or_else(|| vec![cmd], |(_, cs)| cs.iter().map(String::as_str).collect());
         fn test_key(c: &str) -> &str {
-            let mut s = c.trim();
-            while let Some((lhs, rhs)) = s.rsplit_once('|') {
-                if lhs.ends_with('|') { break; }
-                let h = cmd_head(clean_seg(rhs)).0;
-                if has_tok("tail|head|grep|egrep|fgrep|rg|tee|sed|cat|wc|cut|sort|uniq", h) { s = lhs.trim(); } else { break; }
+            let segs = split_shell_segments(c);
+            let mut end = segs.len();
+            while end >= 2 && segs[end - 2].1 == ShellOp::Pipe {
+                let h = cmd_head(clean_seg(segs[end - 1].0)).0;
+                if has_tok("tail|head|grep|egrep|fgrep|rg|tee|sed|cat|wc|cut|sort|uniq", h) { end -= 1; } else { break; }
             }
+            let s = if end == 0 || end == segs.len() { c.trim() } else {
+                let last = segs[end - 1].0;
+                let off = (last.as_ptr() as usize).saturating_sub(c.as_ptr() as usize) + last.len();
+                c.get(..off).unwrap_or(c).trim()
+            };
             s.trim_end_matches("2>&1").trim()
         }
         let runs: Vec<_> = srcs.into_iter().flat_map(|c| {
@@ -1979,7 +1984,7 @@ impl<'a> ClosingCheck<'a> {
             }
         } else if let Some((pc, _)) = py.filter(|_| ok && clean && ver_ok) {
             if let Some((ref key, _, 0)) = counts.as_ref().filter(|c| c.1 > 0 && c.2 == 0) {
-                if !has_sub(pc, "-k|::|test_|tests/") {
+                if has_sub(pc, "pytest.main|unittest.main") && !has_sub(pc, "-k|::|test_|tests/") {
                     let n = s.failed_test_cmds.len();
                     s.failed_test_cmds.retain(|e| e.0 != key);
                     s.asked[3] &= s.failed_test_cmds.len() == n;
@@ -2475,8 +2480,9 @@ fn py_str_lit(s: &str, i: usize) -> Opt<(String, usize)> {
     let (mut j, mut out) = (i + if tri { 3 } else { 1 }, String::new());
     while j < b.len() {
         if b[j] == b'\\' && j + 1 < b.len() {
-            out.push(match b[j + 1] { b'n' => '\n', b't' => '\t', c => c as char });
-            j += 2;
+            let ch = s[j + 1..].chars().next()?;
+            out.push(match ch { 'n' => '\n', 't' => '\t', c => c });
+            j += 1 + ch.len_utf8();
         } else if tri && b[j..].starts_with(&[q, q, q]) { return Some((out, j + 3)); }
         else if !tri && b[j] == q { return Some((out, j + 1)); }
         else if !tri && b[j] == b'\n' { return None; }
@@ -2512,7 +2518,13 @@ fn scan_py_code(code: &str) -> (bool, Vec<String>) {
                 b'\'' | b'"' => {
                     let Some((lit, nj)) = py_str_lit(code, j) else { j = b.len(); break };
                     j = nj;
-                    if d == 1 || (is_par && d == 2) { cmds.push(lit); if !is_par { break; } }
+                    let nx = b[j..].iter().find(|&&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')).copied();
+                    if (d == 1 || (is_par && d == 2)) && matches!(nx, Some(b')' | b',' | b']')) {
+                        cmds.push(lit);
+                        if !is_par { break; }
+                    } else if !is_par && d == 1 {
+                        break;
+                    }
                 }
                 _ => j += 1,
             }
@@ -2959,6 +2971,7 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::unix_snap::fast_snap as fast_git_snap_opt;
     use super::*;
     use crate::prompt::{NOTE_HEADER, NOTE_SEPARATOR};
@@ -6847,15 +6860,19 @@ mod tests {
             assert!(!looks_incomplete_reply(ok_reply), "false incomplete on: {ok_reply:?}");
         }
 
-        // 10. Display-pipe stripping in test_key clears prior piped failures; 0-passed checkpoint never triggers regression spam.
+        // 10. Display-pipe stripping in test_key clears prior piped failures (quote-aware); 0-passed checkpoint never triggers regression spam; UTF-8 escape & concat sh() safety.
         let mut ppipe = ClosingCheck::new(&dir);
         ppipe.st.executed_rounds = 4;
         fs::write(&app, "x = 15\n").unwrap();
         rec_edit(&mut ppipe, "edit_file", "app.py", None, "ok");
-        rec_bash(&mut ppipe, "npm test 2>&1 | tail -n 30", false, "1 failed", || {});
+        rec_bash(&mut ppipe, "pytest tests/a.py 2>&1 | grep -E \"FAILED|ERROR\"", false, "1 failed", || {});
         assert_eq!(ppipe.st.failed_test_cmds.len(), 1);
-        rec_bash(&mut ppipe, "npm test", true, "12 passing (1s)", || {});
-        assert!(ppipe.st.failed_test_cmds.is_empty(), "plain `npm test` must clear piped `npm test 2>&1 | tail` failure");
+        rec_bash(&mut ppipe, "pytest tests/a.py", true, "3 passed in 0.1s", || {});
+        assert!(ppipe.st.failed_test_cmds.is_empty(), "plain `pytest tests/a.py` must clear quoted-pipe `| grep -E \"FAILED|ERROR\"` failure");
+        rec_bash(&mut ppipe, "pytest tests/a.py", false, "1 failed", || {});
+        rec_py(&mut ppipe, "sh('pytest ' + target)", true, "1 passed in 0.05s");
+        assert_eq!(ppipe.st.failed_test_cmds.len(), 1, "concatenated sh('pytest ' + target) must not masquerade as full-suite pass");
+        assert!(is_trivial_py("x = r'\\—\\é\\×'"), "escaped multi-byte UTF-8 in py_str_lit must not panic");
         let mut reg0 = ClosingCheck::new(&dir);
         reg0.st.executed_rounds = 4;
         fs::write(&app, "x = 16\n").unwrap();

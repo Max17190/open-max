@@ -1444,7 +1444,10 @@ pub(super) async fn drive_sse((resp, cancelled, idle): SseIn<'_>, eof_msg: &str,
                 if let Some(d) = evs.take_eof(multiline) {
                     match on_event(d, &mut reply, &mut ctl) {
                         SseAction::Continue => {}
-                        SseAction::Done(u) => unf = u,
+                        SseAction::Done(u) => {
+                            unf = u;
+                            break;
+                        }
                         SseAction::Finish(done) => return (done, None),
                     }
                 }
