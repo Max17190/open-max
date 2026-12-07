@@ -30,6 +30,7 @@ impl TokenBatcher {
             StreamDelta::ToolCallReady(_) => return,
             StreamDelta::Retry { attempt, max_attempts, reason } => {
                 self.flush();
+                let reason = self.core.redactor().redact(&reason).into_owned();
                 return self.core.send_agent(&self.session_id, AgentEvent::Retry { attempt, max_attempts, reason });
             }
         }

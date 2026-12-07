@@ -244,12 +244,61 @@ impl<T: DeserializeOwned> StatCachedJson<T> {
         self.load_with(path, parse)
     }
 }
+pub(crate) fn confine_to_root(root_canon: &Path, path: &Path) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    canon.starts_with(root_canon).then_some(canon)
+}
+pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use crate::tools::NotRegular;
+    let (file, meta) = crate::tools::open_regular(path).map_err(|e| match e {
+        NotRegular::Io(io) => io,
+        NotRegular::Directory => std::io::Error::new(ErrorKind::InvalidInput, "is a directory"),
+        NotRegular::Special(k) => {
+            std::io::Error::new(ErrorKind::InvalidInput, format!("is a {k}"))
+        }
+    })?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(buf)
+}
+pub(crate) fn read_regular_string(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "not valid UTF-8"))
+}
 pub fn git_cmd(root: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
     c.current_dir(root)
         .envs([("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")]);
-    c.args(["-c", "core.fsmonitor=false", "-c", "gc.auto=0"])
-        .args(["-c", "core.quotepath=false"]);
+    c.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "status.submoduleSummary=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+    ]);
     c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     c
 }
@@ -420,6 +469,10 @@ mod tests {
         assert!(args.contains(&"core.fsmonitor=false".as_ref()));
         assert!(args.contains(&"gc.auto=0".as_ref()));
         assert!(args.contains(&"core.quotepath=false".as_ref()));
+        assert!(args.contains(&"diff.external=".as_ref()));
+        assert!(args.contains(&"status.submoduleSummary=false".as_ref()));
+        assert!(args.contains(&"core.hooksPath=/dev/null".as_ref()));
+        assert!(args.contains(&"core.attributesFile=/dev/null".as_ref()));
         assert_eq!(args.last(), Some(&"--version".as_ref()));
         let _ = fs::remove_dir_all(&dir);
     }

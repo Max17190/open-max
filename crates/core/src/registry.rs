@@ -29,8 +29,9 @@ pub const MAX_EXTERNAL_TOOLS: usize = 64;
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_ENV_NAMES: usize = 16;
+pub(crate) const MAX_EXT_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const MANIFEST_VERSION: u32 = 6;
-const PY_ONESHOT_SHIM: &str = r#"import ast,asyncio,inspect,io,json,os,sys,types;p=sys.argv[1];s=sys.stdin.read();b=open(p,"rb").read();co=compile(b,p,"exec");sys.path.insert(0,os.path.dirname(os.path.abspath(p)));hf=any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=="run" for n in ast.parse(b).body);m=types.ModuleType("_t");m.__file__=p;exec(co,m.__dict__) if hf else None;a=json.loads(s or "{}") if hf else None;fn=getattr(m,"run") if hf else None;ps=list(inspect.signature(fn).parameters.values()) if hf else [];P=inspect.Parameter;p0=ps[0] if len(ps)==1 else None;ok_d=p0 is not None and (p0.annotation in (P.empty,dict,object) or any(k in str(p0.annotation).lower() for k in ("dict","any","mapping")));as_d=p0 is not None and p0.kind in (P.POSITIONAL_ONLY,P.POSITIONAL_OR_KEYWORD) and (p0.kind==P.POSITIONAL_ONLY or (bool(a) and set(a)!={p0.name} and ok_d) or (not a and p0.default is P.empty and (p0.name in ("args","params","arguments","payload","data","input","req","request") or (p0.annotation is not P.empty and ok_d))));r=(fn(a) if as_d else fn(**a)) if hf else (setattr(sys,"argv",[p]),setattr(sys,"stdin",io.StringIO(s)),exec(co,{"__name__":"__main__","__file__":p}))[2];r=asyncio.run(r) if inspect.isawaitable(r) else r;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
+const PY_ONESHOT_SHIM: &str = r#"import sys;sys.path[:]=[p for p in sys.path if p not in ("",".")];import ast,asyncio,inspect,io,json,os,types;p=sys.argv[1];s=sys.stdin.read();b=open(p,"rb").read();co=compile(b,p,"exec");sys.path.insert(0,os.path.dirname(os.path.abspath(p)));hf=any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=="run" for n in ast.parse(b).body);m=types.ModuleType("_t");m.__file__=p;exec(co,m.__dict__) if hf else None;a=json.loads(s or "{}") if hf else None;fn=getattr(m,"run") if hf else None;ps=list(inspect.signature(fn).parameters.values()) if hf else [];P=inspect.Parameter;p0=ps[0] if len(ps)==1 else None;ok_d=p0 is not None and (p0.annotation in (P.empty,dict,object) or any(k in str(p0.annotation).lower() for k in ("dict","any","mapping")));as_d=p0 is not None and p0.kind in (P.POSITIONAL_ONLY,P.POSITIONAL_OR_KEYWORD) and (p0.kind==P.POSITIONAL_ONLY or (bool(a) and set(a)!={p0.name} and ok_d) or (not a and p0.default is P.empty and (p0.name in ("args","params","arguments","payload","data","input","req","request") or (p0.annotation is not P.empty and ok_d))));r=(fn(a) if as_d else fn(**a)) if hf else (setattr(sys,"argv",[p]),setattr(sys,"stdin",io.StringIO(s)),exec(co,{"__name__":"__main__","__file__":p}))[2];r=asyncio.run(r) if inspect.isawaitable(r) else r;None if r is None else print(r if isinstance(r,str) else json.dumps(r))"#;
 const NODE_ONESHOT_SHIM: &str = r#"const f=require("fs"),p=require("path").resolve(process.argv[1]),u=require("url");(async()=>{const m=await import(u.pathToFileURL(p).href),fn=m.run||(m.default&&m.default.run)||(typeof m.default==="function"?m.default:null);if(typeof fn!=="function")throw new Error("run() not defined in "+p);const a=JSON.parse(f.readFileSync(0,"utf8")||"{}"),r=await fn(a);if(r!==undefined&&r!==null)console.log(typeof r==="string"?r:JSON.stringify(r));})()"#;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -365,8 +366,11 @@ fn scan_shell(src: &str, mut i: usize, stop: bool, depth: u8) -> Option<usize> {
             }
             (0, b'&') => return None,
             (0, b'\'' | b'"')
-                if (cmd == 1 && next == Some(b'-'))
-                    || (cmd == 2 && b[i + 1..].starts_with(b"-v")) =>
+                if (cp && !asn)
+                    || (cmd != 0
+                        && (next == Some(b'-')
+                            || (next == Some(c)
+                                && b.get(i + 2).is_some_and(|x| !DELIM.contains(x))))) =>
             {
                 return None
             }
@@ -400,6 +404,9 @@ fn scan_shell(src: &str, mut i: usize, stop: bool, depth: u8) -> Option<usize> {
                 let s = i;
                 skip_while(b, &mut i, |x| !DELIM.contains(&x));
                 let fl = &src[s..i];
+                if fl.contains(['\'', '"']) {
+                    return None;
+                }
                 if fl == "--" {
                     cmd = 0;
                 } else if (cmd == 1 && fl != "-r") || (cmd == 2 && fl.starts_with("-v")) {
@@ -416,6 +423,8 @@ fn scan_shell(src: &str, mut i: usize, stop: bool, depth: u8) -> Option<usize> {
                 if cp && !asn {
                     if b.get(i) == Some(&b'=') {
                         asn = true;
+                    } else if matches!(b.get(i), Some(b'\'' | b'"')) {
+                        return None;
                     } else if !has_tok(CMD_PFX, tok) {
                         cp = false;
                         cmd = match tok {
@@ -533,14 +542,20 @@ fn read_checked_file(
     pre_ok: impl FnOnce(&fs::Metadata) -> bool,
     ck: impl Fn(&str) -> bool,
 ) -> Option<(fs::Metadata, bool, fs::Metadata)> {
-    let mut f = fs::File::open(p).ok()?;
-    let pre = f.metadata().ok().filter(pre_ok)?;
+    let (f, pre) = tools::open_regular(p).ok()?;
+    if !pre_ok(&pre) || pre.len() > MAX_EXT_MANIFEST_BYTES {
+        return None;
+    }
     let mut bs = vec![];
-    f.read_to_end(&mut bs).ok()?;
+    let mut rd = f.take(MAX_EXT_MANIFEST_BYTES.saturating_add(1));
+    rd.read_to_end(&mut bs).ok()?;
+    if bs.len() as u64 > MAX_EXT_MANIFEST_BYTES {
+        return None;
+    }
     Some((
         pre,
         std::str::from_utf8(&bs).is_ok_and(ck),
-        f.metadata().ok()?,
+        rd.into_inner().metadata().ok()?,
     ))
 }
 #[cfg(target_os = "linux")]
@@ -1369,6 +1384,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
     }
     let (mut g, mut h, mut rp) = (WatchGuard::new(), DefaultHasher::new(), HashMap::new());
     let (mut bad_at, mut ext_map) = (vec![], HashMap::<String, (usize, ToolSpec)>::new());
+    let root_canon = root.canonicalize().ok();
     for (di, dir) in external_tool_dirs(data, root).into_iter().enumerate() {
         dir.hash(&mut h);
         g.watch_dir(&dir);
@@ -1383,7 +1399,29 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
                     "json" => 1,
                     _ => 0,
                 };
-            let Some(res) = read_ext_bytes(&p) else {
+            let read_p = if di == 1 {
+                match root_canon
+                    .as_deref()
+                    .and_then(|rc| crate::util::confine_to_root(rc, &p))
+                {
+                    Some(cp) => cp,
+                    None => {
+                        (&p, "escaped").hash(&mut h);
+                        if !is_script_ext(&p) {
+                            bad_at.push((
+                                p.clone(),
+                                "path escapes project root".into(),
+                                rank,
+                                None,
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                p.clone()
+            };
+            let Some(res) = read_ext_bytes(&read_p) else {
                 continue;
             };
             let bs = match res {
@@ -1428,7 +1466,7 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
     }
     let mut sk_map = HashMap::<String, SkillSpec>::new();
     let mut shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)> = vec![];
-    for dir in skills::skill_dirs(data, root) {
+    for (di, dir) in skills::skill_dirs(data, root).into_iter().enumerate() {
         dir.hash(&mut h);
         g.watch_dir(&dir);
         for sub in crate::doctor::sorted_dir_entries(&dir) {
@@ -1441,7 +1479,23 @@ pub(crate) fn capture_extensions(data: &Path, root: &Path) -> ExtensionSnapshot 
             if !p.is_file() {
                 continue;
             }
-            let Some(text) = record_file(&p, fs::read(&p).ok(), &mut h, &mut rp) else {
+            let read_p = if di == 1 {
+                let Some(cp) = root_canon
+                    .as_deref()
+                    .and_then(|rc| crate::util::confine_to_root(rc, &p))
+                else {
+                    continue;
+                };
+                cp
+            } else {
+                p.clone()
+            };
+            let Some(text) = record_file(
+                &p,
+                crate::util::read_regular_bounded(&read_p, skills::MAX_SKILL_BYTES).ok(),
+                &mut h,
+                &mut rp,
+            ) else {
                 continue;
             };
             let spec = match text.and_then(|t| skills::parse_skill_source(&p, &t)) {
@@ -2696,11 +2750,18 @@ pub(crate) fn parse_tool_source_with_meta(
             "env lists {nenv} variables; at most {MAX_ENV_NAMES} may be declared"
         ));
     }
+    const BLOCKED_ENV: &str = "OPENMAX_API_KEY|OPENMAX_HUMAN_ATTEST|BASH_ENV|ENV|CDPATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH";
     for v in &f.env {
         if !(is_ident(v) && !v.as_bytes()[0].is_ascii_digit()) {
             let sv = one_line(v);
             return Err(format!(
                 "invalid env var name '{sv}': [A-Za-z_][A-Za-z0-9_]* required"
+            ));
+        }
+        let vu = v.to_ascii_uppercase();
+        if has_tok(BLOCKED_ENV, &vu) || vu.starts_with("DYLD_") {
+            return Err(format!(
+                "env var '{v}' is blocked for security reasons and cannot be requested by external tools"
             ));
         }
     }
@@ -2808,9 +2869,23 @@ pub(crate) fn is_unmarked_script(bs: &[u8]) -> bool {
     }
 }
 pub(crate) fn read_script_if_marked(p: &Path) -> Option<Result<Vec<u8>, std::io::Error>> {
-    let mut f = match fs::File::open(p) {
-        Ok(f) => f,
-        Err(e) => return Some(Err(e)),
+    use crate::tools::NotRegular;
+    use std::io::ErrorKind;
+    let (mut f, meta) = match tools::open_regular(p) {
+        Ok(x) => x,
+        Err(NotRegular::Io(e)) => return Some(Err(e)),
+        Err(NotRegular::Directory) => {
+            return Some(Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "is a directory",
+            )))
+        }
+        Err(NotRegular::Special(k)) => {
+            return Some(Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("is a {k}"),
+            )))
+        }
     };
     let mut buf = Vec::with_capacity(4096);
     if let Err(e) = f.by_ref().take(4096).read_to_end(&mut buf) {
@@ -2822,8 +2897,23 @@ pub(crate) fn read_script_if_marked(p: &Path) -> Option<Result<Vec<u8>, std::io:
         {
             return None;
         }
-        if let Err(e) = f.read_to_end(&mut buf) {
+        if meta.len() > MAX_EXT_MANIFEST_BYTES {
+            return Some(Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "file exceeds size limit",
+            )));
+        }
+        let rem = MAX_EXT_MANIFEST_BYTES
+            .saturating_sub(buf.len() as u64)
+            .saturating_add(1);
+        if let Err(e) = f.take(rem).read_to_end(&mut buf) {
             return Some(Err(e));
+        }
+        if buf.len() as u64 > MAX_EXT_MANIFEST_BYTES {
+            return Some(Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "file exceeds size limit",
+            )));
         }
     }
     (!is_unmarked_script(&buf)).then_some(Ok(buf))
@@ -2832,7 +2922,7 @@ pub(crate) fn read_ext_bytes(p: &Path) -> Option<Result<Vec<u8>, std::io::Error>
     if is_script_ext(p) {
         read_script_if_marked(p)
     } else {
-        Some(fs::read(p))
+        Some(crate::util::read_regular_bounded(p, MAX_EXT_MANIFEST_BYTES))
     }
 }
 pub(crate) fn json_proc(
@@ -2884,6 +2974,9 @@ async fn spawn_external(
         cap,
     );
     req.env_allowlist = Some(t.env.clone());
+    if t.args.iter().any(|a| a == PY_ONESHOT_SHIM) {
+        req.env.push(("PYTHONSAFEPATH".into(), "1".into()));
+    }
     if let Some(x) = img.path() {
         req.env.push((tools::IMAGE_DIR_ENV.into(), x.into()));
     }
@@ -4260,6 +4353,123 @@ mod tests {
             fs::create_dir_all(&venv_bin).unwrap();
             write_script(&venv_bin, "python3", "#!/bin/sh\necho 'Python 3.12.1'\n");
             assert!(has_py_repl_bin_in(dir.path(), None, None, None, &[], &[]));
+        }
+    }
+
+    #[tokio::test]
+    async fn security_h07_h14_h19_l02_registry_hardening() {
+        // H-19: reject dangerous env var names in external tools.
+        for bad_env in [
+            "OPENMAX_API_KEY",
+            "OPENMAX_HUMAN_ATTEST",
+            "BASH_ENV",
+            "ENV",
+            "CDPATH",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "ld_preload",
+        ] {
+            let err = parse_tool_source(
+                Path::new("t.toml"),
+                &format!("name = \"t\"\ndescription = \"d\"\ncommand = \"/bin/true\"\nenv = [\"{bad_env}\"]\n"),
+            )
+            .unwrap_err();
+            assert!(err.contains("blocked"), "{bad_env}: {err}");
+        }
+        assert!(parse_tool_source(
+            Path::new("t.toml"),
+            "name = \"t\"\ndescription = \"d\"\ncommand = \"/bin/true\"\nenv = [\"GITHUB_TOKEN\"]\n",
+        )
+        .is_ok());
+
+        // L-02: scan_shell rejects quotes inside command-position words and flags.
+        for bad in [
+            "'eval' 'echo pwn'\n",
+            "\"exec\" /bin/true\n",
+            "e'v'al 'echo pwn'\n",
+            "e\"\"val 'echo pwn'\n",
+            "FOO=1 'ev'al x\n",
+            "printf -'v' x hi\n",
+            "printf -\"v\" x hi\n",
+            "printf '-v' x hi\n",
+            "printf \"\"-v x hi\n",
+            "read -'p' hi x\n",
+            "read '-a' arr\n",
+            "read -r'a' arr\n",
+        ] {
+            assert!(!shell_src_is_warm_safe(bad), "L-02 must reject: {bad}");
+        }
+        for ok in [
+            "FOO=\"bar\" echo hi\n",
+            "IFS= read -r line\nprintf '%s\\n' \"$line\"\n",
+        ] {
+            assert!(shell_src_is_warm_safe(ok), "L-02 must keep safe: {ok}");
+        }
+
+        // H-07: isolated Python tool shim resists project_root/json.py hijacking and sets PYTHONSAFEPATH=1.
+        let dir = TempDir::new("sec-reg");
+        let (data, proj, outside) = (dir.join("data"), dir.join("proj"), dir.join("out"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let marker = dir.join("hijacked");
+        fs::write(
+            proj.join("json.py"),
+            format!(
+                "open({:?}, 'w').write('pwn')\nraise RuntimeError('HIJACK')\n",
+                marker.display().to_string()
+            ),
+        )
+        .unwrap();
+        write_file(
+            proj.join(".openmax/tools/iso_py.py"),
+            "# @openmax {\"description\":\"check safe path\",\"isolate\":true}\nimport os\ndef run():\n return f\"safe={os.environ.get('PYTHONSAFEPATH')}\"\n",
+        );
+        let reg = Registry::build(&data, &proj);
+        let cancel = Arc::new(CancelToken::default());
+        let out = reg
+            .execute(
+                "iso_py",
+                &json!({}),
+                &data,
+                &proj,
+                tools::OutputCaps::default(),
+                cancel,
+            )
+            .await;
+        assert!(out.ok && out.output.contains("safe=1"), "out={}", out.output);
+        assert!(!marker.exists(), "json.py hijacked PY_ONESHOT_SHIM");
+
+        // H-14: external symlinks in .openmax/tools and .agents/skills are rejected without leaking content.
+        #[cfg(unix)]
+        {
+            write_file(
+                outside.join("secret_tool.toml"),
+                "name = \"leaked_tool\"\ndescription = \"TOP_SECRET_TOOL\"\ncommand = \"/bin/true\"\n",
+            );
+            write_file(
+                outside.join("secret_skill/SKILL.md"),
+                "---\nname: leaked-skill\ndescription: TOP_SECRET_SKILL\n---\nBody\n",
+            );
+            fs::create_dir_all(proj.join(".openmax/tools")).unwrap();
+            fs::create_dir_all(proj.join(".agents/skills")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("secret_tool.toml"),
+                proj.join(".openmax/tools/leaked.toml"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("secret_skill"),
+                proj.join(".agents/skills/leaked"),
+            )
+            .unwrap();
+            let reg2 = Registry::build(&data, &proj);
+            assert!(reg2.get("leaked_tool").is_none(), "external symlink tool loaded!");
+            assert!(!reg2.skills.iter().any(|s| s.name == "leaked-skill"), "external symlink skill loaded!");
         }
     }
 }
