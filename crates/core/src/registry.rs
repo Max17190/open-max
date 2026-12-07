@@ -91,7 +91,7 @@ pub(crate) fn hash_val(x: impl Hash) -> u64 {
     x.hash(&mut h);
     h.finish()
 }
-fn is_id_byte(b: u8) -> bool {
+pub(crate) fn is_id_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 fn skip_while(b: &[u8], i: &mut usize, p: impl Fn(u8) -> bool) {
@@ -1250,7 +1250,7 @@ fn sort_cap<T>(xs: &mut Vec<T>, cap: usize, key: impl Fn(&T) -> &str) -> usize {
     xs.truncate(cap);
     om
 }
-fn is_python3_bin(p: &Path) -> bool {
+pub(crate) fn is_python3_bin(p: &Path) -> bool {
     for i in 0..4 {
         match std::process::Command::new(p)
             .arg("--version")

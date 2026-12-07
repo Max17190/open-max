@@ -334,10 +334,7 @@ fn has_root_file(root: &Path, scan: Option<&RootScan>, name: &str) -> bool {
 const MAX_BIN_HINT_BYTES: usize = 64;
 type ManifestInfo = (Option<String>, Option<&'static str>);
 const EXTRA_ENVS: [&str; 5] = ["uv", "poetry", "conda", "pyenv", "ninja"];
-fn parse_cgroup_memory_max_mib(raw: &str) -> Option<u64> {
-    let bytes: u64 = raw.trim().parse().ok()?;
-    (bytes > 0 && bytes < (1u64 << 60)).then_some((bytes / (1024 * 1024)).max(1))
-}
+use crate::util::parse_cgroup_memory_max_mib;
 fn parse_cgroup_cpu_max(raw: &str) -> Option<usize> {
     let mut it = raw.split_whitespace();
     let (quota, period): (u64, u64) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);

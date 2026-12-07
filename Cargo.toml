@@ -61,15 +61,11 @@ aarch64-apple-darwin = "macos-15"
 lto = "fat"
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package]
-serde_json.opt-level = 3
-similar.opt-level = 3
 memchr.opt-level = 3
-ring.opt-level = 3
 ratatui-core.opt-level = 3
-hashbrown.opt-level = 3
 unicode-width.opt-level = 3
 
 [profile.dist]

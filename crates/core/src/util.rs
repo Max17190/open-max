@@ -53,30 +53,31 @@ fn ansi_escape_len(s: &[u8]) -> Option<usize> {
         _ => None,
     }
 }
-/// Strips ANSI CSI/OSC/charset escapes with a `memchr(0x1b)` zero-alloc fast path.
+/// Strips ANSI CSI/OSC/charset escapes to a fixpoint with a `memchr(0x1b)` zero-alloc fast path.
 pub fn strip_ansi(s: &str) -> Cow<'_, str> {
-    let b = s.as_bytes();
-    let Some(mut at) = memchr::memchr(0x1b, b) else {
-        return Cow::Borrowed(s);
-    };
-    let (mut out, mut kept) = (String::new(), 0);
+    let mut cur = Cow::Borrowed(s);
     loop {
-        if let Some(n) = ansi_escape_len(&b[at..]) {
-            out.push_str(&s[kept..at]);
-            (at, kept) = (at + n, at + n);
-        } else {
-            at += 1;
+        let b = cur.as_bytes();
+        let Some(mut at) = memchr::memchr(0x1b, b) else { return cur };
+        let (mut out, mut kept) = (String::new(), 0);
+        loop {
+            if let Some(n) = ansi_escape_len(&b[at..]) {
+                out.push_str(&cur[kept..at]);
+                (at, kept) = (at + n, at + n);
+            } else {
+                at += 1;
+            }
+            let Some(rel) = memchr::memchr(0x1b, &b[at..]) else { break };
+            at += rel;
         }
-        let Some(rel) = memchr::memchr(0x1b, &b[at..]) else {
-            break;
-        };
-        at += rel;
+        if kept == 0 { return cur; }
+        out.push_str(&cur[kept..]);
+        cur = Cow::Owned(out);
     }
-    if kept == 0 {
-        return Cow::Borrowed(s);
-    }
-    out.push_str(&s[kept..]);
-    Cow::Owned(out)
+}
+pub(crate) fn parse_cgroup_memory_max_mib(raw: &str) -> Option<u64> {
+    let bytes: u64 = raw.trim().parse().ok()?;
+    (bytes > 0 && bytes < (1u64 << 60)).then_some((bytes / (1024 * 1024)).max(1))
 }
 pub fn truncate_bytes(s: &str, max: usize) -> &str {
     &s[..crate::text::floor_char_boundary(s, max)]

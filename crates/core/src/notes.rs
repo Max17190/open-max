@@ -1943,8 +1943,24 @@ pub(crate) fn is_pure_file_write_cmd(cmd: &str) -> bool {
         .filter(|s| !s.is_empty());
     it.next().is_some_and(ok) && it.all(ok)
 }
+fn has_heredoc(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.match_indices("<<").any(|(i, _)| {
+        b.get(i + 2) != Some(&b'<') && (i == 0 || b[i - 1] != b'<')
+    })
+}
+fn is_scratch_script_write(raw: &str) -> bool {
+    let (mut any, mut ok) = (false, true);
+    is_pure_file_write_cmd(raw)
+        && scan_file_redirs(raw, |tok| {
+            let t = tok.trim_matches(['\'', '"']);
+            (any, ok) = (true, ok && !t.contains("..") && (is_scratch(t) || t.starts_with("/tmp/")));
+        })
+        && any
+        && ok
+}
 fn is_inline_python_edit(raw: &str, r: &[&str]) -> bool {
-    let false = raw.contains("<<") else {
+    let false = has_heredoc(raw) else {
         return true;
     };
     let mut it = r.iter();
@@ -2037,7 +2053,10 @@ fn scan_verify_segs<'a>(segs: &Segs<'a>, end: usize, probe: bool) -> ScanOut<'a>
                         (semi, rc, work) = (false, None, false);
                     } else if semi {
                         (rc.is_some() && is_triv(core)).then_some(())?;
-                    } else if !is_triv(core) && !has_tok(SH_SETUP, w) {
+                    } else if !is_triv(core)
+                        && !has_tok(SH_SETUP, w)
+                        && !is_scratch_script_write(seg)
+                    {
                         (!(probe && discards_stderr(seg))).then_some(())?;
                         work = true;
                     }
@@ -2115,9 +2134,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
 fn output_is_truncated(o: &str) -> bool {
     has_sub(o, "[middle of output truncated|[start of output truncated|[output truncated|[openmax: output truncated]| bytes omitted …]")
 }
-fn is_id_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+use crate::registry::is_id_byte;
 fn decode_probe_arg(arg: &str, rc: Opt<&str>, po: bool) -> Opt<(String, bool, bool)> {
     let pvar = |s: &str| -> Opt<usize> {
         if let Some(r) = rc {
@@ -2224,32 +2241,49 @@ fn extract_probe_tag(seg: &str, rc: Opt<&str>, po: bool) -> Os {
 pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt<bool> {
     let segs = split_shell_segments(cmd);
     let ne = |(s, _): &(&str, ShellOp)| !s.trim().is_empty();
-    let last = segs.iter().rposition(ne)?;
-    let prev = segs[..last].iter().rposition(ne)?;
-    let (ls, bg) = (segs[last].0, segs.iter().any(|(_, op)| *op == ShellOp::Bg));
-    let ok_s = matches!(segs[prev].1, ShellOp::Semi | ShellOp::Newline);
-    (!bg && !has_file_redir(ls) && !ls.contains("<<") && ok_s).then_some(())?;
-    let (work, semi, rc, pm) = scan_verify_segs(&segs, last, true)?;
-    let tag = (work && semi)
-        .then(|| extract_probe_tag(ls, rc, pm))
-        .flatten()?;
-    let tail = last_ne(output);
-    let (ob, id0) = (tail.as_bytes(), is_id_byte(tag.as_bytes()[0]));
-    let (mut found, mut all0, mut pos) = (false, true, 0);
-    while let Some(off) = tail[pos..].find(&tag) {
-        let p = pos + off;
-        pos = p + tag.len();
-        let rest = &tail[pos..];
-        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let ok_l = !(id0 && p > 0 && is_id_byte(ob[p - 1]));
-        let ok_r = n > 0 && rest.as_bytes().get(n).is_none_or(|&b| !is_id_byte(b));
-        if ok_l && ok_r {
-            (found, all0) = (true, all0 && &rest[..n] == "0");
+    let last = segs.iter().rposition(ne).filter(|_| segs.iter().all(|(_, o)| *o != ShellOp::Bg))?;
+    let probe_at = |idx: usize| -> Opt<String> {
+        let prev = segs[..idx].iter().rposition(ne)?;
+        let ps = segs[idx].0;
+        let ok_s = matches!(segs[prev].1, ShellOp::Semi | ShellOp::Newline);
+        (!has_file_redir(ps) && !has_heredoc(ps) && ok_s).then_some(())?;
+        let (work, semi, rc, pm) = scan_verify_segs(&segs, idx, true)?;
+        (work && semi).then(|| extract_probe_tag(ps, rc, pm)).flatten()
+    };
+    let (probe_idx, tag) = probe_at(last).map(|t| (last, t)).or_else(|| {
+        (1..last).rev().find_map(|i| {
+            let ok = ne(&segs[i]) && matches!(segs[i].1, ShellOp::Semi | ShellOp::Newline | ShellOp::And);
+            let t = ok.then(|| probe_at(i)).flatten()?;
+            let tail = &segs[i + 1..];
+            scan_verify_segs(tail, tail.len(), false).filter(|x| x.2.is_none()).map(|_| (i, t))
+        })
+    })?;
+    let (id0, mut saw0, mut saw_nz) = (is_id_byte(tag.as_bytes()[0]), false, false);
+    if probe_idx == last {
+        let line = last_ne(output);
+        let (ob, mut pos) = (line.as_bytes(), 0);
+        while let Some(off) = line[pos..].find(&tag) {
+            let p = pos + off;
+            pos = p + tag.len();
+            let rest = &line[pos..];
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let ok_l = !(id0 && p > 0 && is_id_byte(ob[p - 1]));
+            let ok_r = n > 0 && rest.as_bytes().get(n).is_none_or(|&b| !is_id_byte(b));
+            if ok_l && ok_r {
+                if &rest[..n] == "0" { saw0 = true; } else { saw_nz = true; }
+            }
         }
+    } else {
+        for r in output.lines().filter_map(|l| l.trim().strip_prefix(&tag)) {
+            if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) {
+                if r == "0" { saw0 = true; } else { saw_nz = true; }
+            }
+        }
+        if saw0 && saw_nz { return None; }
     }
-    found.then_some(())?;
+    (saw0 || saw_nz).then_some(())?;
     let ok = !truncated && !has_unhandled_crash_output(output);
-    (!all0).then_some(false).or_else(|| ok.then_some(true))
+    saw_nz.then_some(false).or_else(|| ok.then_some(true))
 }
 fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
     const CV: &str = "--features|--target|--target-dir|--manifest-path|--profile|--jobs|-j|--color|--format|--test-threads";
@@ -3317,7 +3351,7 @@ impl<'a> ClosingCheck<'a> {
                 && !is_recall_only_cmd(c)
                 && !is_bash_file_edit(c)
                 && (!has_file_redir(raw) || is_art_redir_v(raw.trim()))
-                && !raw.contains("<<")
+                && !has_heredoc(raw)
                 && !has_tok(
                     "cd|export|set|unset|shopt|umask|local|readonly|true|:|mkdir|rm|chmod|touch|ln",
                     w,
@@ -3341,10 +3375,11 @@ impl<'a> ClosingCheck<'a> {
             });
         let bld = !is_py && was_dirty && (segs.iter().all(b_seg) || (b_bin && !has_post_exec));
         let pure_redir = !is_py
-            && (cmd.contains("<<")
-                || segs
-                    .iter()
-                    .any(|(s, _)| has_file_redir(s) && !is_art_redir_v(s.trim())));
+            && segs.iter().enumerate().any(|(idx, (s, _))| {
+                !is_scratch_script_write(s)
+                    && ((has_heredoc(s) && !is_ro_verify_heredoc(&cmd, idx, &segs))
+                        || (has_file_redir(s) && !is_art_redir_v(s.trim())))
+            });
         let non_triv = !trv && !pure_wr && !rec;
         let art_ok = clean
             && !bld
@@ -3546,30 +3581,22 @@ fn heredoc_body_for_seg<'a>(cmd: &'a str, idx: usize, segs: &[(&str, ShellOp)]) 
     Some(&gap[nl + 1..])
 }
 fn has_quoted_write_mode(body: &str) -> bool {
-    let b = body.as_bytes();
-    let mut i = 0;
+    let (b, mut i) = (body.as_bytes(), 0);
     while i < b.len() {
         let q = b[i];
-        if q == b'\'' || q == b'"' {
-            let start = i + 1;
-            let mut j = start;
-            while j < b.len() && j - start <= 4 && b[j] != q && b[j] != b'\n' && b[j] != b'\\' {
-                j += 1;
+        i += 1;
+        if q != b'\'' && q != b'"' {
+            continue;
+        }
+        let s = i;
+        while i < b.len() && i - s <= 4 && !matches!(b[i], b'\n' | b'\\') && b[i] != q {
+            i += 1;
+        }
+        if i < b.len() && b[i] == q && i > s {
+            let tok = &b[s..i];
+            if tok.iter().all(|c| b"rwaxbt+U".contains(c)) && tok.iter().any(|c| b"wax+".contains(c)) {
+                return true;
             }
-            if j < b.len() && b[j] == q && j > start {
-                let tok = &b[start..j];
-                let all_mode = tok
-                    .iter()
-                    .all(|c| matches!(c, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'+' | b'U'));
-                let has_wr = tok
-                    .iter()
-                    .any(|c| matches!(c, b'w' | b'a' | b'x' | b'+'));
-                if all_mode && has_wr {
-                    return true;
-                }
-            }
-            i = j + 1;
-        } else {
             i += 1;
         }
     }
@@ -3577,63 +3604,13 @@ fn has_quoted_write_mode(body: &str) -> bool {
 }
 fn is_ro_verify_heredoc(cmd: &str, idx: usize, segs: &[(&str, ShellOp)]) -> bool {
     const INTERP: &str = "python|python3|node|ruby|perl|php|Rscript|julia";
-    const WR_HINTS: &[&str] = &[
-        ".write(",
-        ".writelines(",
-        ".write_text(",
-        ".write_bytes(",
-        ".truncate(",
-        ".touch(",
-        ".mkdir(",
-        ".unlink(",
-        ".rmdir(",
-        "writeFile",
-        "appendFile",
-        "write_file",
-        "shutil.",
-        "os.open(",
-        "os.replace",
-        "os.rename",
-        "os.remove",
-        "os.unlink",
-        "os.chmod",
-        "os.mkdir",
-        "os.makedirs",
-        "os.rmdir",
-        "os.symlink",
-        "os.link",
-        "os.system",
-        "os.popen",
-        "subprocess.",
-        "Path.write",
-        "File.write",
-        "File.open",
-        "File.delete",
-        "IO.write",
-        "file_put_contents",
-        "fwrite",
-        "np.save",
-        "torch.save",
-        "savefig(",
-        "pickle.dump",
-        "json.dump(",
-        ".to_csv(",
-        ".to_json(",
-        ".to_parquet(",
-    ];
+    const WR_HINTS: &str = ".write(|.writelines(|.write_text(|.write_bytes(|.truncate(|.touch(|.mkdir(|.unlink(|.rmdir(|writeFile|appendFile|write_file|shutil.|os.open(|os.replace|os.rename|os.remove|os.unlink|os.chmod|os.mkdir|os.makedirs|os.rmdir|os.symlink|os.link|os.system|os.popen|subprocess.|Path.write|File.write|File.open|File.delete|IO.write|file_put_contents|fwrite|np.save|torch.save|savefig(|pickle.dump|json.dump(|.to_csv(|.to_json(|.to_parquet(";
     let raw = segs[idx].0;
-    if !raw.contains("<<") || has_file_redir(raw) {
+    if !has_heredoc(raw) || has_file_redir(raw) || !has_tok(INTERP, cmd_head(clean_seg(raw)).0) {
         return false;
     }
-    let (w, _) = cmd_head(clean_seg(raw));
-    if !has_tok(INTERP, w) {
-        return false;
-    }
-    heredoc_body_for_seg(cmd, idx, segs).is_some_and(|body| {
-        !body.trim().is_empty()
-            && !has_quoted_write_mode(body)
-            && !WR_HINTS.iter().any(|h| body.contains(h))
-    })
+    heredoc_body_for_seg(cmd, idx, segs)
+        .is_some_and(|b| !b.trim().is_empty() && !has_quoted_write_mode(b) && !has_sub(b, WR_HINTS))
 }
 fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
     const RO: &str = "echo|printf|ls|wc|cat|head|tail|stat|file|pwd|nl|du|df|od|xxd|hexdump|ldd|readelf|objdump|nm|strings|size";
@@ -3648,7 +3625,10 @@ fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
             has_tok(RO, w) || (has_tok(HSH, w) && !a.iter().any(|&x| matches!(x, "-c" | "--check")))
         };
         t.is_empty()
-            || (!has_file_redir(raw) && !has_sub(raw, "$(|`|<<|<(") && (is_triv(t) || ok_w()))
+            || (!has_file_redir(raw)
+                && !has_heredoc(raw)
+                && !has_sub(raw, "$(|`|<(")
+                && (is_triv(t) || ok_w()))
     };
     let orig_end = segs.len()
         - segs
@@ -3685,7 +3665,10 @@ fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
         let has_wk = segs[..=i].iter().any(|(s, _)| {
             let w = cmd_head(clean_seg(s)).0;
             !w.is_empty() && !has_tok(NON_WK, w)
-        });
+        }) || ((i + 1..end).any(|idx| is_ro_verify_heredoc(cmd, idx, segs))
+            && segs[..=i]
+                .iter()
+                .all(|(s, op)| !matches!(op, ShellOp::Or | ShellOp::Bg) && !is_mut(s.trim())));
         let ops_ok = r[..r.len().saturating_sub(1)]
             .iter()
             .all(|(_, op)| !matches!(op, ShellOp::Or | ShellOp::Bg));
@@ -3694,7 +3677,7 @@ fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
                 let s = segs[idx].0;
                 let ro_hd = is_ro_verify_heredoc(cmd, idx, segs);
                 let redir_ok = ro_hd || !has_file_redir(s) || is_art_redir_v(s.trim());
-                let hd_ok = ro_hd || !s.contains("<<");
+                let hd_ok = ro_hd || !has_heredoc(s);
                 redir_ok && hd_ok && (ro_hd || !is_mut(s.trim()))
             });
         let any_v = (i + 1..end).any(|idx| {
@@ -3712,46 +3695,34 @@ fn has_trailing_verify(cmd: &str, segs: &[(&str, ShellOp)]) -> bool {
         }
     }
     if end > 0 && end < orig_end {
-        let pre_setup_only = segs[..end - 1].iter().all(|(s, op)| {
+        let pre_ok = segs[..end - 1].iter().all(|(s, op)| {
             let c = clean_seg(s);
-            let w = cmd_head(c).0;
             !matches!(op, ShellOp::Or | ShellOp::Bg)
-                && (c.is_empty() || (!has_file_redir(s) && !s.contains("<<") && has_tok(NON_WK, w)))
+                && (c.is_empty()
+                    || (!has_file_redir(s) && !has_heredoc(s) && has_tok(NON_WK, cmd_head(c).0)))
         });
         let wr = segs[end - 1].0;
-        let wr_w = cmd_head(clean_seg(wr)).0;
-        if pre_setup_only && has_tok("echo|printf|cat", wr_w) {
-            let mut targets = Vec::new();
-            let mut all_non_code = true;
-            let any_redir = scan_file_redirs(wr, |tok| {
-                let ok = !tok.is_empty()
-                    && !tok.starts_with(['&', '$', '('])
-                    && !is_code_path(Path::new(tok));
-                all_non_code &= ok;
-                if ok {
-                    targets.push(tok.to_owned());
-                }
+        if pre_ok && has_tok("echo|printf|cat", cmd_head(clean_seg(wr)).0) {
+            let (mut targets, mut non_code) = (Vec::new(), true);
+            let any = scan_file_redirs(wr, |t| {
+                let ok = !t.is_empty() && !t.starts_with(['&', '$', '(']) && !is_code_path(Path::new(t));
+                non_code &= ok;
+                if ok { targets.push(t.to_owned()); }
             });
-            if any_redir && all_non_code && !targets.is_empty() {
-                fn norm(s: &str) -> &str {
-                    let u = s.trim_matches(['\'', '"']);
-                    u.strip_prefix("./").unwrap_or(u)
-                }
-                let inspected = |tgt: &str| {
-                    let nt = norm(tgt);
-                    segs[end..orig_end].iter().any(|(s, _)| {
-                        let ws = shell_words(clean_seg(s));
-                        let (w, a) = seg_cmd_slice(&ws);
-                        has_tok("cat|head|tail|wc", w)
-                            && a.iter().any(|&arg| {
-                                let arg = arg.strip_prefix('<').unwrap_or(arg);
-                                norm(arg) == nt
-                            })
-                    })
-                };
-                if targets.iter().all(|t| inspected(t)) {
-                    return true;
-                }
+            fn norm(s: &str) -> &str {
+                let u = s.trim_matches(['\'', '"']);
+                u.strip_prefix("./").unwrap_or(u)
+            }
+            let seen = |tgt: &str| {
+                let nt = norm(tgt);
+                segs[end..orig_end].iter().any(|(s, _)| {
+                    let ws = shell_words(clean_seg(s));
+                    let (w, a) = seg_cmd_slice(&ws);
+                    has_tok("cat|head|tail|wc", w) && a.iter().any(|&x| norm(x.strip_prefix('<').unwrap_or(x)) == nt)
+                })
+            };
+            if any && non_code && !targets.is_empty() && targets.iter().all(|t| seen(t)) {
+                return true;
             }
         }
     }
@@ -4163,161 +4134,88 @@ fn valid_tool_call_lead(p: &str, body: &str, inline: bool) -> bool {
     p.is_empty() || (lead && !p.contains("```") && !p.contains("~~~") && !ex)
 }
 fn coerce_xml_args(args: &mut Val, entry: &Val) {
-    let (Some(m), Some(props)) = (
-        args.as_object_mut(),
-        entry["function"]["parameters"]["properties"].as_object(),
-    ) else {
+    let (Some(m), Some(props)) = (args.as_object_mut(), entry["function"]["parameters"]["properties"].as_object()) else {
         return;
     };
     for (k, v) in m.iter_mut() {
-        let (Some(s), Some(spec)) = (v.as_str().map(str::trim), props.get(k)) else {
-            continue;
-        };
-        let has = |t| {
-            spec["type"].as_str() == Some(t)
-                || spec["type"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t)))
-        };
-        if has("string") {
-            continue;
-        }
-        let parsed = [
-            has("object").then(|| crate::tools::parse_tool_args(s).ok().filter(Val::is_object)),
-            has("array").then(|| serde_json::from_str::<Val>(s).ok().filter(Val::is_array)),
-            has("integer").then(|| s.parse::<i64>().ok().map(Into::into)),
-            has("number")
-                .then(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Val::Number)),
-            has("boolean").then(|| s.to_ascii_lowercase().parse::<bool>().ok().map(Val::Bool)),
-            (has("null") && s == "null").then_some(Some(Val::Null)),
-        ];
-        if let Some(val) = parsed.into_iter().flatten().flatten().next() {
-            *v = val;
-        }
+        let (Some(s), Some(spec)) = (v.as_str().map(str::trim), props.get(k)) else { continue };
+        let has = |t| spec["type"].as_str() == Some(t) || spec["type"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t)));
+        if has("string") { continue; }
+        let val = has("object").then(|| crate::tools::parse_tool_args(s).ok().filter(Val::is_object)).flatten()
+            .or_else(|| has("array").then(|| serde_json::from_str::<Val>(s).ok().filter(Val::is_array)).flatten())
+            .or_else(|| has("integer").then(|| s.parse::<i64>().ok().map(Into::into)).flatten())
+            .or_else(|| has("number").then(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Val::Number)).flatten())
+            .or_else(|| has("boolean").then(|| s.to_ascii_lowercase().parse::<bool>().ok().map(Val::Bool)).flatten())
+            .or_else(|| (has("null") && s == "null").then_some(Val::Null));
+        if let Some(val) = val { *v = val; }
     }
 }
 fn parse_xml_tool_call(body: &str) -> Opt<(String, Val)> {
-    let rest = body.strip_prefix("<function=")?;
-    let (raw_name, mut after) = rest.split_once('>')?;
+    let (raw_name, mut cur) = body.strip_prefix("<function=")?.split_once('>')?;
     let name = raw_name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if let Some((inner, trailing)) = after.rsplit_once("</function>") {
-        if !trailing.trim().is_empty() {
-            return None;
-        }
-        after = inner;
+    (!name.is_empty()).then_some(())?;
+    if let Some((inner, trailing)) = cur.rsplit_once("</function>") {
+        trailing.trim().is_empty().then_some(())?;
+        cur = inner;
     }
     let mut map = serde_json::Map::new();
-    let mut cur = after;
-    while let Some(idx) = cur.find("<parameter=") {
-        if !cur[..idx].trim().is_empty() {
-            return None;
-        }
-        let after_tag = &cur[idx + "<parameter=".len()..];
-        let (k, val_rest) = after_tag.split_once('>')?;
+    while let Some((pre, rest)) = cur.split_once("<parameter=") {
+        pre.trim().is_empty().then_some(())?;
+        let (k, val_rest) = rest.split_once('>')?;
         let (raw_val, next) = val_rest.split_once("</parameter>")?;
         let key = k.trim();
-        if key.is_empty() {
-            return None;
-        }
+        (!key.is_empty()).then_some(())?;
         let val = if raw_val.contains('\n') {
-            let s = raw_val
-                .strip_prefix("\r\n")
-                .or_else(|| raw_val.strip_prefix('\n'))
-                .unwrap_or(raw_val);
-            s.strip_suffix("\r\n")
-                .or_else(|| s.strip_suffix('\n'))
-                .unwrap_or(s)
+            let s = raw_val.strip_prefix("\r\n").or_else(|| raw_val.strip_prefix('\n')).unwrap_or(raw_val);
+            s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
         } else {
             raw_val.trim()
         };
-        map.insert(key.to_string(), Val::String(val.to_string()));
+        map.insert(key.into(), Val::String(val.into()));
         cur = next;
     }
-    if !cur.trim().is_empty() {
-        return None;
-    }
-    Some((name.to_string(), Val::Object(map)))
+    cur.trim().is_empty().then(|| (name.into(), Val::Object(map)))
 }
 fn parse_json_tool_call(body: &str) -> Opt<(String, Val)> {
     let v = crate::tools::parse_tool_args(body).ok()?;
     let m = v.as_object()?;
     let name = m.get("name")?.as_str()?.trim();
-    if name.is_empty() {
-        return None;
-    }
     let args = match m.get("arguments").or_else(|| m.get("parameters")) {
         Some(Val::Object(o)) => Val::Object(o.clone()),
-        Some(Val::String(s)) => crate::tools::parse_tool_args(s)
-            .ok()
-            .filter(Val::is_object)?,
-        None => Val::Object(serde_json::Map::new()),
+        Some(Val::String(s)) => crate::tools::parse_tool_args(s).ok().filter(Val::is_object)?,
+        None => Val::Object(Default::default()),
         _ => return None,
     };
-    Some((name.to_string(), args))
+    (!name.is_empty()).then(|| (name.into(), args))
 }
 #[cold]
-pub(crate) fn extract_text_tool_calls(
-    text: &str,
-    schemas: &Val,
-) -> Opt<(String, Vec<crate::types::ToolCall>)> {
+pub(crate) fn extract_text_tool_calls(text: &str, schemas: &Val) -> Opt<(String, Vec<crate::types::ToolCall>)> {
     let trimmed = text.trim();
-    if !trimmed.ends_with("</tool_call>") {
-        return None;
-    }
-    let entries = schemas.as_array()?;
-    if entries.is_empty() {
-        return None;
-    }
+    let entries = schemas.as_array().filter(|e| !e.is_empty() && trimmed.ends_with("</tool_call>"))?;
     let (lead, after_first) = trimmed.split_once("<tool_call>")?;
-    if !valid_tool_call_lead(lead, after_first, true) {
-        return None;
-    }
+    valid_tool_call_lead(lead, after_first, true).then_some(())?;
     let find_entry = |name: &str| entries.iter().find(|e| crate::registry::entry_name(e) == name);
-    let mut cur = &trimmed[lead.len()..];
-    let mut out = Vec::new();
+    let (mut cur, mut out) = (&trimmed[lead.len()..], Vec::new());
     while !cur.is_empty() {
-        if out.len() >= crate::client::MAX_TOOL_CALLS {
-            return None;
-        }
-        cur = cur.trim_start();
-        let rest = cur.strip_prefix("<tool_call>")?;
-        let (body, tail) = rest.split_once("</tool_call>")?;
+        (out.len() < crate::client::MAX_TOOL_CALLS).then_some(())?;
+        let (body, tail) = cur.trim_start().strip_prefix("<tool_call>")?.split_once("</tool_call>")?;
         let b = body.trim();
-        let (is_xml, raw_name, mut args) = if b.starts_with("<function=") {
-            let (n, a) = parse_xml_tool_call(b)?;
-            (true, n, a)
+        let (is_xml, (raw_name, mut args)) = if b.starts_with("<function=") {
+            (true, parse_xml_tool_call(b)?)
         } else if b.starts_with('{') {
-            let (n, a) = parse_json_tool_call(b)?;
-            (false, n, a)
+            (false, parse_json_tool_call(b)?)
         } else {
             return None;
         };
-        let keep = !crate::tools::TOOL_NAMES.contains(&raw_name.as_str())
-            && find_entry(&raw_name).is_some();
-        let canon = if keep {
-            raw_name
-        } else {
-            crate::tools::repair_tool_call(&raw_name, &mut args).into_owned()
-        };
+        let keep = !crate::tools::TOOL_NAMES.contains(&raw_name.as_str()) && find_entry(&raw_name).is_some();
+        let canon = if keep { raw_name } else { crate::tools::repair_tool_call(&raw_name, &mut args).into_owned() };
         let entry = find_entry(&canon)?;
-        if is_xml {
-            coerce_xml_args(&mut args, entry);
-        }
-        out.push(crate::types::ToolCall {
-            id: format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-            kind: "function".into(),
-            function: crate::types::ToolCallFunction {
-                name: canon,
-                arguments: args.to_string(),
-            },
-            extra_content: None,
-        });
+        if is_xml { coerce_xml_args(&mut args, entry); }
+        let id = format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        out.push(crate::client::make_tool_call(id, canon, args.to_string(), None));
         cur = tail.trim_start();
     }
-    (!out.is_empty()).then(|| (lead.trim_end().to_string(), out))
+    (!out.is_empty()).then(|| (lead.trim_end().into(), out))
 }
 #[cold]
 pub(crate) fn written_call_recovery(text: &str, schemas: &Val) -> Opt<String> {
@@ -8157,5 +8055,39 @@ mod tests {
             crate::client::MAX_TOOL_CALLS
         );
         assert!(extract_text_tool_calls(&one.repeat(crate::client::MAX_TOOL_CALLS + 1), &schemas).is_none());
+    }
+
+    #[test]
+    fn v22_here_string_scratch_script_ro_heredoc_and_probe_suffix() {
+        // 1. has_heredoc skips bash here-string <<< while catching << and <<-.
+        assert!(!has_heredoc(r#"grep -c "${FU:39}" <<<"$S""#));
+        assert!(has_heredoc("cat <<'EOF'\nhi\nEOF"));
+        assert!(has_heredoc("python3 - <<-EOF\nprint(1)\nEOF"));
+
+        // 2. Scratch-script setup before bash run is clean (not masked); workspace write stays masked.
+        let scratch_v = "cd /app && cat > /tmp/openmax-scratch/final.sh <<'EOF'\nset -e\necho ok\nEOF\nbash /tmp/openmax-scratch/final.sh";
+        assert!(!is_masked_verify_cmd(scratch_v), "scratch script + bash must be clean");
+        assert!(is_masked_verify_cmd("cat > /app/a.py <<'EOF'\nx=1\nEOF\npytest"));
+        assert!(is_masked_verify_cmd("pytest\ncat > /tmp/openmax-scratch/log.txt <<'EOF'\nok\nEOF"));
+
+        // 3. Standalone cd && ro python3 verify heredoc passes has_trailing_verify; write heredoc does not.
+        let ro_hd = "cd /app && python3 - <<'EOF'\nimport math\nassert math.sqrt(4) == 2\nEOF";
+        assert!(has_trailing_verify(ro_hd, &split_shell_segments(ro_hd)));
+        let wr_hd = "cd /app && python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF";
+        assert!(!has_trailing_verify(wr_hd, &split_shell_segments(wr_hd)));
+
+        // 4. verify_exit_probe allows clean unmasked verification suffix while ignoring log-embedded tags & flagging ambiguity.
+        let vim_cmd = r#"cd /tmp/openmax-scratch && cp /app/input.csv t.csv && time vim -Nu NONE -n -Es t.csv -S /app/apply_macros.vim; echo "exit=$?"; cmp t.csv /app/expected.csv && echo MATCH"#;
+        assert_eq!(verify_exit_probe(vim_cmd, "exit=0\nMATCH\n", false), Some(true));
+        assert_eq!(verify_exit_probe(vim_cmd, "exit=1\nMATCH\n", false), Some(false));
+        let log_cmd = r#"pytest; echo "exit=$?"; cat /tmp/test.log"#;
+        assert_eq!(verify_exit_probe(log_cmd, "exit=0\nchild exit=1\n", false), Some(true));
+        assert_eq!(verify_exit_probe(log_cmd, "exit=0\nexit=1\n", false), None);
+        assert_eq!(verify_exit_probe(log_cmd, "exit=1\nok\n", false), Some(false));
+        assert_eq!(
+            verify_exit_probe(r#"pytest; echo "exit=$?"; pytest; echo ok"#, "exit=0\nok\n", false),
+            None,
+            "masked suffix after probe must stay rejected"
+        );
     }
 }

@@ -657,7 +657,7 @@ impl StreamState {
         data: &[u8],
         finder: &memchr::memmem::Finder<'_>,
         r: &mut CompletionResult,
-        on: &mut impl FnMut(StreamDelta),
+        on: &mut dyn FnMut(StreamDelta),
         p: &mut bool,
     ) -> Result<bool, String> {
         let (idx, kind, val) = if let Some((i, k, v)) = fast_anth_delta(data) {
@@ -712,7 +712,7 @@ impl StreamState {
         &mut self,
         event: &mut Value,
         reply: &mut CompletionResult,
-        on_delta: &mut impl FnMut(StreamDelta),
+        on_delta: &mut dyn FnMut(StreamDelta),
         partial: &mut bool,
     ) -> Result<(), String> {
         match event["type"].as_str() {
@@ -833,7 +833,7 @@ pub(super) async fn read(
     cancelled: &CancelToken,
     idle: Duration,
     prefix: Option<&ring::digest::Digest>,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut (dyn FnMut(StreamDelta) + Send),
     partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
     let req_id = header_str(&resp, "request-id").map(str::to_owned);
@@ -900,7 +900,8 @@ pub(super) async fn read(
     let finder =
         DELTA_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"\"content_block_delta\""));
     let mut st = StreamState::default();
-    let on_ev = |data: &[u8], reply: &mut CompletionResult, _: &mut SseCtrl| {
+    let (mut reply, unf) = {
+        let mut on_ev = |data: &[u8], reply: &mut CompletionResult, _: &mut SseCtrl| {
         let stop = match st.try_delta(data, finder, reply, on_delta, partial) {
             Ok(true) => false,
             Err(e) => return SseAction::Done(fatal(e)),
@@ -941,16 +942,17 @@ pub(super) async fn read(
             }
             Err(e) => SseAction::Done(fatal(e)),
         }
+        };
+        drive_sse(
+            resp,
+            cancelled,
+            idle,
+            "Messages stream ended before message_stop",
+            true,
+            &mut on_ev,
+        )
+        .await
     };
-    let (mut reply, unf) = drive_sse(
-        resp,
-        cancelled,
-        idle,
-        "Messages stream ended before message_stop",
-        true,
-        on_ev,
-    )
-    .await;
     if matches!(
         unf,
         Some(Unfinished::Interrupted(_) | Unfinished::Silent(_))

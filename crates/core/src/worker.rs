@@ -1142,17 +1142,7 @@ pub(crate) async fn call_py(
         .then(|| timeout_secs(tools::BASH_MAX_TIMEOUT_SECS));
     call_py_with_grace(slot, args, grace, dirs, caps, c).await
 }
-fn is_python3_bin(p: &Path) -> bool {
-    std::process::Command::new(p)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .is_some_and(|o| {
-            o.status.success()
-                && (o.stdout.starts_with(b"Python 3.") || o.stderr.starts_with(b"Python 3."))
-        })
-}
+use crate::registry::is_python3_bin;
 fn resolve_py_repl_bin_in(
     root: &Path,
     venv: Option<&std::ffi::OsStr>,

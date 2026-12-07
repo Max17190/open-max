@@ -50,7 +50,7 @@ pub(super) struct WirePrefix {
     pub bytes: Vec<u8>,
 }
 impl WirePrefix {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn prepare(
         &mut self,
         o: &str,
@@ -1043,10 +1043,9 @@ impl ChatClient {
         limit: usize,
         tools_wire: &str,
         cancelled: Arc<CancelToken>,
-        on_delta: impl FnMut(StreamDelta),
+        mut on_delta: impl FnMut(StreamDelta) + Send,
     ) -> Result<CompletionResult, String> {
-        self.stream_chat_with_clean_prefix(messages, limit, tools_wire, 0, cancelled, on_delta)
-            .await
+        self.stream_chat_inner(messages, limit, tools_wire, 0, cancelled, &mut on_delta).await
     }
     pub(crate) async fn stream_chat_with_clean_prefix(
         &self,
@@ -1055,7 +1054,19 @@ impl ChatClient {
         tools: &str,
         clean: usize,
         cancelled: Arc<CancelToken>,
-        mut on_delta: impl FnMut(StreamDelta),
+        mut on_delta: impl FnMut(StreamDelta) + Send,
+    ) -> Result<CompletionResult, String> {
+        self.stream_chat_inner(msgs, limit, tools, clean, cancelled, &mut on_delta)
+            .await
+    }
+    async fn stream_chat_inner(
+        &self,
+        msgs: &[ChatMessage],
+        limit: usize,
+        tools: &str,
+        clean: usize,
+        cancelled: Arc<CancelToken>,
+        on_delta: &mut (dyn FnMut(StreamDelta) + Send),
     ) -> Result<CompletionResult, String> {
         if self.reasoning_effort.is_some() {
             providers::validate_reasoning_effort(
@@ -1220,35 +1231,19 @@ impl ChatClient {
                 };
                 let low_msg = message.to_ascii_lowercase();
                 let low_text = text.to_ascii_lowercase();
-                if self.wire_api == WireApi::ChatCompletions
+                let has_kw = |kw| low_msg.contains(kw) || low_text.contains(kw);
+                let retry_chat = self.wire_api == WireApi::ChatCompletions
                     && matches!(code, 400 | 422)
-                    && !tools.is_empty()
-                    && tools != "[]"
-                    && (low_msg.contains("parallel_tool_calls")
-                        || low_text.contains("parallel_tool_calls"))
-                    && self.parallel_tool_calls.swap(false, Ordering::Relaxed)
-                {
-                    base_req =
-                        shared_http()
-                            .post(url.clone())
-                            .body(serialize_chat_request_body_clean(
-                                self, msgs, limit, tools, clean,
-                            )?);
-                    attempt -= 1;
-                    continue;
-                }
-                if self.wire_api == WireApi::ChatCompletions
-                    && matches!(code, 400 | 422)
-                    && self.send_stream_options
-                    && (low_msg.contains("stream_options") || low_text.contains("stream_options"))
-                    && !self.drop_stream_options.swap(true, Ordering::Relaxed)
-                {
-                    base_req =
-                        shared_http()
-                            .post(url.clone())
-                            .body(serialize_chat_request_body_clean(
-                                self, msgs, limit, tools, clean,
-                            )?);
+                    && ((!tools.is_empty()
+                        && tools != "[]"
+                        && has_kw("parallel_tool_calls")
+                        && self.parallel_tool_calls.swap(false, Ordering::Relaxed))
+                        || (self.send_stream_options
+                            && has_kw("stream_options")
+                            && !self.drop_stream_options.swap(true, Ordering::Relaxed)));
+                if retry_chat {
+                    let body = serialize_chat_request_body_clean(self, msgs, limit, tools, clean)?;
+                    base_req = shared_http().post(url.clone()).body(body);
                     attempt -= 1;
                     continue;
                 }
@@ -1304,7 +1299,7 @@ impl ChatClient {
                             cancel,
                             idle,
                             prefix.as_ref(),
-                            &mut on_delta,
+                            on_delta,
                             &mut streamed,
                         ))
                         .await
@@ -1314,12 +1309,12 @@ impl ChatClient {
                             resp,
                             cancel,
                             idle,
-                            &mut on_delta,
+                            on_delta,
                             &mut streamed,
                         ))
                         .await
                     }
-                    WireApi::ChatCompletions => read_chat(resp, cancel, idle, &mut on_delta).await,
+                    WireApi::ChatCompletions => read_chat(resp, cancel, idle, on_delta).await,
                 }
             };
             if let Some(Unfinished::Failed(f)) = &unfinished {
@@ -1410,7 +1405,7 @@ pub(super) fn cached_tools<T>(
     g.push((tools.to_owned(), Arc::clone(&v)));
     Ok(v)
 }
-pub(super) fn make_tool_call(
+pub(crate) fn make_tool_call(
     id: String,
     name: String,
     arguments: String,
@@ -1441,7 +1436,7 @@ pub(super) fn emit_ready_tool_once(
     id: &str,
     name: &str,
     args: &str,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut dyn FnMut(StreamDelta),
 ) {
     if ready.len() < MAX_TOOL_CALLS && !ready.contains(id) {
         if let Some(tc) = try_ready_tool_call(id, name, args) {
@@ -1453,7 +1448,7 @@ pub(super) fn emit_ready_tool_once(
 pub(super) fn push_content(
     dst: &mut String,
     text: Cow<'_, str>,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut dyn FnMut(StreamDelta),
 ) {
     if dst.is_empty() {
         dst.reserve(1024);
@@ -1537,7 +1532,7 @@ pub(super) async fn drive_sse(
     idle: Duration,
     eof_msg: &str,
     multiline: bool,
-    mut on_event: impl FnMut(&[u8], &mut CompletionResult, &mut SseCtrl) -> SseAction,
+    on_event: &mut (dyn FnMut(&[u8], &mut CompletionResult, &mut SseCtrl) -> SseAction + Send),
 ) -> (CompletionResult, Option<Unfinished>) {
     let close = conn_closes(&resp);
     let mut reply = CompletionResult {
@@ -1898,7 +1893,7 @@ fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<Fa
         _ => FastChatDelta::ToolArgs { index, args: text },
     })
 }
-fn maybe_emit_ready_tool(c: &mut PartialToolCall, on_delta: &mut impl FnMut(StreamDelta)) {
+fn maybe_emit_ready_tool(c: &mut PartialToolCall, on_delta: &mut dyn FnMut(StreamDelta)) {
     if !c.ready_emitted && c.arguments.as_bytes().trim_ascii_end().ends_with(b"}") {
         if let Some(tc) = try_ready_tool_call(&c.id, &c.name, &c.arguments) {
             c.ready_emitted = true;
@@ -1910,7 +1905,7 @@ async fn read_chat(
     resp: reqwest::Response,
     cancelled: &CancelToken,
     idle: Duration,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut (dyn FnMut(StreamDelta) + Send),
 ) -> (CompletionResult, Option<Unfinished>) {
     if is_json(&resp) {
         let (body, v) = match read_json(resp, cancelled, idle, "bad JSON response").await {
@@ -1936,7 +1931,8 @@ async fn read_chat(
     }
     let (mut refusal, mut details, mut open) = (String::new(), Vec::new(), OpenDetails::new());
     let (mut partials, mut complete_msg) = (Vec::<PartialToolCall>::new(), false);
-    let on_ev = |data: &[u8], reply: &mut CompletionResult, ctl: &mut SseCtrl| {
+    let (mut res, unf) = {
+        let mut on_ev = |data: &[u8], reply: &mut CompletionResult, ctl: &mut SseCtrl| {
         if data == b"[DONE]" {
             (ctl.saw_term, ctl.drain) = (true, true);
             return SseAction::Done(None);
@@ -2099,16 +2095,17 @@ async fn read_chat(
             maybe_emit_ready_tool(c, on_delta);
         }
         SseAction::Continue
+        };
+        drive_sse(
+            resp,
+            cancelled,
+            idle,
+            "the stream ended before the reply finished",
+            false,
+            &mut on_ev,
+        )
+        .await
     };
-    let (mut res, unf) = drive_sse(
-        resp,
-        cancelled,
-        idle,
-        "the stream ended before the reply finished",
-        false,
-        on_ev,
-    )
-    .await;
     if complete_msg {
         return (res, None);
     }
@@ -2122,7 +2119,7 @@ fn finish_chat_result(
     mut r: CompletionResult,
     refusal: String,
     mut partials: Vec<PartialToolCall>,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut dyn FnMut(StreamDelta),
 ) -> (CompletionResult, Option<Unfinished>) {
     partials.retain(|p| !p.name.is_empty());
     let mut taken: HashSet<String> = partials.iter().map(|p| p.id.clone()).collect();
@@ -2367,7 +2364,7 @@ impl SseEvents {
 }
 fn parse_complete_response(
     v: &Value,
-    on_delta: &mut impl FnMut(StreamDelta),
+    on_delta: &mut dyn FnMut(StreamDelta),
 ) -> Result<CompletionResult, String> {
     let choice = v["choices"]
         .get(0)
