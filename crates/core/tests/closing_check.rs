@@ -9,7 +9,7 @@ use open_max_core::{config::ApprovalMode, types::AgentEvent};
 use serde_json::{json, Value};
 
 const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
-const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
+const UNVERIFIED_EDIT_NOTE: &str = "[harness: your last edit has not been followed by a passing verification command yet. Run the relevant test suite or verification command to confirm the changes work before finishing.]";
 const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
 const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 
@@ -345,8 +345,8 @@ async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once
     ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
     let (core, mut rx, id) = ws.core_session();
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "two edit cycles").await;
-    // ClosingCheck is capped at 1 stop-interception per session (v2026.12.19).
-    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (7, 1));
+    // ClosingCheck persists across edit cycles up to 3 stop-interceptions per session (v2026.12.24).
+    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (8, 2));
 }
 
 #[cfg(target_os = "linux")]

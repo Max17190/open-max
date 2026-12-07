@@ -471,5 +471,5 @@ async fn prop_agent_turn_cut_tool_call_never_executes_and_masked_verify_triggers
     assert_eq!(std::fs::read_to_string(ws.project.join("a.txt")).unwrap(), "after\n");
     let bodies = bodies.lock().unwrap().clone();
     assert_eq!(bodies.len(), 7);
-    assert!(bodies[5].contains("files were edited after the last command check"), "{}", bodies[5]);
+    assert!(bodies[5].contains("your last edit has not been followed by a passing verification command yet"), "{}", bodies[5]);
 }
