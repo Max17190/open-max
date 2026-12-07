@@ -1615,7 +1615,8 @@ fn print_usage_economics(data_dir: &Path) {
     let cap = config::load(data_dir).map_or(prompt::MIN_AGENTS_MD_BYTES, |s| {
         prompt::agents_md_cap(&s, data_dir)
     });
-    let (_, bd) = prompt::system_prompt_with_breakdown(&proj, &reg, cap);
+    let trusted = trust::is_trusted(data_dir, &proj) == Ok(true);
+    let (_, bd) = prompt::system_prompt_with_breakdown_for_trust(&proj, &reg, cap, trusted);
     let sc = reg.tool_schemas_wire().len();
     let tot = bd.components.iter().map(|(_, c)| *c).sum::<usize>() + sc;
     println!("frozen prompt prefix (paid on every request):");

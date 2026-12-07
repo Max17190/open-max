@@ -114,7 +114,6 @@ const MAX_DOCTOR_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_FIND_DEPTH: usize = 16;
 const MAX_FIND_VISITED: usize = 1024;
 const SYMLINK_ESCAPE: &str = "symlink resolves outside project root";
-const _: fn(&Path) -> Result<String, String> = registry::read_utf8_text;
 fn rd(d: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(d).into_iter().flatten().flatten()
 }
@@ -702,25 +701,34 @@ fn check_with(
                 continue;
             }
         }
-        if fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_dir()) {
-            match tools::open_regular(&p) {
-                Ok((_, fm)) if fm.len() > MAX_DOCTOR_FILE_BYTES => {
-                    fs.push(ferr(
-                        "permissions",
-                        p,
-                        format!("exceeds {MAX_DOCTOR_FILE_BYTES}-byte limit"),
-                    ));
-                    continue;
+        if let Ok(sm) = fs::symlink_metadata(&p) {
+            if !sm.file_type().is_dir() {
+                let target = if sm.file_type().is_symlink() {
+                    fs::canonicalize(&p).ok()
+                } else {
+                    Some(p.clone())
+                };
+                if let Some(target) = target {
+                    match tools::open_regular(&target) {
+                        Ok((_, fm)) if fm.len() > MAX_DOCTOR_FILE_BYTES => {
+                            fs.push(ferr(
+                                "permissions",
+                                p,
+                                format!("exceeds {MAX_DOCTOR_FILE_BYTES}-byte limit"),
+                            ));
+                            continue;
+                        }
+                        Err(tools::NotRegular::Special(k)) => {
+                            fs.push(ferr(
+                                "permissions",
+                                p,
+                                format!("is a {k}, not a regular file"),
+                            ));
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                Err(tools::NotRegular::Special(k)) => {
-                    fs.push(ferr(
-                        "permissions",
-                        p,
-                        format!("is a {k}, not a regular file"),
-                    ));
-                    continue;
-                }
-                _ => {}
             }
         }
         let Some(res) = permissions::check_file_for_mode(&p, data, mode) else {
@@ -1419,8 +1427,16 @@ fn read_bounded(mut file: fs::File, meta: &fs::Metadata, mut buf: Vec<u8>) -> Re
     }
     Ok(buf)
 }
+fn open_confined_regular(p: &Path) -> Result<(fs::File, fs::Metadata), tools::NotRegular> {
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        let canon = fs::canonicalize(p).map_err(tools::NotRegular::Io)?;
+        tools::open_regular(&canon)
+    } else {
+        tools::open_regular(p)
+    }
+}
 fn read_regular_utf8(p: &Path) -> Result<String, String> {
-    let (file, meta) = tools::open_regular(p).map_err(|e| match e {
+    let (file, meta) = open_confined_regular(p).map_err(|e| match e {
         tools::NotRegular::Directory => "not a regular file".into(),
         tools::NotRegular::Special(k) => format!("is a {k}, not a regular file"),
         tools::NotRegular::Io(io) => format!("unreadable: {io}"),
@@ -1431,7 +1447,7 @@ fn read_regular_utf8(p: &Path) -> Result<String, String> {
 fn read_ext_candidate(p: &Path) -> Option<Result<String, String>> {
     use std::io::Read;
     let is_script = registry::is_script_ext(p);
-    let (mut file, meta) = match tools::open_regular(p) {
+    let (mut file, meta) = match open_confined_regular(p) {
         Ok(v) => v,
         Err(tools::NotRegular::Special(k)) => {
             return Some(Err(format!("is a {k}, not a regular file")));

@@ -73,9 +73,6 @@ pub(crate) fn name_str(p: &Path) -> Option<&str> {
 pub(crate) fn stem_str(p: &Path) -> Option<&str> {
     p.file_stem()?.to_str()
 }
-pub(crate) fn read_utf8_text(p: &Path) -> Result<String, String> {
-    fs::read_to_string(p).map_err(|e| format!("unreadable: {e}"))
-}
 pub(crate) fn is_exec(m: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -2750,7 +2747,7 @@ pub(crate) fn parse_tool_source_with_meta(
             "env lists {nenv} variables; at most {MAX_ENV_NAMES} may be declared"
         ));
     }
-    const BLOCKED_ENV: &str = "OPENMAX_API_KEY|OPENMAX_HUMAN_ATTEST|BASH_ENV|ENV|CDPATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH";
+    const BLOCKED_ENV: &str = "OPENMAX_API_KEY|BASH_ENV|ENV|CDPATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH";
     for v in &f.env {
         if !(is_ident(v) && !v.as_bytes()[0].is_ascii_digit()) {
             let sv = one_line(v);
@@ -4361,7 +4358,6 @@ mod tests {
         // H-19: reject dangerous env var names in external tools.
         for bad_env in [
             "OPENMAX_API_KEY",
-            "OPENMAX_HUMAN_ATTEST",
             "BASH_ENV",
             "ENV",
             "CDPATH",

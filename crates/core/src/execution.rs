@@ -881,13 +881,6 @@ pub(crate) fn runtime_or_temp_dir() -> PathBuf {
         .filter(|d| d.is_absolute() && d.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }
-pub(crate) fn create_private_dir_sync(dir: &Path) -> io::Result<()> {
-    let mut b = fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
-}
 async fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut b = tfs::DirBuilder::new();
     b.recursive(true);
@@ -2578,7 +2571,7 @@ impl GroupRecord {
             text.push_str(&format!("{p} {s}\n"));
         }
         if let Ok(mut f) = open_record_file(&self.path).or_else(|_| {
-            create_private_dir_sync(self.path.parent().unwrap_or(Path::new(".")))?;
+            crate::sessions::create_dir_private(self.path.parent().unwrap_or(Path::new(".")))?;
             open_record_file(&self.path)
         }) {
             if f.write_all(text.as_bytes()).is_ok() {
@@ -5664,7 +5657,7 @@ mod tests {
         let rec_path = rdir.join("12345.groups");
         let victim = root.join("victim.txt");
         fs::write(&victim, "untouched").unwrap();
-        create_private_dir_sync(&rdir).unwrap();
+        crate::sessions::create_dir_private(&rdir).unwrap();
         assert_eq!(fs::metadata(&rdir).unwrap().permissions().mode() & 0o777, 0o700);
         std::os::unix::fs::symlink(&victim, &rec_path).unwrap();
         let mut gr = GroupRecord::new(rec_path.clone(), 999);

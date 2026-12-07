@@ -426,10 +426,20 @@ mod policy_notices {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_broken_hook_reason_cannot_forge_a_second_line_in_the_policy_note() {
+        // In Ask mode an unparseable hook event fails closed at user_prompt_submit (H-10).
+        let ws_ask = TempWorkspace::new("notice-hook-line-ask");
+        ws_ask.write_project(".openmax/hooks/broken.toml", "event = \n");
+        let (url_ask, bodies_ask) = recording_endpoint(vec![chat_text("done")]).await;
+        ws_ask.configure_chat(&url_ask, ApprovalMode::Ask, 16_384);
+        let (core_ask, mut rx_ask) = ws_ask.core();
+        drive_turn(&core_ask, &mut rx_ask, "broken-hook-ask", &ws_ask.project, "go").await;
+        assert!(bodies_ask.lock().unwrap().is_empty(), "Ask mode must fail closed on unparseable hook");
+
+        // In Auto mode a broken non-prompt hook lets the repair turn start while flattening the policy note to one line.
         let ws = TempWorkspace::new("notice-hook-line");
-        ws.write_project(".openmax/hooks/broken.toml", "event = \n");
+        ws.write_project(".openmax/hooks/broken.toml", "event = \"turn_end\"\ncommand = \n");
         let (url, bodies) = recording_endpoint(vec![chat_text("done")]).await;
-        ws.configure_chat(&url, ApprovalMode::Ask, 16_384);
+        ws.configure_chat(&url, ApprovalMode::Auto, 16_384);
         let (core, mut rx) = ws.core();
         drive_turn(&core, &mut rx, "broken-hook", &ws.project, "go").await;
 

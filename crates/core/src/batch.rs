@@ -7,7 +7,7 @@ use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 use crate::registry::{self, Registry};
 use crate::shell::{
     clean_seg, has_detach_primitive, has_file_redir, has_sub, has_tok, interpreter_script_target,
-    shell_words, split_shell_segments, ShellOp,
+    shell_words, split_shell_segments, strip_sys_bin, ShellOp,
 };
 use crate::state::{canonical_root, creds_files_stamp, CancelToken, Core, CredsStamp, CALL_ID};
 use crate::tools::{self, ToolOutcome};
@@ -56,13 +56,6 @@ fn paths_overlap(x: &[PathBuf], y: &[PathBuf]) -> bool {
         y.iter()
             .any(|q| p == q || p.starts_with(q) || q.starts_with(p))
     })
-}
-fn strip_sys_bin(raw: &str) -> Option<&str> {
-    match raw.rsplit_once('/') {
-        None => Some(raw),
-        Some(("/bin" | "/usr/bin" | "/usr/local/bin", rest)) if !rest.is_empty() => Some(rest),
-        _ => None,
-    }
 }
 fn is_ro_tool(n: &str) -> bool {
     matches!(n, "read_file" | "grep" | "glob" | "list_dir")
@@ -1100,7 +1093,7 @@ impl ToolRoundCtx<'_, '_> {
             output: out.to_string(),
             duration_ms: None,
         });
-        let def = crate::prompt::defuse_note_header(&out);
+        let def = crate::prompt::defuse_untrusted_notes(&out);
         let txt = if o.ok || matches!(out.as_ref(), APPROVAL_TIMEOUT_MESSAGE | USER_CANCELLED) {
             def.into_owned()
         } else {

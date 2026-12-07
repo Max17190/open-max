@@ -160,11 +160,7 @@ impl Core {
         Ok((core, rx))
     }
     pub fn read_only(data_dir: PathBuf) -> (Arc<Self>, EventRx, Option<String>) {
-        let mut db = std::fs::DirBuilder::new();
-        db.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
-        let _ = db.create(&data_dir);
+        let _ = crate::sessions::create_dir_private(&data_dir);
         let (settings, fp, err) = match config::load_cached(&data_dir) {
             Ok(None) => (Settings::default(), None, None),
             Err(e) => (Settings::default(), Some(None), Some(e)),

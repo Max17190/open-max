@@ -5505,8 +5505,7 @@ impl NotRegular {
     }
 }
 pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotRegular> {
-    #[cfg(not(unix))]
-    if let Some(bad) = fs::metadata(path).ok().as_ref().and_then(not_regular) {
+    if let Some(bad) = fs::symlink_metadata(path).ok().as_ref().and_then(not_regular) {
         return Err(bad);
     }
     let mut opts = fs::OpenOptions::new();
@@ -10912,7 +10911,7 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
 }
 fn write_ok_spill_log(data_dir: &Path, output: &ProcessOutput) -> Option<PathBuf> {
     let dir = data_dir.join("cmd-logs");
-    crate::execution::create_private_dir_sync(&dir).ok()?;
+    crate::sessions::create_dir_private(&dir).ok()?;
     crate::execution::prune_spill_dir_sync(&dir);
     let path = dir.join(format!("cmd-ok-{}.log", uuid::Uuid::new_v4()));
     let (mut buf, err) = (output.stdout.rendered_bytes(), output.stderr.rendered_bytes());

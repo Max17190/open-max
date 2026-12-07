@@ -856,12 +856,19 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // v2026.12.19 adds universal multi-file edit_file.patch (Begin-Patch + unified diff),
     // PY_REPL Code-Mode helpers (rd/rg/sh/par/patch), water-filling parallel RO bash.commands[],
     // reasoning-aware obs_prune, GPT-6 Responses 30m cache TTL, and zero-FP ClosingCheck.
-    const BASELINE: usize = 48_231;
+    // v2026.12.25 full Neon security pass hardens pre-trust git filter checks (C-01), queued
+    // call/verify mode re-checks (H-01), permission/py/patch/glob gates (H-03..H-06, M-01..M-02),
+    // Python worker sys.path/warm-hook/nonce/pool isolation (H-07..H-10), symlink/hardlink/FIFO
+    // confinement across doctor/prompt/templates/skills/tools/memory (H-12..H-15, M-05, M-07),
+    // private 0700/0600 storage & credential/URL/compaction redaction (H-16..H-19, M-08..M-10),
+    // and shell lexer + PID-reuse-safe process group termination (H-20..H-21, M-06), raising
+    // baseline to 50,448 (ceiling 50,948).
+    const BASELINE: usize = 50_448;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 48_731;
+    const CEILING: usize = 50_948;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

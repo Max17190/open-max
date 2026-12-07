@@ -2174,7 +2174,7 @@ impl WorkspaceProjection {
             add(format!("Outlines:\n{body}"), &mut ls, &mut b);
         }
         ls.extend(meta);
-        let j = crate::prompt::defuse_note_header(&ls.join("\n")).into_owned();
+        let j = crate::prompt::defuse_untrusted_notes(&ls.join("\n")).into_owned();
         if j.len() > MAX_MILESTONE_BYTES {
             format!("{}…", take_note_bytes(&j, MAX_MILESTONE_BYTES - 3))
         } else {
