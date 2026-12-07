@@ -579,7 +579,8 @@ async fn run_loop(
             want
         };
         let mut lim = spend.cap_reply(lim);
-        let (iter_caps, pre_pol) = (caps.scaled_for_prompt(ur), hooks.is_empty().then(stamp));
+        let iter_caps = caps.scaled_for_prompt(ur, ctx_tok, ep.tariff_cliff_tokens());
+        let pre_pol = hooks.is_empty().then(stamp);
         let eager = Arc::new(StdMutex::new(EagerPool::new(cfg.max_parallel_tools)));
         let batcher = Arc::new(StdMutex::new(TokenBatcher::new(c.clone(), sid.into())));
         let msgs = guard.messages().as_slice();

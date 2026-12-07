@@ -718,12 +718,7 @@ pub(crate) struct ToolRoundCtx<'a, 'b> {
     pub(crate) msgs: &'a mut Vec<ChatMessage>,
 }
 type WaveOut = (ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
-type Ready = (
-    Value,
-    ToolOutcome,
-    Option<(Option<BashSnapshot>, Duration)>,
-    Option<String>,
-);
+type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>, Option<String>);
 type DeferredVerify = (String, Option<u64>, String);
 type CredsStamp = (Option<StatStamp>, Option<StatStamp>);
 const B4_MIN_BYTES: usize = 512;
@@ -732,6 +727,7 @@ const B4_BACKREF: &str = "[same content as earlier call in this batch]";
 struct RoundState {
     keys: Vec<ResourceKey>,
     ready: Vec<Option<Ready>>,
+    started: Vec<bool>,
     c_data: PathBuf,
     next: usize,
     ef: bool,
@@ -773,6 +769,9 @@ fn redact_outcome(o: &mut ToolOutcome, creds: &[(String, String)]) {
     }
     for (_, sub) in &mut o.shell_sub_outcomes {
         redact_str(&mut sub.output, creds);
+    }
+    for (cmd, _, _) in &mut o.py_sh {
+        redact_str(cmd, creds);
     }
 }
 fn verify_args(vc: &str, timeout: Option<u64>) -> Value {
@@ -1035,6 +1034,7 @@ async fn syntax_check_script(abs: &Path) -> Result<(), String> {
                 tokio::process::Command::new(if e == "bash" { "/bin/bash" } else { "/bin/sh" })
                     .args(["-n"])
                     .arg(abs)
+                    .kill_on_drop(true)
                     .output();
             match tokio::time::timeout(Duration::from_secs(1), fut).await {
                 Ok(Ok(o)) if !o.status.success() => {
@@ -1072,7 +1072,8 @@ impl ToolRoundCtx<'_, '_> {
     fn send(&self, ev: AgentEvent) {
         self.core.send_agent(self.sid, ev);
     }
-    fn start(&self, c: &ToolCall, args: Value) {
+    fn start(&self, c: &ToolCall, args: Value, st: &mut RoundState, idx: usize) {
+        st.started[idx] = true;
         self.send(AgentEvent::ToolStart {
             call_id: c.id.clone(),
             name: c.function.name.clone(),
@@ -1116,17 +1117,8 @@ impl ToolRoundCtx<'_, '_> {
         self.msgs.push(m);
     }
     fn classify(&self, calls: &[ToolCall], i: usize, c_data: &Path) -> ResourceKey {
-        let f = (
-            is_cut_call(calls, i, self.cut.is_some()),
-            calls.len() >= 2,
-            *self.mode,
-        );
-        classify_call_inner(
-            &calls[i],
-            f,
-            (self.reg, self.perms, self.cl),
-            (self.root, self.canon, c_data),
-        )
+        let f = (is_cut_call(calls, i, self.cut.is_some()), calls.len() >= 2, *self.mode);
+        classify_call_inner(&calls[i], f, (self.reg, self.perms, self.cl), (self.root, self.canon, c_data))
     }
     async fn refresh(&mut self, st: &mut RoundState) {
         let prev = *self.mode;
@@ -1390,21 +1382,15 @@ impl ToolRoundCtx<'_, '_> {
                         notes.push(format!("{rel}: script {srel} is not executable: run chmod +x or set command = \"{ip}\""));
                     }
                     if !(*checked && *has_diag) {
-                        notes.extend(
-                            syntax_check_script(&tabs)
-                                .await
-                                .err()
-                                .map(|e| format!("{rel}: {srel} syntax error: {e}")),
-                        );
+                        if let Err(e) = syntax_check_script(&tabs).await {
+                            notes.push(format!("{rel}: {srel} syntax error: {e}"));
+                        }
                     }
                 }
             } else if !checked && !notes.iter().any(|m| m.starts_with(&pfx)) && abs.is_file() {
-                notes.extend(
-                    syntax_check_script(&abs)
-                        .await
-                        .err()
-                        .map(|e| format!("{rel}: syntax error: {e}")),
-                );
+                if let Err(e) = syntax_check_script(&abs).await {
+                    notes.push(format!("{rel}: syntax error: {e}"));
+                }
             }
         }
         let ok_run = notes.is_empty()
@@ -1477,7 +1463,7 @@ impl ToolRoundCtx<'_, '_> {
             self.cl.record(n, &args, false, o.ok, cl_out, None);
             return;
         };
-        let mutated = self.cl.record(n, &args, true, o.ok, cl_out, pre);
+        let mutated = self.cl.record_with_sh(n, &args, true, (o.ok, cl_out, &o.py_sh), pre);
         if mutated && st.wave_last_ran == Some(idx) {
             self.cl.mark_par_wave_dirty();
         }
@@ -1510,7 +1496,7 @@ impl ToolRoundCtx<'_, '_> {
     }
     async fn drain(&mut self, calls: &[ToolCall], st: &mut RoundState, cancel: bool) {
         let lim = if cancel {
-            let Some(o) = st.ready[st.next..].iter().rposition(Option::is_some) else {
+            let Some(o) = st.ready[st.next..].iter().zip(&st.started[st.next..]).rposition(|(r, s)| r.is_some() || *s) else {
                 return;
             };
             st.next + o + 1
@@ -1518,11 +1504,11 @@ impl ToolRoundCtx<'_, '_> {
             calls.len()
         };
         while st.next < lim {
-            let later = !cancel
-                && (st.next + 1..calls.len()).any(|j| is_file_write(&calls[j].function.name));
+            let later = !cancel && (st.next + 1..calls.len()).any(|j| is_file_write(&calls[j].function.name));
             match st.ready[st.next].take() {
                 Some(r) => self.commit(&calls[st.next], st.next, r, st, later).await,
-                None if cancel => self.end(&calls[st.next].id, &ToolOutcome::err(USER_CANCELLED)),
+                None if cancel && st.started[st.next] => self.end(&calls[st.next].id, &ToolOutcome::err(USER_CANCELLED)),
+                None if cancel => self.msgs.push(ChatMessage::tool(&calls[st.next].id, USER_CANCELLED)),
                 None => break,
             }
             st.next += 1;
@@ -1825,13 +1811,13 @@ impl ToolRoundCtx<'_, '_> {
             let args = match arg_res {
                 Ok(v) => v,
                 Err(m) => {
-                    self.start(call, Value::Null);
+                    self.start(call, Value::Null, st, idx);
                     parsed.push(Value::Null);
                     blocked.push(Some(ToolOutcome::err(m)));
                     continue;
                 }
             };
-            self.start(call, args.clone());
+            self.start(call, args.clone(), st, idx);
             parsed.push(args);
             let ef = st.ef
                 || (st.next..idx).any(|j| {
@@ -1854,6 +1840,8 @@ impl ToolRoundCtx<'_, '_> {
                     self.start(
                         &calls[r],
                         serde_json::from_str(&calls[r].function.arguments).unwrap_or(Value::Null),
+                        st,
+                        r,
                     );
                 }
                 for &w in grp {
@@ -1871,7 +1859,7 @@ impl ToolRoundCtx<'_, '_> {
                             (Some(ToolOutcome::err(reason)), None)
                         }
                         p => match self.check_approval(n, &parsed[pos], &p, batch).await {
-                            Some((_, true)) => (None, Some(std::slice::from_ref(&idx))),
+                            Some((_, true)) => (None, Some(&grp[..=pos])),
                             Some((m, false)) => (Some(ToolOutcome::err(m)), None),
                             None => (None, None),
                         },
@@ -2045,6 +2033,7 @@ impl ToolRoundCtx<'_, '_> {
         let mut st = RoundState {
             keys: vec![ResourceKey::Barrier; rep.len()],
             ready: (0..rep.len()).map(|_| None).collect(),
+            started: vec![false; rep.len()],
             c_data: canonical_root(&self.core.data_dir),
             edited,
             ran,
@@ -5221,6 +5210,116 @@ mod tests {
             )),
             "#15c: indented match lines must re-emit enclosing header after B4_BACKREF: {}",
             d_outs[1].0.output
+        );
+    }
+
+    #[tokio::test]
+    async fn v24_bug_par_1_hoisted_wave_cancel_never_emits_orphan_tool_end() {
+        // Verify strict 1:1 ToolStart -> ToolEnd pairing (ZERO orphan ToolEnd for unstarted calls)
+        // when cancelling after a hoisted parallel wave [0, 2] where call 1 was never started!
+        let mut h = RoundHarness::new("bug-par-1", ApprovalMode::Auto);
+        std::fs::write(h.root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(h.root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        let calls = vec![
+            mk_call("c0", "write_file", json!({"path": "src/a.rs", "content": "fn a() { 1 }\n"})),
+            mk_call("c1", "read_file", json!({"path": "src/a.rs"})),
+            mk_call("c2", "read_file", json!({"path": "src/b.rs"})),
+        ];
+
+        // 1. Direct deterministic drain(cancel=true) test for hoisted wave [0, 2] leaving unstarted gap at index 1:
+        let mut msgs = Vec::new();
+        {
+            let mut closing = ClosingCheck::new(&h.root);
+            let mut creds = Vec::new();
+            let mut ctx = ToolRoundCtx {
+                core: &h.core,
+                sid: "s-par1",
+                reg: &h.registry,
+                root: &h.root,
+                canon: &h.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h.cancelled,
+                hooks: &mut h.hooks,
+                perms: &mut h.permissions,
+                mode: &mut h.policy_mode,
+                par: 4,
+                usage: &mut h.usage,
+                rc: &mut h.read_cache,
+                cl: &mut closing,
+                chg: &mut h.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut msgs,
+            };
+            let mut st = RoundState {
+                keys: vec![ResourceKey::Barrier; 3],
+                ready: vec![None, None, None],
+                started: vec![true, false, true],
+                next: 1, // wave 0 already committed c0; c1 never started; c2 hoisted and ready!
+                c_data: h.canon_data.clone(),
+                ..Default::default()
+            };
+            st.ready[2] = Some((
+                json!({"path": "src/b.rs"}),
+                ToolOutcome::ok("1 fn b() {}\n".into()),
+                Some((None, Duration::from_millis(1))),
+                None,
+            ));
+            ctx.drain(&calls, &mut st, true).await;
+            assert_eq!(st.next, 3);
+        }
+        let mut ended = Vec::new();
+        while let Ok(env) = h.rx.try_recv() {
+            if let AgentEvent::ToolEnd { call_id, .. } = env.event {
+                ended.push(call_id);
+            }
+        }
+        assert_eq!(ended, vec!["c2"], "BUG-PAR-1: unstarted c1 MUST NOT emit orphan ToolEnd!");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(msgs[0].content.as_deref(), Some(USER_CANCELLED));
+        assert_eq!(msgs[1].tool_call_id.as_deref(), Some("c2"));
+
+        // 2. End-to-end Ask-mode approval cancellation on a 2-call group: pos=0 started & cancelled,
+        //    pos=1 unstarted -> ZERO orphan ToolEnd for pos=1 and exact 1:1 ToolStart/ToolEnd pairing!
+        let mut h2 = RoundHarness::new("bug-par-1-ask", ApprovalMode::Ask);
+        let calls2 = vec![
+            mk_call("g0", "write_file", json!({"path": "src/a.rs", "content": "x\n"})),
+            mk_call("g1", "write_file", json!({"path": "src/b.rs", "content": "y\n"})),
+        ];
+        // Approve/cancel watcher: when ApprovalRequest arrives for g0, cancel the turn!
+        let cancel2 = h2.cancelled.clone();
+        let mut rx2 = std::mem::replace(&mut h2.rx, tokio::sync::mpsc::unbounded_channel().1);
+        let watcher = tokio::spawn(async move {
+            let mut starts = Vec::new();
+            let mut ends = Vec::new();
+            while let Some(env) = rx2.recv().await {
+                match env.event {
+                    AgentEvent::ToolStart { call_id, .. } => starts.push(call_id),
+                    AgentEvent::ToolEnd { call_id, .. } => ends.push(call_id),
+                    AgentEvent::ApprovalRequest { .. } => cancel2.cancel(),
+                    _ => {}
+                }
+            }
+            (starts, ends)
+        });
+        let mut msgs2 = Vec::new();
+        let cancelled = h2.run(&calls2, &mut msgs2).await;
+        assert!(cancelled, "approval cancel must return cancelled=true");
+        drop(h2);
+        let (starts, ends) = watcher.await.unwrap();
+        assert_eq!(starts, vec!["g0"]);
+        assert_eq!(ends, vec!["g0"], "only started call g0 may emit ToolEnd");
+
+        // 3. redact_outcome must scrub configured credentials from o.py_sh before ClosingCheck stores commands.
+        let mut o_sec = ToolOutcome::ok("ok".into());
+        o_sec.py_sh.push(("pytest -o token=sk-supersecret-key-12345678".into(), false, false));
+        let creds = vec![("OPENMAX_API_KEY".into(), "sk-supersecret-key-12345678".into())];
+        redact_outcome(&mut o_sec, &creds);
+        assert!(
+            !o_sec.py_sh[0].0.contains("sk-supersecret-key-12345678"),
+            "redact_outcome must scrub credentials from py_sh: {:?}",
+            o_sec.py_sh[0].0
         );
     }
 }

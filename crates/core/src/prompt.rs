@@ -76,179 +76,164 @@ impl PromptBreakdown {
         self.skills = skill_index_costs(project_root, &registry.skills);
     }
 }
-pub fn system_prompt_with_breakdown(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown) {
-    let (prompt, breakdown, _) = build_prompt(project_root, registry, agents_md_cap, false);
-    (prompt, breakdown)
+type Bd = PromptBreakdown;
+type Idx = PromptIndex;
+type Os = Option<String>;
+type SOpt = Option<&'static str>;
+type Comps = Vec<(String, usize)>;
+type Lines3 = Vec<(String, String, bool)>;
+pub fn system_prompt_with_breakdown(r: &Path, reg: &Registry, cap: usize) -> (String, Bd) {
+    let (p, bd, _) = build_prompt(r, reg, cap, false);
+    (p, bd)
 }
-pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown, PromptIndex) {
-    build_prompt(project_root, registry, agents_md_cap, true)
+pub fn session_prompt(r: &Path, reg: &Registry, cap: usize) -> (String, Bd, Idx) {
+    build_prompt(r, reg, cap, true)
 }
-fn build_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize, need_index: bool) -> (String, PromptBreakdown, PromptIndex) {
-    let root = project_root.to_string_lossy();
-    let scan = RootScan::read(project_root);
-    let mut breakdown = PromptBreakdown::default();
-    let mut prompt = format!(
+fn build_prompt(r: &Path, reg: &Registry, cap: usize, need_idx: bool) -> (String, Bd, Idx) {
+    let (root, scan, mut bd) = (r.to_string_lossy(), RootScan::read(r), PromptBreakdown::default());
+    let mut p = format!(
         "Open Max at {root}.\n\
         Combine independent read_file/grep/glob calls in one turn; edit_file/write_file (use files[], patch, and verify to batch edits+checks); chain bash or use persistent py (rd/rg/sh/par/patch) to collapse multi-step inspect/compute/verify into 1 turn.\n\
         Round-trips cost more than extra output: bundle related reads and multi-hunk edits, probe via code over long derivation, verify every requirement, concise without repeating file contents. Silent tool turns."
     );
-    breakdown.components.push(("base rules".into(), prompt.len()));
-    let mut push = |label: &str, hdr: &str, body: &str| {
-        let before = prompt.len();
-        prompt.push_str(hdr);
-        prompt.push_str(body);
-        breakdown.components.push((label.into(), prompt.len() - before));
+    bd.components.push(("base rules".into(), p.len()));
+    let mut push = |l: &str, h: &str, b: &str| {
+        let n = p.len();
+        p.push_str(h);
+        p.push_str(b);
+        bd.components.push((l.into(), p.len() - n));
     };
-    let instructions = scan.has_entry("AGENTS.md").then(|| agents_md(project_root)).flatten();
-    if let Some(i) = &instructions { push("AGENTS.md", "\n\nAGENTS.md:\n", &capped_agents_md(i, agents_md_cap)); }
-    let (memory, memory_lines) = if !registry.memory_scanned && !scan.has_entry(".openmax") {
-        (None, Vec::new())
-    } else {
-        memory_index(project_root, registry)
-    };
-    if let Some((idx, rows)) = memory {
-        push("memory index", MEMORY_SECTION_HEADER, &idx);
-        breakdown.memory = rows;
-    }
-    let (grounding, manifest_info) = project_grounding_in(project_root, Some(&scan));
-    if let Some(g) = grounding { push("project grounding", "\n\nEnv: ", &g); }
-    let (map, test_dirs) = project_map_with_tests(project_root, Some(&scan));
-    if let Some(r) = format_repo_orientation(&manifest_info, &test_dirs) { push("repo orientation", "\nRepo: ", &r); }
+    let ins = scan.has_entry("AGENTS.md").then(|| agents_md(r)).flatten();
+    if let Some(i) = &ins { push("AGENTS.md", "\n\nAGENTS.md:\n", &capped_agents_md(i, cap)); }
+    let (mem, mls) = if !reg.memory_scanned && !scan.has_entry(".openmax") { (None, Vec::new()) } else { memory_index(r, reg) };
+    if let Some((idx, rows)) = mem { push("memory index", MEMORY_SECTION_HEADER, &idx); bd.memory = rows; }
+    let (gnd, info) = project_grounding_in(r, Some(&scan));
+    if let Some(g) = gnd { push("project grounding", "\n\nEnv: ", &g); }
+    let (map, tds) = project_map_with_tests(r, Some(&scan));
+    if let Some(o) = format_repo_orientation(&info, &tds) { push("repo orientation", "\nRepo: ", &o); }
     match map {
         Some(m) => push("project layout map", "\nFiles:\n", &m),
         None if scan.entries.is_some() => push("project layout map", "\nFiles: ", "(empty)"),
         None => {}
     }
-    if !registry.skills.is_empty() {
-        let (mut out, mut omitted) = (String::new(), registry.skills_omitted);
-        for (line, ok) in skill_index_lines(project_root, &registry.skills) {
-            if ok { out.push_str(&line); } else { omitted += 1; }
-        }
-        if omitted > 0 {
-            let _ = writeln!(out, "… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)");
-        }
+    if !reg.skills.is_empty() {
+        let (mut out, mut om) = (String::new(), reg.skills_omitted);
+        for (l, ok) in skill_index_lines(r, &reg.skills) { if ok { out.push_str(&l); } else { om += 1; } }
+        if om > 0 { let _ = writeln!(out, "… {om} more skills (list them: ls .agents/skills ~/.openmax/skills)"); }
         push("skills index", SKILLS_SECTION_HEADER, &out);
     }
-    if registry.tools_omitted > 0 { push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted)); }
-    breakdown.add_registry(registry, project_root);
-    let index = if need_index {
-        PromptIndex {
-            prompt: line_id(&prompt),
-            agents_md: instructions.as_deref().map(line_id),
-            skills: indexed(skill_lines(project_root, &registry.skills)),
-            memory: indexed(memory_lines),
-            tools_omitted: registry.tools_omitted,
-        }
+    if reg.tools_omitted > 0 { push("tools trailer", "\n\n", &tools_trailer(reg.tools_omitted)); }
+    bd.add_registry(reg, r);
+    let idx = if need_idx {
+        let (skills, memory) = (indexed(skill_lines(r, &reg.skills)), indexed(mls));
+        PromptIndex { prompt: line_id(&p), agents_md: ins.as_deref().map(line_id), skills, memory, tools_omitted: reg.tools_omitted }
     } else {
         PromptIndex::default()
     };
-    (prompt, breakdown, index)
+    (p, bd, idx)
 }
-pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_cap: usize) -> (String, Option<String>, PromptBreakdown) {
-    let (prompt, mut breakdown, index) = session_prompt(project_root, registry, agents_md_cap);
-    registry.prompt_index = Arc::new(index);
-    registry.frozen_memory_rows = Some(breakdown.memory.clone());
-    let (note, components) = trailing_note(project_root, registry);
-    breakdown.note = components;
-    (prompt, note, breakdown)
+pub fn session_context(r: &Path, reg: &mut Registry, cap: usize) -> (String, Os, Bd) {
+    let (p, mut bd, idx) = session_prompt(r, reg, cap);
+    (reg.prompt_index, reg.frozen_memory_rows) = (Arc::new(idx), Some(bd.memory.clone()));
+    let (note, comps) = trailing_note(r, reg);
+    bd.note = comps;
+    (p, note, bd)
 }
-pub fn trailing_note(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
-    note_with_memory(project_root, registry, memory_index(project_root, registry).1)
+pub fn trailing_note(r: &Path, reg: &Registry) -> (Os, Comps) {
+    note_with_memory(r, reg, memory_index(r, reg).1)
 }
-pub fn note_after_memory_write(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
-    note_with_memory(project_root, registry, crate::memory::freeze_snapshot(project_root, crate::memory::unix_now()).lines)
+pub fn note_after_memory_write(r: &Path, reg: &Registry) -> (Os, Comps) {
+    note_with_memory(r, reg, crate::memory::freeze_snapshot(r, crate::memory::unix_now()).lines)
 }
-fn note_with_memory(project_root: &Path, registry: &Registry, memory: Vec<(String, String, bool)>) -> (Option<String>, Vec<(String, usize)>) {
-    let index = &registry.prompt_index;
-    let mut note = Note::new();
-    let (tools, removed) = changed_tools(registry);
-    let trailer = (registry.tools_omitted != index.tools_omitted).then(|| match registry.tools_omitted {
-        0 => format!("No tool file is left out by the {}-tool cap now.\n", crate::registry::MAX_EXTERNAL_TOOLS),
-        omitted => tools_trailer(omitted),
-    });
-    note.section("tool files changes", TOOLS_NOTE_HEADER, usize::MAX, tools, removed, trailer);
-    let (skills, removed) = changed(&index.skills, skill_lines(project_root, &registry.skills));
-    note.section("skills changes", SKILLS_SECTION_HEADER.trim_start_matches('\n'), MAX_SKILLS_BYTES, skills, removed, None);
-    let (memory, removed) = changed(&index.memory, memory);
-    note.section("memory changes", MEMORY_SECTION_HEADER.trim_start_matches('\n'), crate::memory::MAX_MEMORY_BYTES, memory, removed, None);
-    if agents_md(project_root).as_deref().map(line_id) != index.agents_md {
-        note.section("AGENTS.md notice", "", usize::MAX, vec![AGENTS_MD_NOTICE.into()], Vec::new(), None);
+fn note_with_memory(r: &Path, reg: &Registry, mem: Lines3) -> (Os, Comps) {
+    let (idx, mut note) = (&reg.prompt_index, Note::new());
+    let (mut ts, tr) = changed_tools(reg);
+    let push_rem = |ls: &mut Vec<String>, rem: Vec<String>| {
+        if !rem.is_empty() { ls.push(format!("Removed: {}\n", rem.join(", "))); }
+    };
+    push_rem(&mut ts, tr);
+    if reg.tools_omitted != idx.tools_omitted {
+        let m = crate::registry::MAX_EXTERNAL_TOOLS;
+        ts.push(if reg.tools_omitted == 0 { format!("No tool file is left out by the {m}-tool cap now.\n") } else { tools_trailer(reg.tools_omitted) });
+    }
+    note.sec("tool files changes", TOOLS_NOTE_HEADER, usize::MAX, ts);
+    for (lbl, hdr, cap, (mut ls, rem)) in [
+        ("skills changes", SKILLS_SECTION_HEADER, MAX_SKILLS_BYTES, changed(&idx.skills, skill_lines(r, &reg.skills))),
+        ("memory changes", MEMORY_SECTION_HEADER, crate::memory::MAX_MEMORY_BYTES, changed(&idx.memory, mem)),
+    ] {
+        push_rem(&mut ls, rem);
+        note.sec(lbl, hdr.trim_start_matches('\n'), cap, ls);
+    }
+    if agents_md(r).as_deref().map(line_id) != idx.agents_md {
+        note.sec("AGENTS.md notice", "", usize::MAX, vec![AGENTS_MD_NOTICE.into()]);
     }
     note.finish()
 }
 pub(crate) fn defuse_note_header(text: &str) -> Cow<'_, str> {
-    if !text.contains(NOTE_HEADER) { return Cow::Borrowed(text); }
+    let true = text.contains(NOTE_HEADER) else { return Cow::Borrowed(text) };
     Cow::Owned(text.replace(NOTE_HEADER, &format!("({})", &NOTE_HEADER[1..NOTE_HEADER.len() - 1])))
 }
-fn memory_index(project_root: &Path, registry: &Registry) -> (crate::memory::IndexSection, Vec<(String, String, bool)>) {
-    if registry.memory_scanned {
-        (registry.memory_section.clone(), registry.memory_lines.clone())
-    } else {
-        let s = crate::memory::freeze_snapshot(project_root, crate::memory::unix_now());
-        (s.section, s.lines)
-    }
+fn memory_index(r: &Path, reg: &Registry) -> (crate::memory::IndexSection, Lines3) {
+    if reg.memory_scanned { return (reg.memory_section.clone(), reg.memory_lines.clone()); }
+    let s = crate::memory::freeze_snapshot(r, crate::memory::unix_now());
+    (s.section, s.lines)
 }
-fn skill_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, String, bool)> {
-    skill_index_lines(project_root, skills).into_iter().zip(skills).map(|((l, s), sk)| (sk.name.clone(), l, s)).collect()
+fn skill_lines(r: &Path, sks: &[SkillSpec]) -> Lines3 {
+    skill_index_lines(r, sks).into_iter().zip(sks).map(|((l, s), sk)| (sk.name.clone(), l, s)).collect()
 }
-fn indexed(entries: Vec<(String, String, bool)>) -> Vec<IndexedLine> {
-    entries.into_iter().map(|(name, line, shown)| IndexedLine { line: line_id(&line), bytes: line.len(), name, shown }).collect()
+fn indexed(es: Lines3) -> Vec<IndexedLine> {
+    es.into_iter().map(|(name, l, shown)| IndexedLine { line: line_id(&l), bytes: l.len(), name, shown }).collect()
 }
 fn changed(before: &[IndexedLine], now: Vec<(String, String, bool)>) -> (Vec<String>, Vec<String>) {
     let was: HashMap<&str, &IndexedLine> = before.iter().map(|e| (e.name.as_str(), e)).collect();
-    let (mut present, mut lines) = (HashSet::new(), Vec::new());
-    for (name, line, idx) in now {
-        match was.get(name.as_str()) {
-            Some(e) if e.line == line_id(&line) => {}
-            Some(e) if idx || e.shown => lines.push(line),
-            None if idx => lines.push(line),
+    let (mut pres, mut ls) = (HashSet::new(), Vec::new());
+    for (nm, l, idx) in now {
+        match was.get(nm.as_str()) {
+            Some(e) if e.line == line_id(&l) => {}
+            Some(e) if idx || e.shown => ls.push(l),
+            None if idx => ls.push(l),
             _ => {}
         }
-        present.insert(name);
+        pres.insert(nm);
     }
-    let removed = before.iter().filter(|e| e.shown && !present.contains(&e.name)).map(|e| e.name.chars().take(MAX_SKILL_NAME_SHOWN).collect()).collect();
-    (lines, removed)
+    let rem = before.iter().filter(|e| e.shown && !pres.contains(&e.name)).map(|e| e.name.chars().take(MAX_SKILL_NAME_SHOWN).collect()).collect();
+    (ls, rem)
 }
-fn changed_tools(registry: &Registry) -> (Vec<String>, Vec<String>) {
-    let sent: Vec<_> = registry.tool_schemas_json().as_array().into_iter().flatten()
+fn changed_tools(reg: &Registry) -> (Vec<String>, Vec<String>) {
+    let sent: Vec<_> = reg.tool_schemas_json().as_array().into_iter().flatten()
         .filter(|e| !crate::tools::TOOL_NAMES.contains(&crate::registry::entry_name(e))).collect();
-    let lines = registry.tools.iter()
-        .filter_map(|s| match &s.kind { ToolKind::External(e) => Some((s, e)), ToolKind::Builtin => None })
-        .filter(|(s, _)| !sent.iter().any(|c| **c == crate::registry::schema_entry(s)))
-        .map(|(s, e)| {
+    let ls = reg.tools.iter().filter_map(|s| match &s.kind { ToolKind::External(e) => Some((s, e)), _ => None })
+        .filter(|(s, _)| !sent.iter().any(|c| **c == crate::registry::schema_entry(s))).map(|(s, e)| {
             let t = if e.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS { format!(", timeout_secs {}", e.timeout_secs) } else { String::new() };
             format!("- {}: {} {}; bash{t}: printf '%s\\n' '<JSON arguments>' | {}\n", s.name, crate::text::one_line(&s.description), s.parameters, e.command_line())
-        })
-        .collect();
-    let removed = sent.iter().map(|e| crate::registry::entry_name(e)).filter(|n| registry.get(n).is_none()).map(str::to_string).collect();
-    (lines, removed)
+        }).collect();
+    let rem = sent.iter().map(|e| crate::registry::entry_name(e)).filter(|n| reg.get(n).is_none()).map(str::to_string).collect();
+    (ls, rem)
 }
-struct Note { text: String, components: Vec<(String, usize)>, left: usize, dropped: usize }
+struct Note(String, Vec<(String, usize)>, usize, usize);
 impl Note {
     fn new() -> Self {
-        Self { text: NOTE_HEADER.into(), components: vec![("note header".into(), NOTE_HEADER.len())], left: MAX_NOTE_BYTES - NOTE_HEADER.len() - NOTE_TRAILER_ROOM, dropped: 0 }
+        let cap = MAX_NOTE_BYTES - NOTE_HEADER.len() - NOTE_TRAILER_ROOM;
+        Self(NOTE_HEADER.into(), vec![("note header".into(), NOTE_HEADER.len())], cap, 0)
     }
-    fn gap(&self) -> &'static str { if self.text.ends_with('\n') { "\n" } else { "\n\n" } }
-    fn section(&mut self, label: &str, hdr: &str, cap: usize, lines: Vec<String>, removed: Vec<String>, trailer: Option<String>) {
-        let rem = (!removed.is_empty()).then(|| format!("Removed: {}\n", removed.join(", ")));
-        let gap = self.gap();
-        let (mut room, mut body) = (self.left.saturating_sub(gap.len() + hdr.len()).min(cap), String::new());
-        for line in lines.into_iter().chain(rem).chain(trailer) {
-            if line.len() <= room { room -= line.len(); body.push_str(&line); } else { self.dropped += 1; }
-        }
-        if body.is_empty() { return; }
-        let piece_len = gap.len() + hdr.len() + body.len();
-        self.left -= piece_len;
-        let _ = write!(self.text, "{gap}{hdr}{body}");
-        self.components.push((label.into(), piece_len));
+    fn gap(&self) -> &'static str { if self.0.ends_with('\n') { "\n" } else { "\n\n" } }
+    fn sec(&mut self, lbl: &str, hdr: &str, cap: usize, ls: Vec<String>) {
+        let g = self.gap();
+        let (mut room, mut body) = (self.2.saturating_sub(g.len() + hdr.len()).min(cap), String::new());
+        for l in ls { if l.len() <= room { room -= l.len(); body.push_str(&l); } else { self.3 += 1; } }
+        let false = body.is_empty() else { return };
+        let n = g.len() + hdr.len() + body.len();
+        self.2 -= n;
+        let _ = write!(self.0, "{g}{hdr}{body}");
+        self.1.push((lbl.into(), n));
     }
     fn finish(mut self) -> (Option<String>, Vec<(String, usize)>) {
-        if self.dropped > 0 {
-            let before = self.text.len();
-            let _ = writeln!(self.text, "{}… {} more changes past the note's {MAX_NOTE_BYTES}-byte cap (ls .openmax/tools .agents/skills .openmax/memory)", self.gap(), self.dropped);
-            self.components.push(("note trailer".into(), self.text.len() - before));
+        if self.3 > 0 {
+            let n = self.0.len();
+            let _ = writeln!(self.0, "{}… {} more changes past the note's {MAX_NOTE_BYTES}-byte cap (ls .openmax/tools .agents/skills .openmax/memory)", self.gap(), self.3);
+            self.1.push(("note trailer".into(), self.0.len() - n));
         }
-        if self.components.len() > 1 { (Some(self.text), self.components) } else { (None, Vec::new()) }
+        if self.1.len() > 1 { (Some(self.0), self.1) } else { (None, Vec::new()) }
     }
 }
 fn line_id(line: &str) -> u64 {
@@ -368,7 +353,7 @@ fn host_resource_hint() -> Option<String> {
 }
 #[cfg(test)]
 fn project_grounding(project_root: &Path) -> Option<String> { project_grounding_in(project_root, None).0 }
-fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> (Option<String>, ManifestInfo) {
+fn project_grounding_in(r: &Path, scan: Option<&RootScan>) -> (Os, ManifestInfo) {
     type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
     let key = std::env::var_os("PATH");
@@ -377,36 +362,34 @@ fn project_grounding_in(project_root: &Path, scan: Option<&RootScan>) -> (Option
         Some((k, v)) if *k == key => v.clone(),
         _ => g.insert((key.clone(), path_bin_hint(key.as_deref()))).1.clone(),
     };
-    project_grounding_with_bin(project_root, bin, scan, host_resource_hint())
+    project_grounding_with_bin(r, bin, scan, host_resource_hint())
 }
 #[cfg(test)]
-fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
-    project_grounding_with_bin(project_root, path_bin_hint(path_env), None, None).0
+fn project_grounding_with_path(r: &Path, p: Option<&std::ffi::OsStr>) -> Os {
+    project_grounding_with_bin(r, path_bin_hint(p), None, None).0
 }
-fn project_grounding_with_bin(
-    project_root: &Path, bin_hint: String, scan: Option<&RootScan>, resource_hint: Option<String>,
-) -> (Option<String>, ManifestInfo) {
+fn project_grounding_with_bin(r: &Path, bin: String, sc: Option<&RootScan>, res: Os) -> (Os, ManifestInfo) {
     const MANIFESTS: &str = "Cargo.toml:cargo go.mod:go pyproject.toml:python setup.py:python pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun package.json:npm CMakeLists.txt:cmake build.ninja:ninja Makefile:make pom.xml:maven build.gradle:gradle build.gradle.kts:gradle";
-    let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| has_root_file(project_root, scan, f).then_some(t));
-    let venv_dir = [".venv", "venv"].into_iter().find(|&d| scan.is_none_or(|s| s.has_entry(d)) && project_root.join(d).join("bin/python").is_file());
-    let (test, info, extra_envs) = inspect_manifests_ext(project_root, scan, venv_dir, manifest == Some("python"));
+    let manifest = MANIFESTS.split(' ').filter_map(|p| p.split_once(':')).find_map(|(f, t)| has_root_file(r, sc, f).then_some(t));
+    let venv_dir = [".venv", "venv"].into_iter().find(|&d| sc.is_none_or(|s| s.has_entry(d)) && r.join(d).join("bin/python").is_file());
+    let (test, info, extra_envs) = inspect_manifests_ext(r, sc, venv_dir, manifest == Some("python"));
     let test_head = test.and_then(|c| c.split_whitespace().next());
     let mut parts = Vec::with_capacity(8);
-    parts.extend(git_head_hint_in(project_root, scan));
+    parts.extend(git_head_hint_in(r, sc));
     if let Some(m) = manifest.filter(|&m| test_head != Some(m)) { parts.push(m.into()); }
     for (bit, name) in EXTRA_ENVS.into_iter().enumerate() {
         if extra_envs & (1 << bit) != 0 && manifest != Some(name) && test_head != Some(name) { parts.push(name.into()); }
     }
     if let Some(c) = test { parts.push(format!("test:{c}")); }
     if let Some(vd) = venv_dir { parts.push(format!("venv:{vd}/bin/python")); }
-    let bin = bin_hint.strip_prefix("bin:").map_or(bin_hint.clone(), |rest| {
+    let bin = bin.strip_prefix("bin:").map_or(bin.clone(), |rest| {
         let mut it = rest.split(',');
         let mut out = format!("bin:{}", it.next().unwrap_or(""));
         for b in it.filter(|&b| manifest != Some(b) && test_head != Some(b)) { let _ = write!(out, ",{b}"); }
         out
     });
     parts.push(bin);
-    parts.extend(resource_hint);
+    parts.extend(res);
     (Some(parts.join(", ")), info)
 }
 fn cap_inline(s: &str, max: usize) -> String {
@@ -479,62 +462,41 @@ fn inspect_manifests(root: &Path, scan: Option<&RootScan>, venv: bool) -> (Optio
     let (r, info, _) = inspect_manifests_ext(root, scan, venv.then_some(".venv"), false);
     (r, info)
 }
-fn inspect_manifests_ext(
-    root: &Path, scan: Option<&RootScan>, venv_dir: Option<&'static str>, manifest_is_py: bool,
-) -> (Option<&'static str>, ManifestInfo, u8) {
+fn inspect_manifests_ext(root: &Path, scan: Option<&RootScan>, vd: SOpt, is_py_m: bool) -> (SOpt, ManifestInfo, u8) {
     let f = |n: &str| has_root_file(root, scan, n);
     let safe = |rel: &str| {
-        let ok = match rel.split_once('/') {
-            Some((first, _)) => scan.is_none_or(|s| s.has_entry(first)),
-            None => f(rel),
-        };
+        let ok = rel.split_once('/').map_or_else(|| f(rel), |(a, _)| scan.is_none_or(|s| s.has_entry(a)));
         ok.then(|| crate::tools::resolve(root, rel).ok()).flatten().filter(|p| p.is_file())
     };
     let head = |rel: &str| safe(rel).and_then(|p| read_head(&p));
     fn tget<'a>(v: &'a toml::Value, ks: &[&str]) -> Option<&'a toml::Value> { ks.iter().try_fold(v, |c, k| c.get(*k)) }
     fn tarr(v: Option<&toml::Value>) -> Vec<&str> {
-        v.and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default()
+        v.and_then(|x| x.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|x| x.as_str()).collect())
     }
     let cap = MAX_WS_BYTES - 3;
     if let Some(p) = safe("Cargo.toml") {
-        let Some(v) = read_head(&p).and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else {
-            return (Some("cargo test"), (None, None), 0);
-        };
-        let name = tget(&v, &["package", "name"]).and_then(|x| x.as_str());
-        let ms = tarr(tget(&v, &["workspace", "members"]));
-        let ws = build_ws(name, ms.iter().copied(), cap);
+        let Some(v) = read_head(&p).and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { return (Some("cargo test"), (None, None), 0) };
+        let (nm, ms) = (tget(&v, &["package", "name"]).and_then(|x| x.as_str()), tarr(tget(&v, &["workspace", "members"])));
+        let ws = build_ws(nm, ms.iter().copied(), cap);
         let cmd = if ms.is_empty() { "cargo test <name>" } else { "cargo test -p <crate> <name>" };
-        let run = (name.is_some() || !ms.is_empty()).then_some(cmd);
-        return (Some("cargo test"), ((!ws.is_empty()).then_some(ws), run), 0);
+        return (Some("cargo test"), ((!ws.is_empty()).then_some(ws), (nm.is_some() || !ms.is_empty()).then_some(cmd)), 0);
     }
     if let Some(p) = safe("go.mod") {
-        let ws = read_head(&p)
-            .and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| cap_inline(m.trim(), cap))))
-            .filter(|m| !m.is_empty());
-        let run = ws.as_ref().map(|_| "go test ./<pkg> -run <Name>");
-        return (Some("go test"), (ws, run), 0);
+        let ws = read_head(&p).and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| cap_inline(m.trim(), cap)))).filter(|m| !m.is_empty());
+        return (Some("go test"), (ws.clone(), ws.as_ref().map(|_| "go test ./<pkg> -run <Name>")), 0);
     }
-    let (pyproj, setup) = (head("pyproject.toml"), head("setup.cfg"));
-    let mut extra_envs = 0u8;
-    for (bit, files, marker) in [
-        (0u8, "uv.lock", "[tool.uv"),
-        (1, "poetry.lock", "[tool.poetry"),
-        (2, "environment.yml|environment.yaml", ""),
-        (3, ".python-version", ""),
-    ] {
-        let hit_m = !marker.is_empty() && pyproj.as_deref().is_some_and(|t| t.contains(marker));
-        if files.split('|').any(&f) || hit_m { extra_envs |= 1 << bit; }
+    let (pyproj, setup, mut ex) = (head("pyproject.toml"), head("setup.cfg"), 0u8);
+    for (b, fs, mk) in [(0u8, "uv.lock", "[tool.uv"), (1, "poetry.lock", "[tool.poetry"), (2, "environment.yml|environment.yaml", ""), (3, ".python-version", "")] {
+        if fs.split('|').any(&f) || (!mk.is_empty() && pyproj.as_deref().is_some_and(|t| t.contains(mk))) { ex |= 1 << b; }
     }
     let ini = |t: Option<&str>| t.is_some_and(|s| s.contains("[pytest]") || s.contains("[tool:pytest]"));
-    let explicit_pytest = safe("pytest.ini").is_some() || safe("conftest.py").is_some()
-        || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest"))
-        || ini(setup.as_deref()) || ini(head("tox.ini").as_deref());
-    let is_py = manifest_is_py || venv_dir.is_some() || pyproj.is_some() || setup.is_some()
-        || f("requirements.txt") || extra_envs != 0 || explicit_pytest;
-    let pytest = explicit_pytest || ((!f("package.json") || is_py) && has_py_test_files(root, scan));
+    let exp_pt = safe("pytest.ini").is_some() || safe("conftest.py").is_some()
+        || pyproj.as_deref().is_some_and(|t| t.contains("[tool.pytest")) || ini(setup.as_deref()) || ini(head("tox.ini").as_deref());
+    let is_py = is_py_m || vd.is_some() || pyproj.is_some() || setup.is_some() || f("requirements.txt") || ex != 0 || exp_pt;
+    let pytest = exp_pt || ((!f("package.json") || is_py) && has_py_test_files(root, scan));
     if is_py || pytest {
-        for (bit, var) in [(2u8, "CONDA_DEFAULT_ENV"), (3, "PYENV_VERSION")] {
-            if std::env::var_os(var).is_some_and(|v| !v.is_empty()) { extra_envs |= 1 << bit; }
+        for (b, var) in [(2u8, "CONDA_DEFAULT_ENV"), (3, "PYENV_VERSION")] {
+            if std::env::var_os(var).is_some_and(|v| !v.is_empty()) { ex |= 1 << b; }
         }
     }
     let py_ws = pyproj.as_deref().and_then(|s| toml::from_str::<toml::Value>(s).ok()).and_then(|v| {
@@ -542,18 +504,11 @@ fn inspect_manifests_ext(
         let w = build_ws(n, tarr(tget(&v, &["tool", "uv", "workspace", "members"])), cap);
         (!w.is_empty()).then_some(w)
     }).or_else(|| {
-        setup.as_deref()?.lines().find_map(|l| {
-            let v = l.trim().strip_prefix("name")?.trim_start().strip_prefix('=')?;
-            Some(cap_inline(v.trim(), 64)).filter(|s| !s.is_empty())
-        })
+        setup.as_deref()?.lines().find_map(|l| Some(cap_inline(l.trim().strip_prefix("name")?.trim_start().strip_prefix('=')?.trim(), 64)).filter(|s| !s.is_empty()))
     });
     if pytest {
-        let r = match venv_dir {
-            Some(".venv") => ".venv/bin/pytest -q <file>::<test>",
-            Some("venv") => "venv/bin/pytest -q <file>::<test>",
-            _ => "pytest -q <file>::<test>",
-        };
-        return (Some("pytest"), (py_ws, Some(r)), extra_envs);
+        let r = match vd { Some(".venv") => ".venv/bin/pytest -q <file>::<test>", Some("venv") => "venv/bin/pytest -q <file>::<test>", _ => "pytest -q <file>::<test>" };
+        return (Some("pytest"), (py_ws, Some(r)), ex);
     }
     if let Some(v) = head("package.json").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
         let pm = "pnpm-lock.yaml:pnpm yarn.lock:yarn bun.lockb:bun bun.lock:bun"
@@ -568,62 +523,58 @@ fn inspect_manifests_ext(
             });
         let pnpm = head("pnpm-workspace.yaml");
         let mut wss: Vec<&str> = v["workspaces"].as_array().or_else(|| v["workspaces"]["packages"].as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            .map_or_else(Vec::new, |a| a.iter().filter_map(|x| x.as_str()).collect());
         if wss.is_empty() {
             let mut on = false;
             for l in pnpm.as_deref().unwrap_or("").lines() {
                 let t = l.trim();
-                if t.is_empty() || t.starts_with('#') { continue; }
+                let false = (t.is_empty() || t.starts_with('#')) else { continue };
                 if t == "packages:" { on = true; } else if !l.starts_with([' ', '\t', '-']) { on = false; }
                 else if on { wss.extend(t.strip_prefix('-').map(|s| s.trim().trim_matches(['\'', '"'])).filter(|s| !s.is_empty())); }
             }
         }
-        let mut ws = build_ws(v["name"].as_str(), wss.iter().copied(), cap);
-        let mut any_s = false;
+        let (mut ws, mut any_s) = (build_ws(v["name"].as_str(), wss.iter().copied(), cap), false);
         for (k, val) in v["scripts"].as_object().into_iter().flatten() {
             let keep = k.starts_with("test") || matches!(k.as_str(), "build" | "check" | "typecheck" | "lint");
-            let Some(cmd) = keep.then(|| val.as_str()).flatten().map(|s| cap_inline(s, 40))
-                .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("no test specified"))
-            else { continue };
+            let Some(cmd) = keep.then(|| val.as_str()).flatten().map(|s| cap_inline(s, 40)).filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("no test specified")) else { continue };
             let sep = if any_s { "," } else if ws.is_empty() { "scripts:" } else { " scripts:" };
-            if ws.len() + sep.len() + k.len() + 1 + cmd.len() > cap { break; }
+            let true = ws.len() + sep.len() + k.len() + 1 + cmd.len() <= cap else { break };
             let _ = write!(ws, "{sep}{k}={cmd}");
             any_s = true;
         }
         const WS_RUN: &str = "pnpm|pnpm --filter <pkg> test <file>\nyarn|yarn workspace <pkg> test <file>\nbun|bun --filter <pkg> test <file>\nnpm|npm -w <pkg> test -- <file>";
         const JS_RUN: &str = "jest|npx jest <file> -t <name>\nbun test|bun test <file>\nnode --test|node --test <file>\nplaywright|npx playwright test <file>\nmocha|npx mocha <file>\npnpm test|pnpm test <file>\nyarn test|yarn test <file>\nnpm test|npm test -- <file>";
-        let pick = |tbl: &'static str, k: &str| tbl.lines().filter_map(|l| l.split_once('|')).find_map(|(a, b)| (a == k).then_some(b));
+        let pick = |tb: &'static str, k: &str| tb.lines().filter_map(|l| l.split_once('|')).find_map(|(a, b)| (a == k).then_some(b));
         let run = runner.map(|r| match (!wss.is_empty(), r, pm) {
             (true, _, _) => pick(WS_RUN, pm).unwrap_or(r),
             (false, "vitest", "pnpm") => "pnpm vitest run <file> -t <name>",
             (false, "vitest", _) => "npx vitest run <file> -t <name>",
             _ => pick(JS_RUN, r).unwrap_or(r),
         });
-        return (runner, ((!ws.is_empty()).then_some(ws), run), extra_envs);
+        return (runner, ((!ws.is_empty()).then_some(ws), run), ex);
     }
     let (rnj, bnj) = (safe("build.ninja").is_some(), safe("build/build.ninja").is_some());
-    if let Some(cmake) = head("CMakeLists.txt") {
-        extra_envs |= u8::from(rnj || bnj) << 4;
+    if let Some(cm) = head("CMakeLists.txt") {
+        ex |= u8::from(rnj || bnj) << 4;
         let bct = safe("build/CTestTestfile.cmake").is_some();
-        let ctest = bct || safe("CTestTestfile.cmake").is_some() || cmake_uses_ctest(&cmake);
-        let run = match (ctest, bct, rnj, bnj) {
+        let ct = bct || safe("CTestTestfile.cmake").is_some() || cmake_uses_ctest(&cm);
+        let run = match (ct, bct, rnj, bnj) {
             (true, true, _, _) => "ctest --test-dir build --output-on-failure",
             (true, false, _, _) => "ctest --output-on-failure",
             (false, _, true, _) => "ninja",
             (false, _, false, true) => "ninja -C build",
             _ => "cmake --build build",
         };
-        return (ctest.then_some("ctest"), (parse_cmake_project_name(&cmake), Some(run)), extra_envs);
+        return (ct.then_some("ctest"), (parse_cmake_project_name(&cm), Some(run)), ex);
     }
     if rnj {
-        let ctest = safe("CTestTestfile.cmake").is_some();
-        let run = if ctest { "ctest --output-on-failure" } else { "ninja" };
-        return (ctest.then_some("ctest"), (py_ws, Some(run)), extra_envs | (1 << 4));
+        let ct = safe("CTestTestfile.cmake").is_some();
+        return (ct.then_some("ctest"), (py_ws, Some(if ct { "ctest --output-on-failure" } else { "ninja" })), ex | (1 << 4));
     }
     if head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))) {
-        return (Some("make test"), (py_ws, Some("make test")), extra_envs);
+        return (Some("make test"), (py_ws, Some("make test")), ex);
     }
-    (None, (py_ws, None), extra_envs)
+    (None, (py_ws, None), ex)
 }
 fn format_repo_orientation(info: &ManifestInfo, test_dirs: &[(String, usize)]) -> Option<String> {
     let (budget, mut out) = (MAX_REPO_BYTES - 6, String::new());
@@ -662,29 +613,26 @@ fn parse_git_head(head_path: &Path) -> Option<String> {
     } else { None }
 }
 const GIT_DIRTY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-fn wait_cmd_bounded(mut child: std::process::Child, timeout: std::time::Duration) -> Option<(std::process::ExitStatus, bool)> {
+fn wait_cmd_bounded(mut child: std::process::Child, to: std::time::Duration) -> Option<(std::process::ExitStatus, bool)> {
     use std::io::Read;
     let kill = |c: &mut std::process::Child| { let _ = c.kill(); let _ = c.wait(); None };
-    let (deadline, mut stdout, mut has_out) = (std::time::Instant::now() + timeout, child.stdout.take()?, false);
+    let (dl, mut out, mut got) = (std::time::Instant::now() + to, child.stdout.take()?, false);
     #[cfg(unix)]
     {
-        let (fd, mut buf) = (std::os::unix::io::AsRawFd::as_raw_fd(&stdout), [0u8; 4096]);
+        use std::io::ErrorKind::Interrupted;
+        let (fd, mut buf) = (std::os::unix::io::AsRawFd::as_raw_fd(&out), [0u8; 4096]);
         loop {
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() { return kill(&mut child); }
-            let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let rem = dl.saturating_duration_since(std::time::Instant::now());
+            let false = rem.is_zero() else { return kill(&mut child) };
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut pfd, 1, ms) };
-            if r < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                break;
-            }
+            let r = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int) };
             if r == 0 { return kill(&mut child); }
-            if pfd.revents & libc::POLLIN == 0 { break; }
-            match stdout.read(&mut buf) {
+            if r < 0 { if std::io::Error::last_os_error().kind() == Interrupted { continue; } break; }
+            let true = pfd.revents & libc::POLLIN != 0 else { break };
+            match out.read(&mut buf) {
                 Ok(0) => break,
-                Ok(_) => has_out = true,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(_) => got = true,
+                Err(e) if e.kind() == Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -692,17 +640,17 @@ fn wait_cmd_bounded(mut child: std::process::Child, timeout: std::time::Duration
     #[cfg(not(unix))]
     {
         let mut buf = [0u8; 1];
-        while std::time::Instant::now() < deadline {
-            if let Ok(Some(st)) = child.try_wait() { return Some((st, stdout.read(&mut buf).is_ok_and(|n| n > 0))); }
+        while std::time::Instant::now() < dl {
+            if let Ok(Some(st)) = child.try_wait() { return Some((st, out.read(&mut buf).is_ok_and(|n| n > 0))); }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         return kill(&mut child);
     }
-    drop(stdout);
+    drop(out);
     loop {
         match child.try_wait() {
-            Ok(Some(st)) => return Some((st, has_out)),
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Ok(Some(st)) => return Some((st, got)),
+            Ok(None) if std::time::Instant::now() < dl => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => return kill(&mut child),
         }
     }
@@ -736,14 +684,16 @@ fn git_head_hint_in(project_root: &Path, scan: Option<&RootScan>) -> Option<Stri
     if git_tracked_dirty(project_root, &dir) { hint.push('*'); }
     Some(hint)
 }
-type Gi = Arc<ignore::gitignore::Gitignore>;
-type GlobalGi<'a> = Option<(&'a Path, &'a ignore::gitignore::Gitignore)>;
-type ListedMapDir = (Vec<(bool, std::ffi::OsString)>, Option<Gi>);
+type RawGi = ignore::gitignore::Gitignore;
+type Gi = Arc<RawGi>;
+type GlobalGi<'a> = Option<(&'a Path, &'a RawGi)>;
+type MapEnt = (bool, std::ffi::OsString);
+type ListedMapDir = (Vec<MapEnt>, Option<Gi>);
 #[derive(Clone, Copy)]
 struct MapEnv<'a> { in_git: bool, global: GlobalGi<'a> }
 fn load_gi(dir: &Path) -> Option<Gi> {
     let p = dir.join(".gitignore");
-    let (gi, _) = p.is_file().then(|| ignore::gitignore::Gitignore::new(&p))?;
+    let (gi, _) = p.is_file().then(|| RawGi::new(&p))?;
     (!gi.is_empty()).then(|| Arc::new(gi))
 }
 #[cfg(unix)]
@@ -753,7 +703,7 @@ fn raw_is_dir(dfd: libc::c_int, np: *const libc::c_char, dt: u8) -> bool {
         unsafe { libc::fstatat(dfd, np, st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0 && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFDIR }
     })
 }
-fn scan_dir_raw(dir: &Path) -> Option<(Vec<(bool, std::ffi::OsString)>, bool)> {
+fn scan_dir_raw(dir: &Path) -> Option<(Vec<MapEnt>, bool)> {
     let (mut raw, mut saw_gi) = (Vec::new(), false);
     #[cfg(unix)]
     crate::tools::visit_dir_raw(dir, |dfd, nb, np, dt| {
@@ -769,23 +719,23 @@ fn scan_dir_raw(dir: &Path) -> Option<(Vec<(bool, std::ffi::OsString)>, bool)> {
     Some((raw, saw_gi))
 }
 impl<'a> MapEnv<'a> {
-    fn ignored(self, p: &Path, is_dir: bool, local: Option<&ignore::gitignore::Gitignore>, chain: &[Gi]) -> bool {
-        for gi in local.into_iter().chain(chain.iter().rev().map(|g| g.as_ref())) {
+    fn ignored(self, p: &Path, is_dir: bool, loc: Option<&RawGi>, ch: &[Gi]) -> bool {
+        for gi in loc.into_iter().chain(ch.iter().rev().map(|g| g.as_ref())) {
             let m = gi.matched(p, is_dir);
-            if !m.is_none() { return m.is_ignore(); }
+            let true = m.is_none() else { return m.is_ignore() };
         }
         self.global.is_some_and(|(gr, gi)| gi.matched(p.strip_prefix(gr).unwrap_or(p), is_dir).is_ignore())
     }
-    fn filter(self, dir: &Path, raw: Vec<(bool, std::ffi::OsString)>, saw_gi: bool, chain: &[Gi]) -> ListedMapDir {
-        let local = (saw_gi && self.in_git).then(|| load_gi(dir)).flatten();
-        if !(self.in_git && (local.is_some() || !chain.is_empty() || self.global.is_some())) { return (raw, local); }
-        let (mut p, mut out) = (dir.to_path_buf(), Vec::with_capacity(raw.len()));
-        for (is_file, name) in raw {
-            p.push(&name);
-            if !self.ignored(&p, !is_file, local.as_deref(), chain) { out.push((is_file, name)); }
+    fn filter(self, d: &Path, raw: Vec<MapEnt>, saw: bool, ch: &[Gi]) -> ListedMapDir {
+        let loc = (saw && self.in_git).then(|| load_gi(d)).flatten();
+        if !(self.in_git && (loc.is_some() || !ch.is_empty() || self.global.is_some())) { return (raw, loc); }
+        let (mut p, mut out) = (d.to_path_buf(), Vec::with_capacity(raw.len()));
+        for (is_f, nm) in raw {
+            p.push(&nm);
+            if !self.ignored(&p, !is_f, loc.as_deref(), ch) { out.push((is_f, nm)); }
             p.pop();
         }
-        (out, local)
+        (out, loc)
     }
     fn list(self, dir: &Path, chain: &[Gi]) -> ListedMapDir {
         scan_dir_raw(dir).map_or_else(|| (Vec::new(), None), |(raw, gi)| self.filter(dir, raw, gi, chain))
@@ -818,27 +768,27 @@ impl<'a> MapEnv<'a> {
         let (ch, gi) = self.list(dir, chain);
         (ch.len() == 1 && !ch[0].0).then(|| (dir.join(&ch[0].1), gi))
     }
-    fn collapse(self, mut full: PathBuf, chain: &mut Vec<Gi>, keep: bool) -> (PathBuf, Option<ListedMapDir>) {
+    fn collapse(self, mut full: PathBuf, ch: &mut Vec<Gi>, keep: bool) -> (PathBuf, Option<ListedMapDir>) {
         for _ in 0..MAX_MAP_CHAIN_HOPS {
             if keep {
-                let (mut ch, gi) = self.list(&full, chain);
-                if ch.len() == 1 && !ch[0].0 { chain.extend(gi); full.push(ch.pop().unwrap().1); continue; }
-                return (full, Some((ch, gi)));
+                let (mut xs, gi) = self.list(&full, ch);
+                if xs.len() == 1 && !xs[0].0 { ch.extend(gi); full.push(xs.pop().unwrap().1); continue; }
+                return (full, Some((xs, gi)));
             }
-            let Some((next, gi)) = self.peek(&full, chain) else { break };
-            chain.extend(gi);
+            let Some((next, gi)) = self.peek(&full, ch) else { break };
+            ch.extend(gi);
             full = next;
         }
         (full, None)
     }
 }
-fn init_git_ignores<'a>(project_root: &'a Path, scan: Option<&RootScan>) -> (Option<&'a Path>, MapEnv<'a>, Vec<Gi>) {
+fn init_git_ignores<'a>(r: &'a Path, scan: Option<&RootScan>) -> (Option<&'a Path>, MapEnv<'a>, Vec<Gi>) {
     let root_git = scan.and_then(|s| s.find(".git"));
     let skip = usize::from(scan.is_some_and(|s| s.entries.is_some()));
-    let git_root = root_git.map(|_| project_root).or_else(|| project_root.ancestors().skip(skip).find(|a| a.join(".git").exists()));
+    let git_root = root_git.map(|_| r).or_else(|| r.ancestors().skip(skip).find(|a| a.join(".git").exists()));
     let mut chain = Vec::new();
     if let Some(gr) = git_root {
-        let cd = if gr == project_root && root_git.flatten().is_some_and(|t| t.is_dir()) { gr.join(".git") }
+        let cd = if gr == r && root_git.flatten().is_some_and(|t| t.is_dir()) { gr.join(".git") }
             else { crate::notes::resolve_git_dirs(gr).map_or_else(|| gr.join(".git"), |(_, _, cd)| cd) };
         let excl = cd.join("info/exclude");
         if excl.is_file() {
@@ -846,8 +796,8 @@ fn init_git_ignores<'a>(project_root: &'a Path, scan: Option<&RootScan>) -> (Opt
             let _ = gb.add(&excl);
             if let Ok(gi) = gb.build() { if !gi.is_empty() { chain.push(Arc::new(gi)); } }
         }
-        let anc: Vec<&Path> = project_root.ancestors().take_while(|a| *a != gr).chain([gr]).collect();
-        chain.extend(anc.into_iter().rev().filter(|&d| d != project_root).filter_map(load_gi));
+        let anc: Vec<&Path> = r.ancestors().take_while(|a| *a != gr).chain([gr]).collect();
+        chain.extend(anc.into_iter().rev().filter(|&d| d != r).filter_map(load_gi));
     }
     let env = MapEnv { in_git: git_root.is_some(), global: git_root.zip(crate::tools::global_gitignore()) };
     (git_root, env, chain)
@@ -861,7 +811,7 @@ fn is_test_dir_path(p: &str) -> bool {
 }
 #[cfg(test)]
 fn project_map(project_root: &Path) -> Option<String> { project_map_with_tests(project_root, None).0 }
-fn project_map_with_tests(project_root: &Path, scan: Option<&RootScan>) -> (Option<String>, Vec<(String, usize)>) {
+fn project_map_with_tests(project_root: &Path, scan: Option<&RootScan>) -> (Os, Comps) {
     let (git_root, env, base_chain) = init_git_ignores(project_root, scan);
     let (mut spent, mut omitted) = (0usize, 0usize);
     let (mut top, mut shown, mut parents) = (Vec::new(), HashSet::new(), Vec::<String>::new());

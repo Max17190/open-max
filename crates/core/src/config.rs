@@ -105,7 +105,7 @@ impl Default for Settings {
             compaction_max_resets: None,
             max_agent_tokens: None,
             max_agent_output_tokens: None,
-            max_agent_iterations: 300,
+            max_agent_iterations: 600,
             max_parallel_tools: 12,
             request_budget: None,
             request_budget_cycles: None,
@@ -344,7 +344,7 @@ mod tests {
     fn load_validation_omitted_defaults_and_atomic_save() {
         let dir = temp_dir("load");
         let missing = load(&dir).unwrap();
-        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (300, 12));
+        assert_eq!((missing.max_agent_iterations, missing.max_parallel_tools), (600, 12));
         let bytes = save_bytes(&dir, &Settings { model: "one".into(), ..Settings::default() }).unwrap();
         let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         for key in ["temperature", "request_budget", "compaction_tokens", "compaction_keep_tokens", "compaction_max_resets"] {
@@ -394,10 +394,10 @@ mod tests {
         .apply(&mut file);
         assert_eq!(applied.written, ["api_key", "model"]);
         assert_eq!(applied.overridden, ["context_tokens", "max_agent_tokens", "max_agent_iterations"]);
-        assert_eq!((file.context_tokens, file.max_agent_tokens, file.max_agent_iterations), (Some(1), None, 300));
+        assert_eq!((file.context_tokens, file.max_agent_tokens, file.max_agent_iterations), (Some(1), None, 600));
         run.model = "chosen".into();
         let (saved, _) = RunOnly::new(file.clone(), run.clone(), &applied).unwrap().save(&run);
-        assert_eq!((saved.max_agent_tokens, saved.max_agent_iterations, saved.model.as_str()), (None, 300, "chosen"));
+        assert_eq!((saved.max_agent_tokens, saved.max_agent_iterations, saved.model.as_str()), (None, 600, "chosen"));
         assert_eq!(flags(Some("http://a/v1"), Some("m")).apply(&mut file.clone()).1, Applied::default());
 
         // Another endpoint writes nothing to disk.

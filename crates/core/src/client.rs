@@ -29,16 +29,21 @@ pub(super) enum TextOrParts<'a> {
     Text(Cow<'a, str>),
     Parts(Value),
 }
-pub(super) fn tool_content_parts<'a>(
-    text: Cow<'a, str>,
-    text_type: &str,
-    imgs: Option<&[Image]>,
-    mk: impl Fn(&Image) -> Value,
-) -> TextOrParts<'a> {
-    match imgs {
-        Some(imgs) => TextOrParts::Parts(image_content_parts(&text, text_type, imgs, mk)),
-        None => TextOrParts::Text(text),
-    }
+pub(super) fn tool_content_parts<'a>(text: Cow<'a, str>, tt: &str, imgs: Option<&[Image]>, mk: impl Fn(&Image) -> Value) -> TextOrParts<'a> {
+    let Some(imgs) = imgs else {
+        return TextOrParts::Text(text);
+    };
+    let head = std::iter::once(json!({"type": tt, "text": text}));
+    TextOrParts::Parts(Value::Array(
+        head.chain(imgs.iter().enumerate().flat_map(|(i, img)| {
+            let lbl = (imgs.len() >= 2)
+                .then(|| img.label.as_deref().filter(|l| !l.is_empty()))
+                .flatten()
+                .map(|l| json!({"type": tt, "text": format!("Image {}: {l}", i + 1)}));
+            lbl.into_iter().chain(std::iter::once(mk(img)))
+        }))
+        .collect(),
+    ))
 }
 
 #[derive(Default)]
@@ -60,38 +65,20 @@ impl WirePrefix {
     ) -> usize {
         self.prepare_with_clean_prefix(o, f, m, c, 0)
     }
-    pub(super) fn trusted_len(
-        &self,
-        o: &str,
-        f: u8,
-        len: usize,
-        ch: &[(usize, ReasoningEffort)],
-        clean: usize,
-    ) -> Option<usize> {
+    pub(super) fn trusted_len(&self, o: &str, f: u8, len: usize, ch: &[(usize, ReasoningEffort)], clean: usize) -> Option<usize> {
         let n = self.fps.len();
-        (self.key.0 == o
-            && self.key.1 == f
+        (self.key == (o.to_owned(), f)
             && len >= n
             && ch.iter().take_while(|(a, _)| *a < n).eq(&self.changes))
         .then(|| clean.min(n))
     }
-    pub(super) fn prepare_with_clean_prefix(
-        &mut self,
-        o: &str,
-        f: u8,
-        m: &[ChatMessage],
-        ch: &[(usize, ReasoningEffort)],
-        clean: usize,
-    ) -> usize {
+    pub(super) fn prepare_with_clean_prefix(&mut self, o: &str, f: u8, m: &[ChatMessage], ch: &[(usize, ReasoningEffort)], clean: usize) -> usize {
         if let Some(t) = self.trusted_len(o, f, m.len(), ch, clean) {
             if prefix_hit(&self.fps[t..], &m[t..self.fps.len()]) {
                 return self.fps.len();
             }
         }
-        *self = Self {
-            key: (o.to_owned(), f),
-            ..Default::default()
-        };
+        *self = Self { key: (o.to_owned(), f), ..Default::default() };
         0
     }
     pub(super) fn commit(&mut self, tail: &[ChatMessage], changes: Vec<(usize, ReasoningEffort)>) {
@@ -107,33 +94,21 @@ pub(super) fn push_json_elem(dst: &mut Vec<u8>, s: &[u8]) {
         dst.extend_from_slice(s);
     }
 }
-pub(super) fn splice_body(
-    head: &impl Serialize,
-    pre: &[&[u8]],
-    raw: &[&[u8]],
-    comma: &[&[u8]],
-    tools: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
-    let mut out =
-        serde_json::to_vec(head).map_err(|e| format!("failed to serialize request: {e}"))?;
+pub(super) fn splice_body(h: &impl Serialize, pre: &[&[u8]], raw: &[&[u8]], com: &[&[u8]], ts: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut out = serde_json::to_vec(h).map_err(|e| format!("failed to serialize request: {e}"))?;
     let len = |xs: &[&[u8]], p| xs.iter().map(|s| s.len() + p).sum::<usize>();
-    out.reserve(len(pre, 0) + len(raw, 0) + len(comma, 1) + tools.map_or(0, |t| 9 + t.len()) + 2);
+    out.reserve(len(pre, 0) + len(raw, 0) + len(com, 1) + ts.map_or(0, |t| 9 + t.len()) + 2);
     out.pop();
-    for s in pre {
-        out.extend_from_slice(s);
-    }
-    let at = out.len();
-    for s in raw {
-        out.extend_from_slice(s);
-    }
-    for s in comma.iter().filter(|s| !s.is_empty()) {
+    pre.iter().chain(raw).for_each(|s| out.extend_from_slice(s));
+    let at = out.len() - len(raw, 0);
+    for s in com.iter().filter(|s| !s.is_empty()) {
         if out.len() > at {
             out.push(b',');
         }
         out.extend_from_slice(s);
     }
     out.push(b']');
-    if let Some(t) = tools {
+    if let Some(t) = ts {
         out.extend_from_slice(b",\"tools\":");
         out.extend_from_slice(t);
     }
@@ -202,10 +177,7 @@ pub(crate) fn blank_on_wire(m: &ChatMessage, replay: bool) -> bool {
     m.role == "assistant"
         && m.content.as_deref().is_none_or(|c| c.trim().is_empty())
         && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
-        && !(replay
-            && (m.reasoning_content.is_some()
-                || m.reasoning.is_some()
-                || m.reasoning_details.is_some()))
+        && !(replay && crate::compaction::has_reasoning(m))
 }
 fn run_images_item(run: &[&ChatMessage], mark_last: bool) -> Option<WireItem<'static>> {
     let (mut content, mut idx) = (Vec::new(), 0usize);
@@ -413,33 +385,22 @@ fn serialize_chat_request_body(
     l: usize,
     t: &str,
 ) -> Result<Vec<u8>, String> {
-    serialize_chat_request_body_clean(c, m, l, t, 0)
+    ser_chat(c, m, l, t, 0)
 }
-fn serialize_chat_request_body_clean(
-    c: &ChatClient,
-    msgs: &[ChatMessage],
-    limit: usize,
-    tools_wire: &str,
-    clean: usize,
-) -> Result<Vec<u8>, String> {
+fn ser_chat(c: &ChatClient, msgs: &[ChatMessage], limit: usize, tools_wire: &str, clean: usize) -> Result<Vec<u8>, String> {
     let tools = validate_chat_tools(tools_wire)?;
-    let (has_tools, err) = (tools.is_some(), |e| {
-        format!("failed to serialize chat request: {e}")
-    });
+    let (has_tools, err) = (tools.is_some(), |e| format!("failed to serialize chat request: {e}"));
     let (origin, comp, img) = (c.origin_arc(), c.use_max_completion_tokens, c.images);
     let (m, p) = (c.cache_marks(), c.prefers_reasoning_details());
     let flags = u8::from(img) | 2 | (u8::from(m) << 2) | (u8::from(p) << 3);
-    let blank =
-        |x: &ChatMessage| blank_on_wire(x, x.reasoning_origin.as_deref() == Some(origin.as_ref()));
+    let blank = |x: &ChatMessage| blank_on_wire(x, x.reasoning_origin.as_deref() == Some(origin.as_ref()));
     let mut freeze = msgs.iter().rposition(|x| !blank(x)).unwrap_or(0);
     while freeze > 0 && (msgs[freeze - 1].role == "tool" || blank(&msgs[freeze - 1])) {
         freeze -= 1;
     }
     let mut cache = crate::lock(&c.chat_prefix);
     let start = cache.prepare_with_clean_prefix(&origin, flags, &msgs[..freeze], &[], clean);
-    let wm = |s, has_tail| {
-        serde_json::to_vec(&WireMessages(s, &origin, m, p, img, has_tail)).map_err(err)
-    };
+    let wm = |s, has_tail| serde_json::to_vec(&WireMessages(s, &origin, m, p, img, has_tail)).map_err(err);
     if freeze > start {
         let part = wm(&msgs[start..freeze], true)?;
         push_json_elem(&mut cache.bytes, &part[1..part.len() - 1]);
@@ -465,20 +426,12 @@ fn serialize_chat_request_body_clean(
         reasoning,
         reasoning_effort,
         stream_options: (c.send_stream_options && !c.drop_stream_options.load(Ordering::Relaxed))
-            .then_some(StreamOptions {
-                include_usage: true,
-            }),
+            .then_some(StreamOptions { include_usage: true }),
         tool_choice: has_tools.then_some("auto"),
-        parallel_tool_calls: (has_tools && c.parallel_tool_calls.load(Ordering::Relaxed))
-            .then_some(true),
+        parallel_tool_calls: (has_tools && c.parallel_tool_calls.load(Ordering::Relaxed)).then_some(true),
     };
-    splice_body(
-        &head,
-        &[b",\"messages\":["],
-        &[],
-        &[&cache.bytes, &tail[1..tail.len() - 1]],
-        tools.as_deref().map(|r| r.get().as_bytes()),
-    )
+    let ts = tools.as_deref().map(|r| r.get().as_bytes());
+    splice_body(&head, &[b",\"messages\":["], &[], &[&cache.bytes, &tail[1..tail.len() - 1]], ts)
 }
 pub enum StreamDelta {
     Content(String),
@@ -593,14 +546,7 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
 }
-type OriginKey = (
-    WireApi,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Vec<(String, String)>,
-);
+type OriginKey = (WireApi, String, String, Option<String>, Option<String>, Vec<(String, String)>);
 #[derive(Default)]
 struct OriginSlot(Mutex<Option<(OriginKey, Arc<str>)>>);
 impl Clone for OriginSlot {
@@ -1002,14 +948,7 @@ impl ChatClient {
             WireApi::Anthropic => "\nanthropic",
             WireApi::ChatCompletions => "",
         };
-        for s in [
-            self.base_url.trim_end_matches('/'),
-            "\n",
-            &self.model,
-            "\n",
-            self.api_key.as_deref().unwrap_or(""),
-            tag,
-        ] {
+        for s in [self.base_url.trim_end_matches('/'), "\n", &self.model, "\n", self.api_key.as_deref().unwrap_or(""), tag] {
             ctx.update(s.as_bytes());
         }
         if let Some(id) = cid {
@@ -1017,20 +956,12 @@ impl ChatClient {
             ctx.update(id.as_bytes());
         }
         for (n, v) in &self.headers {
-            ctx.update(b"\n");
-            ctx.update(n.to_ascii_lowercase().as_bytes());
-            ctx.update(b":");
-            ctx.update(v.as_bytes());
+            for b in [b"\n".as_slice(), n.to_ascii_lowercase().as_bytes(), b":", v.as_bytes()] {
+                ctx.update(b);
+            }
         }
         let arc: Arc<str> = Arc::from(crate::text::hex(&ctx.finish().as_ref()[..8]));
-        let key = (
-            self.wire_api,
-            self.base_url.clone(),
-            self.model.clone(),
-            self.api_key.clone(),
-            cid.map(str::to_owned),
-            self.headers.clone(),
-        );
+        let key = (self.wire_api, self.base_url.clone(), self.model.clone(), self.api_key.clone(), cid.map(str::to_owned), self.headers.clone());
         *crate::lock(&self.origin_cache.0) = Some((key, Arc::clone(&arc)));
         arc
     }
@@ -1114,12 +1045,7 @@ impl ChatClient {
                 None,
                 "responses",
             ),
-            WireApi::ChatCompletions => (
-                serialize_chat_request_body_clean(self, msgs, limit, tools, clean)?,
-                None,
-                None,
-                "chat/completions",
-            ),
+            WireApi::ChatCompletions => (ser_chat(self, msgs, limit, tools, clean)?, None, None, "chat/completions"),
         };
         let mut url = base.map_err(|e| format!("request failed: {e}"))?;
         if !url.cannot_be_a_base() && url.query().is_none() && url.fragment().is_none() {
@@ -1242,7 +1168,7 @@ impl ChatClient {
                             && has_kw("stream_options")
                             && !self.drop_stream_options.swap(true, Ordering::Relaxed)));
                 if retry_chat {
-                    let body = serialize_chat_request_body_clean(self, msgs, limit, tools, clean)?;
+                    let body = ser_chat(self, msgs, limit, tools, clean)?;
                     base_req = shared_http().post(url.clone()).body(body);
                     attempt -= 1;
                     continue;
@@ -1293,27 +1219,8 @@ impl ChatClient {
                 (CompletionResult::default(), Some(Unfinished::Failed(f)))
             } else {
                 match self.wire_api {
-                    WireApi::Anthropic => {
-                        Box::pin(anthropic::read(
-                            resp,
-                            cancel,
-                            idle,
-                            prefix.as_ref(),
-                            on_delta,
-                            &mut streamed,
-                        ))
-                        .await
-                    }
-                    WireApi::Responses => {
-                        Box::pin(responses::read(
-                            resp,
-                            cancel,
-                            idle,
-                            on_delta,
-                            &mut streamed,
-                        ))
-                        .await
-                    }
+                    WireApi::Anthropic => Box::pin(anthropic::read(resp, cancel, idle, prefix.as_ref(), on_delta, &mut streamed)).await,
+                    WireApi::Responses => Box::pin(responses::read(resp, cancel, idle, on_delta, &mut streamed)).await,
                     WireApi::ChatCompletions => read_chat(resp, cancel, idle, on_delta).await,
                 }
             };
@@ -1348,7 +1255,12 @@ impl ChatClient {
                     },
                     backoff(attempt, asked),
                 ),
-                Some(Unfinished::Failed(f)) => return Err(naming_wait(f.message, beyond_cap)),
+                Some(Unfinished::Failed(mut f)) => {
+                    if let Some(s) = beyond_cap {
+                        f.message.push_str(&format!(" (the server asks for a retry after {s}s)"));
+                    }
+                    return Err(f.message);
+                }
                 _ => return Ok(reply.normalize_empty_tool_arguments(limit)),
             };
             cuts += u32::from(partial);
@@ -1389,85 +1301,49 @@ pub(super) fn append_request_id(msg: &mut String, id: Option<&str>) {
     }
 }
 pub(super) type ToolCache<T> = OnceLock<Mutex<Vec<(String, Arc<T>)>>>;
-pub(super) fn cached_tools<T>(
-    c: &ToolCache<T>,
-    tools: &str,
-    f: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<Arc<T>, String> {
+pub(super) fn cached_tools<T>(c: &ToolCache<T>, t: &str, f: impl FnOnce(&str) -> Result<T, String>) -> Result<Arc<T>, String> {
     let mut g = crate::lock(c.get_or_init(Default::default));
-    if let Some((_, v)) = g.iter().find(|(k, _)| k == tools) {
+    if let Some((_, v)) = g.iter().find(|(k, _)| k == t) {
         return Ok(Arc::clone(v));
     }
-    let v = Arc::new(f(tools)?);
+    let v = Arc::new(f(t)?);
     if g.len() >= 8 {
         g.remove(0);
     }
-    g.push((tools.to_owned(), Arc::clone(&v)));
+    g.push((t.to_owned(), Arc::clone(&v)));
     Ok(v)
 }
-pub(crate) fn make_tool_call(
-    id: String,
-    name: String,
-    arguments: String,
-    extra_content: Option<Box<RawValue>>,
-) -> ToolCall {
-    ToolCall {
-        id,
-        kind: "function".into(),
-        function: ToolCallFunction { name, arguments },
-        extra_content,
-    }
+pub(crate) fn make_tool_call(id: String, name: String, arguments: String, extra_content: Option<Box<RawValue>>) -> ToolCall {
+    ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments }, extra_content }
 }
 pub(crate) fn try_ready_tool_call(id: &str, name: &str, arguments: &str) -> Option<ToolCall> {
-    let trimmed = arguments.trim();
-    if id.is_empty() || name.is_empty() || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+    let t = arguments.trim();
+    if id.is_empty() || name.is_empty() || !t.starts_with('{') || !t.ends_with('}') {
         return None;
     }
-    serde_json::from_str::<serde::de::IgnoredAny>(trimmed).ok()?;
-    Some(make_tool_call(
-        id.to_owned(),
-        name.to_owned(),
-        arguments.to_owned(),
-        None,
-    ))
+    serde_json::from_str::<serde::de::IgnoredAny>(t).ok()?;
+    Some(make_tool_call(id.into(), name.into(), arguments.into(), None))
 }
-pub(super) fn emit_ready_tool_once(
-    ready: &mut HashSet<String>,
-    id: &str,
-    name: &str,
-    args: &str,
-    on_delta: &mut dyn FnMut(StreamDelta),
-) {
-    if ready.len() < MAX_TOOL_CALLS && !ready.contains(id) {
-        if let Some(tc) = try_ready_tool_call(id, name, args) {
-            ready.insert(id.to_owned());
-            on_delta(StreamDelta::ToolCallReady(tc));
+pub(super) fn emit_ready_tool_once(r: &mut HashSet<String>, id: &str, n: &str, a: &str, on: &mut dyn FnMut(StreamDelta)) {
+    if r.len() < MAX_TOOL_CALLS && !r.contains(id) {
+        if let Some(tc) = try_ready_tool_call(id, n, a) {
+            r.insert(id.into());
+            on(StreamDelta::ToolCallReady(tc));
         }
     }
 }
-pub(super) fn push_content(
-    dst: &mut String,
-    text: Cow<'_, str>,
-    on_delta: &mut dyn FnMut(StreamDelta),
-) {
+pub(super) fn push_content(dst: &mut String, t: Cow<'_, str>, on: &mut dyn FnMut(StreamDelta)) {
     if dst.is_empty() {
         dst.reserve(1024);
     }
-    dst.push_str(&text);
-    on_delta(StreamDelta::Content(text.into_owned()));
+    dst.push_str(&t);
+    on(StreamDelta::Content(t.into_owned()));
 }
 pub(super) fn is_json(resp: &reqwest::Response) -> bool {
     header_str(resp, "content-type").is_some_and(|ct| ct.contains("application/json"))
 }
-pub(super) async fn read_json(
-    resp: reqwest::Response,
-    cancel: &CancelToken,
-    idle: Duration,
-    bad: &str,
-) -> Result<Option<(Vec<u8>, Value)>, String> {
-    let Some(b) = read_body(resp, cancel, idle).await? else {
-        return Ok(None);
-    };
+pub(super) async fn read_json(r: reqwest::Response, c: &CancelToken, i: Duration, bad: &str) -> Result<Option<(Vec<u8>, Value)>, String> {
+    let Some(b) = read_body(r, c, i).await? else { return Ok(None) };
     let v = serde_json::from_slice(&b).map_err(|e| format!("{bad}: {e}"))?;
     Ok(Some((b, v)))
 }
@@ -1479,16 +1355,9 @@ enum Chunk<B, E> {
     Cancelled,
     Err(E),
 }
-async fn next_chunk<S, B, E>(
-    stream: &mut S,
-    cancel: &CancelToken,
-    wait: Duration,
-    got: &mut usize,
-) -> Chunk<B, E>
-where
-    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-{
+async fn next_chunk<S: futures_util::Stream<Item = Result<B, E>> + Unpin, B: AsRef<[u8]>, E>(
+    stream: &mut S, cancel: &CancelToken, wait: Duration, got: &mut usize,
+) -> Chunk<B, E> {
     if cancel.is_cancelled() {
         return Chunk::Cancelled;
     }
@@ -1526,14 +1395,9 @@ pub(super) enum SseAction {
     Done(Option<Unfinished>),
     Finish(CompletionResult),
 }
-pub(super) async fn drive_sse(
-    resp: reqwest::Response,
-    cancelled: &CancelToken,
-    idle: Duration,
-    eof_msg: &str,
-    multiline: bool,
-    on_event: &mut (dyn FnMut(&[u8], &mut CompletionResult, &mut SseCtrl) -> SseAction + Send),
-) -> (CompletionResult, Option<Unfinished>) {
+pub(super) type SseIn<'a> = (reqwest::Response, &'a CancelToken, Duration);
+pub(super) type SseCb<'a> = &'a mut (dyn FnMut(&[u8], &mut CompletionResult, &mut SseCtrl) -> SseAction + Send);
+pub(super) async fn drive_sse((resp, cancelled, idle): SseIn<'_>, eof_msg: &str, multiline: bool, on_event: SseCb<'_>) -> (CompletionResult, Option<Unfinished>) {
     let close = conn_closes(&resp);
     let mut reply = CompletionResult {
         finish_reason: if multiline { TRUNCATED } else { "stop" }.into(),
@@ -1576,11 +1440,14 @@ pub(super) async fn drive_sse(
                 break;
             }
             Chunk::Eof => {
-                // CE-9B: flush any complete trailing line buffered without a final newline at EOF.
-                if let Some(d) = (!multiline).then(|| evs.eof_line()).flatten() {
+                // CE-9B / BUG-SSE-1: flush any complete trailing line or buffered multiline event at EOF.
+                if let Some(d) = evs.take_eof(multiline) {
                     match on_event(d, &mut reply, &mut ctl) {
                         SseAction::Continue => {}
-                        SseAction::Done(u) => unf = u,
+                        SseAction::Done(u) => {
+                            unf = u;
+                            break;
+                        }
                         SseAction::Finish(done) => return (done, None),
                     }
                 }
@@ -1763,28 +1630,15 @@ fn fast_key<'a>(s: &'a [u8], keys: &[&str], seen: &mut u8) -> Option<(usize, &'a
 #[derive(Debug, PartialEq, Eq)]
 enum FastChatDelta<'a> {
     Content(&'a str),
-    ReasoningContent(&'a str),
-    Reasoning(&'a str),
+    Reasoning(bool, &'a str),
     ToolArgs { index: u64, args: &'a str },
 }
 #[inline]
 fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<FastChatDelta<'a>> {
     const TOP: [&str; 7] = [
-        "id",
-        "object",
-        "created",
-        "model",
-        "system_fingerprint",
-        "service_tier",
-        "provider",
+        "id", "object", "created", "model", "system_fingerprint", "service_tier", "provider",
     ];
-    const DELTA: [&str; 5] = [
-        "role",
-        "content",
-        "reasoning_content",
-        "reasoning",
-        "tool_calls",
-    ];
+    const DELTA: [&str; 5] = ["role", "content", "reasoning_content", "reasoning", "tool_calls"];
     const TC: [&str; 4] = ["index", "id", "type", "function"];
     let (mut s, mut top_seen, mut choice_seen) = (data.strip_prefix(b"{")?, 0u8, 0u8);
     while !s.starts_with(b"\"choices\":[{") {
@@ -1888,8 +1742,7 @@ fn fast_chat_delta<'a>(data: &'a [u8], scratch: &'a mut [u8; 2048]) -> Option<Fa
     };
     Some(match tag {
         1 => FastChatDelta::Content(text),
-        2 => FastChatDelta::ReasoningContent(text),
-        3 => FastChatDelta::Reasoning(text),
+        2 | 3 => FastChatDelta::Reasoning(tag == 2, text),
         _ => FastChatDelta::ToolArgs { index, args: text },
     })
 }
@@ -1945,15 +1798,9 @@ async fn read_chat(
                 }
                 return SseAction::Continue;
             }
-            Some(FastChatDelta::ReasoningContent(t)) => {
-                reply.reasoning_content.get_or_insert_default().push_str(t);
-                if !t.is_empty() {
-                    on_delta(StreamDelta::Reasoning(t.into()));
-                }
-                return SseAction::Continue;
-            }
-            Some(FastChatDelta::Reasoning(t)) => {
-                reply.reasoning.get_or_insert_default().push_str(t);
+            Some(FastChatDelta::Reasoning(is_rc, t)) => {
+                let slot = if is_rc { &mut reply.reasoning_content } else { &mut reply.reasoning };
+                slot.get_or_insert_default().push_str(t);
                 if !t.is_empty() {
                     on_delta(StreamDelta::Reasoning(t.into()));
                 }
@@ -2096,15 +1943,7 @@ async fn read_chat(
         }
         SseAction::Continue
         };
-        drive_sse(
-            resp,
-            cancelled,
-            idle,
-            "the stream ended before the reply finished",
-            false,
-            &mut on_ev,
-        )
-        .await
+        drive_sse((resp, cancelled, idle), "the stream ended before the reply finished", false, &mut on_ev).await
     };
     if complete_msg {
         return (res, None);
@@ -2112,15 +1951,10 @@ async fn read_chat(
     res.reasoning_details = (!details.is_empty())
         .then(|| serde_json::value::to_raw_value(&details).ok())
         .flatten();
-    let (res, err) = finish_chat_result(res, refusal, partials, on_delta);
+    let (res, err) = finish_chat(res, refusal, partials, on_delta);
     (res, unf.or(err))
 }
-fn finish_chat_result(
-    mut r: CompletionResult,
-    refusal: String,
-    mut partials: Vec<PartialToolCall>,
-    on_delta: &mut dyn FnMut(StreamDelta),
-) -> (CompletionResult, Option<Unfinished>) {
+fn finish_chat(mut r: CompletionResult, refusal: String, mut partials: Vec<PartialToolCall>, on_delta: &mut dyn FnMut(StreamDelta)) -> (CompletionResult, Option<Unfinished>) {
     partials.retain(|p| !p.name.is_empty());
     let mut taken: HashSet<String> = partials.iter().map(|p| p.id.clone()).collect();
     let mut seen = HashSet::with_capacity(partials.len());
@@ -2265,24 +2099,6 @@ pub(crate) fn strip_leading_think(content: &str) -> Option<String> {
 pub(super) fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
-pub(super) fn image_content_parts(
-    text: &str,
-    text_type: &str,
-    imgs: &[Image],
-    mk_img: impl Fn(&Image) -> Value,
-) -> Value {
-    Value::Array(
-        std::iter::once(json!({"type": text_type, "text": text}))
-            .chain(imgs.iter().enumerate().flat_map(|(i, img)| {
-                let lbl = (imgs.len() >= 2)
-                    .then(|| img.label.as_deref().filter(|l| !l.is_empty()))
-                    .flatten()
-                    .map(|l| json!({"type": text_type, "text": format!("Image {}: {l}", i + 1)}));
-                lbl.into_iter().chain(std::iter::once(mk_img(img)))
-            }))
-            .collect(),
-    )
-}
 fn data_line(line: &[u8]) -> Option<&[u8]> {
     match line.strip_prefix(b"data:") {
         Some(d) => Some(d.trim_ascii()).filter(|d| !d.is_empty()),
@@ -2310,10 +2126,26 @@ impl SseEvents {
         self.cursor = 0;
         self.buffer.extend_from_slice(bytes);
     }
-    fn eof_line(&self) -> Option<&[u8]> {
-        data_line(self.buffer[self.cursor..].trim_ascii()).filter(|d| {
-            *d == b"[DONE]" || serde_json::from_slice::<serde::de::IgnoredAny>(d).is_ok()
-        })
+    fn take_eof(&mut self, multiline: bool) -> Option<&[u8]> {
+        if std::mem::take(&mut self.clear_data) {
+            self.data.clear();
+        }
+        let ok = |d: &[u8]| d == b"[DONE]" || serde_json::from_slice::<serde::de::IgnoredAny>(d).is_ok();
+        let tail = data_line(self.buffer[self.cursor..].trim_ascii());
+        if !multiline {
+            return tail.filter(|d| ok(d));
+        }
+        if let Some((a, b)) = self.single.take() {
+            self.data.extend_from_slice(&self.buffer[a..b]);
+        }
+        if let Some(d) = tail {
+            if self.data.is_empty() {
+                return ok(d).then_some(d);
+            }
+            self.data.push(b'\n');
+            self.data.extend_from_slice(d);
+        }
+        (!self.data.is_empty() && ok(&self.data)).then_some(&self.data)
     }
     fn next(&mut self, multiline: bool) -> Option<&[u8]> {
         if std::mem::take(&mut self.clear_data) {
@@ -2411,12 +2243,7 @@ fn parse_complete_response(
         usage: parse_usage(&v["usage"]),
         ..Default::default()
     };
-    let (result, err) = finish_chat_result(
-        base,
-        msg["refusal"].as_str().unwrap_or_default().into(),
-        partials,
-        on_delta,
-    );
+    let (result, err) = finish_chat(base, msg["refusal"].as_str().unwrap_or_default().into(), partials, on_delta);
     if let Some(Unfinished::Failed(f)) = err {
         return Err(f.message);
     }
@@ -2548,11 +2375,10 @@ fn describe_backend(body: &str) -> String {
     )
 }
 fn thought_requires_text(m: &str) -> bool {
-    let low = m.to_ascii_lowercase();
-    low.contains(
-        "content items of type 'thinking' must be followed by content items of type 'text'",
-    ) || low.contains("assistant messages require `content`, `tool_calls`")
-        || low.contains("must have either content or tool_calls")
+    crate::shell::has_sub(
+        &m.to_ascii_lowercase(),
+        "content items of type 'thinking' must be followed by content items of type 'text'|assistant messages require `content`, `tool_calls`|must have either content or tool_calls",
+    )
 }
 pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -2633,12 +2459,6 @@ fn same_server_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirec
         attempt.error(format!("refusing to follow a redirect to {to}, a server other than the one base_url names: a request and its credentials go only to that server, by scheme, host, and port. If {to} is the endpoint, point base_url at it"))
     }
 }
-fn naming_wait(mut err: String, beyond_cap: Option<u64>) -> String {
-    if let Some(s) = beyond_cap {
-        err.push_str(&format!(" (the server asks for a retry after {s}s)"));
-    }
-    err
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2678,6 +2498,7 @@ pub(crate) mod tests {
     ) -> Result<Vec<u8>, String> {
         serialize_chat_request_body(c, msgs, limit, tools)
     }
+    use super::ser_chat as serialize_chat_request_body_clean;
     pub(crate) fn parse_usage_for_test(v: &Value) -> Option<Usage> {
         parse_usage(v)
     }
@@ -3216,14 +3037,14 @@ pub(crate) mod tests {
                 br#"{"choices":[{"delta":{"reasoning_content":"step 1\nstep 2"}}]}"#,
                 &mut scratch
             ),
-            Some(FastChatDelta::ReasoningContent("step 1\nstep 2"))
+            Some(FastChatDelta::Reasoning(true, "step 1\nstep 2"))
         );
         assert_eq!(
             fast_chat_delta(
                 br#"{"choices":[{"delta":{"reasoning":"plan"}}]}"#,
                 &mut scratch
             ),
-            Some(FastChatDelta::Reasoning("plan"))
+            Some(FastChatDelta::Reasoning(false, "plan"))
         );
         assert_eq!(
             fast_chat_delta(br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#, &mut scratch),
@@ -5049,5 +4870,67 @@ pub(crate) mod tests {
             err.contains("--effort default"),
             "missing effort hint: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn v24_bug_sse_1_multiline_eof_flushes_trailing_event_anthropic_and_responses() {
+        // 1. Anthropic (multiline=true): message_stop at EOF with NO trailing \n\n or \n completes cleanly!
+        let anth_body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}"
+        );
+        let url_a = spawn_sse_once(anth_body);
+        let mut ca = ChatClient::new(url_a, None, "claude-sonnet-4-5".into(), None, 64);
+        ca.wire_api = WireApi::Anthropic;
+        let ra = ca
+            .stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(crate::state::CancelToken::default()), |_| {})
+            .await
+            .expect("Anthropic SSE ending at EOF without trailing newline must flush and complete");
+        assert_eq!(ra.content, "hello");
+        assert_eq!(ra.finish_reason, "stop");
+
+        // 2. Responses (multiline=true): multi-line data: response.completed at EOF without trailing \n\n completes cleanly!
+        let resp_body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+            "data: {\"type\":\"response.completed\",\n",
+            "data: \"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}"
+        );
+        let url_r = spawn_sse_once(resp_body);
+        let mut cr = ChatClient::new(url_r, None, "gpt-6-luna".into(), None, 64);
+        cr.wire_api = WireApi::Responses;
+        let rr = cr
+            .stream_chat(&[ChatMessage::user("hi")], 64, "[]", Arc::new(crate::state::CancelToken::default()), |_| {})
+            .await
+            .expect("Responses multiline SSE ending at EOF without blank line must flush and complete");
+        assert_eq!(rr.content, "done");
+        assert_eq!(rr.finish_reason, "stop");
+
+        // 3. Truncated invalid JSON at EOF on multiline=true still returns retryable interruption (never silent Ok).
+        let trunc_body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_sto";
+        let (url_t, served_t) = spawn_sse_sequence(vec![trunc_body.into()]);
+        let mut ct = ChatClient::new(url_t, None, "claude-sonnet-4-5".into(), None, 64);
+        ct.wire_api = WireApi::Anthropic;
+        let cancel = Arc::new(crate::state::CancelToken::default());
+        let c_in = cancel.clone();
+        let saw_retry = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sr = saw_retry.clone();
+        let res_t = ct
+            .stream_chat(&[ChatMessage::user("hi")], 64, "[]", cancel, move |d| {
+                if matches!(d, StreamDelta::Retry { .. }) {
+                    sr.store(true, std::sync::atomic::Ordering::SeqCst);
+                    c_in.cancel();
+                }
+            })
+            .await;
+        assert!(
+            saw_retry.load(std::sync::atomic::Ordering::SeqCst),
+            "truncated EOF JSON must trigger retryable interruption"
+        );
+        assert_eq!(res_t.unwrap().finish_reason, "cancelled");
+        assert_eq!(*served_t.lock().unwrap(), 1);
     }
 }
