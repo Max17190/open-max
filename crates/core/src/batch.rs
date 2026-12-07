@@ -1460,7 +1460,7 @@ impl ToolRoundCtx<'_, '_> {
             self.cl.record(n, &args, false, o.ok, cl_out, None);
             return;
         };
-        let mutated = self.cl.record(n, &args, true, o.ok, cl_out, pre);
+        let mutated = self.cl.record_with_sh(n, &args, true, (o.ok, cl_out, &o.py_sh), pre);
         if mutated && st.wave_last_ran == Some(idx) {
             self.cl.mark_par_wave_dirty();
         }

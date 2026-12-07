@@ -367,6 +367,7 @@ pub struct ToolOutcome {
     pub images: Vec<Image>,
     pub(crate) read_snapshots: Vec<ReadSnapshot>,
     pub(crate) shell_sub_outcomes: Vec<(String, ToolOutcome)>,
+    pub(crate) py_sh: Vec<(String, bool)>,
     pub(crate) spill_log: Option<PathBuf>,
 }
 impl ToolOutcome {

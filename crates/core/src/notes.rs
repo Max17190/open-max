@@ -1473,8 +1473,10 @@ pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt
             let tail = &segs[i + 1..];
             let ro_tail = tail.iter().enumerate().all(|(k, &(s, op))| {
                 let c = clean_seg(s);
-                let h = cmd_head(c).0;
-                let cmp_ok = has_tok("cmp|diff", h) && (k + 1 == tail.len() || op == ShellOp::And);
+                let ws = shell_words(c);
+                let h = seg_cmd_slice(&ws).0;
+                let cmp_ok = has_tok("cmp|diff", h)
+                    && tail[k..tail.len() - 1].iter().all(|&(_, o)| o == ShellOp::And);
                 !matches!(op, ShellOp::Bg | ShellOp::Or)
                     && !has_file_redir(s)
                     && !has_heredoc(s)
@@ -1945,8 +1947,11 @@ impl<'a> ClosingCheck<'a> {
     fn observe_test_cmd(&mut self, cmd: &str, st: (bool, bool, bool), out: &str) -> bool {
         self.observe_test(cmd, None, st, out)
     }
-    fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[String])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
-        let srcs: Vec<&str> = py.map_or_else(|| vec![cmd], |(_, cs)| cs.iter().map(String::as_str).collect());
+    fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[(String, bool)])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
+        let srcs: Vec<(&str, bool)> = py.map_or_else(
+            || vec![(cmd, ok)],
+            |(_, cs)| cs.iter().map(|(c, rok)| (c.as_str(), *rok)).collect(),
+        );
         fn test_key(c: &str) -> &str {
             let segs = split_shell_segments(c);
             let mut end = segs.len();
@@ -1961,27 +1966,29 @@ impl<'a> ClosingCheck<'a> {
             };
             s.trim_end_matches("2>&1").trim()
         }
-        let runs: Vec<_> = srcs.into_iter().flat_map(|c| {
+        let runs: Vec<_> = srcs.into_iter().flat_map(|(c, rok)| {
             let (d, t) = (ws_digest(test_key(c), true), c.trim().to_owned());
-            test_runner_segments(c).into_iter().map(move |(rn, nr, nm)| (rn, nr, nm, d, t.clone()))
+            test_runner_segments(c).into_iter().map(move |(rn, nr, nm)| (rn, nr, nm, d, t.clone(), rok))
         }).collect();
         let dig = runs.last().map_or_else(|| ws_digest(py.map_or(cmd, |x| x.0), true), |r| r.3);
         let counts = if py.is_some() { parse_test_counts(None, out) } else { runs.last().and_then(|r| parse_test_counts(Some(r.0), out)) };
         let s = &mut self.st;
-        if let Some((rn, nr, _, rd, raw)) = runs.last() {
-            if !ok {
-                (s.had_full_suite_pass, s.asked[3]) = (false, false);
-                if !nr { s.failed_test_cmds.retain(|e| e.0 != *rn); }
-                let dup = s.failed_test_cmds.iter().any(|e| e.0 == *rn && (!e.1 || ws_digest(test_key(&e.2), true) == *rd));
-                if s.failed_test_cmds.len() < 8 && !dup { s.failed_test_cmds.push((*rn, *nr, raw.clone())); }
-            } else if clean {
-                let mut full = false;
-                for (rn, nr, nm, rd, _) in &runs {
+        if !runs.is_empty() {
+            let mut full = false;
+            for (rn, nr, nm, rd, raw, rok) in &runs {
+                if !*rok {
+                    (s.had_full_suite_pass, s.asked[3]) = (false, false);
+                    if !nr { s.failed_test_cmds.retain(|e| e.0 != *rn); }
+                    let dup = s.failed_test_cmds.iter().any(|e| e.0 == *rn && (!e.1 || ws_digest(test_key(&e.2), true) == *rd));
+                    if s.failed_test_cmds.len() < 8 && !dup { s.failed_test_cmds.push((*rn, *nr, raw.clone())); }
+                } else if ok && clean {
                     let n = s.failed_test_cmds.len();
                     s.failed_test_cmds.retain(|e| !(e.0 == *rn && (!nr || (e.1 && ws_digest(test_key(&e.2), true) == *rd))));
                     s.asked[3] &= s.failed_test_cmds.len() == n;
                     full |= !nr && ver_ok && *nm;
                 }
+            }
+            if ok && clean {
                 s.had_full_suite_pass |= full && s.failed_test_cmds.is_empty();
             }
         } else if let Some((pc, _)) = py.filter(|_| ok && clean && ver_ok) {
@@ -2158,6 +2165,9 @@ impl<'a> ClosingCheck<'a> {
         load_git_idx(&top, &gd, Some(&self.st.git_idx_sig), true).is_some_and(|d| d.1.contains(p))
     }
     pub(crate) fn record(&mut self, n: &str, a: &Val, r: bool, ok: bool, o: &str, p: Opt<BashSnapshot>) -> bool {
+        self.record_with_sh(n, a, r, (ok, o, &[]), p)
+    }
+    pub(crate) fn record_with_sh(&mut self, n: &str, a: &Val, r: bool, (ok, o, py_sh): (bool, &str, &[(String, bool)]), p: Opt<BashSnapshot>) -> bool {
         let true = r else { return false };
         self.st.round_executed = true;
         match n {
@@ -2168,6 +2178,7 @@ impl<'a> ClosingCheck<'a> {
         }
         self.st.dirty_cache.store(0, Relaxed);
         let is_py = n == "py";
+        let ok = ok && !(is_py && py_sh.iter().any(|(_, rok)| !rok));
         let py_code = if is_py { a["code"].as_str().unwrap_or("") } else { "" };
         let cmd = if is_py { String::new() } else { crate::tools::bash_commands_for_notes(a).join(" && ") };
         let segs = split_shell_segments(&cmd);
@@ -2211,7 +2222,7 @@ impl<'a> ClosingCheck<'a> {
             post_ws = Some(after);
         }
         let (was_dirty, changed) = (self.is_dirty(), del || !chg.is_empty());
-        let (trv, py_cmds) = if is_py { scan_py_code(py_code) } else { (is_triv(&cmd), Vec::new()) };
+        let trv = if is_py { is_trivial_py(py_code) && py_sh.is_empty() } else { is_triv(&cmd) };
         let rec = !is_py && is_recall_only_cmd(&cmd);
         let pw_seg = |(s, _): &(&str, ShellOp)| {
             let c = clean_seg(s);
@@ -2291,7 +2302,7 @@ impl<'a> ClosingCheck<'a> {
         });
         let t = o.trim();
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
-        let (v_ok, py_a) = (!changed || art_like || trailing_v, (is_py && !trv).then_some((py_code, py_cmds.as_slice())));
+        let (v_ok, py_a) = (!changed || art_like || trailing_v, (is_py && !trv).then_some((py_code, py_sh)));
         let reg = self.observe_test(&cmd, py_a, (eff_ok, clean, v_ok), o);
         if !eff_ok {
             let ign = (self.st.mutated.is_empty() && !changed && trv) || (self.st.pass_bash && !changed && e1 && !q_assert);
@@ -2492,10 +2503,10 @@ fn py_str_lit(s: &str, i: usize) -> Opt<(String, usize)> {
     }
     None
 }
-fn scan_py_code(code: &str) -> (bool, Vec<String>) {
+fn is_trivial_py(code: &str) -> bool {
     const KW: &str = "assert|raise|def|class|try|exec|eval|compile";
     const INSPECT: &str = "print|len|type|dir|repr|str|int|float|bool|list|dict|set|tuple|vars|locals|globals|id|help|sorted|reversed|enumerate|zip|range|sum|min|max|abs|round|hex|oct|bin|ord|chr|isinstance|issubclass|hasattr|getattr|pprint|reset|open|read|readline|readlines|keys|values|items|get|head|tail|count|split|splitlines|strip|lstrip|rstrip|join|lower|upper|startswith|endswith|format|rd|rg|Path|read_text|read_bytes|exists|is_file|is_dir|glob|rglob|iterdir|stat|resolve|listdir|walk|getcwd|loads|load|findall|search|match|find|rfind|index";
-    let (b, mut i, mut triv, mut cmds) = (code.as_bytes(), 0, true, Vec::new());
+    let (b, mut i) = (code.as_bytes(), 0);
     while i < b.len() {
         if b[i] == b'#' { i += memchr::memchr(b'\n', &b[i..]).unwrap_or(b.len() - i); continue; }
         if matches!(b[i], b'\'' | b'"') { i = py_str_lit(code, i).map_or(b.len(), |x| x.1); continue; }
@@ -2505,45 +2516,12 @@ fn scan_py_code(code: &str) -> (bool, Vec<String>) {
         let w = &code[s..i];
         let pfx = !dot && w.len() <= 2 && w.bytes().all(|x| matches!(x | 32, b'r' | b'f' | b'b' | b'u'));
         if pfx && matches!(b.get(i), Some(b'\'' | b'"')) { i = py_str_lit(code, i).map_or(b.len(), |x| x.1); continue; }
-        let mut j = i + b[i..].iter().take_while(|x| matches!(x, b' ' | b'\t')).count();
+        let j = i + b[i..].iter().take_while(|x| matches!(x, b' ' | b'\t')).count();
         let is_call = b.get(j) == Some(&b'(');
-        triv &= !(!dot && has_tok(KW, w)) && !(is_call && !has_tok(INSPECT, w));
-        let true = (!dot && is_call && matches!(w, "sh" | "par")) else { continue };
-        let ls = memchr::memrchr(b'\n', &b[..s]).map_or(0, |p| p + 1);
-        let pfx_line = &code[ls..s];
-        let top_uncond = !b.get(ls).is_some_and(|c| matches!(c, b' ' | b'\t'))
-            && !pfx_line.contains("lambda")
-            && !pfx_line.split_whitespace().next().is_some_and(|h| {
-                has_tok("def|class|if|elif|else|for|while|try|except|finally|with|match|case|async", h.trim_end_matches(':'))
-            });
-        let (mut d, is_par) = (1usize, w == "par");
-        j += 1;
-        while j < b.len() && d > 0 {
-            match b[j] {
-                b'#' => j += memchr::memchr(b'\n', &b[j..]).unwrap_or(b.len() - j),
-                b'(' | b'[' => { d += 1; j += 1; }
-                b')' | b']' => { d -= 1; j += 1; }
-                b',' if !is_par && d == 1 => break,
-                b'\'' | b'"' => {
-                    let Some((lit, nj)) = py_str_lit(code, j) else { j = b.len(); break };
-                    j = nj;
-                    let nx = b[j..].iter().find(|&&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')).copied();
-                    if top_uncond && (d == 1 || (is_par && d == 2)) && matches!(nx, Some(b')' | b',' | b']')) {
-                        cmds.push(lit);
-                        if !is_par { break; }
-                    } else if !is_par && d == 1 {
-                        break;
-                    }
-                }
-                _ => j += 1,
-            }
-        }
-        i = j;
+        if (!dot && has_tok(KW, w)) || (is_call && !has_tok(INSPECT, w)) { return false; }
     }
-    (triv, cmds)
+    true
 }
-#[cfg(test)]
-fn is_trivial_py(code: &str) -> bool { scan_py_code(code).0 }
 fn is_recall_only_cmd(cmd: &str) -> bool {
     let segs = split_shell_segments(cmd);
     let mut it = segs.iter().map(|(s, _)| s.trim()).filter(|t| !t.is_empty() && !is_triv(t));
@@ -6684,6 +6662,12 @@ mod tests {
             let pre = cc.before_bash("py", &args);
             cc.record("py", &args, true, ok, out, pre)
         };
+        let rec_py_sh = |cc: &mut ClosingCheck<'_>, code: &str, ok: bool, out: &str, sh: &[(&str, bool)]| {
+            let args = serde_json::json!({"code": code});
+            let pre = cc.before_bash("py", &args);
+            let runs: Vec<(String, bool)> = sh.iter().map(|&(c, rok)| (c.into(), rok)).collect();
+            cc.record_with_sh("py", &args, true, (ok, out, &runs), pre)
+        };
 
         // 1 & 2 & 3. Single-nudge cap (1), 3-round gate, non-passive wording, piped failed_test_cmds clear, and no bogus 0->N regression.
         assert!(UNVERIFIED_EDIT_NOTE.contains("your last edit has not been followed by a passing verification command yet"));
@@ -6775,22 +6759,41 @@ mod tests {
         pyc.st.executed_rounds = 4;
         fs::write(&app, "x = 11\n").unwrap();
         rec_edit(&mut pyc, "edit_file", "app.py", None, "ok");
-        rec_py(&mut pyc, "print(sh('pytest tests/a.py'))", true, "[exit 1]\n1 failed in 0.10s");
+        rec_py_sh(&mut pyc, "print(sh('pytest tests/a.py'))", true, "[exit 1]\n1 failed in 0.10s", &[("pytest tests/a.py", false)]);
         assert!(pyc.is_dirty() && pyc.st.last_bash_failed, "py _sh() [exit 1] must fail verify & stay dirty");
         assert_eq!(pyc.st.failed_test_cmds.len(), 1);
-        rec_py(&mut pyc, "print(sh('pytest tests/b.py'))", true, "2 passed in 0.05s");
+        rec_py_sh(&mut pyc, "print(sh('pytest tests/b.py'))", true, "2 passed in 0.05s", &[("pytest tests/b.py", true)]);
         assert_eq!(pyc.st.failed_test_cmds.len(), 1, "unrelated narrow py test must NOT clear tests/a.py");
-        rec_py(&mut pyc, "print(sh('pytest tests/a.py'))", true, "3 passed in 0.05s");
+        rec_py_sh(&mut pyc, "print(sh('pytest tests/a.py'))", true, "3 passed in 0.05s", &[("pytest tests/a.py", true)]);
         assert!(pyc.st.failed_test_cmds.is_empty(), "matching narrow py sh() must clear failed_test_cmds");
         assert!(!pyc.is_dirty() && !pyc.st.last_bash_failed);
         rec_bash(&mut pyc, "pytest tests/a.py", false, "1 failed", || {});
         rec_bash(&mut pyc, "cargo test", false, "1 failed", || {});
         assert_eq!(pyc.st.failed_test_cmds.len(), 2);
-        rec_py(&mut pyc, "par('pytest -q', 'cargo test')", true, "['4 passed in 0.10s', 'test result: ok. 2 passed; 0 failed']");
+        rec_py_sh(
+            &mut pyc,
+            "par('pytest -q', 'cargo test')",
+            true,
+            "['4 passed in 0.10s', 'test result: ok. 2 passed; 0 failed']",
+            &[("pytest -q", true), ("cargo test", true)],
+        );
         assert!(pyc.st.failed_test_cmds.is_empty() && pyc.st.had_full_suite_pass);
         rec_bash(&mut pyc, "pytest -q", false, "1 failed", || {});
         rec_py(&mut pyc, "import pytest\npytest.main(['-q'])", true, "5 passed in 0.12s");
         assert!(pyc.st.failed_test_cmds.is_empty(), "pytest.main(['-q']) pass must clear pytest debt");
+        // Uncalled def helper in source never executed at runtime -> runtime py_sh contains ONLY tests/b.py -> tests/a.py stays failed!
+        rec_bash(&mut pyc, "pytest tests/a.py", false, "1 failed", || {});
+        rec_py_sh(
+            &mut pyc,
+            "def check_all(): return sh('pytest -q')\nprint(sh('pytest tests/b.py'))",
+            true,
+            "2 passed in 0.05s",
+            &[("pytest tests/b.py", true)],
+        );
+        assert_eq!(pyc.st.failed_test_cmds.len(), 1, "uncalled def sh('pytest -q') must never clear tests/a.py");
+        // Silent failing sh() inside py (not even printed!) still fails verify via runtime py_sh!
+        rec_py_sh(&mut pyc, "_ = sh('pytest tests/b.py')", true, "(no output)", &[("pytest tests/b.py", false)]);
+        assert!(pyc.st.last_bash_failed && pyc.st.failed_test_cmds.len() == 2, "unprinted failing sh() must fail verify and record debt");
 
         // 7. pytest -q / warnings / skipped / trailing line must NOT false-crash; make test ELF clears dirty.
         for ok_out in [
@@ -6835,11 +6838,16 @@ mod tests {
             fs::write(dir.join("output.toml"), "score = 1\n").unwrap();
         });
         assert!(!tcc.is_dirty(), "writing output.toml artifact during verify must NOT re-dirty");
-        let post_cmd = "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt && diff -u a b && wc -l out.txt; head -5 out.txt; tail -3 out.txt; cat out.txt";
+        let post_cmd = "python3 run.py > out.txt; ec=$?; echo exit=$ec; wc -l out.txt; head -5 out.txt; tail -3 out.txt; cmp out.txt exp.txt && diff -u a b && cat out.txt";
         assert_eq!(verify_exit_probe(post_cmd, "exit=0\n10 out.txt\n", false), Some(true));
         assert_eq!(verify_exit_probe(post_cmd, "exit=1\n10 out.txt\n", false), Some(false));
-        let masked_cmp = "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt; cat out.txt";
-        assert_eq!(verify_exit_probe(masked_cmp, "exit=0\nfoo\n", false), None, "masked cmp/diff before ; cat must NOT count as verified");
+        for masked_cmp in [
+            "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt; cat out.txt",
+            "python3 run.py > out.txt; ec=$?; echo exit=$ec; cmp out.txt exp.txt && wc -l out.txt; cat out.txt",
+            "python3 run.py > out.txt; ec=$?; echo exit=$ec; diff -u a b | head -5",
+        ] {
+            assert_eq!(verify_exit_probe(masked_cmp, "exit=0\nfoo\n", false), None, "masked cmp/diff must NOT count as verified: {masked_cmp}");
+        }
         let mut fcc = ClosingCheck::new(&dir);
         fcc.st.executed_rounds = 3;
         fs::write(&app, "x = 14\n").unwrap();
