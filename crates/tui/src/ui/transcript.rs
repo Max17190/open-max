@@ -732,6 +732,7 @@ impl Transcript {
             let b = &mut self.blocks[head];
             b.run = upto - head - 1;
             b.raw = vec![run_line(b.run, failed, open)];
+            (b.selectable_chars, b.raw_cells) = (plain_chars(&b.raw), LineCells::measure(&b.raw));
             self.head_changed(head);
             let (before, height) = (self.blocks[head].height, self.blocks[head].measure(self.width));
             self.set_height(head, height);
@@ -774,6 +775,10 @@ impl Transcript {
                     ..p
                 })
             });
+        }
+        // A line that counts a run has new words, and a new line shifts the blocks after it: what
+        // a find kept of either is out of date.
+        if !runs.is_empty() || !grown.is_empty() {
             self.finds.clear();
         }
         if self.offset > 0 {
@@ -3093,8 +3098,16 @@ mod tests {
         assert_eq!(shown(&mut t).iter().filter(|r| r.contains("Shell")).count(), 3);
         step(&mut t, &mut plain, 3);
         assert_eq!(shown(&mut t), ["❯ go", "▸ 3 tool calls · 1 failed", "✓ Shell echo 3"]);
+        // A find and a copy read the line as it now counts, not as it first did.
+        let head = t.find_matches("3 tool calls")[0];
         step(&mut t, &mut plain, 4);
         assert_eq!(shown(&mut t), ["❯ go", "▸ 4 tool calls · 1 failed", "✓ Shell echo 4"]);
+        assert!(t.find_matches("3 tool calls").is_empty());
+        assert_eq!(t.find_matches("4 tool calls"), [head]);
+        t.select_block(head);
+        assert_eq!(t.selected_copy_text().as_deref(), Some("▸ 4 tool calls · 1 failed"));
+        assert_eq!(t.blocks[head].selectable_chars, "▸ 4 tool calls · 1 failed".chars().count());
+        t.clear_selection();
         // A run opened by hand takes the rows in the open, and hides them with the rest.
         let head = t.find_matches("tool calls")[0];
         t.select_block(head);
