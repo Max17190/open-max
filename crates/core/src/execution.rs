@@ -252,8 +252,8 @@ impl StreamCapture {
                 self.name,
                 uuid::Uuid::new_v4()
             ));
-            let f = if tfs::create_dir_all(dir).await.is_ok() {
-                tfs::File::create(&path).await.ok()
+            let f = if create_private_dir(dir).await.is_ok() {
+                create_private_file(&path).await.ok()
             } else {
                 None
             };
@@ -881,6 +881,48 @@ pub(crate) fn runtime_or_temp_dir() -> PathBuf {
         .filter(|d| d.is_absolute() && d.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }
+async fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut b = tfs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(dir).await
+}
+async fn create_private_file(path: &Path) -> io::Result<tfs::File> {
+    let mut o = tfs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    o.open(path).await
+}
+const SCRUB_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "OPENMAX_API_KEY",
+];
+fn sanitize_path_cached(raw: &OsString) -> Option<OsString> {
+    type PathCache = Option<(OsString, Option<OsString>)>;
+    static CACHE: OnceLock<Mutex<PathCache>> = OnceLock::new();
+    let mut g = lock(CACHE.get_or_init(|| Mutex::new(None)));
+    if let Some((_, v)) = g.as_ref().filter(|(k, _)| k == raw) {
+        return v.clone();
+    }
+    let clean = (!std::env::split_paths(raw).all(|p| p.is_absolute()))
+        .then(|| {
+            std::env::join_paths(std::env::split_paths(raw).filter(|p| p.is_absolute())).ok()
+        })
+        .flatten();
+    *g = Some((raw.clone(), clean.clone()));
+    clean
+}
 pub(crate) fn configure_child_env(
     cmd: &mut Command,
     allow: Option<&[String]>,
@@ -893,15 +935,42 @@ pub(crate) fn configure_child_env(
             .into_iter()
             .chain(names.iter().map(String::as_str))
         {
+            if SCRUB_ENV.contains(&n) {
+                continue;
+            }
             if let Some(v) = std::env::var_os(n) {
+                let v = if n == "PATH" {
+                    sanitize_path_cached(&v).unwrap_or(v)
+                } else {
+                    v
+                };
                 cmd.env(n, v);
             }
         }
     } else {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
+        for &k in SCRUB_ENV {
+            cmd.env_remove(k);
+        }
+        if let Some(clean) = std::env::var_os("PATH")
+            .as_ref()
+            .and_then(sanitize_path_cached)
+        {
+            cmd.env("PATH", clean);
+        }
     }
-    cmd.envs(env_extra.iter().map(|(k, v)| (k, v)))
-        .env("OPENMAX_SESSION", "1")
+    for (k, v) in env_extra {
+        if k == "PATH" {
+            if let Some(clean) = sanitize_path_cached(v) {
+                cmd.env(k, clean);
+            } else {
+                cmd.env(k, v);
+            }
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("OPENMAX_SESSION", "1")
         .env_remove("OPENMAX_HUMAN_ATTEST");
     for &(k, v) in [
         ("EMAIL", "openmax@localhost"),
@@ -1013,7 +1082,7 @@ fn self_link_prefixed_path(inh: &OsString) -> Option<OsString> {
         }
         let prefixed = std::env::join_paths(
             std::iter::once(c.dir.clone())
-                .chain(std::env::split_paths(inh).filter(|e| e != &c.dir)),
+                .chain(std::env::split_paths(inh).filter(|e| e.is_absolute() && e != &c.dir)),
         )
         .ok()?;
         c.path_pair = Some((inh.clone(), prefixed.clone()));
@@ -1067,48 +1136,62 @@ fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
 }
 fn is_oneshot_sync_cmd(cmd: &str) -> bool {
     use crate::shell::{
-        has_sub, has_tok as has, is_trivial_inspect_bash, shell_words, split_shell_segments,
-        ShellOp,
+        git_ro_flags_ok, git_subcommand, go_ro_flags_ok, has_obfuscated_flag, has_sub,
+        has_tok as has, is_trivial_inspect_bash, safe_cmd_slice, shell_words, split_shell_segments,
+        unquote, ShellOp,
     };
-    if has_sub(cmd, "$(|`|<(|>(") {
+    if cmd.contains(['\\', '{']) || has_sub(cmd, "$(|`|<(|>(|$'") {
         return false;
     }
     let segs = split_shell_segments(cmd);
-    !segs.is_empty() && segs.iter().all(|(raw, op)| {
-        let t = raw.trim();
-        if *op == ShellOp::Bg { return false; }
-        if t.is_empty() { return true; }
-        let (ws, mut i) = (shell_words(t), 0);
-        while let Some(&w) = ws.get(i) {
-            if has("env|command|time", w) { if ws.get(i + 1).is_some_and(|n| n.starts_with('-')) { return false; } }
-            else if let Some((k, _)) = w.split_once('=') { if !has("LC_ALL|LANG|TZ|NO_COLOR|TERM|CI|RUST_LOG|RUST_BACKTRACE", k) { return false; } }
-            else { break; }
-            i += 1;
-        }
-        let h = match ws.get(i).map(|w| w.rsplit_once('/')) {
-            Some(None) => ws[i],
-            Some(Some(("/usr/bin" | "/bin" | "/usr/local/bin" | "/sbin" | "/usr/sbin", b))) if !b.is_empty() => b,
-            _ => return false,
-        };
-        let args = &ws[i + 1..];
-        let sub = |ov: &str, bad: &str| {
-            if args.iter().any(|a| has(bad, a) || bad.split('|').any(|p| p.ends_with('=') && a.starts_with(p))) { return None; }
-            let mut j = 0;
-            while let Some(&a) = args.get(j) {
-                if has(ov, a) { j += 2; if j > args.len() { return None; } }
-                else if a.starts_with('-') { j += 1; } else { return Some(a); }
+    !segs.is_empty()
+        && segs.iter().all(|(raw, op)| {
+            let t = raw.trim();
+            if *op == ShellOp::Bg {
+                return false;
             }
-            None
-        };
-        match h {
-            _ if has("rustfmt|ruff|flake8|black|prettier", h) => true,
-            "go" => sub("-C", "-exec|-toolexec|-exec=|-toolexec=|--exec|--toolexec|--exec=|--toolexec=|-vettool|-vettool=|--vettool|--vettool=").is_some_and(|s| has("vet|fmt|doc|list", s)),
-            "git" => !args.iter().any(|a| a.starts_with("-c"))
-                && sub("-C|--git-dir|--work-tree", "-p|--paginate|--ext-diff|--textconv|--config-env|--exec-path|--config-env=|--exec-path=")
-                    .is_some_and(|s| has("diff|log|show|status|branch|rev-parse|grep|ls-files|blame", s)),
-            _ => !t.contains(['>', '<']) && is_trivial_inspect_bash(t),
-        }
-    })
+            if t.is_empty() {
+                return true;
+            }
+            let ws = shell_words(t);
+            let Some((h, args)) = safe_cmd_slice(&ws) else {
+                return false;
+            };
+            match h {
+                _ if has("rustfmt|ruff|flake8|black|prettier", h) => true,
+                "go" => {
+                    go_ro_flags_ok(args) && {
+                        let mut j = 0;
+                        let mut sub = None;
+                        while let Some(&raw_a) = args.get(j) {
+                            if has_obfuscated_flag(raw_a) {
+                                break;
+                            }
+                            let a = unquote(raw_a);
+                            if a == "-C" {
+                                j += 2;
+                                if j > args.len() {
+                                    break;
+                                }
+                            } else if a.starts_with('-') {
+                                j += 1;
+                            } else {
+                                sub = Some(a);
+                                break;
+                            }
+                        }
+                        sub.is_some_and(|s| has("vet|fmt|doc|list", s))
+                    }
+                }
+                "git" => {
+                    git_ro_flags_ok(args)
+                        && git_subcommand(args).is_some_and(|s| {
+                            has("diff|log|show|status|branch|rev-parse|grep|ls-files|blame", s)
+                        })
+                }
+                _ => !t.contains(['>', '<']) && is_trivial_inspect_bash(t),
+            }
+        })
 }
 fn cmd_may_detach(req: &ProcessRequest) -> bool {
     let sync = |v: &OsString| {
@@ -1150,7 +1233,9 @@ pub(crate) async fn run_process_watching(
     #[cfg(unix)]
     if req.self_link {
         if let Some(inh) = std::env::var_os("PATH") {
-            cmd.env("PATH", self_link_prefixed_path(&inh).unwrap_or(inh));
+            if let Some(p) = self_link_prefixed_path(&inh) {
+                cmd.env("PATH", p);
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -1200,17 +1285,11 @@ pub(crate) async fn run_process_watching(
         proc_forks_count(),
     );
     let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
-    let (started, pid) = (Instant::now(), child.id());
+    let (started, pid, leader_start) = (Instant::now(), child.id(), group.start());
     #[cfg(target_os = "linux")]
-    let (leader_start, detach_probe) = {
-        let ls = may_detach.then(|| pid.and_then(start_time)).flatten();
-        (
-            ls,
-            may_detach
-                .then(|| call_tag.as_deref().map(|t| (t, ls)))
-                .flatten(),
-        )
-    };
+    let detach_probe = may_detach
+        .then(|| call_tag.as_deref().map(|t| (t, leader_start)))
+        .flatten();
     #[cfg(not(target_os = "linux"))]
     let detach_probe: DetachProbe<'_> = None;
     let (Some(so), Some(se)) = (child.stdout.take(), child.stderr.take()) else {
@@ -1252,6 +1331,7 @@ pub(crate) async fn run_process_watching(
     let peak_rss = AtomicU64::new(0);
     let sc = (
         pid,
+        leader_start,
         req.timeout,
         gcap,
         req.idle_watch,
@@ -1399,10 +1479,10 @@ async fn combine_logs(
     let mut res = None;
     if let Some(dir) = cap.spill_dir.as_ref().filter(|_| need) {
         let path = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
-        if tfs::create_dir_all(dir).await.is_ok() {
+        if create_private_dir(dir).await.is_ok() {
             let d = dir.clone();
             let _ = tokio::task::spawn_blocking(move || prune_spill_dir_sync(&d)).await;
-            if let Ok(mut target) = tfs::File::create(&path).await {
+            if let Ok(mut target) = create_private_file(&path).await {
                 let ok = async {
                     for (spill, stream, hdr) in [(&out_p, out_s, false), (&err_p, err_s, true)] {
                         if hdr && spill.is_none() && stream.total_bytes == 0 {
@@ -1460,6 +1540,7 @@ pub(crate) fn prune_spill_dir_sync(dir: &Path) {
 }
 type SupCfg = (
     Option<u32>,
+    Option<u64>,
     Duration,
     Option<Duration>,
     IdleWatch,
@@ -1598,9 +1679,10 @@ async fn supervise_child(
     bool,
 )> {
     let (rss, lms) = (AtomicU64::new(0), AtomicU64::new(0));
+    let leader_start = cfg.0.and_then(start_time);
     let (t, l, d, w, s, z, _, _) = supervise_child_inner(
         child,
-        (cfg.0, cfg.1, None, cfg.2, cfg.3, forks),
+        (cfg.0, leader_start, cfg.1, None, cfg.2, cfg.3, forks),
         cancel,
         wake,
         (ob, &lms, Instant::now(), spam, &rss),
@@ -1611,7 +1693,7 @@ async fn supervise_child(
 }
 async fn supervise_child_inner(
     child: &mut Child,
-    (pid, lim, gcap, iw, mem, fb): SupCfg,
+    (pid, leader_start, lim, gcap, iw, mem, fb): SupCfg,
     cancel: &CancelToken,
     wake: WakeList,
     (ob, lms, started, spam, rss): SupIo<'_>,
@@ -1681,7 +1763,7 @@ async fn supervise_child_inner(
                 if !has_s { return Ok((Termination::Exited(st), None, tagged, woke, None, zf, true, true)); }
             }
             #[cfg(not(target_os = "linux"))] let _ = dprobe;
-            let (l, d) = stop_what_was_left_running(pid).await;
+            let (l, d) = stop_what_was_left_running(pid, leader_start).await;
             return Ok((Termination::Exited(st), l, d, woke, None, zf, false, true));
         }
         _ = cancel.cancelled() => (Termination::Cancelled, None),
@@ -1704,12 +1786,16 @@ async fn supervise_child_inner(
             flush_trailing_filter(l, cancel).await;
         }
     }
-    terminate_process_group(child, pid).await?;
+    terminate_process_group(child, pid, leader_start).await?;
     #[cfg(target_os = "linux")]
     if let Some(l) = pid {
         let kv = dprobe.map(|(t, s)| (format!("OPENMAX_CALL_ID={t}"), s));
         let _ = tokio::task::spawn_blocking(move || {
-            kill_session_and_tagged(l, kv.as_ref().map(|(k, s)| (k.as_str(), *s)));
+            kill_session_and_tagged_with_start(
+                l,
+                leader_start,
+                kv.as_ref().map(|(k, s)| (k.as_str(), *s)),
+            );
         })
         .await;
     }
@@ -2130,27 +2216,38 @@ fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
             .collect()
     }
 }
-async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<(), ProcessError> {
-    stop_group(Some(child), pid, false);
+async fn terminate_process_group(
+    child: &mut Child,
+    pid: Option<u32>,
+    start: Option<u64>,
+) -> Result<(), ProcessError> {
+    stop_group(Some(child), pid, start, false);
     match timeout(TERMINATION_GRACE, child.wait()).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return Err(ProcessError::Wait(e)),
         Err(_) => {
-            stop_group(Some(child), pid, true);
+            stop_group(Some(child), pid, start, true);
             child.wait().await.map_err(ProcessError::Wait)?;
         }
     }
-    let _ = terminate_remaining_group(pid).await;
+    let _ = terminate_remaining_group(pid, start).await;
     Ok(())
 }
-async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
-    if !poll_while(Duration::from_millis(50), || group_has_running_member(pid)).await {
+async fn stop_what_was_left_running(
+    pid: Option<u32>,
+    start: Option<u64>,
+) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
+    if !poll_while(Duration::from_millis(50), || {
+        group_has_running_member(pid, start)
+    })
+    .await
+    {
         return (None, Vec::new());
     }
     let (stopped, mut detached) = pid
         .map(members_and_their_children_outside)
         .unwrap_or_default();
-    if !terminate_remaining_group(pid).await {
+    if !terminate_remaining_group(pid, start).await {
         return (None, Vec::new());
     }
     detached.retain(|(p, s, _)| started(*p) == Some((*s, false)));
@@ -2254,13 +2351,13 @@ fn proc_stat(dir: &Path) -> Option<ProcRow> {
     let n = |i: usize| f.get(i)?.parse().ok();
     Some((pid.parse().ok()?, name.into(), exited, n(1)?, n(2)?, n(3)?))
 }
-async fn terminate_remaining_group(pid: Option<u32>) -> bool {
-    if !group_has_running_member(pid) {
+async fn terminate_remaining_group(pid: Option<u32>, start: Option<u64>) -> bool {
+    if !group_has_running_member(pid, start) {
         return false;
     }
-    stop_group(None, pid, false);
-    if poll_while(TERMINATION_GRACE, || group_has_running_member(pid)).await {
-        stop_group(None, pid, true);
+    stop_group(None, pid, start, false);
+    if poll_while(TERMINATION_GRACE, || group_has_running_member(pid, start)).await {
+        stop_group(None, pid, start, true);
     }
     true
 }
@@ -2320,7 +2417,7 @@ fn configure_process_group_opts(command: &mut std::process::Command, raise_oom: 
 }
 #[cfg(not(unix))]
 fn configure_process_group(_: &mut std::process::Command) {}
-static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static LIVE_GROUPS: Mutex<Vec<(u32, Option<u64>)>> = Mutex::new(Vec::new());
 static SPAWNING: Mutex<()> = Mutex::new(());
 static EXITING: AtomicBool = AtomicBool::new(false);
 pub fn kill_process_groups() {
@@ -2333,13 +2430,13 @@ pub fn kill_process_groups() {
     {
         std::thread::sleep(Duration::from_millis(5));
     }
-    for &pid in lock(&LIVE_GROUPS).iter() {
-        stop_group(None, Some(pid), true);
+    for &(pid, start) in lock(&LIVE_GROUPS).iter() {
+        stop_group(None, Some(pid), start, true);
     }
     crate::worker::shutdown_pool();
     change_record(RecordChange::Clear);
 }
-struct GroupGuard(Option<u32>);
+struct GroupGuard(Option<(u32, Option<u64>)>);
 impl GroupGuard {
     fn spawn(command: &mut Command) -> Result<(Child, Self), ProcessError> {
         let _spawning = lock(&SPAWNING);
@@ -2348,21 +2445,25 @@ impl GroupGuard {
         }
         let child = command.spawn().map_err(ProcessError::Spawn)?;
         let pid = child.id();
-        lock(&LIVE_GROUPS).extend(pid);
+        let start = pid.and_then(start_time);
         if let Some(pid) = pid {
-            record(pid);
+            lock(&LIVE_GROUPS).push((pid, start));
+            record_with_start(pid, start);
         }
-        Ok((child, Self(pid)))
+        Ok((child, Self(pid.map(|p| (p, start)))))
+    }
+    fn start(&self) -> Option<u64> {
+        self.0.and_then(|(_, s)| s)
     }
     fn release(&mut self, kill: bool) {
-        if let Some(pid) = self.0.take() {
+        if let Some((pid, start)) = self.0.take() {
             let mut live = lock(&LIVE_GROUPS);
-            if let Some(at) = live.iter().position(|&l| l == pid) {
+            if let Some(at) = live.iter().position(|&(l, _)| l == pid) {
                 live.swap_remove(at);
             }
             drop(live);
             if kill {
-                stop_group(None, Some(pid), true);
+                stop_group(None, Some(pid), start, true);
             }
             change_record(RecordChange::Strike(pid));
         }
@@ -2469,14 +2570,9 @@ impl GroupRecord {
         for (p, s) in &self.live {
             text.push_str(&format!("{p} {s}\n"));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "rewrites the record whole after a failed append and keeps this handle to append to"
-        )]
-        let mk = || fs::File::create(&self.path);
-        if let Ok(mut f) = mk().or_else(|_| {
-            fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
-            mk()
+        if let Ok(mut f) = open_record_file(&self.path).or_else(|_| {
+            crate::sessions::create_dir_private(self.path.parent().unwrap_or(Path::new(".")))?;
+            open_record_file(&self.path)
         }) {
             if f.write_all(text.as_bytes()).is_ok() {
                 (self.len, self.first_len, self.file) =
@@ -2485,7 +2581,48 @@ impl GroupRecord {
         }
     }
 }
+fn open_record_file(path: &Path) -> io::Result<fs::File> {
+    let open_once = || -> io::Result<fs::File> {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let f = o.open(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::other("record path is not a regular file"));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "rewrites the verified regular record file whole after open and keeps this handle to append to"
+        )]
+        f.set_len(0)?;
+        Ok(f)
+    };
+    match open_once() {
+        Ok(f) => Ok(f),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            fs::remove_file(path)?;
+            let mut o = fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            o.open(path)
+        }
+        Err(e) => Err(e),
+    }
+}
 pub(crate) fn record(pid: u32) {
+    record_with_start(pid, start_time(pid));
+}
+fn record_with_start(pid: u32, start: Option<u64>) {
     let Some(run) = RUN_DIR.get() else { return };
     let rec = RECORDER.get_or_init(|| {
         let me = std::process::id();
@@ -2501,7 +2638,7 @@ pub(crate) fn record(pid: u32) {
         };
         Some(tx)
     });
-    if let (Some(tx), Some(start)) = (rec, start_time(pid)) {
+    if let (Some(tx), Some(start)) = (rec, start) {
         let _ = tx.send(RecordChange::Add(pid, start));
     }
 }
@@ -2615,6 +2752,26 @@ fn reap(run: &Path) {
     }
 }
 #[cfg(unix)]
+fn read_record_file(path: &Path) -> io::Result<String> {
+    use io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.len() > MAX_RECORD_BYTES {
+        return Err(io::Error::other("invalid record file"));
+    }
+    let mut buf = Vec::with_capacity((m.len() as usize).min(MAX_RECORD_BYTES as usize));
+    f.take(MAX_RECORD_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other("record file too large"));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+#[cfg(unix)]
 fn reap_in_boot(run: &Path, boot: Option<&str>) {
     let (own_group, mut groups, mut stale) =
         (unsafe { libc::getpgrp() } as u32, Vec::new(), Vec::new());
@@ -2625,7 +2782,7 @@ fn reap_in_boot(run: &Path, boot: Option<&str>) {
             .to_str()
             .and_then(|n| n.strip_suffix(".groups"))
             .and_then(positive_pid);
-        let (Some(owner), Ok(text)) = (owner, fs::read_to_string(&path)) else {
+        let (Some(owner), Ok(text)) = (owner, read_record_file(&path)) else {
             continue;
         };
         let mut lines = text.lines();
@@ -2714,20 +2871,29 @@ fn stop_groups(groups: &[(u32, u64)], grace: Duration, mut recorded: impl FnMut(
         .copied()
         .filter(|&(p, s)| recorded(p, s))
         .collect();
-    for &(pid, _) in &stopping {
-        stop_group(None, Some(pid), false);
+    for &(pid, start) in &stopping {
+        signal_pgrp(pid, libc::SIGTERM);
+        for g in session_groups_since(Path::new("/proc"), pid, Some(start)) {
+            signal_pgrp(g, libc::SIGTERM);
+        }
     }
     let deadline = std::time::Instant::now() + grace;
     loop {
-        stopping
-            .retain(|&(p, s)| recorded(p, s) || !session_groups(Path::new("/proc"), p).is_empty());
+        stopping.retain(|&(p, s)| {
+            recorded(p, s) || !session_groups_since(Path::new("/proc"), p, Some(s)).is_empty()
+        });
         if stopping.is_empty() || std::time::Instant::now() >= deadline {
             break;
         }
         sleep_on_time(GROUP_EXIT_POLL);
     }
-    for (pid, _) in stopping {
-        stop_group(None, Some(pid), true);
+    for (pid, start) in stopping {
+        if recorded(pid, start) {
+            signal_pgrp(pid, libc::SIGKILL);
+        }
+        for g in session_groups_since(Path::new("/proc"), pid, Some(start)) {
+            signal_pgrp(g, libc::SIGKILL);
+        }
     }
 }
 #[cfg(target_os = "macos")]
@@ -2755,6 +2921,9 @@ pub fn sleep_on_time(time: Duration) {
 }
 #[cfg(unix)]
 fn is_recorded_group(pid: u32, start: u64) -> bool {
+    // POSIX/XNU kernels cannot recycle `pid` while any process remains in pgrp `pid`;
+    // `start_time(pid) == None` with `kill(-pid, 0) == 0` means the leader exited while
+    // orphaned children still live in `-pid`, whereas a recycled PID has `Some(cur != start)`.
     process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
 }
 #[cfg(target_os = "linux")]
@@ -2895,26 +3064,134 @@ fn session_cpu_and_io(session: u32) -> (u64, u64) {
     (ticks, io_bytes)
 }
 #[cfg(unix)]
-fn signal_session(pid: u32, sig: libc::c_int) {
-    for g in std::iter::once(pid).chain(session_groups(Path::new("/proc"), pid)) {
+fn signal_pgrp(g: u32, sig: libc::c_int) {
+    let own = unsafe { libc::getpgrp() } as u32;
+    if g > 1 && g != own {
         if let Ok(pg) = libc::pid_t::try_from(g) {
             unsafe { libc::kill(-pg, sig) };
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn macos_pgrp_has_member(group: u32, min_start: Option<u64>, require_running: bool) -> bool {
+    let matches = |pids: &[libc::pid_t]| {
+        pids.iter().any(|&p| {
+            p > 0
+                && started(p as u32).is_some_and(|(t, z)| {
+                    (!require_running || !z) && min_start.is_none_or(|want| t >= want)
+                })
+        })
+    };
+    let mut stack = [0 as libc::pid_t; 128];
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            group as libc::pid_t,
+            stack.as_mut_ptr().cast(),
+            std::mem::size_of_val(&stack) as libc::c_int,
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let cnt = (n as usize).min(stack.len());
+    if matches(&stack[..cnt]) {
+        return true;
+    }
+    if cnt < stack.len() {
+        return false;
+    }
+    let need = unsafe { libc::proc_listpgrppids(group as libc::pid_t, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return false;
+    }
+    let mut heap = vec![0 as libc::pid_t; need as usize + 16];
+    let n2 = unsafe {
+        libc::proc_listpgrppids(
+            group as libc::pid_t,
+            heap.as_mut_ptr().cast(),
+            (heap.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if n2 <= 0 {
+        return false;
+    }
+    matches(&heap[..(n2 as usize).min(heap.len())])
+}
+#[cfg(unix)]
+fn signal_session_verified(pid: u32, start: Option<u64>, sig: libc::c_int) {
+    let now = start_time(pid);
+    if let (Some(want), Some(cur)) = (start, now) {
+        if cur != want {
+            return;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (pgrp_ok, extra) = if now.is_some() || start.is_none() {
+            (true, session_groups_since(Path::new("/proc"), pid, start))
+        } else {
+            verified_groups_in_session(Path::new("/proc"), pid, start)
+        };
+        if pgrp_ok {
+            signal_pgrp(pid, sig);
+        }
+        for g in extra {
+            signal_pgrp(g, sig);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pgrp_ok = if now.is_some() || start.is_none() {
+            process_group_exists(Some(pid))
+        } else {
+            process_group_exists(Some(pid)) && macos_pgrp_has_member(pid, start, false)
+        };
+        if pgrp_ok {
+            signal_pgrp(pid, sig);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if process_group_exists(Some(pid)) {
+            signal_pgrp(pid, sig);
+        }
+    }
+}
 #[cfg(unix)]
 pub(crate) fn kill_session_and_tagged(pid: u32, tag_kv: Option<(&str, Option<u64>)>) {
-    signal_session(pid, libc::SIGKILL);
+    kill_session_and_tagged_with_start(pid, tag_kv.and_then(|(_, s)| s), tag_kv);
+}
+#[cfg(unix)]
+fn kill_session_and_tagged_with_start(
+    pid: u32,
+    leader_start: Option<u64>,
+    tag_kv: Option<(&str, Option<u64>)>,
+) {
+    signal_session_verified(pid, leader_start, libc::SIGKILL);
     #[cfg(target_os = "linux")]
     if let Some((kv, min_start)) = tag_kv {
-        for (p, _) in
+        let (me, own_pgrp, mut buf) = (
+            std::process::id(),
+            unsafe { libc::getpgrp() } as u32,
+            [0u8; 1024],
+        );
+        for (p, p_start) in
             scan_session_and_env(Path::new("/proc"), 0, Some((kv.as_bytes(), min_start))).1
         {
-            if let Some(lp) = libc::pid_t::try_from(p).ok().filter(|_| p != pid) {
-                unsafe {
-                    libc::kill(-lp, libc::SIGKILL);
-                    libc::kill(lp, libc::SIGKILL);
+            if p == pid || p <= 1 || p == me {
+                continue;
+            }
+            let Some((_, st)) = read_pid_stat(p, &mut buf) else {
+                continue;
+            };
+            if st.start_time != Some(p_start) || min_start.is_some_and(|m| p_start < m) {
+                continue;
+            }
+            if let Ok(lp) = libc::pid_t::try_from(p) {
+                if st.pgrp == p && p != own_pgrp {
+                    unsafe { libc::kill(-lp, libc::SIGKILL) };
                 }
+                unsafe { libc::kill(lp, libc::SIGKILL) };
             }
         }
     }
@@ -3042,10 +3319,13 @@ fn stat_group(stat: &str) -> Option<(u32, u32, bool)> {
     Some((s.pgrp, s.sid, s.state == b'Z'))
 }
 #[cfg(target_os = "linux")]
-fn session_groups(proc: &Path, session: u32) -> Vec<u32> {
+fn session_groups_since(proc: &Path, session: u32, min_start: Option<u64>) -> Vec<u32> {
     let mut g = Vec::new();
     for_each_proc(proc, |_, _, st| {
-        if st.sid == session && st.pgrp != session {
+        if st.sid == session
+            && st.pgrp != session
+            && min_start.is_none_or(|m| st.start_time.is_some_and(|t| t >= m))
+        {
             g.push(st.pgrp);
         }
     });
@@ -3053,8 +3333,25 @@ fn session_groups(proc: &Path, session: u32) -> Vec<u32> {
     g.dedup();
     g
 }
+#[cfg(target_os = "linux")]
+fn verified_groups_in_session(proc: &Path, pid: u32, start: Option<u64>) -> (bool, Vec<u32>) {
+    let (mut pgrp_ok, mut extra) = (false, Vec::new());
+    for_each_proc(proc, |_, _, st| {
+        if start.is_some_and(|m| !st.start_time.is_some_and(|t| t >= m)) {
+            return;
+        }
+        if st.pgrp == pid {
+            pgrp_ok = true;
+        } else if st.sid == pid {
+            extra.push(st.pgrp);
+        }
+    });
+    extra.sort_unstable();
+    extra.dedup();
+    (pgrp_ok, extra)
+}
 #[cfg(not(target_os = "linux"))]
-fn session_groups(_: &Path, _: u32) -> Vec<u32> {
+fn session_groups_since(_: &Path, _: u32, _: Option<u64>) -> Vec<u32> {
     Vec::new()
 }
 #[cfg(all(test, unix))]
@@ -3148,14 +3445,14 @@ impl Drop for PausedSpawn {
         }
     }
 }
-fn stop_group(child: Option<&mut Child>, pid: Option<u32>, kill: bool) {
+fn stop_group(child: Option<&mut Child>, pid: Option<u32>, start: Option<u64>, kill: bool) {
     #[cfg(unix)]
     if let Some(p) = pid {
         let _ = child;
-        signal_session(p, if kill { libc::SIGKILL } else { libc::SIGTERM });
+        signal_session_verified(p, start, if kill { libc::SIGKILL } else { libc::SIGTERM });
     }
     #[cfg(not(unix))]
-    let _ = (pid, kill, child.map(|c| c.start_kill()));
+    let _ = (pid, start, kill, child.map(|c| c.start_kill()));
 }
 #[cfg(unix)]
 fn process_group_exists(pid: Option<u32>) -> bool {
@@ -3166,17 +3463,39 @@ fn process_group_exists(_: Option<u32>) -> bool {
     false
 }
 #[cfg(target_os = "linux")]
-fn group_has_running_member(pid: Option<u32>) -> bool {
+fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
     let proc = Path::new("/proc");
-    let Some(g) = pid.filter(|&g| process_group_exists(pid) || !session_groups(proc, g).is_empty())
-    else {
+    let Some(g) = pid else {
         return false;
     };
+    if let (Some(want), Some(cur)) = (start, start_time(g)) {
+        if cur != want {
+            return false;
+        }
+    }
+    if !process_group_exists(pid) && session_groups_since(proc, g, start).is_empty() {
+        return false;
+    }
     !(only_exited_members(proc, g) && only_exited_members(proc, g))
 }
-#[cfg(not(target_os = "linux"))]
-fn group_has_running_member(pid: Option<u32>) -> bool {
-    process_group_exists(pid)
+#[cfg(target_os = "macos")]
+fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
+    let Some(g) = pid else {
+        return false;
+    };
+    if let (Some(want), Some(cur)) = (start, start_time(g)) {
+        if cur != want {
+            return false;
+        }
+    }
+    process_group_exists(Some(g)) && macos_pgrp_has_member(g, start, true)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
+    pid.is_some_and(|g| {
+        process_group_exists(Some(g))
+            && start.is_none_or(|want| start_time(g).is_none_or(|cur| cur == want))
+    })
 }
 #[cfg(target_os = "linux")]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
@@ -3757,6 +4076,7 @@ mod tests {
             .process_group(0);
         let mut leader = leader.spawn().unwrap();
         let grp = leader.id().unwrap();
+        let grp_start = start_time(grp);
         let mut zombie = std::process::Command::new("true");
         zombie.process_group(grp as i32);
         let mut zombie = zombie.spawn().unwrap();
@@ -3765,14 +4085,17 @@ mod tests {
         while !started(zombie.id()).is_some_and(|(_, ex)| ex) {
             tokio::time::sleep(GROUP_EXIT_POLL).await;
         }
-        assert!(stop_what_was_left_running(Some(grp)).await.0.is_none());
+        assert!(stop_what_was_left_running(Some(grp), grp_start)
+            .await
+            .0
+            .is_none());
         let mut live = Command::new("sleep");
         live.arg("6855")
             .kill_on_drop(true)
             .as_std_mut()
             .process_group(grp as i32);
         let mut live = live.spawn().unwrap();
-        let (rep, ex) = tokio::join!(stop_what_was_left_running(Some(grp)), live.wait());
+        let (rep, ex) = tokio::join!(stop_what_was_left_running(Some(grp), grp_start), live.wait());
         zombie.wait().unwrap();
         assert!(rep.0.is_some() && ex.unwrap().signal() == Some(libc::SIGTERM));
 
@@ -5207,6 +5530,7 @@ mod tests {
             configure_process_group(cmd.as_std_mut());
             let mut child = cmd.spawn().unwrap();
             let pid = child.id().unwrap();
+            let p_start = start_time(pid);
             let mut so = tokio::io::BufReader::new(child.stdout.take().unwrap());
             let mut line = String::new();
             tokio::io::AsyncBufReadExt::read_line(&mut so, &mut line)
@@ -5216,7 +5540,7 @@ mod tests {
             let act = tokio::task::spawn_blocking(move || session_activity(pid, false))
                 .await
                 .unwrap();
-            let _ = terminate_process_group(&mut child, Some(pid)).await;
+            let _ = terminate_process_group(&mut child, Some(pid), p_start).await;
             assert!(
                 act.is_some(),
                 "CE-4B: session_activity must not return None when PR_SET_DUMPABLE=0"
@@ -5287,5 +5611,141 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(alive, "intentional setsid daemon {dpid} must survive normal exit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn h16_h19_h20_h21_m06_m08_security_regressions() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        // H-16: cmd-logs dir created 0o700 and combined spill .log created 0o600.
+        let root = std::env::temp_dir().join(format!("omx-sec-exec-{}", uuid::Uuid::new_v4()));
+        let spill_dir = root.join("cmd-logs");
+        let mut req = request("/bin/sh", &["-c", "head -c 4096 /dev/zero | tr '\\0' a"]);
+        req.capture = CaptureSpec {
+            head_bytes: 128,
+            tail_bytes: 128,
+            spill_dir: Some(spill_dir.clone()),
+            spill_bytes_per_stream: 16_384,
+            redraws: false,
+        };
+        let out = run_process(req, Arc::new(CancelToken::default()))
+            .await
+            .unwrap();
+        let log_path = out.log_path.expect("expected spill log");
+        assert_eq!(fs::metadata(&spill_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // H-19: configure_child_env scrubs dangerous vars & OPENMAX_API_KEY, honors env_extra, sanitizes PATH.
+        let mut c = Command::new("/bin/true");
+        configure_child_env(
+            &mut c,
+            None,
+            &[(OsString::from("PATH"), OsString::from(":.:rel:/usr/bin:/bin:"))],
+            &[],
+        );
+        let envs: std::collections::HashMap<_, _> = c
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|x| x.to_os_string())))
+            .collect();
+        for &k in SCRUB_ENV {
+            assert_eq!(envs.get(&OsString::from(k)), Some(&None), "must scrub {k}");
+        }
+        assert_eq!(
+            envs.get(&OsString::from("PATH")),
+            Some(&Some(OsString::from("/usr/bin:/bin")))
+        );
+        let mut c_extra = Command::new("/bin/true");
+        configure_child_env(
+            &mut c_extra,
+            None,
+            &[(OsString::from("OPENMAX_API_KEY"), OsString::from("explicit"))],
+            &[],
+        );
+        assert!(c_extra
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "OPENMAX_API_KEY" && v == Some(std::ffi::OsStr::new("explicit"))));
+        let mut c_allow = Command::new("/bin/true");
+        let allow: Vec<String> = SCRUB_ENV.iter().map(|s| (*s).to_string()).collect();
+        configure_child_env(&mut c_allow, Some(&allow), &[], &[]);
+        for &k in SCRUB_ENV {
+            assert!(
+                !c_allow.as_std().get_envs().any(|(ek, _)| ek == k),
+                "allowlist must not pass scrubbed var {k}"
+            );
+        }
+        let prefixed = self_link_prefixed_path(&OsString::from(":.:rel:/usr/bin:/bin")).unwrap();
+        assert!(
+            std::env::split_paths(&prefixed).all(|p| p.is_absolute()),
+            "self_link_prefixed_path leaked relative entry: {prefixed:?}"
+        );
+
+        // H-20 / M-06: is_oneshot_sync_cmd rejects $', \, {, quoted dangerous go/git flags.
+        for bad in [
+            "ls $'foo'",
+            "l\\s",
+            "{ ls; }",
+            "go vet '-vettool=/tmp/evil' ./...",
+            "go vet -'vettool'=/tmp/evil ./...",
+            "go vet '--toolexec=/tmp/evil' ./...",
+            "git '-p' status",
+            "git '--exec-path=/tmp' status",
+            "git grep -O sh foo",
+            "git grep --open-files-in-pager=sh foo",
+        ] {
+            assert!(!is_oneshot_sync_cmd(bad), "must reject oneshot sync: {bad}");
+        }
+
+        // H-21: is_recorded_group fails closed when start_time(pid) is None; stop_groups skips SIGKILL when recorded() is false;
+        // terminate_remaining_group verifies start_time against PID reuse.
+        assert!(!is_recorded_group(dead_pid(), 1));
+        let (mut bystander, b_start) = left_behind(Some(r#"$SIG{TERM} = "IGNORE""#));
+        let bpid = bystander.id();
+        assert!(!terminate_remaining_group(Some(bpid), Some(b_start.wrapping_add(1))).await);
+        assert!(!stopped_within(&mut bystander, Duration::from_millis(50)));
+        let mut checks = 0;
+        stop_groups(&[(bpid, b_start)], Duration::from_millis(20), |_, _| {
+            checks += 1;
+            checks == 1
+        });
+        assert!(!stopped_within(&mut bystander, Duration::from_millis(50)));
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+
+        // M-08: GroupRecord creates run dir 0o700, replaces symlink target safely with 0o600 file;
+        // reap_in_boot ignores symlinks, FIFOs, and oversized >1MiB files.
+        let rdir = root.join("run");
+        let rec_path = rdir.join("12345.groups");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        crate::sessions::create_dir_private(&rdir).unwrap();
+        assert_eq!(fs::metadata(&rdir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::os::unix::fs::symlink(&victim, &rec_path).unwrap();
+        let mut gr = GroupRecord::new(rec_path.clone(), 999);
+        gr.add(42, 777);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let rm = fs::symlink_metadata(&rec_path).unwrap();
+        assert!(rm.is_file() && (rm.permissions().mode() & 0o777) == 0o600);
+
+        let reap_root = root.join("reap-m08");
+        fs::create_dir_all(&reap_root).unwrap();
+        let real_g = root.join("external.groups");
+        fs::write(&real_g, "1\n").unwrap();
+        let (dp1, dp2, dp3) = (dead_pid(), dead_pid(), dead_pid());
+        std::os::unix::fs::symlink(&real_g, reap_root.join(format!("{dp1}.groups"))).unwrap();
+        let fifo_p = reap_root.join(format!("{dp2}.groups"));
+        let cf = std::ffi::CString::new(fifo_p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cf.as_ptr(), 0o600) }, 0);
+        let big_p = reap_root.join(format!("{dp3}.groups"));
+        fs::write(&big_p, vec![b'a'; 1024 * 1024 + 64]).unwrap();
+        reap_in_boot(&reap_root, None);
+        assert!(fs::symlink_metadata(&big_p).is_ok(), "oversized file must be skipped");
+        assert!(fs::symlink_metadata(&fifo_p).is_ok(), "FIFO must be skipped without hanging");
+        assert_eq!(fs::read_to_string(&real_g).unwrap(), "1\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

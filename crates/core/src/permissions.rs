@@ -150,28 +150,43 @@ impl Permissions {
             guard.watch_file(&d.join("permissions.json"));
         }
         let paths = permission_files(data, root);
-        let (mut raw, mut hashes) = (Vec::with_capacity(2), Vec::with_capacity(2));
+        let (mut raw, mut hashes, mut read_err) =
+            (Vec::with_capacity(2), Vec::with_capacity(2), false);
         for path in &paths {
-            let bytes = match read_perm_bytes(path) {
-                Ok(b) => b,
-                Err(r) => return Self::fail_closed(root, path, &r),
+            let res = read_perm_bytes(path);
+            if let Ok(b) = &res {
+                hashes.push((path.clone(), b.as_deref().map(sha256_bytes)));
+            } else {
+                read_err = true;
+            }
+            raw.push(res);
+        }
+        let key = (!read_err).then(|| (root.to_path_buf(), data.to_path_buf(), mode as u8, hashes));
+        if let Some(k) = &key {
+            if let Some(p) = PERMS_CACHE.lock().ok().and_then(|m| m.get(k).cloned()) {
+                #[cfg(test)]
+                STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
+                PERMS_STAMP_CACHE.insert(skey, guard, p.clone());
+                return p;
+            }
+        }
+        let (mut rules, mut notices, mut invalid) = (Vec::new(), Vec::new(), None);
+        for (tier_i, (path, res)) in paths.iter().zip(raw).enumerate() {
+            let loaded = match res {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => load_bytes(path, &bytes),
+                Err(r) => Err(r),
             };
-            hashes.push((path.clone(), bytes.as_deref().map(sha256_bytes)));
-            raw.push(bytes);
-        }
-        let key = (root.to_path_buf(), data.to_path_buf(), mode as u8, hashes);
-        if let Some(p) = PERMS_CACHE.lock().ok().and_then(|m| m.get(&key).cloned()) {
-            #[cfg(test)]
-            STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            PERMS_STAMP_CACHE.insert(skey, guard, p.clone());
-            return p;
-        }
-        let (mut rules, mut notices) = (Vec::new(), Vec::new());
-        for (tier_i, (path, bytes)) in paths.iter().zip(raw).enumerate() {
-            let Some(bytes) = bytes else { continue };
-            let mut loaded = match load_bytes(path, &bytes) {
+            let mut loaded = match loaded {
                 Ok(r) => r,
-                Err(r) => return Self::fail_closed(root, path, &r),
+                Err(r) => {
+                    invalid = Some((
+                        path.clone(),
+                        r,
+                        tier_i == 0 && !is_global_permissions(path, data),
+                    ));
+                    continue;
+                }
             };
             loaded
                 .iter_mut()
@@ -181,6 +196,9 @@ impl Permissions {
             }
             rules.append(&mut loaded);
         }
+        if let Some((path, reason, repairable)) = invalid {
+            return Self::fail_closed(root, &path, &reason, repairable, rules, notices);
+        }
         let perms = Self {
             rules,
             project_root: root.to_path_buf(),
@@ -188,24 +206,34 @@ impl Permissions {
             notices,
             ..Self::default()
         };
-        if let Ok(mut m) = PERMS_CACHE.lock() {
-            if m.len() >= 64 && !m.contains_key(&key) {
-                m.clear();
+        if let Some(key) = key {
+            if let Ok(mut m) = PERMS_CACHE.lock() {
+                if m.len() >= 64 && !m.contains_key(&key) {
+                    m.clear();
+                }
+                m.insert(key, perms.clone());
             }
-            m.insert(key, perms.clone());
+            PERMS_STAMP_CACHE.insert(skey, guard, perms.clone());
         }
-        PERMS_STAMP_CACHE.insert(skey, guard, perms.clone());
         perms
     }
-    fn fail_closed(root: &Path, path: &Path, reason: &str) -> Self {
+    fn fail_closed(
+        root: &Path,
+        path: &Path,
+        reason: &str,
+        repairable: bool,
+        rules: Vec<Rule>,
+        notices: Vec<String>,
+    ) -> Self {
         let src = display_source(path, root, home_dir().as_deref());
         let fc = Some(format!("permissions file {src}: {}", one_line(reason)));
         Self {
+            rules: if repairable { rules } else { Vec::new() },
             fail_closed_reason: fc,
-            invalid_path: Some(path.to_path_buf()),
+            invalid_path: repairable.then(|| path.to_path_buf()),
             project_root: root.to_path_buf(),
             root_canon: root.canonicalize().ok(),
-            ..Self::default()
+            notices,
         }
     }
     #[cfg(test)]
@@ -219,7 +247,7 @@ impl Permissions {
         data: &Path,
         mode: ApprovalMode,
     ) -> Self {
-        let (mut rules, mut notices) = (Vec::new(), Vec::new());
+        let (mut rules, mut notices, mut invalid) = (Vec::new(), Vec::new(), None);
         for (tier_i, path) in paths.iter().enumerate() {
             match load_file(path) {
                 FileLoad::Missing => {}
@@ -235,8 +263,17 @@ impl Permissions {
                     }
                     rules.append(&mut loaded);
                 }
-                FileLoad::Invalid(reason) => return Self::fail_closed(root, path, &reason),
+                FileLoad::Invalid(reason) => {
+                    invalid = Some((
+                        path.clone(),
+                        reason,
+                        tier_i == 0 && !is_global_permissions(path, data),
+                    ));
+                }
             }
+        }
+        if let Some((path, reason, repairable)) = invalid {
+            return Self::fail_closed(root, &path, &reason, repairable, rules, notices);
         }
         Self {
             rules,
@@ -271,13 +308,11 @@ impl Permissions {
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
         use PermissionDecision::*;
         if let Some(reason) = &self.fail_closed_reason {
-            return if self.repairs_invalid_policy(tool, args) {
-                Default
-            } else {
-                Deny {
+            if !self.repairs_invalid_policy(tool, args) {
+                return Deny {
                     reason: reason.clone(),
-                }
-            };
+                };
+            }
         }
         let to_dec = |r: &Rule, via: &str| match r.effect {
             Effect::Allow => Allow,
@@ -298,6 +333,12 @@ impl Permissions {
             if is_py && bp.is_none() && r.blanket_bash {
                 bp = Some(r);
             }
+            if is_py && py_m.is_some() {
+                if bp.is_some() {
+                    break;
+                }
+                continue;
+            }
             let tm = r.tools.iter().any(|t| t == "*" || t == tool);
             let true = tm else { continue };
             if let Some(re) = &r.arg_regex {
@@ -312,15 +353,17 @@ impl Permissions {
                 let hit = |a: &Arg| match a {
                     Arg::Txt(t) => re.is_match(t),
                     Arg::Rel(p) => (!gg || eff != Effect::Allow) && pre.is_match(p),
-                    Arg::Abs(p) => eff == Effect::Deny && pre.is_match(p),
+                    Arg::Abs(p) => eff != Effect::Allow && pre.is_match(p),
                     Arg::Orig(p) => eff != Effect::Allow && re.is_match(p),
-                    Arg::Ext(p) => (if eff == Effect::Deny { pre } else { re }).is_match(p),
+                    Arg::Ext(p) => (if eff != Effect::Allow { pre } else { re }).is_match(p),
                 };
                 let true = hs.iter().any(hit) else { continue };
             }
             let true = is_py else { return to_dec(r, "") };
             py_m = Some((r, r.tools.iter().any(|t| t == "py")));
-            break;
+            if r.effect == Effect::Deny || bp.is_some() {
+                break;
+            }
         }
         let true = is_py else { return Default };
         let mut base = match (py_m, bp) {
@@ -345,21 +388,42 @@ impl Permissions {
         }) else {
             return base;
         };
-        let (mut py_hs, code) = (None, args["code"].as_str().unwrap_or_default());
+        let mut targets = Vec::new();
         for r in self.rules.iter().take_while(|r| r.tier <= mt) {
             if r.blanket_bash && r.effect == Effect::Allow {
                 break;
             }
-            let ok =
-                !r.blanket_bash && r.effect != Effect::Allow && r.tools.iter().any(|t| t == "bash");
-            let (true, Some(re)) = (ok, &r.arg_regex) else {
-                continue;
-            };
-            let hs = py_hs.get_or_insert_with(|| py_command_haystacks(code));
-            if hs.iter().any(|h| re.is_match(h)) {
-                if r.effect == Effect::Deny {
-                    return to_dec(r, " via bash deny");
+            if !r.blanket_bash
+                && r.effect != Effect::Allow
+                && r.arg_regex.is_some()
+                && r.tools.iter().any(|t| t == "bash" || t == "*")
+            {
+                targets.push(r);
+            }
+        }
+        if !targets.is_empty() {
+            let code = args["code"].as_str().unwrap_or_default();
+            let (mut best_deny, mut saw_ask) = (None::<usize>, false);
+            for_each_py_command_haystack(code, |h| {
+                let lim = best_deny.unwrap_or(targets.len());
+                for (ti, &r) in targets[..lim].iter().enumerate() {
+                    if r.effect == Effect::Ask && (best_deny.is_some() || saw_ask) {
+                        continue;
+                    }
+                    if r.arg_regex.as_ref().is_some_and(|re| re.is_match(h)) {
+                        if r.effect == Effect::Deny {
+                            best_deny = Some(ti);
+                            break;
+                        }
+                        saw_ask = true;
+                    }
                 }
+                best_deny == Some(0)
+            });
+            if let Some(ti) = best_deny {
+                return to_dec(targets[ti], " via bash deny");
+            }
+            if saw_ask {
                 base = Ask;
             }
         }
@@ -531,7 +595,7 @@ fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Rule>, String> {
                 let re = Regex::new(pat).map_err(re_err)?;
                 let pt = "*|read_file|write_file|edit_file|list_dir|grep|glob";
                 let dp =
-                    effect == Effect::Deny && tools.iter().any(|t| crate::shell::has_tok(pt, t));
+                    effect != Effect::Allow && tools.iter().any(|t| crate::shell::has_tok(pt, t));
                 let dre = dp
                     .then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build())
                     .transpose()
@@ -539,7 +603,7 @@ fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Rule>, String> {
                 (Some(re), dre)
             }
         };
-        let blanket_bash = tools.iter().any(|t| t == "bash")
+        let blanket_bash = tools.iter().any(|t| t == "bash" || t == "*")
             && arg_regex.as_ref().is_none_or(is_blanket_bash_regex);
         rules.push(Rule {
             effect,
@@ -601,13 +665,34 @@ fn parse_py_string(code: &str, qpos: usize, raw: bool) -> (String, usize) {
                         i += 1;
                         continue;
                     }
-                    b'x' => {
-                        if let Some(v) = code
-                            .get(i + 1..i + 3)
-                            .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    b'x' | b'u' | b'U' => {
+                        let n = match b[i] {
+                            b'x' => 2,
+                            b'u' => 4,
+                            _ => 8,
+                        };
+                        if let Some(ch) = code
+                            .get(i + 1..i + 1 + n)
+                            .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .and_then(char::from_u32)
                         {
-                            out.push(v as char);
-                            i += 3;
+                            out.push(ch);
+                            i += 1 + n;
+                            continue;
+                        }
+                    }
+                    b'0'..=b'7' => {
+                        let mut end = i;
+                        while end < b.len() && end - i < 3 && matches!(b[end], b'0'..=b'7') {
+                            end += 1;
+                        }
+                        if let Some(ch) = u32::from_str_radix(&code[i..end], 8)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(ch);
+                            i = end;
                             continue;
                         }
                     }
@@ -623,7 +708,7 @@ fn parse_py_string(code: &str, qpos: usize, raw: bool) -> (String, usize) {
     }
     (out, i)
 }
-fn py_command_haystacks(code: &str) -> Vec<String> {
+fn for_each_py_command_haystack(code: &str, mut visit: impl FnMut(&str) -> bool) {
     #[derive(Default)]
     struct Frame {
         tokens: Vec<String>,
@@ -631,25 +716,26 @@ fn py_command_haystacks(code: &str) -> Vec<String> {
         kw_value: bool,
         kw_lit: Option<String>,
     }
-    let push_hay = |out: &mut Vec<String>, s: String| {
-        if !s.is_empty() && out.len() < 256 && !out.contains(&s) {
-            out.push(s);
+    let mut emit = |s: &str| -> bool { !s.is_empty() && visit(s) };
+    if emit(code) {
+        return;
+    }
+    let flush = |emit: &mut dyn FnMut(&str) -> bool, f: Frame| -> bool {
+        if f.kw_lit.as_deref().is_some_and(&mut *emit) {
+            return true;
         }
-    };
-    let flush = |out: &mut Vec<String>, f: Frame| {
-        f.kw_lit.into_iter().for_each(|s| push_hay(out, s));
-        if f.tokens.len() >= 2 {
-            push_hay(out, f.tokens.join(" "));
+        if f.tokens.len() >= 2 && (emit(&f.tokens.join(" ")) || emit(&f.tokens.join(""))) {
+            return true;
         }
-        f.tokens.into_iter().for_each(|t| push_hay(out, t));
+        f.tokens.iter().any(|t| emit(t))
     };
-    let (bytes, mut out, mut i) = (code.as_bytes(), vec![code.to_owned()], 0usize);
+    let (bytes, mut i) = (code.as_bytes(), 0usize);
     let mut frames = vec![Frame {
         kw_value: true,
         ..Frame::default()
     }];
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    while i < bytes.len() && out.len() < 256 {
+    while i < bytes.len() {
         let c = bytes[i];
         if c == b'#' {
             i += memchr::memchr(b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
@@ -674,10 +760,9 @@ fn py_command_haystacks(code: &str) -> Vec<String> {
             } else {
                 let (root, f) = (frames.len() == 1, frames.last_mut().unwrap());
                 if root {
-                    f.kw_lit
-                        .take()
-                        .into_iter()
-                        .for_each(|s| push_hay(&mut out, s));
+                    if f.kw_lit.take().as_deref().is_some_and(&mut emit) {
+                        return;
+                    }
                     f.concat = false;
                 } else if !f.kw_value {
                     f.concat = false;
@@ -694,11 +779,11 @@ fn py_command_haystacks(code: &str) -> Vec<String> {
             if f.kw_value {
                 match (f.concat, &mut f.kw_lit) {
                     (true, Some(s)) => s.push_str(&lit),
-                    _ => f
-                        .kw_lit
-                        .replace(lit)
-                        .into_iter()
-                        .for_each(|p| push_hay(&mut out, p)),
+                    _ => {
+                        if f.kw_lit.replace(lit).as_deref().is_some_and(&mut emit) {
+                            return;
+                        }
+                    }
                 }
             } else if let (true, Some(last)) = (f.concat, f.tokens.last_mut()) {
                 last.push_str(&lit);
@@ -711,24 +796,25 @@ fn py_command_haystacks(code: &str) -> Vec<String> {
         i += code[i..].chars().next().map_or(1, char::len_utf8);
         match c {
             b'[' | b'(' => {
-                frames[0]
-                    .kw_lit
-                    .take()
-                    .into_iter()
-                    .for_each(|s| push_hay(&mut out, s));
+                if frames[0].kw_lit.take().as_deref().is_some_and(&mut emit) {
+                    return;
+                }
                 frames[0].concat = false;
                 if frames.len() <= 16 {
                     frames.push(Frame::default());
                 }
             }
-            b']' | b')' if frames.len() > 1 => flush(&mut out, frames.pop().unwrap()),
+            b']' | b')' if frames.len() > 1 => {
+                if flush(&mut emit, frames.pop().unwrap()) {
+                    return;
+                }
+            }
             b'+' => frames.last_mut().unwrap().concat = true,
             _ => {
                 let (nested, f) = (frames.len() > 1, frames.last_mut().unwrap());
-                f.kw_lit
-                    .take()
-                    .into_iter()
-                    .for_each(|s| push_hay(&mut out, s));
+                if f.kw_lit.take().as_deref().is_some_and(&mut emit) {
+                    return;
+                }
                 f.concat = false;
                 if nested && c == b',' {
                     f.kw_value = false;
@@ -738,8 +824,11 @@ fn py_command_haystacks(code: &str) -> Vec<String> {
             }
         }
     }
-    frames.into_iter().for_each(|f| flush(&mut out, f));
-    out
+    for f in frames {
+        if flush(&mut emit, f) {
+            return;
+        }
+    }
 }
 enum Arg {
     Txt(String),
@@ -779,13 +868,72 @@ fn arg_haystacks(root: &Path, root_canon: Option<&Path>, tool: &str, args: &Valu
         "py" => vec![Txt(arg("code"))],
         "write_file" | "edit_file" | "read_file" | "list_dir" => resolved(arg("path")),
         "grep" | "glob" => {
-            let (mut out, pat) = (resolved(arg("path")), arg("pattern"));
-            out.extend(
-                (tool == "glob")
-                    .then(|| crate::tools::normalize_pattern(&pat))
-                    .filter(|n| !n.is_empty())
-                    .map(|n| Rel(n.into())),
-            );
+            let (raw_p, pat) = (arg("path"), arg("pattern"));
+            let mut out = resolved(raw_p.clone());
+            let norm = if tool == "glob" {
+                crate::tools::normalize_pattern(&pat)
+            } else {
+                ""
+            };
+            if !norm.is_empty() {
+                out.push(Rel(norm.into()));
+                let push_in = |out: &mut Vec<Arg>, r: &Path, full: &Path, mark_dir: bool| {
+                    let abs_s = full.display().to_string();
+                    if let Ok(rel) = full.strip_prefix(r) {
+                        let rs = if rel.as_os_str().is_empty() {
+                            ".".into()
+                        } else {
+                            rel.display().to_string()
+                        };
+                        out.push(Rel(rs.clone()));
+                        if mark_dir {
+                            out.push(Rel(format!("{rs}/")));
+                        }
+                    }
+                    out.push(Abs(abs_s.clone()));
+                    if mark_dir {
+                        out.push(Abs(dir_s(&abs_s)));
+                    }
+                };
+                let lit = norm.find(['*', '?', '[', '{']).unwrap_or(norm.len());
+                let tail = norm[..lit].rfind('/').map_or("", |i| &norm[i + 1..]);
+                if let Some((r, base)) = root_canon.and_then(|r| {
+                    crate::tools::resolve_with_canon(root, r, &raw_p)
+                        .ok()
+                        .filter(|a| a.starts_with(r))
+                        .map(|a| (r, a))
+                }) {
+                    push_in(&mut out, r, &base.join(norm), false);
+                    let wr = crate::tools::glob_walk_root(&base, norm);
+                    let cand = (wr != base)
+                        .then_some((wr, tail))
+                        .or_else(|| (lit == norm.len()).then(|| (base.join(norm), "")));
+                    if let Some((c, t)) = cand {
+                        let wc = c
+                            .to_str()
+                            .and_then(|s| crate::tools::resolve_with_canon(root, r, s).ok())
+                            .or_else(|| c.canonicalize().ok());
+                        if let Some(wc) = wc {
+                            push_in(&mut out, r, &wc, wc.is_dir());
+                            if !t.is_empty() {
+                                push_in(&mut out, r, &wc.join(t), false);
+                            }
+                        }
+                    }
+                } else if !raw_p.is_empty() {
+                    let base = Path::new(&raw_p);
+                    out.push(Ext(base.join(norm).display().to_string()));
+                    let wr = crate::tools::glob_walk_root(base, norm);
+                    if wr != base {
+                        if let Ok(wc) = wr.canonicalize() {
+                            out.push(Abs(wc.display().to_string()));
+                            if !tail.is_empty() {
+                                out.push(Abs(wc.join(tail).display().to_string()));
+                            }
+                        }
+                    }
+                }
+            }
             out.push(Txt(pat));
             out
         }
@@ -1512,5 +1660,203 @@ tool = \"*\"
             ),
             PermissionDecision::Allow
         );
+    }
+
+    #[test]
+    fn security_h03_h04_h05_m01_m02_regressions() {
+        let tmp = TempDir::new();
+        let data = tmp.join("data");
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(proj.join(".openmax")).unwrap();
+        std::fs::create_dir_all(proj.join("src/secrets")).unwrap();
+        std::fs::create_dir_all(proj.join("secrets")).unwrap();
+        std::fs::create_dir_all(proj.join("notes")).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let pp = proj.join(".openmax/permissions.toml");
+        let gp = data.join("permissions.toml");
+
+        // H-03: `ask py` (or `allow * arg_regex`) ordered before blanket `deny bash` or `deny *`
+        // MUST NOT break early and bypass blanket deny.
+        write_perms(
+            &pp,
+            "[[rules]]\neffect = \"ask\"\ntool = \"py\"\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n",
+        );
+        let p = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p.evaluate("py", &json!({"code": "1 + 1"})),
+            PermissionDecision::Deny { .. }
+        ));
+
+        write_perms(
+            &pp,
+            "[[rules]]\neffect = \"ask\"\ntool = \"py\"\n[[rules]]\neffect = \"deny\"\ntool = \"*\"\n",
+        );
+        let p_star = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p_star.evaluate("py", &json!({"code": "1 + 1"})),
+            PermissionDecision::Deny { .. }
+        ));
+
+        write_perms(
+            &pp,
+            "[[rules]]\neffect = \"allow\"\ntool = \"*\"\narg_regex = \"ok\"\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n",
+        );
+        let p_scoped_star = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p_scoped_star.evaluate("py", &json!({"code": "ok"})),
+            PermissionDecision::Deny { .. }
+        ));
+
+        write_perms(
+            &pp,
+            "[[rules]]\neffect = \"allow\"\ntool = \"py\"\n[[rules]]\neffect = \"deny\"\ntool = \"bash\"\n",
+        );
+        let p_allow = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert_eq!(
+            p_allow.evaluate("py", &json!({"code": "1 + 1"})),
+            PermissionDecision::Allow
+        );
+
+        // H-04: targeted `tool = "*"`, \u/\U/\ooo escapes, >256 literals, and ''.join(...) concat.
+        write_perms(
+            &pp,
+            concat!(
+                "[[rules]]\neffect = \"deny\"\ntool = \"*\"\narg_regex = \"(rm -rf|git push)\"\n",
+                "[[rules]]\neffect = \"ask\"\ntool = \"*\"\narg_regex = \"git status\"\n",
+            ),
+        );
+        let p4 = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        let pad: String = (0..300).map(|i| format!("x{i} = 'pad_{i}'; ")).collect();
+        let padded_push = format!("{pad}import subprocess; subprocess.run(['git', 'push'])");
+        for code in [
+            "import subprocess; subprocess.run(['git', 'push'])",
+            "import os; os.system('\\u0072m -rf /tmp/x')",
+            "import os; os.system('\\U00000072m -rf /tmp/x')",
+            "import os; os.system('\\162m -rf /tmp/x')",
+            "import os; os.system('\\147\\151\\164\\40\\160\\165\\163\\150')",
+            "import os; os.system(''.join(['gi', 't ', 'pu', 'sh']))",
+            "import os; os.system(\"\".join(('r', 'm', ' -rf', ' /tmp')))",
+            padded_push.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    p4.evaluate("py", &json!({"code": code})),
+                    PermissionDecision::Deny { .. }
+                ),
+                "H-04 must deny py code: {code}"
+            );
+        }
+        assert_eq!(
+            p4.evaluate(
+                "py",
+                &json!({"code": "import subprocess; subprocess.run(['git', 'status'])"})
+            ),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            p4.evaluate("py", &json!({"code": "print('safe')"})),
+            PermissionDecision::Default
+        );
+
+        // H-05: malformed project permissions.toml still enforces valid global rules on repair target,
+        // and disables project repair carve-out when global tier is also invalid.
+        write_perms(&pp, "[[rule]]\neffect = \"deny\"\n");
+        write_perms(
+            &gp,
+            "[[rules]]\neffect = \"deny\"\ntool = \"write_file\"\narg_regex = \"permissions\\\\.toml\"\n",
+        );
+        let p5_deny = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(p5_deny.fail_closed_reason().is_some());
+        assert!(matches!(
+            p5_deny.evaluate("write_file", &json!({"path": ".openmax/permissions.toml"})),
+            PermissionDecision::Deny { .. }
+        ));
+        let p5_from =
+            Permissions::from_files_for_mode(&proj, &[pp.clone(), gp.clone()], &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p5_from.evaluate("write_file", &json!({"path": ".openmax/permissions.toml"})),
+            PermissionDecision::Deny { .. }
+        ));
+
+        write_perms(&gp, "[[rules]]\neffect = \"ask\"\ntool = \"write_file\"\n");
+        let p5_ask = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Ask);
+        assert_eq!(
+            p5_ask.evaluate("write_file", &json!({"path": ".openmax/permissions.toml"})),
+            PermissionDecision::Ask
+        );
+
+        write_perms(&gp, "[[rule]]\neffect = \"deny\"\n");
+        let p5_both_bad = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        assert!(matches!(
+            p5_both_bad.evaluate("write_file", &json!({"path": ".openmax/permissions.toml"})),
+            PermissionDecision::Deny { .. }
+        ));
+        let _ = std::fs::remove_file(&gp);
+
+        // M-01: Effect::Ask gets Arg::Abs and case-insensitive deny_path_regex matching.
+        let root_c = proj.canonicalize().unwrap();
+        let abs_s = root_c.display().to_string();
+        write_perms(
+            &pp,
+            &format!(
+                concat!(
+                    "[[rules]]\neffect = \"ask\"\ntool = \"read_file\"\narg_regex = '^{}/notes/'\n",
+                    "[[rules]]\neffect = \"ask\"\ntool = \"read_file\"\narg_regex = '^secrets/'\n",
+                    "[[rules]]\neffect = \"ask\"\ntool = \"read_file\"\narg_regex = '/tmp/secret'\n",
+                ),
+                regex::escape(&abs_s)
+            ),
+        );
+        let pm1 = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Ask);
+        for p in ["notes/plan.md", "SECRETS/token.txt", "/TMP/SECRET/key.pem"] {
+            assert_eq!(
+                pm1.evaluate("read_file", &json!({"path": p})),
+                PermissionDecision::Ask,
+                "M-01 must ask on {p}"
+            );
+        }
+
+        // M-02: glob joins path + pattern (Rel/Abs/Ext) and canonicalizes symlinked literal prefixes.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("secrets", proj.join("lnk")).unwrap();
+            std::os::unix::fs::symlink("../.git", proj.join("src/git")).unwrap();
+        }
+        write_perms(
+            &pp,
+            &format!(
+                concat!(
+                    "[[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = '^src/secrets/'\n",
+                    "[[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = '^{}/notes/'\n",
+                    "[[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = '/tmp/secret/keys'\n",
+                    "[[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = '^secrets/'\n",
+                    "[[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = '^\\.git/'\n",
+                ),
+                regex::escape(&abs_s)
+            ),
+        );
+        let pm2 = Permissions::discover_for_mode(&proj, &data, ApprovalMode::Auto);
+        for args in [
+            json!({"path": "src", "pattern": "secrets/*.env"}),
+            json!({"path": "notes", "pattern": "*.md"}),
+            json!({"path": "/tmp/secret", "pattern": "keys/*.pem"}),
+            json!({"path": "/TMP/SECRET", "pattern": "KEYS/*.pem"}),
+        ] {
+            assert!(
+                matches!(pm2.evaluate("glob", &args), PermissionDecision::Deny { .. }),
+                "M-02 must deny split glob {args}"
+            );
+        }
+        #[cfg(unix)]
+        for args in [
+            json!({"pattern": "lnk/*.txt"}),
+            json!({"path": "src", "pattern": "git/**"}),
+        ] {
+            assert!(
+                matches!(pm2.evaluate("glob", &args), PermissionDecision::Deny { .. }),
+                "M-02 must deny symlinked glob prefix {args}"
+            );
+        }
     }
 }

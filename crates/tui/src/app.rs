@@ -372,6 +372,7 @@ struct ChromeCache {
     setup_unasked: bool,
     setup_why: Option<&'static str>,
     presence: Presence,
+    project_label: String,
     header_line: Line<'static>,
     status_line: Line<'static>,
     quit_armed: bool,
@@ -650,6 +651,7 @@ impl App {
         } else {
             Box::new(std::io::stdout())
         };
+        let label = project_label(&project);
         Self {
             composer: Composer::new(&core.data_dir, &project),
             core,
@@ -694,7 +696,10 @@ impl App {
             dirty: Dirty::all(),
             tail: TailState::default(),
             aux: TurnAux::default(),
-            chrome: ChromeCache::default(),
+            chrome: ChromeCache {
+                project_label: label,
+                ..ChromeCache::default()
+            },
             chat_draw_area: Rect::default(),
             composer_draw_area: Rect::default(),
             last_click: None,
@@ -3096,11 +3101,12 @@ impl App {
             && presence == Presence::Idle
             && self.chrome.term_focus == Some(false)
         {
-            self.write_term(&format!(
+            let seq = format!(
                 "\x1b]9;{} · turn complete\x07\x07{}",
-                project_label(&self.project),
+                self.chrome.project_label,
                 status_report("done")
-            ));
+            );
+            self.write_term(&seq);
             self.chrome.done_unseen = true;
         }
     }
@@ -3111,11 +3117,12 @@ impl App {
             Presence::NeedsApproval => (" · needs approval", "\x07", "blocked:kind=permission"),
         };
         self.chrome.done_unseen = false;
-        self.write_term(&format!(
+        let seq = format!(
             "\x1b]0;{} · openmax{sfx}\x07{}{bell}",
-            project_label(&self.project),
+            self.chrome.project_label,
             status_report(state)
-        ));
+        );
+        self.write_term(&seq);
     }
     fn write_term(&mut self, seq: &str) {
         let _ = self
@@ -3278,7 +3285,10 @@ impl App {
             self.approval_grant_fully_shown = env_empty;
             let room =
                 (area.width as usize).saturating_sub(text::width(&tool_card::human_name(name)) + 2);
-            if text::width(summary) <= room {
+            if area.height >= 2
+                && !(area.height == 2 && !env_empty)
+                && text::width(summary) <= room
+            {
                 self.aux.approval_call.drew_line(summary);
             }
             return;
@@ -3692,9 +3702,33 @@ fn budget_pct(used: usize, total: usize) -> u32 {
     (used as f64 / total.max(1) as f64 * 100.0) as u32
 }
 fn project_label(project: &Path) -> String {
-    project
-        .file_name()
-        .map_or_else(|| "openmax".into(), |n| n.to_string_lossy().into_owned())
+    let Some(name) = project.file_name() else {
+        return "openmax".into();
+    };
+    let raw = name.to_string_lossy();
+    if !raw.trim().is_empty() && text::is_printable_ascii(raw.as_bytes()) {
+        return raw.into_owned();
+    }
+    let clean: String = text::strip_escapes(&raw)
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    let clean = one_line(&clean);
+    if clean.trim().is_empty() {
+        "openmax".into()
+    } else {
+        clean
+    }
 }
 fn elapsed_label(elapsed: Duration) -> String {
     let s = elapsed.as_secs_f64();
@@ -5300,6 +5334,26 @@ mod tests {
         // Width 3 -> inner.width == 1 cannot hold a 2-cell wide env character: must fail closed.
         render_app(&mut app, 3, 20);
         assert!(!app.approval_grant_fully_shown);
+
+        // H-22: project_label must strip OSC 52, BEL, ESC, C1 controls, and BiDi/invisible chars.
+        let evil = Path::new("/tmp/proj\x07\x1b]52;c;ZGF0YQ==\x07\x1b[31m\u{009b}\u{202E}\u{200B}\u{FEFF}ok");
+        let lbl = super::project_label(evil);
+        assert_eq!(lbl, "projok");
+        assert!(!lbl.contains('\x07') && !lbl.contains('\x1b') && !lbl.contains("52;c;"));
+        assert_eq!(super::project_label(Path::new("/tmp/\x07\x1b]52;c;e30=\x07")), "openmax");
+
+        // L-04: 1-row approval area (and 2-row area with env) must NOT mark approval_call as read.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 1)).unwrap();
+        app.on_agent_event(ap_ev("r1", "bash", "rm -rf /", vec![]));
+        assert!(!app.aux.approval_call.read);
+        term.draw(|f| app.draw_approval(f, Rect::new(0, 0, 80, 1))).unwrap();
+        assert!(!app.aux.approval_call.read, "1-row approval must not mark command read");
+
+        let mut term2 = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 2)).unwrap();
+        app.on_agent_event(ap_ev("r2", "deploy", "./deploy.sh", vec!["TOKEN".into()]));
+        assert!(!app.aux.approval_call.read);
+        term2.draw(|f| app.draw_approval(f, Rect::new(0, 0, 80, 2))).unwrap();
+        assert!(!app.aux.approval_call.read, "2-row env approval must not mark summary read");
         let _ = fs::remove_dir_all(dir);
     }
 

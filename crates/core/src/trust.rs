@@ -44,7 +44,17 @@ pub fn trust_project(data_dir: &Path, project_root: &Path) -> Result<PathBuf, St
 pub fn grant_trust(data_dir: &Path, project_root: &Path, mode: ApprovalMode) -> Result<(PathBuf, Option<ApprovalMode>), String> {
     grant(data_dir, project_root, Some(mode))
 }
+fn check_human(in_agent: bool, what: &str) -> Result<(), String> {
+    if in_agent {
+        return Err(format!("{what} require a human-controlled frontend; this process was started by an agent"));
+    }
+    Ok(())
+}
 fn grant(data_dir: &Path, project_root: &Path, mode: Option<ApprovalMode>) -> Result<(PathBuf, Option<ApprovalMode>), String> {
+    grant_with(data_dir, project_root, mode, std::env::var_os("OPENMAX_SESSION").is_some())
+}
+fn grant_with(data_dir: &Path, project_root: &Path, mode: Option<ApprovalMode>, in_agent: bool) -> Result<(PathBuf, Option<ApprovalMode>), String> {
+    check_human(in_agent, "trust grants")?;
     let (canonical, mut recorded) = (canonical_project(project_root)?, None);
     update(data_dir, |file| {
         if let Some(m) = mode.filter(|_| !file.covers(&canonical)) {
@@ -69,9 +79,7 @@ pub(crate) fn approval_mode(data_dir: &Path, project_root: &Path, default: Appro
     Ok(nearest_approval_mode(&approval_modes(data_dir)?, &canonical_project(project_root)?).unwrap_or(default))
 }
 pub fn set_approval_mode(data_dir: &Path, project_root: &Path, mode: ApprovalMode) -> Result<(PathBuf, bool), String> {
-    if std::env::var_os("OPENMAX_SESSION").is_some() {
-        return Err("approval mode changes require a human-controlled frontend; this process was started by an agent".into());
-    }
+    check_human(std::env::var_os("OPENMAX_SESSION").is_some(), "approval mode changes")?;
     let (canonical, mut saved) = (canonical_project(project_root)?, false);
     update(data_dir, |file| {
         if !file.covers(&canonical) { return Err(format!("project {} is not trusted", canonical.display())); }
@@ -222,6 +230,19 @@ mod tests {
         assert_eq!(refused, Err("refused".to_string()));
         assert!(crate::sessions::raw_flock(&trust_lock_path(&data)).is_some());
         drop(spawning);
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn agent_session_guard_blocks_trust_grants() {
+        let (data, project) = (temp_dir("agent-d"), temp_dir("agent-p"));
+        for mode in [None, Some(ApprovalMode::Auto)] {
+            let err = grant_with(&data, &project, mode, true).unwrap_err();
+            assert!(err.contains("human-controlled"), "err={err}");
+        }
+        assert!(!is_trusted(&data, &project).unwrap());
+        assert!(!trust_path(&data).exists());
         let _ = std::fs::remove_dir_all(data);
         let _ = std::fs::remove_dir_all(project);
     }

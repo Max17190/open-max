@@ -258,18 +258,23 @@ pub fn requested() -> bool {
 }
 
 #[cold]
+fn install_run_command(command: &str) -> String {
+    // Buffer script before piping so a failed curl fails instead of feeding empty input to sh.
+    command.replacen(
+        SCRIPT,
+        r#"s=$(curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL https://useopenmax.dev/install.sh) && printf '%s\n' "$s" |"#,
+        1,
+    )
+}
+
+#[cold]
 fn install(data_dir: &Path) -> Result<(), i32> {
     let install = Install::current();
     let command = install.command().ok_or_else(|| {
         eprintln!("openmax: {NOT_INSTALLED}");
         1
     })?;
-    // Buffer script before piping so a failed curl fails instead of feeding empty input to sh.
-    let run = command.replacen(
-        SCRIPT,
-        r#"s=$(curl -fsSL https://useopenmax.dev/install.sh) && printf '%s\n' "$s" |"#,
-        1,
-    );
+    let run = install_run_command(&command);
     Cache {
         checked_at: now(),
         latest: None,
@@ -366,6 +371,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sc);
 
         assert!(Install::Script { dir: "/opt/my tools".into(), default_dir: false }.command().unwrap().contains("'/opt/my tools'"));
+        let run = install_run_command(&Install::Script { dir: "/opt/bin".into(), default_dir: true }.command().unwrap());
+        assert!(run.contains("curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL https://useopenmax.dev/install.sh"), "{run}");
         assert!(Cache::default().due(1_000_000) && Cache { checked_at: 1_000_000, latest: None }.due(1_000_000 + DAY));
         assert!(!Cache { checked_at: 1_000_000, latest: None }.due(1_000_000 + DAY - 1));
         assert!(notice(&Cache { checked_at: 0, latest: Some("9999.1.0".into()) }, &Install::Homebrew).unwrap().contains("brew upgrade"));

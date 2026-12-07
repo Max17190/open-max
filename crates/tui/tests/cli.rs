@@ -1029,7 +1029,7 @@ fn trust_and_frontend_refusals_and_headless_grant_idempotence() {
     assert_eq!(ws.run(&["-p", "hi"]).code, Some(3));
     assert_eq!(ws.run_plain(&["--trust-project", "-p", "hi"]).code, Some(3));
     let quoted = open_max_core::doctor::shell_quote(&std::fs::canonicalize(&proj).unwrap());
-    let repair = format!("`cd {quoted} && openmax --trust-project`");
+    let repair = format!("`cd -- {quoted} && openmax --trust-project`");
     for (args, needle) in [
         (&["--trust-project", "--stdio"][..], "no terminal"),
         (&["--stdio"], "not trusted"),
@@ -3558,7 +3558,6 @@ fn next_launch_reaps_killed_tool_trees_safely() {
 #[test]
 fn signal_ends_runs_blocked_on_reload_index_or_trust_lock() {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let run_locked = |tag: &str, args: &[&str], trust_lock: bool| {
         let ws = Ws::new(tag);
@@ -3625,27 +3624,25 @@ fn signal_ends_runs_blocked_on_reload_index_or_trust_lock() {
             c.args(["--trust-project", "--stdio"]);
             let mut ch = spawn_piped(&mut c);
             let mut stdin = ch.stdin.take().unwrap();
+            let mut stdout = BufReader::new(ch.stdout.take().unwrap());
             let mut hello = String::new();
-            let _ = BufReader::new(ch.stdout.take().unwrap()).read_line(&mut hello);
+            let _ = stdout.read_line(&mut hello);
             assert!(hello.contains(r#""type":"hello""#));
+            // H-14: reload refuses a FIFO tool manifest without blocking on open, and SIGTERM still exits 143.
             let pipe = ws.project.join(".openmax/tools/stalled.toml");
             std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
             let c_p = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c_p.as_ptr(), 0o644) }, 0);
             writeln!(stdin, r#"{{"cmd":"reload"}}"#).unwrap();
-            let mut writer = None;
-            assert!(wait_for(Duration::from_secs(10), || {
-                let mut oo = std::fs::OpenOptions::new();
-                writer = oo
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&pipe)
-                    .ok();
-                writer.is_some()
-            }));
+            let mut reloaded = String::new();
+            let _ = stdout.read_line(&mut reloaded);
+            assert!(
+                reloaded.contains(r#""type":"refrozen""#),
+                "reload blocked or failed unexpectedly on FIFO: {reloaded:?}"
+            );
             unsafe { libc::kill(ch.id() as libc::pid_t, libc::SIGTERM) };
             let st = finish_within(ch, Duration::from_secs(5)).status;
-            drop((writer, stdin));
+            drop(stdin);
             assert_eq!(st.code(), Some(143));
         });
     });

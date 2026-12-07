@@ -546,7 +546,7 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
         s.wait_s(FRAME_END, 0, 10);
         if typed.is_empty() {
             s.see("Trust this project?");
-            s.pump_ms(50);
+            s.pump_ms(350);
         }
         s
     };
@@ -627,13 +627,14 @@ fn the_trust_question_is_a_frame_of_the_app_after_the_first() {
     s.write(ANSWER);
     s.quit();
 
+    // Buffered typeahead arriving before the trust card settles must NOT grant trust.
     let mut s = asked("ask-ahead", b"y\r");
-    s.see("stub-model  auto");
-    assert!(trusted(&s) && asked_in_a_frame(&s));
-    s.write(ANSWER);
-    s.pump_ms(200);
-    assert!(s.screen_now().contains("❯ Describe a task"));
-    s.quit();
+    s.see("Trust this project?");
+    s.pump_ms(350);
+    assert!(!trusted(&s) && s.screen_now().contains("▸ n  No"));
+    s.write(b"\x1b");
+    assert!(s.wait_exit(5).and_then(|e| e.code()) == Some(3) && !trusted(&s));
+    assert!(asked_in_a_frame(&s));
 }
 
 #[test]
@@ -838,6 +839,7 @@ fn first_session_login_and_disconnected_provider_lifecycle() {
         cmd.stderr(term.try_clone().unwrap());
     });
     s.see("Trust this project?");
+    s.pump_ms(350);
     s.write(b"r\r");
     s.ready();
     // A launch with no provider opens the wizard itself.

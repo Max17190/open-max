@@ -8,6 +8,7 @@ use crate::config::{self, ApprovalMode, ReasoningEffort, RunOnly, Settings};
 use crate::providers::{self, Redactor};
 use crate::registry::Registry;
 use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
+use crate::util::StatStamp;
 use crate::{lock, trust};
 
 #[derive(Default, Clone)]
@@ -59,6 +60,22 @@ impl CancelToken {
 
 type SettingsFp = Option<Option<[u8; 32]>>;
 type EventRx = mpsc::UnboundedReceiver<AgentEventEnvelope>;
+pub(crate) type CredsStamp = (Option<StatStamp>, Option<StatStamp>, Option<StatStamp>);
+type RedactorCache = Option<(Option<String>, Option<CredsStamp>, Arc<Redactor>)>;
+fn file_cold_stamp(p: &Path) -> Option<Option<StatStamp>> {
+    match std::fs::metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(m) => StatStamp::from_any_metadata(&m).map(Some),
+        Err(_) => None,
+    }
+}
+pub(crate) fn creds_files_stamp(data_dir: &Path) -> Option<CredsStamp> {
+    Some((
+        file_cold_stamp(&data_dir.join("providers.json"))?,
+        file_cold_stamp(&data_dir.join("chatgpt.json"))?,
+        file_cold_stamp(&data_dir.join("settings.json"))?,
+    ))
+}
 #[derive(Default)]
 struct ProjectModes {
     live: BTreeMap<PathBuf, ApprovalMode>,
@@ -81,7 +98,7 @@ pub struct Core {
     pub(crate) event_log: Mutex<crate::sessions::EventLog>,
     pub(crate) tool_starts: Mutex<HashMap<(String, String), std::time::Instant>>,
     pub(crate) sent_lens: Mutex<HashMap<String, usize>>,
-    redactor_cache: Mutex<Option<(Option<String>, Arc<Redactor>)>>,
+    redactor_cache: Mutex<RedactorCache>,
     events: mpsc::UnboundedSender<AgentEventEnvelope>,
 }
 
@@ -112,6 +129,11 @@ impl Core {
         let def = lock(&self.settings).approval_mode;
         let mut modes = lock(&self.project_approval_modes);
         let cur = trust::nearest_approval_mode(&modes.live, &canon).unwrap_or(def);
+        for (p, m) in &mut modes.live {
+            if p.starts_with(&canon) {
+                *m = m.stricter(mode);
+            }
+        }
         modes.live.insert(canon, cur.stricter(mode));
     }
     pub fn refresh_saved_approval_modes(&self) {
@@ -138,7 +160,7 @@ impl Core {
         Ok((core, rx))
     }
     pub fn read_only(data_dir: PathBuf) -> (Arc<Self>, EventRx, Option<String>) {
-        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = crate::sessions::create_dir_private(&data_dir);
         let (settings, fp, err) = match config::load_cached(&data_dir) {
             Ok(None) => (Settings::default(), None, None),
             Err(e) => (Settings::default(), Some(None), Some(e)),
@@ -237,15 +259,35 @@ impl Core {
     }
     pub(crate) fn redactor(&self) -> Arc<Redactor> {
         let key = lock(&self.settings).api_key.clone();
-        if let Some((_, r)) = lock(&self.redactor_cache).as_ref().filter(|(k, _)| *k == key) {
-            return Arc::clone(r);
+        if let Some(stamp) = creds_files_stamp(&self.data_dir) {
+            if let Some((_, _, r)) = lock(&self.redactor_cache)
+                .as_ref()
+                .filter(|(k, s, _)| *k == key && *s == Some(stamp))
+            {
+                return Arc::clone(r);
+            }
         }
         self.refresh_redactor()
     }
     pub(crate) fn refresh_redactor(&self) -> Arc<Redactor> {
         let key = lock(&self.settings).api_key.clone();
-        let r = Arc::new(Redactor::new(providers::credentials(key.as_deref(), &self.data_dir)));
-        *lock(&self.redactor_cache) = Some((key, Arc::clone(&r)));
+        let stamp = creds_files_stamp(&self.data_dir);
+        let mut raw = providers::credentials(key.as_deref(), &self.data_dir);
+        if let Ok(Some((res, _))) = config::load_cached(&self.data_dir) {
+            if let Ok(disk) = res.as_ref() {
+                if disk.api_key != key {
+                    if let Some(dk) = disk.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let v = dk
+                            .strip_prefix('$')
+                            .and_then(|n| std::env::var(n).ok())
+                            .unwrap_or_else(|| dk.to_string());
+                        raw.push(("settings api_key".into(), v));
+                    }
+                }
+            }
+        }
+        let r = Arc::new(Redactor::new(raw));
+        *lock(&self.redactor_cache) = Some((key, stamp, Arc::clone(&r)));
         r
     }
     pub(crate) fn set_sent_len(&self, session_id: &str, len: usize) {
@@ -513,5 +555,87 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(100), waiter).await.unwrap().unwrap();
         tokio::time::timeout(std::time::Duration::from_millis(10), token.cancelled()).await.unwrap();
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn security_read_only_dir_mode_descendant_hold_and_redactor_cache_refresh() {
+        use ApprovalMode::{Ask, Auto, Readonly};
+        let dir = std::env::temp_dir().join(format!("omx-sec-state-{}", uuid::Uuid::new_v4()));
+        let data = dir.join("fresh-data");
+        let (project, other) = (dir.join("project"), dir.join("other"));
+        let loose = project.join(".worktrees/loose");
+        let strict = project.join(".worktrees/strict");
+        std::fs::create_dir_all(loose.join("sub")).unwrap();
+        std::fs::create_dir_all(&strict).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        // H-16: Core::read_only creates data_dir with mode 0o700 on Unix.
+        let (core, _, err) = Core::read_only(data.clone());
+        assert!(err.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "Core::read_only must create data_dir with 0o700");
+        }
+
+        // L-01: hold_approval_mode clamps existing descendant entries in modes.live.
+        crate::trust::grant_trust(&data, &project, Auto).unwrap();
+        crate::trust::set_approval_mode(&data, &loose, Auto).unwrap();
+        crate::trust::set_approval_mode(&data, &strict, Readonly).unwrap();
+        crate::trust::grant_trust(&data, &other, Auto).unwrap();
+        let (held, _) = Core::new(data.clone()).unwrap();
+        assert_eq!(held.approval_mode(&loose), Auto);
+        held.hold_approval_mode(&project, Ask);
+        assert_eq!(
+            (
+                held.approval_mode(&project),
+                held.approval_mode(&loose),
+                held.approval_mode(&loose.join("sub")),
+                held.approval_mode(&strict),
+                held.approval_mode(&other),
+            ),
+            (Ask, Ask, Ask, Readonly, Auto)
+        );
+        held.refresh_saved_approval_modes();
+        assert_eq!(held.approval_mode(&loose), Ask);
+
+        // H-17: Core::redactor() picks up chatgpt.json, providers.json, and settings.json updates mid-turn.
+        let tok1 = "cgpt-access-secret-token-v1-99999";
+        let tok2 = "cgpt-access-secret-token-v2-88888";
+        let prov_k = "sk-provider-rotated-secret-77777";
+        let set_k = "sk-settings-rotated-secret-66666";
+        assert_eq!(core.redactor().redact(tok1), tok1);
+
+        let write_private = |name: &str, body: &str| {
+            let p = data.join(name);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+        let cgpt_json = |tok: &str| {
+            format!(
+                r#"{{"host":"https://auth.openai.com","accounts":{{"work":{{"client_id":"cid","subject":"sub","email":"a@b.c","tokens":{{"access":"{tok}","refresh":"ref-secret-123456","id":"id-secret-123456","scopes":"chatgpt.tokens.use.direct","expires":9999999999}}}}}}}}"#
+            )
+        };
+        write_private("chatgpt.json", &cgpt_json(tok1));
+        assert!(!core.redactor().redact(tok1).contains(tok1), "chatgpt.json token 1 must be redacted");
+
+        write_private("chatgpt.json", &cgpt_json(tok2));
+        assert!(!core.redactor().redact(tok2).contains(tok2), "rotated chatgpt.json token 2 must be redacted");
+
+        write_private(
+            "providers.json",
+            &format!(r#"{{"providers":{{"p":{{"base_url":"http://127.0.0.1/v1","api_key":"{prov_k}"}}}}}}"#),
+        );
+        assert!(!core.redactor().redact(prov_k).contains(prov_k), "updated providers.json key must be redacted");
+
+        write_private("settings.json", &format!(r#"{{"api_key":"{set_k}"}}"#));
+        assert!(!core.redactor().redact(set_k).contains(set_k), "updated settings.json api_key must be redacted");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

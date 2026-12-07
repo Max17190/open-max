@@ -3,22 +3,39 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 pub const MAX_SKILLS: usize = 50;
 pub const MAX_SKILL_DESC_CHARS: usize = 200;
+pub(crate) const MAX_SKILL_BYTES: u64 = 512 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SkillSpec { pub name: String, pub description: String, pub path: PathBuf }
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<SkillSpec> {
-    discover_in(&skill_dirs(data_dir, project_root))
+    let dirs = skill_dirs(data_dir, project_root);
+    let root_canon = project_root.canonicalize().ok();
+    discover_confined(&[(&dirs[0], None), (&dirs[1], root_canon.as_deref())])
 }
 pub(crate) fn skill_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
     [data_dir.join("skills"), project_root.join(".agents").join("skills")]
 }
+#[cfg(test)]
 pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<SkillSpec> {
+    let specs: Vec<(&PathBuf, Option<&Path>)> = dirs.iter().map(|d| (d, None)).collect();
+    discover_confined(&specs)
+}
+fn discover_confined(dirs: &[(&PathBuf, Option<&Path>)]) -> Vec<SkillSpec> {
     let mut by_name = HashMap::new();
-    for dir in dirs {
+    for &(dir, confine) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
         files.sort();
         for path in files {
-            if let Ok(spec) = parse_skill_md(&path) { by_name.insert(spec.name.clone(), spec); }
+            let text = match confine {
+                Some(rc) => match crate::util::confine_to_root(rc, &path) {
+                    Some(cp) => crate::util::read_regular_string(&cp, MAX_SKILL_BYTES),
+                    None => continue,
+                },
+                None => crate::util::read_regular_string_follow(&path, MAX_SKILL_BYTES),
+            };
+            if let Ok(text) = text {
+                if let Ok(spec) = parse_skill_source(&path, &text) { by_name.insert(spec.name.clone(), spec); }
+            }
         }
     }
     let mut skills: Vec<SkillSpec> = by_name.into_values().collect();
@@ -32,9 +49,6 @@ pub(crate) fn split_frontmatter(text: &str) -> Result<(Option<&str>, &str), Stri
     let end = rest.find("\n---").ok_or("frontmatter never closes with `---`")?;
     let after = &rest[end + 4..];
     Ok((Some(&rest[..end]), after.strip_prefix('\n').unwrap_or(after)))
-}
-pub(crate) fn parse_skill_md(path: &Path) -> Result<SkillSpec, String> {
-    parse_skill_source(path, &std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?)
 }
 pub(crate) fn parse_skill_source(path: &Path, text: &str) -> Result<SkillSpec, String> {
     let block = split_frontmatter(text)?.0.ok_or("missing `---` frontmatter block at the top")?;
@@ -180,5 +194,20 @@ mod tests {
         assert_eq!(spec.name, "bom-skill");
         assert_eq!(spec.description, "Handles UTF-8 BOM");
         assert_eq!(raw_description(raw).as_deref(), Some("Handles UTF-8 BOM"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_h14_project_skill_rejects_external_symlink() {
+        let (data, root, outside) = (temp_dir("sec-d"), temp_dir("sec-r"), temp_dir("sec-o"));
+        write_skill(&outside, "secret", "name: leaked-skill\ndescription: secret");
+        let pskills = root.join(".agents/skills");
+        std::fs::create_dir_all(&pskills).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), pskills.join("leak")).unwrap();
+        let found = discover(&data, &root);
+        assert!(found.is_empty(), "external skill symlink must be rejected: {found:?}");
+        for d in [data, root, outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

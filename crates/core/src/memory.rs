@@ -7,6 +7,7 @@ pub use crate::sessions::unix_now;
 pub const MEMORY_DIR: &str = ".openmax/memory";
 const ACCESS_LOG: &str = ".access.jsonl";
 pub const MAX_MEMORY_BYTES: usize = 1_500;
+const MAX_MEMORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_DESCRIPTION_CHARS: usize = 160;
 const MAX_NAME_CHARS: usize = 64;
 pub const INDEX_FLOOR_DAYS: f64 = 21.0;
@@ -57,7 +58,8 @@ fn description_of(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| crate::text::clip_chars(line, MAX_DESCRIPTION_CHARS))
 }
 pub fn record_accesses(project_root: &Path, events: &[(String, String)]) {
-    if events.is_empty() || !project_root.join(MEMORY_DIR).is_dir() { return; }
+    if events.is_empty() { return; }
+    let Some((_, dir)) = project_memory_dir(project_root) else { return };
     let (ts, mut lines, mut seen) = (unix_now(), String::new(), HashSet::new());
     for (name, kind) in events {
         if !valid_name(name) || !seen.insert((name.as_str(), kind.as_str())) { continue; }
@@ -65,11 +67,11 @@ pub fn record_accesses(project_root: &Path, events: &[(String, String)]) {
         if let Ok(line) = serde_json::to_string(&rec) { lines.push_str(&line); lines.push('\n'); }
     }
     if lines.is_empty() { return; }
-    let Ok(path) = crate::tools::resolve(project_root, &format!("{MEMORY_DIR}/{ACCESS_LOG}")) else { return };
+    let path = dir.join(ACCESS_LOG);
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK | libc::O_NOFOLLOW);
     if let Ok(mut file) = opts.open(path) {
         if file.metadata().is_ok_and(|m| m.is_file()) { let _ = file.write_all(lines.as_bytes()); }
     }
@@ -93,9 +95,10 @@ fn normalize(path: &str, project_root: &Path) -> Option<String> {
     parts.iter().collect::<PathBuf>().to_str().map(str::to_string)
 }
 fn load_log(path: &Path) -> Vec<AccessRecord> {
-    let Ok((mut file, _)) = crate::tools::open_regular(path) else { return Vec::new() };
-    let mut text = String::new();
-    if file.read_to_string(&mut text).is_err() { return Vec::new(); }
+    let Ok((file, _)) = crate::tools::open_regular(path) else { return Vec::new() };
+    let mut buf = Vec::new();
+    if file.take(MAX_MEMORY_FILE_BYTES).read_to_end(&mut buf).is_err() { return Vec::new(); }
+    let text = String::from_utf8_lossy(&buf);
     text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 fn entry_from(name: &str, text: &str, mtime: Option<std::time::SystemTime>, log: &[AccessRecord], now: u64) -> Option<MemoryEntry> {
@@ -153,10 +156,13 @@ pub type IndexSection = Option<(String, Vec<(String, usize)>)>;
 // Retry while mtime shifts mid-read so content and mtime come from one generation.
 fn read_coherent(path: &Path) -> Option<(Vec<u8>, Option<std::time::SystemTime>)> {
     for _ in 0..8 {
-        let (mut file, meta) = crate::tools::open_regular(path).ok()?;
+        let (file, meta) = crate::tools::open_regular(path).ok()?;
+        if meta.len() > MAX_MEMORY_FILE_BYTES { return None; }
         let (before, mut bytes) = (meta.modified().ok(), Vec::new());
-        file.read_to_end(&mut bytes).ok()?;
-        let after = file.metadata().and_then(|m| m.modified()).ok();
+        let mut rd = file.take(MAX_MEMORY_FILE_BYTES.saturating_add(1));
+        rd.read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_MEMORY_FILE_BYTES { return None; }
+        let after = rd.into_inner().metadata().and_then(|m| m.modified()).ok();
         if before == after { return Some((bytes, after)); }
     }
     None
@@ -330,6 +336,32 @@ mod tests {
             ("read_file", ".openmax/memory/Bad.md"),
         ] {
             assert_eq!(access_of(skip.0, skip.1, proj), None, "{skip:?}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn security_m05_symlink_access_log_and_bounded_reads() {
+        let root = temp_project();
+        let big = format!("# title\n{}", "a".repeat((MAX_MEMORY_FILE_BYTES as usize) + 64));
+        write_memory(&root, "giant", &big);
+        write_memory(&root, "small", "# small ok\n");
+        let s = scan(&root, unix_now());
+        assert_eq!(s.entries.len(), 1);
+        assert_eq!(s.entries[0].name, "small");
+
+        #[cfg(unix)]
+        {
+            let victim = root.join("victim.txt");
+            std::fs::write(&victim, "untouched\n").unwrap();
+            let log_link = memory_dir(&root).join(ACCESS_LOG);
+            std::os::unix::fs::symlink(&victim, &log_link).unwrap();
+            record_accesses(&root, &[("small".into(), "read".into())]);
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "untouched\n",
+                "record_accesses MUST refuse symlinked .access.jsonl via O_NOFOLLOW"
+            );
         }
         let _ = std::fs::remove_dir_all(root);
     }

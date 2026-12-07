@@ -812,9 +812,11 @@ fn tool_check_targets<'a>(
                     match op {
                         PatchOp::Add { path, .. } | PatchOp::Delete { path, .. } => push_ew(&mut primary, path),
                         PatchOp::Update { path, move_to, .. } => {
-                            primary.push(("edit_file", json!({"path": path}), false));
                             if let Some(dst) = move_to {
+                                push_ew(&mut primary, path);
                                 push_ew(&mut primary, dst);
+                            } else {
+                                primary.push(("edit_file", json!({"path": path}), false));
                             }
                         }
                     }
@@ -1085,7 +1087,7 @@ fn scratch_root_metadata_ok(m: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        m.file_type().is_dir() && m.uid() == unsafe { libc::geteuid() } && (m.mode() & 0o002) == 0
+        m.file_type().is_dir() && m.uid() == unsafe { libc::geteuid() } && (m.mode() & 0o022) == 0
     }
     #[cfg(not(unix))]
     {
@@ -1116,7 +1118,7 @@ fn ensure_safe_scratch_root(ar: &Path) -> Res<()> {
     };
     if !scratch_root_metadata_ok(&m) {
         return Err(format!(
-            "unsafe scratch directory (must be an owned non-world-writable directory): {}",
+            "unsafe scratch directory (must be an owned non-group/world-writable directory): {}",
             ar.display()
         ));
     }
@@ -4011,36 +4013,47 @@ pub(crate) fn prepare_images(
 ) -> (Vec<Image>, Vec<String>) {
     let (mut images, mut omitted, mut spent) = (Vec::new(), Vec::new(), 0u64);
     for (name, path) in files {
-        let len = fs::metadata(path).map_or(0, |m| m.len());
-        let why = if images.len() == MAX_IMAGES {
-            format!("one call shows at most {MAX_IMAGES} images")
-        } else if len > MAX_IMAGE_FILE_BYTES {
-            IMG_TOO_BIG.into()
-        } else {
-            let mut bytes = Vec::with_capacity((len as usize).min(MAX_IMAGE_FILE_BYTES as usize));
-            match fs::File::open(path)
-                .and_then(|f| f.take(MAX_IMAGE_FILE_BYTES + 1).read_to_end(&mut bytes))
-            {
-                Err(e) => format!("unreadable: {e}"),
-                Ok(_) => match prepare_single_image_bytes(
-                    name,
-                    bytes,
-                    orig,
-                    (IMAGE_BUDGET - spent, MAX_IMAGE_DIM, MAX_IMAGE_AREA),
-                ) {
-                    Ok(img) => {
-                        spent += base64_decoded_len(&img.data) as u64;
-                        images.push(img);
-                        continue;
-                    }
-                    Err(msg) => {
-                        omitted.push(msg);
-                        continue;
-                    }
-                },
+        if images.len() == MAX_IMAGES {
+            let len = fs::symlink_metadata(path).map_or(0, |m| m.len());
+            omitted.push(img_omitted(
+                name,
+                len,
+                format!("one call shows at most {MAX_IMAGES} images"),
+            ));
+            continue;
+        }
+        let (file, meta) = match open_regular(path) {
+            Ok(fm) => fm,
+            Err(NotRegular::Io(e)) => {
+                omitted.push(img_omitted(name, 0, format!("unreadable: {e}")));
+                continue;
+            }
+            Err(_) => {
+                omitted.push(format!("[image {name} not shown: not a regular file]"));
+                continue;
             }
         };
-        omitted.push(img_omitted(name, len, why));
+        let len = meta.len();
+        if len > MAX_IMAGE_FILE_BYTES {
+            omitted.push(img_omitted(name, len, IMG_TOO_BIG));
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        match file.take(MAX_IMAGE_FILE_BYTES + 1).read_to_end(&mut bytes) {
+            Err(e) => omitted.push(img_omitted(name, len, format!("unreadable: {e}"))),
+            Ok(_) => match prepare_single_image_bytes(
+                name,
+                bytes,
+                orig,
+                (IMAGE_BUDGET - spent, MAX_IMAGE_DIM, MAX_IMAGE_AREA),
+            ) {
+                Ok(img) => {
+                    spent += base64_decoded_len(&img.data) as u64;
+                    images.push(img);
+                }
+                Err(msg) => omitted.push(msg),
+            },
+        }
     }
     (images, omitted)
 }
@@ -5492,17 +5505,17 @@ impl NotRegular {
     }
 }
 pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotRegular> {
-    if let Some(bad) = fs::metadata(path).ok().as_ref().and_then(not_regular) {
+    if let Some(bad) = fs::symlink_metadata(path).ok().as_ref().and_then(not_regular) {
         return Err(bad);
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK | libc::O_NOFOLLOW);
     let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.kind() != io::ErrorKind::NotFound {
-            if let Some(bad) = fs::metadata(path).ok().as_ref().and_then(not_regular) {
+            if let Some(bad) = fs::symlink_metadata(path).ok().as_ref().and_then(not_regular) {
                 return bad;
             }
         }
@@ -5510,6 +5523,17 @@ pub(crate) fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), NotR
     })?;
     let meta = file.metadata().map_err(NotRegular::Io)?;
     not_regular(&meta).map_or(Ok((file, meta)), Err)
+}
+pub(crate) fn open_regular_following_links(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), NotRegular> {
+    match open_regular(path) {
+        Err(NotRegular::Special("symlink")) => {
+            let canon = fs::canonicalize(path).map_err(NotRegular::Io)?;
+            open_regular(&canon)
+        }
+        other => other,
+    }
 }
 fn not_regular(meta: &fs::Metadata) -> Option<NotRegular> {
     let k = meta.file_type();
@@ -5523,6 +5547,7 @@ fn not_regular(meta: &fs::Metadata) -> Option<NotRegular> {
     let name = {
         use std::os::unix::fs::FileTypeExt;
         match () {
+            _ if k.is_symlink() => "symlink",
             _ if k.is_fifo() => "named pipe",
             _ if k.is_socket() => "socket",
             _ if k.is_block_device() || k.is_char_device() => "device",
@@ -5539,12 +5564,18 @@ fn read_all_sized(file: &mut fs::File, len_hint: u64) -> io::Result<String> {
     file.read_to_end(&mut raw)?;
     String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
-fn write_regular(path: &Path, rel: &str, bytes: &[u8], create_mode: u32) -> Result<(), String> {
+fn write_regular(
+    path: &Path,
+    rel: &str,
+    bytes: &[u8],
+    create_mode: u32,
+    preserve_hardlinks: bool,
+) -> Result<(), String> {
     let unchanged = |e: io::Error| format!("cannot write {rel}: {e}; {rel} is unchanged");
     let mut opts = fs::OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK | libc::O_NOFOLLOW);
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -5554,7 +5585,7 @@ fn write_regular(path: &Path, rel: &str, bytes: &[u8], create_mode: u32) -> Resu
             .map_err(|e| format!("cannot write {rel}: {e}; {rel} was not created"));
         }
         Err(e) => {
-            return Err(fs::metadata(path)
+            return Err(fs::symlink_metadata(path)
                 .ok()
                 .as_ref()
                 .and_then(not_regular)
@@ -5569,7 +5600,7 @@ fn write_regular(path: &Path, rel: &str, bytes: &[u8], create_mode: u32) -> Resu
     let other_links = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
     #[cfg(not(unix))]
     let other_links = false;
-    if !other_links {
+    if !(other_links && preserve_hardlinks) {
         let mut ready = false;
         let setup = |tmp: &fs::File| -> io::Result<()> {
             #[cfg(unix)]
@@ -5592,6 +5623,7 @@ fn write_regular(path: &Path, rel: &str, bytes: &[u8], create_mode: u32) -> Resu
         };
         match crate::sessions::replace_atomic_opts(path, bytes, 0o600, false, setup) {
             Ok(()) => return Ok(()),
+            Err(e) if other_links => return Err(unchanged(e)),
             Err(_) if !ready => {}
             Err(e)
                 if matches!(
@@ -5696,12 +5728,18 @@ fn write_in_place(
     bytes: &[u8],
 ) -> Res<()> {
     use io::{Seek, Write};
-    let old = open_regular(p)
-        .ok()
-        .filter(|(_, s)| same_file(s, m))
-        .and_then(|(mut r, _)| {
-            let mut buf = Vec::new();
-            r.read_to_end(&mut buf).ok().map(|_| buf)
+    const MAX_IN_PLACE_BACKUP: u64 = 16 * 1024 * 1024;
+    let old = (m.len() <= MAX_IN_PLACE_BACKUP)
+        .then(|| open_regular(p).ok())
+        .flatten()
+        .filter(|(_, s)| same_file(s, m) && s.len() <= MAX_IN_PLACE_BACKUP)
+        .and_then(|(r, s)| {
+            let mut buf = Vec::with_capacity(s.len() as usize);
+            r.take(MAX_IN_PLACE_BACKUP + 1)
+                .read_to_end(&mut buf)
+                .ok()
+                .filter(|&n| n as u64 <= MAX_IN_PLACE_BACKUP)
+                .map(|_| buf)
         });
     let Some(old) = old else {
         return Err(format!("cannot write {rel} in place: its contents could not be read to put back if the write failed; {rel} is unchanged"));
@@ -6118,6 +6156,7 @@ fn tier1_bin(i: usize, name: &str) -> Option<&'static PathBuf> {
     BINS[i]
         .get_or_init(|| {
             std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|d| d.is_absolute())
                 .map(|d| d.join(name))
                 .find(|p| p.is_file())
         })
@@ -6437,20 +6476,31 @@ fn write_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool) -
         let content = args["content"]
             .as_str()
             .ok_or("missing required argument: content")?;
-        let path = resolve_write_path(root, rel, true, allow_outside_root)?;
+        let (scope, path) = resolve_scoped_path(root, rel, (true, allow_outside_root, false))?;
         let (existed, old) = match open_regular(&path) {
             Ok((mut f, m)) => (true, read_all_sized(&mut f, m.len()).unwrap_or_default()),
             Err(NotRegular::Io(e)) if e.kind() == io::ErrorKind::NotFound => (false, String::new()),
             Err(e) => return Err(e.message(rel)),
         };
         if let Some(p) = path.parent() {
-            fs::create_dir_all(p).map_err(|e| format!("cannot create directories: {e}"))?;
+            if !existed {
+                fs::create_dir_all(p).map_err(|e| format!("cannot create directories: {e}"))?;
+            }
+            if !allow_outside_root
+                && !p
+                    .canonicalize()
+                    .map_err(|e| format!("cannot resolve path: {e}"))?
+                    .starts_with(&scope)
+            {
+                return Err(format!("path escapes the project root: {rel}"));
+            }
         }
         write_regular(
             &path,
             rel,
             content.as_bytes(),
             create_mode_for(root, &path, existed),
+            allow_outside_root,
         )?;
         let mut outcome = changed_file(
             "wrote",
@@ -7886,7 +7936,7 @@ fn commit_prepared_edits(
                 );
             #[cfg(not(unix))]
             let mode = create_mode_for(root, &edit.path, edit.existed || !is_w);
-            if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes(), mode) {
+            if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes(), mode, out) {
                 rm_dirs(&dirs);
                 return Err(e);
             }
@@ -7894,7 +7944,7 @@ fn commit_prepared_edits(
                 if let Err(e) = fs::set_permissions(&edit.path, pm.clone()) {
                     if edit.existed {
                         let bytes = edit.old_bytes.as_deref().unwrap_or(edit.old.as_bytes());
-                        let _ = write_regular(&edit.path, &edit.rel, bytes, 0o666);
+                        let _ = write_regular(&edit.path, &edit.rel, bytes, 0o666, out);
                         if let Some(opm) = &edit.old_perms {
                             let _ = fs::set_permissions(&edit.path, opm.clone());
                         }
@@ -7910,7 +7960,7 @@ fn commit_prepared_edits(
         match write_one() {
             Ok(dirs) => cdirs.push(dirs),
             Err(e) if written == 0 => return Err(e),
-            Err(e) => return Err(rollback_prepared_edits(&prep[..written], &cdirs, e)),
+            Err(e) => return Err(rollback_prepared_edits(&prep[..written], &cdirs, e, out)),
         }
     }
     let nf = prep.len();
@@ -8629,6 +8679,7 @@ fn rollback_prepared_edits(
     written: &[PreparedEdit],
     created_dirs: &[Vec<PathBuf>],
     err: String,
+    preserve_hardlinks: bool,
 ) -> String {
     let mut failed = Vec::new();
     for (p, dirs) in written.iter().zip(created_dirs).rev() {
@@ -8650,7 +8701,7 @@ fn rollback_prepared_edits(
                 let _ = fs::set_permissions(&p.path, perms);
             }
             let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
-            write_regular(&p.path, &p.rel, bytes, 0o666).is_ok()
+            write_regular(&p.path, &p.rel, bytes, 0o666, preserve_hardlinks).is_ok()
                 && p.old_perms
                     .as_ref()
                     .is_none_or(|pm| fs::set_permissions(&p.path, pm.clone()).is_ok())
@@ -8818,15 +8869,27 @@ impl WalkEntry<'_> {
     fn read_bounded<'b>(&self, buf: &'b mut Vec<u8>) -> Result<&'b [u8], usize> {
         #[cfg(unix)]
         let mut file = {
-            let fd = unsafe {
-                libc::openat(
-                    self.dfd,
-                    self.c_ptr,
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
+            let flags = libc::O_RDONLY
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC
+                | if self.is_lnk { 0 } else { libc::O_NOFOLLOW };
+            let fd = unsafe { libc::openat(self.dfd, self.c_ptr, flags) };
             if fd < 0 {
                 return Err(4);
+            }
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+                unsafe { libc::close(fd) };
+                return Err(4);
+            }
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                unsafe { libc::close(fd) };
+                return Err(4);
+            }
+            if st.st_size > MAX_FILE_BYTES as _ {
+                unsafe { libc::close(fd) };
+                return Err(2);
             }
             unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) }
         };
@@ -8938,6 +9001,7 @@ impl Drop for DirGuard {
 #[cfg(unix)]
 fn visit_dir_with_fd<T>(
     dir: &Path,
+    nofollow: bool,
     st: &mut T,
     mut cb: impl FnMut(&mut T, libc::c_int, &[u8], *const libc::c_char, u8) -> bool,
     on_done: impl FnOnce(&mut T, libc::c_int),
@@ -8946,14 +9010,13 @@ fn visit_dir_with_fd<T>(
         dir.as_os_str(),
     ))
     .ok()?;
+    let open_flags = libc::O_RDONLY
+        | libc::O_DIRECTORY
+        | libc::O_CLOEXEC
+        | if nofollow { libc::O_NOFOLLOW } else { 0 };
     #[cfg(target_os = "linux")]
     let (dfd, _g) = {
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
+        let fd = unsafe { libc::open(cpath.as_ptr(), open_flags) };
         if fd < 0 {
             return None;
         }
@@ -8999,8 +9062,13 @@ fn visit_dir_with_fd<T>(
     };
     #[cfg(not(target_os = "linux"))]
     let (dfd, _g) = {
-        let d = unsafe { libc::opendir(cpath.as_ptr()) };
+        let fd = unsafe { libc::open(cpath.as_ptr(), open_flags) };
+        if fd < 0 {
+            return None;
+        }
+        let d = unsafe { libc::fdopendir(fd) };
         if d.is_null() {
+            unsafe { libc::close(fd) };
             return None;
         }
         let (g, dfd) = (DirGuard(d), unsafe { libc::dirfd(d) });
@@ -9032,6 +9100,7 @@ pub(crate) fn visit_dir_raw(
 ) -> Option<()> {
     visit_dir_with_fd(
         dir,
+        true,
         &mut (),
         |(), d, nb, np, dt| cb(d, nb, np, dt),
         |(), _| {},
@@ -9386,6 +9455,7 @@ mod unix_walk {
                 let mut st = (names, ents, false, false);
                 let _ = visit_dir_with_fd(
                     &item.dir,
+                    item.depth > 0,
                     &mut st,
                     |(names, ents, gi, ig), _, nb, _, dt| {
                         if nb != b"." && nb != b".." && nb != b".git" {
@@ -10852,7 +10922,7 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
 }
 fn write_ok_spill_log(data_dir: &Path, output: &ProcessOutput) -> Option<PathBuf> {
     let dir = data_dir.join("cmd-logs");
-    fs::create_dir_all(&dir).ok()?;
+    crate::sessions::create_dir_private(&dir).ok()?;
     crate::execution::prune_spill_dir_sync(&dir);
     let path = dir.join(format!("cmd-ok-{}.log", uuid::Uuid::new_v4()));
     let (mut buf, err) = (output.stdout.rendered_bytes(), output.stderr.rendered_bytes());
@@ -10860,7 +10930,9 @@ fn write_ok_spill_log(data_dir: &Path, output: &ProcessOutput) -> Option<PathBuf
         buf.extend_from_slice(if !buf.is_empty() && !buf.ends_with(b"\n") { b"\n[stderr]\n" } else { b"[stderr]\n" });
         buf.extend_from_slice(&err);
     }
-    crate::sessions::write_atomic(&path, &buf).ok().map(|()| path)
+    crate::sessions::replace_atomic_opts(&path, &buf, 0o600, false, |_| Ok(()))
+        .ok()
+        .map(|()| path)
 }
 fn render_process_output_for(
     o: &ProcessOutput,
@@ -11435,6 +11507,13 @@ fn is_direct_exec_magic(path: &Path) -> bool {
                     | b"\xca\xfe\xba\xbe"
             ))
 }
+fn resolve_exe_in_path(prog: &str, path_env: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_env)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(prog))
+        .find(|p| is_exec_file(p))
+        .filter(|p| is_direct_exec_magic(p))
+}
 fn resolve_cached_path_exe(prog: &str) -> Option<PathBuf> {
     type PathExeCache = (Option<std::ffi::OsString>, HashMap<String, PathBuf>);
     static CACHE: OnceLock<Mutex<PathExeCache>> = OnceLock::new();
@@ -11449,10 +11528,7 @@ fn resolve_cached_path_exe(prog: &str) -> Option<PathBuf> {
         }
         g.1.remove(prog);
     }
-    let found = std::env::split_paths(&path_env)
-        .map(|d| d.join(prog))
-        .find(|p| is_exec_file(p))
-        .filter(|p| is_direct_exec_magic(p))?;
+    let found = resolve_exe_in_path(prog, &path_env)?;
     if g.1.len() < 256 {
         g.1.insert(prog.to_string(), found.clone());
     }
@@ -12735,13 +12811,13 @@ pub(crate) mod tests {
             let (dtx, drx) = std::sync::mpsc::channel();
             let tp = pipe.clone();
             std::thread::spawn(move || {
-                let alone = write_regular(&tp, "pipe", b"x", 0o666).err();
+                let alone = write_regular(&tp, "pipe", b"x", 0o666, false).err();
                 let r = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(&tp)
                     .unwrap();
-                let attached = write_regular(&tp, "pipe", b"x", 0o666).err();
+                let attached = write_regular(&tp, "pipe", b"x", 0o666, false).err();
                 drop(r);
                 let _ = dtx.send((alone, attached));
             });
@@ -12776,7 +12852,10 @@ pub(crate) mod tests {
             std::fs::write(&sec, "old\n").unwrap();
             std::fs::set_permissions(&sec, std::fs::Permissions::from_mode(0o640)).unwrap();
             CREATED_MODE.with(|c| c.set(None));
-            assert_eq!(write_regular(&sec, "secret.env", b"new\n", 0o666), Ok(()));
+            assert_eq!(
+                write_regular(&sec, "secret.env", b"new\n", 0o666, false),
+                Ok(())
+            );
             let created = CREATED_MODE.with(|c| c.take()).unwrap();
             assert_eq!(created & 0o077, 0);
             assert_eq!(
@@ -12860,55 +12939,71 @@ pub(crate) mod tests {
         assert!(root.join("src/fresh.rs").exists());
 
         // Scoped temp dirs (openmax-check / openmax-scratch) allow read/write/edit & block escapes.
-        let nonce = uuid::Uuid::new_v4();
-        let check_dir = std::env::temp_dir()
-            .join("openmax-check")
-            .join(format!("t-{nonce}"));
-        let scratch_dir = std::env::temp_dir()
-            .join("openmax-scratch")
-            .join(format!("t-{nonce}"));
-        std::fs::create_dir_all(&check_dir).unwrap();
-        std::fs::create_dir_all(&scratch_dir).unwrap();
-        let scr_nested = scratch_dir.join("nested/s.py");
-        assert!(
-            write_file(
-                &root,
-                &json!({"path": scr_nested.to_string_lossy(), "content": "x = 1\n"})
-            )
-            .ok
-        );
-        assert!(
-            edit_file(
-                &root,
-                &json!({"path": scr_nested.to_string_lossy(), "old_string": "1", "new_string": "2"})
-            )
-            .ok
-        );
-        assert_eq!(std::fs::read_to_string(&scr_nested).unwrap(), "x = 2\n");
-        let esc_link = check_dir.join("escape.txt");
-        std::os::unix::fs::symlink(outside.join("secret.txt"), &esc_link).unwrap();
-        assert!(!read_file(&root, &json!({"path": esc_link.to_string_lossy()})).ok);
-        assert!(
-            !write_file(
-                &root,
-                &json!({"path": esc_link.to_string_lossy(), "content": "x"})
-            )
-            .ok
-        );
-        assert!(
-            read_file(
-                &root,
-                &json!({"path": outside.join("secret.txt").to_string_lossy()})
-            )
-            .ok
-        );
-        assert!(
-            !write_file(
-                &root,
-                &json!({"path": outside.join("secret.txt").to_string_lossy(), "content": "x"})
-            )
-            .ok
-        );
+        let tmp_base = temp_project();
+        let (check_dir, scratch_dir) = {
+            let _um = TEST_UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            struct TmpRestore(Option<std::ffi::OsString>);
+            impl Drop for TmpRestore {
+                fn drop(&mut self) {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("TMPDIR", v),
+                        None => std::env::remove_var("TMPDIR"),
+                    }
+                }
+            }
+            let _restore = TmpRestore(std::env::var_os("TMPDIR"));
+            std::env::set_var("TMPDIR", &tmp_base);
+            let nonce = uuid::Uuid::new_v4();
+            let check_root = tmp_base.join("openmax-check");
+            let scratch_root = tmp_base.join("openmax-scratch");
+            ensure_safe_scratch_root(&check_root).unwrap();
+            ensure_safe_scratch_root(&scratch_root).unwrap();
+            let check_dir = check_root.join(format!("t-{nonce}"));
+            let scratch_dir = scratch_root.join(format!("t-{nonce}"));
+            std::fs::create_dir_all(&check_dir).unwrap();
+            std::fs::create_dir_all(&scratch_dir).unwrap();
+            let scr_nested = scratch_dir.join("nested/s.py");
+            assert!(
+                write_file(
+                    &root,
+                    &json!({"path": scr_nested.to_string_lossy(), "content": "x = 1\n"})
+                )
+                .ok
+            );
+            assert!(
+                edit_file(
+                    &root,
+                    &json!({"path": scr_nested.to_string_lossy(), "old_string": "1", "new_string": "2"})
+                )
+                .ok
+            );
+            assert_eq!(std::fs::read_to_string(&scr_nested).unwrap(), "x = 2\n");
+            let esc_link = check_dir.join("escape.txt");
+            std::os::unix::fs::symlink(outside.join("secret.txt"), &esc_link).unwrap();
+            assert!(!read_file(&root, &json!({"path": esc_link.to_string_lossy()})).ok);
+            assert!(
+                !write_file(
+                    &root,
+                    &json!({"path": esc_link.to_string_lossy(), "content": "x"})
+                )
+                .ok
+            );
+            assert!(
+                read_file(
+                    &root,
+                    &json!({"path": outside.join("secret.txt").to_string_lossy()})
+                )
+                .ok
+            );
+            assert!(
+                !write_file(
+                    &root,
+                    &json!({"path": outside.join("secret.txt").to_string_lossy(), "content": "x"})
+                )
+                .ok
+            );
+            (check_dir, scratch_dir)
+        };
 
         // Ask mode confines write/edit; Auto mode unjails canonical host paths while keeping .. & escaping symlinks blocked.
         let data = root.join("data");
@@ -13000,6 +13095,7 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(check_dir);
         let _ = std::fs::remove_dir_all(scratch_dir);
+        let _ = std::fs::remove_dir_all(tmp_base);
         let _ = std::fs::remove_dir_all(outside);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -20452,6 +20548,153 @@ E   + and   expected = 99
             );
         }
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h06_h15_h16_m07_security_regressions() {
+        use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // H-06: PatchOp::Update with move_to checks write_file on source path as well as destination.
+        let patch = "*** Begin Patch\n*** Update File: protected.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** End Patch";
+        let args = json!({"patch": patch});
+        let (targets, _) = tool_check_targets("edit_file", &args);
+        assert!(
+            targets
+                .iter()
+                .any(|(t, v, _)| *t == "write_file" && v["path"] == "protected.txt"),
+            "move_to must check write_file on source path: {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|(t, v, _)| *t == "write_file" && v["path"] == "moved.txt"),
+            "move_to must check write_file on dest path: {targets:?}"
+        );
+        let root = temp_project();
+        fs::create_dir_all(root.join(".openmax")).unwrap();
+        fs::write(
+            root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"write_file\"\narg_regex = \"^protected\\.txt$\"\n",
+        )
+        .unwrap();
+        let data = temp_project();
+        let perms = TurnPermissions::new(Permissions::discover(&root, &data));
+        assert!(matches!(
+            evaluate_permissions(&perms, "edit_file", &args),
+            PermissionDecision::Deny { .. }
+        ));
+
+        // H-15: write_file / write_regular breaks hardlinks safely when !allow_outside_root
+        // so outside-root hardlinked target is never clobbered in-place; write_in_place caps backup read.
+        let outside = outside_dir();
+        let secret = outside.join("outside_secret.txt");
+        fs::write(&secret, "original outside\n").unwrap();
+        let alias = root.join("alias.txt");
+        fs::hard_link(&secret, &alias).unwrap();
+        assert_eq!(fs::metadata(&secret).unwrap().nlink(), 2);
+        let out = write_file(&root, &json!({"path": "alias.txt", "content": "updated inside\n"}));
+        assert!(out.ok, "{}", out.output);
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "updated inside\n");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "original outside\n");
+        assert_eq!(fs::metadata(&alias).unwrap().nlink(), 1);
+        assert_eq!(fs::metadata(&secret).unwrap().nlink(), 1);
+
+        let huge = root.join("huge.bin");
+        let f_huge = fs::File::create(&huge).unwrap();
+        f_huge.set_len(17 * 1024 * 1024).unwrap();
+        drop(f_huge);
+        let f_wr = fs::OpenOptions::new().write(true).open(&huge).unwrap();
+        let m_huge = f_wr.metadata().unwrap();
+        assert!(write_in_place(&huge, f_wr, &m_huge, "huge.bin", b"small").is_err());
+
+        // H-16: write_ok_spill_log creates cmd-logs/ 0o700 and log file 0o600.
+        let proc_out = rendered_output(
+            stream(12, b"hello world\n", b""),
+            stream(0, b"", b""),
+            None,
+            false,
+        );
+        let spill = write_ok_spill_log(&data, &proc_out).expect("expected spill log");
+        assert_eq!(
+            fs::metadata(data.join("cmd-logs")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&spill).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // M-07: scratch_root_metadata_ok rejects group-writable (0o770) directories.
+        let grp_dir = root.join("grp_scratch");
+        fs::create_dir(&grp_dir).unwrap();
+        fs::set_permissions(&grp_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(!scratch_root_metadata_ok(&fs::symlink_metadata(&grp_dir).unwrap()));
+        fs::set_permissions(&grp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(scratch_root_metadata_ok(&fs::symlink_metadata(&grp_dir).unwrap()));
+
+        // M-07: prepare_images uses open_regular (rejects symlinks & FIFOs without blocking).
+        let img_real = outside.join("real.png");
+        fs::write(&img_real, b"\x89PNG\r\n\x1a\n").unwrap();
+        let img_lnk = root.join("lnk.png");
+        std::os::unix::fs::symlink(&img_real, &img_lnk).unwrap();
+        let img_fifo = root.join("fifo.png");
+        let cf = std::ffi::CString::new(img_fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cf.as_ptr(), 0o600) }, 0);
+        let (imgs, omitted) = prepare_images(
+            &[
+                ("lnk.png".into(), img_lnk),
+                ("fifo.png".into(), img_fifo),
+            ],
+            &mut None,
+        );
+        assert!(imgs.is_empty() && omitted.len() == 2);
+
+        // M-07: WalkEntry::read_bounded refuses symlink (when !is_lnk) and FIFO, and visit_dir_with_fd refuses symlink when nofollow=true.
+        let dir_lnk = root.join("dir_lnk");
+        std::os::unix::fs::symlink(&outside, &dir_lnk).unwrap();
+        assert!(visit_dir_raw(&dir_lnk, |_, _, _, _| true).is_none());
+        let cname_lnk = std::ffi::CString::new("lnk.png").unwrap();
+        let cname_fifo = std::ffi::CString::new("fifo.png").unwrap();
+        let dir_c = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+        let dfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        assert!(dfd >= 0);
+        let mut buf = Vec::new();
+        let we_lnk = WalkEntry {
+            dir: &root,
+            dfd,
+            nb: b"lnk.png",
+            c_ptr: cname_lnk.as_ptr(),
+            is_lnk: false,
+        };
+        assert!(we_lnk.read_bounded(&mut buf).is_err());
+        let we_fifo = WalkEntry {
+            dir: &root,
+            dfd,
+            nb: b"fifo.png",
+            c_ptr: cname_fifo.as_ptr(),
+            is_lnk: false,
+        };
+        assert!(we_fifo.read_bounded(&mut buf).is_err());
+        unsafe { libc::close(dfd) };
+
+        // H-19: resolve_cached_path_exe drops empty and relative PATH entries.
+        let abs_bin = root.join("abs_bin");
+        fs::create_dir(&abs_bin).unwrap();
+        let exe_path = abs_bin.join("omx_probe_exe");
+        fs::write(&exe_path, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_exe_in_path("omx_probe_exe", OsStr::new(".:")), None);
+        assert_eq!(
+            resolve_exe_in_path(
+                "omx_probe_exe",
+                &std::ffi::OsString::from(format!(":.:{}", abs_bin.display()))
+            ),
+            Some(exe_path)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&data);
     }
 }

@@ -211,8 +211,11 @@ async fn run_prompts(
     (code, last_stop)
 }
 #[cold]
+fn clean(s: &str) -> String {
+    one_line(&crate::ui::text::strip_escapes(s))
+}
 fn print_error(stderr: &mut io::Stderr, message: &str) -> bool {
-    let m = one_line(message);
+    let m = clean(message);
     let warn = m.starts_with("warning:");
     let _ = writeln!(stderr, "openmax: {}{m}", ["error: ", ""][usize::from(warn)]);
     !warn
@@ -260,19 +263,19 @@ fn print_event(err: &mut io::Stderr, ev: &AgentEvent) {
         AgentEvent::ToolStart { name, args, .. } => (format!("→ {}", call_line(name, &registry::summarize_call(name, args))), true),
         AgentEvent::ToolEnd { ok, output, .. } => (format!("← {}: {}", ["err", "ok"][usize::from(*ok)], truncate_line(output, 120)), true),
         AgentEvent::Refrozen { tools, skills, changes, .. } => {
-            let w = if changes.is_empty() { String::new() } else { format!(": {}", changes.join(", ")) };
+            let w = if changes.is_empty() { String::new() } else { format!(": {}", clean(&changes.join(", "))) };
             (format!("openmax: re-frozen ({tools} tools, {skills} skills){w}"), false)
         }
         AgentEvent::Compacted { tokens_before: b, tokens_after: a, compacted_messages: n } =>
             (format!("openmax: compacted ~{b} to ~{a} tokens ({n} messages archived)"), false),
-        AgentEvent::CompactionSkipped { reason } => (format!("openmax: no notes for the context cut: {}", one_line(reason)), false),
+        AgentEvent::CompactionSkipped { reason } => (format!("openmax: no notes for the context cut: {}", clean(reason)), false),
         AgentEvent::SchemasOverBudget { schema_tokens: s, budget_tokens: b } => (
             format!("openmax: tool schemas cost ~{s} tokens of the ~{b} this context window can spend; history is compacted early and turns may not fit at all. Remove tools (openmax --spec usage) for the next session, or raise context_tokens"),
             false,
         ),
-        AgentEvent::HookFailed { hook, event, detail } => (format!("openmax: hook '{hook}' failed on {event}: {}", one_line(detail)), false),
+        AgentEvent::HookFailed { hook, event, detail } => (format!("openmax: hook '{}' failed on {}: {}", clean(hook), clean(event), clean(detail)), false),
         AgentEvent::TurnRefused { hook, reason, continuation: c, continuations_left: l } => (
-            format!("openmax: turn_end gate '{hook}' refused completion (refusal {} of this turn; this gate may refuse {} more): {}", c + 1, l.saturating_sub(1), one_line(reason)),
+            format!("openmax: turn_end gate '{}' refused completion (refusal {} of this turn; this gate may refuse {} more): {}", clean(hook), c + 1, l.saturating_sub(1), clean(reason)),
             false,
         ),
         _ => return,
@@ -583,8 +586,9 @@ async fn reader_gone() {
     std::future::pending().await
 }
 fn call_line(name: &str, summary: &str) -> String {
+    let (name, summary) = (clean(name), clean(summary));
     if summary.is_empty() || summary == name {
-        name.into()
+        name
     } else {
         format!("{name} {summary}")
     }
@@ -889,5 +893,12 @@ mod tests {
         spool.flush_to(&mut buf).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "final reply\n\n");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn call_line_and_clean_strip_terminal_escapes() {
+        let s = call_line("tool\x1b[31m", "arg\x1b]52;c;abc\x07\nnext");
+        assert!(!s.contains('\x1b') && !s.contains('\n') && !s.contains("52;c;"), "{s:?}");
+        assert_eq!(s, "tool arg next");
     }
 }

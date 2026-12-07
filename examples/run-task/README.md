@@ -38,7 +38,7 @@ Use Python 3.9 or later as `python3` on `PATH`, and Git, on Linux or macOS.
 
 ```sh
 mkdir -p ~/.openmax/hooks
-cp examples/run-task/run-task-checks.toml ~/.openmax/hooks/
+cp examples/run-task/run-task-checks.toml examples/run-task/run_task_checks.py ~/.openmax/hooks/
 cd ~/code/my-app
 openmax --trust-project -p "summarize this repo"   # from a terminal
 ```
@@ -151,9 +151,10 @@ The script prints the result on stdout and writes it to `result.json`:
 | `usage` | The replies the model sent, and the sums of the run's `usage` events |
 | `event_log`, `replay` | A copy of the session's event log, and the command that prints it back |
 
-The directory in `out` also holds `stdout.jsonl` and `stderr.txt` (what the
-print run wrote), `checks.json` (the gate's list) and the copies of
-`run_task_checks.py` the hook ran and of the hook file it reads its time from.
+The directory in `out` (mode `0700`) also holds `stdout.jsonl` and `stderr.txt`
+(what the print run wrote) and `checks.json` (the gate's list). The hook runs
+the installed `~/.openmax/hooks/run_task_checks.py` and reads its timeout from
+`~/.openmax/hooks/run-task-checks.toml`.
 
 ## Replay
 

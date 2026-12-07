@@ -53,12 +53,102 @@ fn require_owned(core: &Core, id: &str) -> bool {
         .map_err(|message| core.send_agent(id, AgentEvent::Error { message }))
         .is_ok()
 }
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+fn check_session_id(id: &str) -> Result<(), String> {
+    valid_session_id(id)
+        .then_some(())
+        .ok_or_else(|| format!("invalid session id: {}", crate::text::one_line(id)))
+}
+fn open_session_opts(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    let _ = opts;
+}
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    open_session_opts(&mut opts);
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+fn read_session_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = open_regular_nofollow(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+fn read_session_string(path: &Path) -> io::Result<String> {
+    let bytes = read_session_bytes(path)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+#[cfg(unix)]
+fn tighten_dir_private(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(dir) else { return };
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || (meta.mode() & 0o077) == 0 || meta.uid() != euid {
+        return;
+    }
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    else {
+        return;
+    };
+    if let Ok(fm) = f.metadata() {
+        if fm.file_type().is_dir() && fm.uid() == euid && (fm.mode() & 0o077) != 0 {
+            let _ = f.set_permissions(fs::Permissions::from_mode(fm.mode() & 0o700));
+        }
+    }
+}
+#[cfg(unix)]
+fn tighten_file_private(file: &File, meta: &fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if meta.is_file()
+        && (meta.mode() & 0o077) != 0
+        && meta.uid() == unsafe { libc::geteuid() }
+    {
+        let _ = file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o600));
+    }
+}
+#[cfg(not(unix))]
+fn tighten_file_private(_: &File, _: &fs::Metadata) {}
+pub(crate) fn create_dir_private(dir: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)?;
+    #[cfg(unix)]
+    tighten_dir_private(dir);
+    Ok(())
+}
 fn open_lock_file(p: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(p)
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    open_session_opts(&mut opts);
+    let f = opts.open(p)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    tighten_file_private(&f, &meta);
+    Ok(f)
 }
 fn lock_wait(p: &Path) -> Result<FileLock, String> {
     let f = open_lock_file(p).map_err(|e| format!("cannot open {}: {e}", p.display()))?;
@@ -91,6 +181,7 @@ fn check_transcript(
     Ok(())
 }
 fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Result<(), String> {
+    check_session_id(id)?;
     let mut owners = lock(&core.session_owners);
     if let Some(o) = owners.get_mut(id) {
         if reactivate {
@@ -204,7 +295,8 @@ fn push_event(lines: &mut Vec<u8>, env: &AgentEventEnvelope) {
     }
 }
 fn write_events(core: &Core, id: &str, buf: &mut EventBuf) {
-    if buf.lines.is_empty() {
+    if buf.lines.is_empty() || !valid_session_id(id) {
+        buf.lines.clear();
         return;
     }
     let path = session_file(core, id, "events.jsonl");
@@ -436,6 +528,7 @@ pub(crate) fn stamp(p: &Path) -> Option<Stamp> {
     stamp_meta(&fs::metadata(p).ok()?)
 }
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
+    check_session_id(id)?;
     let mut state = core
         .sessions
         .try_lock()
@@ -475,7 +568,7 @@ fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
 }
 fn sessions_dir(core: &Core) -> PathBuf {
     let dir = core.data_dir.join("sessions");
-    let _ = fs::create_dir_all(&dir);
+    let _ = create_dir_private(&dir);
     dir
 }
 fn session_file(core: &Core, id: &str, ext: &str) -> PathBuf {
@@ -550,16 +643,25 @@ pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
         }
         memo.usage.remove(id);
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        if let Ok(keep) = f.metadata().map(|m| m.len()) {
-            if let Ok(Some(s)) = write_append_rollback(&mut f, keep, &buf) {
-                memo.usage.insert(id.into(), (s, f));
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    open_session_opts(&mut opts);
+    if let Ok(mut f) = opts.open(&path) {
+        if let Ok(m) = f.metadata() {
+            if m.is_file() {
+                tighten_file_private(&f, &m);
+                if let Ok(Some(s)) = write_append_rollback(&mut f, m.len(), &buf) {
+                    memo.usage.insert(id.into(), (s, f));
+                }
             }
         }
     }
 }
 pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
-    let Ok(t) = fs::read_to_string(session_file(core, id, "usage.jsonl")) else {
+    if !valid_session_id(id) {
+        return Vec::new();
+    }
+    let Ok(t) = read_session_string(&session_file(core, id, "usage.jsonl")) else {
         return Vec::new();
     };
     t.lines()
@@ -579,7 +681,10 @@ pub fn cache_hit_totals(records: &[TokenUsage]) -> Option<(u64, u64)> {
     any.then_some((c, p))
 }
 pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
-    let t = fs::read_to_string(session_file(core, id, "compaction.jsonl")).ok()?;
+    if !valid_session_id(id) {
+        return None;
+    }
+    let t = read_session_string(&session_file(core, id, "compaction.jsonl")).ok()?;
     t.lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
@@ -600,10 +705,10 @@ fn flush_manifest(memo: &mut StoreMemo, core: &Core, id: &str) {
     let Some(json) = memo.manifests.remove(id) else {
         return;
     };
-    if !still_indexed_locked(memo, core, id) {
+    if !valid_session_id(id) || !still_indexed_locked(memo, core, id) {
         return;
     }
-    if let Err(e) = write_atomic(&session_file(core, id, "manifest.json"), json) {
+    if let Err(e) = write_atomic_private(&session_file(core, id, "manifest.json"), json) {
         core.send_agent(
             id,
             AgentEvent::Error {
@@ -616,7 +721,10 @@ pub(crate) fn settle_manifest(core: &Core, id: &str) {
     flush_manifest(&mut lock(&core.sessions_lock), core, id);
 }
 pub fn load_manifest(core: &Core, id: &str) -> Option<crate::registry::RegistryManifest> {
-    let s = fs::read_to_string(session_file(core, id, "manifest.json")).ok()?;
+    if !valid_session_id(id) {
+        return None;
+    }
+    let s = read_session_string(&session_file(core, id, "manifest.json")).ok()?;
     serde_json::from_str::<crate::registry::RegistryManifest>(&s)
         .ok()
         .filter(|m| m.version == crate::registry::MANIFEST_VERSION)
@@ -642,23 +750,24 @@ fn index_or_empty(core: &Core) -> Result<Vec<SessionMeta>, String> {
 }
 fn read_index_at(path: &Path) -> Result<Option<Vec<SessionMeta>>, String> {
     let p = path.display();
-    let text = match fs::read_to_string(path) {
+    let text = match read_session_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("session index {p} is unreadable ({e})")),
     };
     #[cfg(any(test, feature = "test-hooks"))]
     INDEX_BYTES_READ.with(|r| r.set(r.get() + text.len()));
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| format!("session index {p} does not parse ({e})"))
+    let mut metas: Vec<SessionMeta> = serde_json::from_str(&text)
+        .map_err(|e| format!("session index {p} does not parse ({e})"))?;
+    metas.retain(|m| valid_session_id(&m.id));
+    Ok(Some(metas))
 }
 fn load_index_checked(core: &Core) -> Result<Vec<SessionMeta>, String> {
     let _s = lock_store(core)?;
     index_or_empty(core)
 }
 fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, String> {
-    if memo.removed.contains(id) {
+    if !valid_session_id(id) || memo.removed.contains(id) {
         return Ok(false);
     }
     if memo.listed.contains_key(id) {
@@ -670,7 +779,7 @@ fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool {
     matches!(indexed_locked(memo, core, id), Ok(true))
 }
 fn save_index(core: &Core, metas: &[SessionMeta]) -> Result<(), String> {
-    write_atomic(
+    write_atomic_private(
         &sessions_dir(core).join("index.json"),
         serde_json::to_vec(metas).map_err(|e| e.to_string())?,
     )
@@ -806,7 +915,7 @@ pub(crate) fn commit_compaction(
         if FAIL_COMPACTION_TRANSCRIPT_WRITE.with(|f| f.replace(false)) {
             return Err("injected compaction transcript failure".into());
         }
-        write_atomic(&msg_path, serialize_jsonl(messages)?)
+        write_atomic_private(&msg_path, serialize_jsonl(messages)?)
     })();
     if let Err(err) = write_res {
         rb.rollback();
@@ -837,9 +946,15 @@ fn parent_dir(path: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
-pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
-    replace_atomic(path, bytes.as_ref(), 0o666, |_| Ok(())).map_err(|e| e.to_string())?;
+fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    replace_atomic(path, bytes, mode, |_| Ok(())).map_err(|e| e.to_string())?;
     sync_dir(parent_dir(path)).map_err(|e| e.to_string())
+}
+pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
+    write_atomic_mode(path, bytes.as_ref(), 0o666)
+}
+pub(crate) fn write_atomic_private(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
+    write_atomic_mode(path, bytes.as_ref(), 0o600)
 }
 pub(crate) fn replace_atomic(
     path: &Path,
@@ -1025,12 +1140,16 @@ fn append_records_open(
     ordered: bool,
     clean: bool,
 ) -> io::Result<(Option<Stamp>, File, u64)> {
-    let mut file = OpenOptions::new()
-        .create(!clean)
-        .append(true)
-        .read(true)
-        .open(path)?;
-    let len = file.metadata()?.len();
+    let mut opts = OpenOptions::new();
+    opts.create(!clean).append(true).read(true);
+    open_session_opts(&mut opts);
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    tighten_file_private(&file, &meta);
+    let len = meta.len();
     let (mut keep, mut need_nl) = (len, false);
     let fast_clean = clean && len > 0 && {
         let mut last = [0u8; 1];
@@ -1116,6 +1235,7 @@ pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
     Ok(meta)
 }
 pub fn rewind_history(core: &Core, id: &str) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
+    check_session_id(id)?;
     let _s = lock_store(core)?;
     let metas = index_or_empty(core)?;
     let parent = metas
@@ -1139,6 +1259,7 @@ pub enum ForkAt {
     Turn(usize),
 }
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
+    check_session_id(parent_id)?;
     let (mut memo, _fl) = lock_store(core)?;
     flush_manifest(&mut memo, core, parent_id);
     let mut metas = index_or_empty(core)?;
@@ -1163,7 +1284,7 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
     let mut copy = Vec::new();
     for ext in ["manifest.json", "compaction.jsonl"] {
         let p = session_file(core, parent_id, ext);
-        match fs::read(&p) {
+        match read_session_bytes(&p) {
             Ok(b) => copy.push((ext, b)),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{} is unreadable: {e}", p.display())),
@@ -1197,12 +1318,12 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
         forked_from,
         turn_ends,
     };
-    write_atomic(
+    write_atomic_private(
         &session_file(core, &child.id, "messages.json"),
         serialize_jsonl(&messages[..cut])?,
     )?;
     for (ext, b) in copy {
-        write_atomic(&session_file(core, &child.id, ext), b)?;
+        write_atomic_private(&session_file(core, &child.id, ext), b)?;
     }
     metas.push(child.clone());
     save_index(core, &metas)?;
@@ -1239,6 +1360,9 @@ pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usiz
     ends
 }
 pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> {
+    if !valid_session_id(id) {
+        return None;
+    }
     load_index_checked(core)
         .unwrap_or_default()
         .into_iter()
@@ -1296,6 +1420,7 @@ pub fn delete(core: &Core, id: &str) -> Result<(), String> {
     remove(core, id, false).map(|_| ())
 }
 pub fn discard_if_empty(core: &Core, id: &str) -> Result<bool, String> {
+    check_session_id(id)?;
     if backed(core, id) {
         Ok(false)
     } else {
@@ -1303,11 +1428,19 @@ pub fn discard_if_empty(core: &Core, id: &str) -> Result<bool, String> {
     }
 }
 pub fn backed(core: &Core, id: &str) -> bool {
-    ["messages.json", "archive.jsonl", "compaction.jsonl"]
-        .iter()
-        .any(|ext| session_file(core, id, ext).exists())
+    valid_session_id(id)
+        && ["messages.json", "archive.jsonl", "compaction.jsonl"]
+            .iter()
+            .any(|ext| session_file(core, id, ext).exists())
 }
 fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
+    check_session_id(id)?;
+    {
+        let (memo, _flock) = lock_store(core)?;
+        if !indexed_locked(&memo, core, id)? {
+            return Ok(false);
+        }
+    }
     claim_session(core, id, false, false)?;
     if !only_if_empty {
         core.cancel(id);
@@ -1317,24 +1450,30 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let mut metas = index_or_empty(core)?;
+    let before = metas.len();
     metas.retain(|m| m.id != id);
-    save_index(core, &metas)?;
+    let was_indexed = metas.len() < before;
+    if was_indexed {
+        save_index(core, &metas)?;
+    }
     memo.manifests.remove(id);
     memo.evict(id);
     memo.removed.insert(id.into());
     lock(&core.event_log).pending.remove(id);
-    for ext in
-        "messages.json manifest.json compaction.jsonl archive.jsonl usage.jsonl events.jsonl lock"
-            .split(' ')
-    {
-        let _ = fs::remove_file(session_file(core, id, ext));
+    if was_indexed {
+        for ext in
+            "messages.json manifest.json compaction.jsonl archive.jsonl usage.jsonl events.jsonl lock"
+                .split(' ')
+        {
+            let _ = fs::remove_file(session_file(core, id, ext));
+        }
     }
     drop((memo, flock));
     if only_if_empty {
         core.cancel(id);
     }
     let _ = detach(core, id);
-    Ok(true)
+    Ok(was_indexed)
 }
 fn touch_meta(core: &Core, id: &str, f: impl FnOnce(&mut SessionMeta)) {
     if !require_owned(core, id) {
@@ -1387,12 +1526,13 @@ pub fn end_turn(core: &Core, id: &str, messages: &[ChatMessage]) {
     });
 }
 pub fn load_messages(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, String> {
+    check_session_id(id)?;
     let _s = lock_store(core)?;
     Ok(scan_transcript(&session_file(core, id, "messages.json"), true)?.map(|(m, _)| m))
 }
 fn scan_transcript(path: &Path, keep: bool) -> Result<Option<(Vec<ChatMessage>, bool)>, String> {
     let p = path.display();
-    let bytes = match fs::read(path) {
+    let bytes = match read_session_bytes(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -1509,7 +1649,7 @@ fn save_messages_inner(
         .then(|| memo.transcripts.get_mut(id)?.file.take())
         .flatten();
     let res = match payload {
-        Some(bytes) if whole => write_atomic(&path, bytes).map(|()| (stamp(&path), None)),
+        Some(bytes) if whole => write_atomic_private(&path, bytes).map(|()| (stamp(&path), None)),
         Some(bytes) => {
             let app = match cached {
                 Some(mut f) => write_append_rollback(&mut f, cur_st.map_or(0, |s| s.2), &bytes)
@@ -1520,7 +1660,7 @@ fn save_messages_inner(
             app.or_else(|a| {
                 let b = serialize_jsonl(messages)
                     .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))?;
-                write_atomic(&path, b)
+                write_atomic_private(&path, b)
                     .map(|()| (stamp(&path), None))
                     .map_err(|r| format!("append failed ({a}); rewrite also failed: {r}"))
             })
@@ -1584,7 +1724,7 @@ fn extension_usage_dir(data_dir: &Path, project_root: &Path) -> PathBuf {
 }
 pub fn load_extension_usage(data_dir: &Path, project_root: &Path) -> Result<UsageFile, String> {
     let path = extension_usage_dir(data_dir, project_root).join("usage.json");
-    let text = match fs::read_to_string(&path) {
+    let text = match read_session_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(UsageFile::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
@@ -1600,7 +1740,7 @@ pub fn record_extension_usage(
         return Ok(());
     }
     let dir = extension_usage_dir(data_dir, project_root);
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    create_dir_private(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let _lock = lock_wait(&dir.join("ledger.lock"))?;
     let (ts, mut file) = (
         unix_now(),
@@ -1621,7 +1761,7 @@ pub fn record_extension_usage(
     for n in &delta.skills {
         bump(&mut file.skills, n, true, &mut file.total_calls);
     }
-    write_atomic(
+    write_atomic_private(
         &dir.join("usage.json"),
         serde_json::to_vec(&file).map_err(|e| e.to_string())?,
     )
@@ -2973,5 +3113,157 @@ mod tests {
         assert_eq!(decoded.len(), msgs.len());
         assert_eq!(decoded[0].content, msgs[0].content);
         assert_eq!(decoded[0].reasoning_content, msgs[0].reasoning_content);
+    }
+
+    #[test]
+    fn session_id_validation_path_traversal_unindexed_remove_and_private_perms() {
+        assert!(valid_session_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(valid_session_id("abc_DEF-019"));
+        assert!(valid_session_id(&"a".repeat(128)));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../victim",
+            "/tmp/victim",
+            "a/b",
+            "a\\b",
+            "id\0null",
+            "bad.id",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_session_id(bad), "must reject session id {bad:?}");
+        }
+
+        let env = TestEnv::new("sec-m09-h16");
+        let victim = env.dir.join("victim.messages.json");
+        fs::write(&victim, "keep-victim").unwrap();
+        let tmp_victim = env.dir.join("abs-victim.messages.json");
+        fs::write(&tmp_victim, "keep-abs-victim").unwrap();
+        let abs_id = env.dir.join("abs-victim").display().to_string();
+
+        // Path traversal and absolute session IDs are rejected across all entrypoints.
+        for bad in ["../victim", abs_id.as_str(), "/tmp/victim", "sub/id", ""] {
+            assert!(delete(&env.core, bad).is_err(), "delete({bad:?}) must fail");
+            assert!(attach(&env.core, bad).is_err(), "attach({bad:?}) must fail");
+            assert!(load_messages(&env.core, bad).is_err(), "load_messages({bad:?}) must fail");
+            assert!(fork(&env.core, bad, ForkAt::End).is_err(), "fork({bad:?}) must fail");
+            assert!(discard_if_empty(&env.core, bad).is_err(), "discard_if_empty({bad:?}) must fail");
+            assert!(meta(&env.core, bad).is_none());
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-victim");
+        assert_eq!(fs::read_to_string(&tmp_victim).unwrap(), "keep-abs-victim");
+
+        // Unindexed valid ID: remove must refuse to unlink stray files or create a lock.
+        let stray = sessions_dir(&env.core).join("unindexed-id.messages.json");
+        fs::write(&stray, "keep-stray").unwrap();
+        delete(&env.core, "unindexed-id").unwrap();
+        assert_eq!(fs::read_to_string(&stray).unwrap(), "keep-stray");
+        assert!(!sessions_dir(&env.core).join("unindexed-id.lock").exists());
+
+        // Malicious invalid IDs injected into index.json are filtered out on read.
+        let valid_id = env.session("/proj/sec");
+        let idx = index_path(&env.core);
+        let mut raw: Vec<SessionMeta> = serde_json::from_str(&fs::read_to_string(&idx).unwrap()).unwrap();
+        raw.push(SessionMeta {
+            id: "../victim".into(),
+            project: "/proj/sec".into(),
+            title: "evil".into(),
+            created_at: 1,
+            updated_at: 2,
+            resume_points: vec![],
+            forked_from: None,
+            turn_ends: None,
+        });
+        fs::write(&idx, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let listed = list(&env.core, "/proj/sec").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, valid_id);
+
+        // Private permissions (0700 dir, 0600 files) & O_NOFOLLOW on Unix.
+        attach(&env.core, &valid_id).unwrap();
+        let msgs = vec![ChatMessage::user("hi"), ChatMessage::assistant(Some("ok".into()), None)];
+        assert!(save_messages(&env.core, &valid_id, &msgs, &mut 0, false));
+        append_usage(&env.core, &valid_id, &TokenUsage { ts: 1, prompt_tokens: 5, completion_tokens: 2, ..Default::default() });
+        save_manifest(&env.core, &valid_id, &crate::registry::Registry::builtin_only().to_manifest());
+        record_receipts(&env.core, &valid_id, vec![AgentEvent::Token { text: "t".into() }]);
+        commit_compaction(
+            &env.core,
+            &valid_id,
+            &[ChatMessage::user("summary")],
+            &msgs,
+            Some(&comp_rec(1, 2, "d")),
+            msgs.len(),
+            0,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sdir = sessions_dir(&env.core);
+            let dmode = fs::metadata(&sdir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "sessions dir must be 0700, got {dmode:o}");
+            for name in [
+                "index.json".to_string(),
+                "index.lock".to_string(),
+                format!("{valid_id}.lock"),
+                format!("{valid_id}.messages.json"),
+                format!("{valid_id}.archive.jsonl"),
+                format!("{valid_id}.compaction.jsonl"),
+                format!("{valid_id}.events.jsonl"),
+                format!("{valid_id}.usage.jsonl"),
+                format!("{valid_id}.manifest.json"),
+            ] {
+                let p = sdir.join(&name);
+                let fmode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(fmode, 0o600, "{name} must be 0600, got {fmode:o}");
+            }
+
+            // Existing 0755 dirs and 0644 session files are tightened on upgrade, while symlinks are untouched.
+            fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755)).unwrap();
+            let usage_p = sdir.join(format!("{valid_id}.usage.jsonl"));
+            let events_p = sdir.join(format!("{valid_id}.events.jsonl"));
+            let msgs_p = sdir.join(format!("{valid_id}.messages.json"));
+            for p in [&usage_p, &events_p, &msgs_p] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            lock(&env.core.sessions_lock).usage.clear();
+            lock(&env.core.sessions_lock).transcripts.clear();
+            assert_eq!(
+                fs::metadata(sessions_dir(&env.core)).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "existing 0755 sessions dir must be tightened to 0700"
+            );
+            append_usage(&env.core, &valid_id, &TokenUsage { ts: 2, prompt_tokens: 1, completion_tokens: 1, ..Default::default() });
+            record_receipts(&env.core, &valid_id, vec![AgentEvent::Token { text: "u".into() }]);
+            let mut persisted = msgs.len();
+            let mut extended = msgs.clone();
+            extended.push(ChatMessage::user("resumed"));
+            assert!(save_messages(&env.core, &valid_id, &extended, &mut persisted, false));
+            for p in [&usage_p, &events_p, &msgs_p] {
+                let m = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, 0o600, "existing 0644 {} must be tightened to 0600, got {m:o}", p.display());
+            }
+            let sym_target_dir = env.dir.join("outside-dir");
+            fs::create_dir(&sym_target_dir).unwrap();
+            fs::set_permissions(&sym_target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let sym_dir = env.dir.join("sym-dir");
+            std::os::unix::fs::symlink(&sym_target_dir, &sym_dir).unwrap();
+            let _ = create_dir_private(&sym_dir);
+            assert_eq!(
+                fs::metadata(&sym_target_dir).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "create_dir_private must not chmod through a symlink"
+            );
+
+            // Symlink planted in session file slot is rejected by O_NOFOLLOW.
+            let target = env.dir.join("outside.txt");
+            fs::write(&target, "{\"role\":\"user\",\"content\":\"secret\"}\n").unwrap();
+            let mp = messages_path(&env.core, &valid_id);
+            fs::remove_file(&mp).unwrap();
+            std::os::unix::fs::symlink(&target, &mp).unwrap();
+            assert!(load_messages(&env.core, &valid_id).is_err(), "load_messages must refuse symlink");
+        }
     }
 }

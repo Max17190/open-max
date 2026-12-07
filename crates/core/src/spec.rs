@@ -12,7 +12,28 @@ pub fn render(surface: &str) -> Option<&'static str> {
 }
 const REQUIRED_FIELDS: [(&str, &str); 2] = [("tools", "name, description, command"), ("hooks", "event, command")];
 pub(crate) fn manifest_toml_error(err: &toml::de::Error, surface: &str) -> String {
-    manifest_parse_error(err.message(), &format!("invalid TOML: {err}"), surface)
+    let msg = err.message();
+    let loc = err.span().map(|s| {
+        let raw = err.to_string();
+        raw.lines()
+            .next()
+            .and_then(|l| l.strip_prefix("TOML parse error at line "))
+            .and_then(|r| r.split_once(", column "))
+            .filter(|(l, c)| {
+                !l.is_empty()
+                    && !c.is_empty()
+                    && l.bytes().chain(c.bytes()).all(|b| b.is_ascii_digit())
+            })
+            .map_or_else(
+                || format!(" at byte {}", s.start),
+                |(l, c)| format!(" at line {l}, column {c}"),
+            )
+    });
+    let fallback = match loc {
+        Some(at) => format!("invalid TOML{at}: {msg}"),
+        None => format!("invalid TOML: {msg}"),
+    };
+    manifest_parse_error(msg, &fallback, surface)
 }
 pub(crate) fn manifest_json_error(err: &serde_json::Error, surface: &str) -> String {
     let raw = err.to_string();
@@ -322,5 +343,19 @@ mod tests {
         assert!(hooks.contains("check(event)") && hooks.contains("{\"decision\":\"block\""));
         let perms = render("permissions").unwrap();
         assert!(perms.contains("permissions.json") && perms.contains("{\"rules\":["));
+    }
+
+    #[test]
+    fn manifest_toml_error_omits_source_lines_and_keeps_location() {
+        let secret_json = r#"{"accounts":{"work":{"tokens":{"access":"eyJ_SUPER_SECRET_CHATGPT_JWT_TOKEN_1234567890"}}}}"#;
+        let err = toml::from_str::<toml::Value>(secret_json).unwrap_err();
+        let msg = manifest_toml_error(&err, "tools");
+        assert!(msg.starts_with("invalid TOML at line 1, column "), "{msg}");
+        assert!(!msg.contains("SUPER_SECRET"), "leaked secret line: {msg}");
+        assert!(!msg.contains("access"), "leaked file content: {msg}");
+
+        let esc_err = toml::from_str::<toml::Value>("re = \"\\s+\"\n").unwrap_err();
+        let esc_msg = manifest_toml_error(&esc_err, "permissions");
+        assert!(esc_msg.contains("literal strings"), "{esc_msg}");
     }
 }

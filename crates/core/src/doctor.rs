@@ -1,9 +1,7 @@
 use crate::config::{self, ApprovalMode, Settings};
 use crate::hooks::{self, HookEvent};
 use crate::providers::{self, WireApi};
-use crate::registry::{
-    self, ext_str, is_tool_manifest, name_str, read_utf8_text, stem_str, ToolKind,
-};
+use crate::registry::{self, ext_str, is_tool_manifest, name_str, stem_str, ToolKind};
 use crate::shell::has_tok;
 use crate::state::CancelToken;
 use crate::text::one_line;
@@ -112,42 +110,127 @@ pub fn check(r: &Path, d: &Path) -> Vec<Finding> {
 pub fn check_for_report(r: &Path, d: &Path) -> Vec<Finding> {
     check_with(r, d, true, None, None)
 }
+const MAX_DOCTOR_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FIND_DEPTH: usize = 16;
+const MAX_FIND_VISITED: usize = 1024;
+const SYMLINK_ESCAPE: &str = "symlink resolves outside project root";
 fn rd(d: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(d).into_iter().flatten().flatten()
 }
-fn dir_typed(d: &Path) -> Vec<(PathBuf, bool, bool)> {
+enum DirItem {
+    Dir(PathBuf),
+    File(PathBuf),
+    Other(PathBuf),
+    Escaped(PathBuf),
+}
+impl DirItem {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Dir(p) | Self::File(p) | Self::Other(p) | Self::Escaped(p) => p,
+        }
+    }
+}
+fn link_escapes(p: &Path, canon_root: &Path) -> bool {
+    let Ok(target) = fs::read_link(p) else {
+        return true;
+    };
+    if target.is_absolute() {
+        return !target.starts_with(canon_root);
+    }
+    let base = p.parent().and_then(|d| fs::canonicalize(d).ok()).unwrap_or_default();
+    let mut parts: Vec<_> = base.components().collect();
+    for c in target.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => parts.push(other),
+        }
+    }
+    !parts.into_iter().collect::<PathBuf>().starts_with(canon_root)
+}
+fn classify_meta(p: &Path, target: &Path) -> DirItem {
+    match fs::metadata(target) {
+        Ok(m) if m.is_dir() => DirItem::Dir(p.to_path_buf()),
+        Ok(m) if m.is_file() => DirItem::File(p.to_path_buf()),
+        _ => DirItem::Other(p.to_path_buf()),
+    }
+}
+fn check_confined(p: &Path, canon_root: Option<&Path>, want_dir: bool) -> Result<bool, &'static str> {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return Ok(false);
+    };
+    let Some(root) = canon_root else {
+        return Ok(!want_dir || p.is_dir());
+    };
+    match fs::canonicalize(p) {
+        Ok(c) if c.starts_with(root) => Ok(!want_dir || c.is_dir()),
+        Ok(_) => Err(SYMLINK_ESCAPE),
+        Err(_) if m.file_type().is_symlink() && link_escapes(p, root) => Err(SYMLINK_ESCAPE),
+        Err(_) => Ok(!want_dir),
+    }
+}
+fn dir_items(d: &Path, canon_root: Option<&Path>) -> Vec<DirItem> {
+    let slow = |p: PathBuf, is_sym: bool| match canon_root {
+        Some(root) => match fs::canonicalize(&p) {
+            Ok(c) if c.starts_with(root) => classify_meta(&p, &c),
+            Ok(_) => DirItem::Escaped(p),
+            Err(_) if is_sym && link_escapes(&p, root) => DirItem::Escaped(p),
+            Err(_) => DirItem::Other(p),
+        },
+        None => classify_meta(&p, &p),
+    };
     let mut es: Vec<_> = rd(d)
         .map(|e| {
             let p = e.path();
             match e.file_type() {
-                Ok(t) if t.is_dir() => (p, true, false),
-                Ok(t) if t.is_file() => (p, false, true),
-                _ => {
-                    let (is_d, is_f) = (p.is_dir(), p.is_file());
-                    (p, is_d, is_f)
-                }
+                Ok(t) if t.is_dir() => DirItem::Dir(p),
+                Ok(t) if t.is_file() => DirItem::File(p),
+                Ok(t) if t.is_symlink() => slow(p, true),
+                Ok(_) => DirItem::Other(p),
+                Err(_) => slow(p, false),
             }
         })
         .collect();
-    es.sort_by(|a, b| a.0.cmp(&b.0));
+    es.sort_by(|a, b| a.path().cmp(b.path()));
     es
 }
-fn ext_candidates(dirs: &[PathBuf], rev: bool) -> Vec<(PathBuf, Result<String, String>)> {
+fn ext_candidates(
+    dirs: &[(PathBuf, Option<&Path>)],
+    rev: bool,
+) -> Vec<(PathBuf, Result<String, String>)> {
     let mut out = vec![];
-    for d in dirs {
-        let mut ps: Vec<_> = dir_typed(d)
+    for (d, croot) in dirs {
+        match check_confined(d, *croot, true) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(msg) => {
+                out.push((d.clone(), Err(msg.into())));
+                continue;
+            }
+        }
+        let mut ps: Vec<(PathBuf, bool)> = dir_items(d, *croot)
             .into_iter()
-            .filter_map(|(p, _, f)| (f && registry::is_tool_candidate(&p)).then_some(p))
+            .filter_map(|item| match item {
+                DirItem::File(p) | DirItem::Other(p) if registry::is_tool_candidate(&p) => {
+                    Some((p, false))
+                }
+                DirItem::Escaped(p) if registry::is_tool_candidate(&p) => Some((p, true)),
+                _ => None,
+            })
             .collect();
-        ps.sort_by_key(|p| {
+        ps.sort_by_key(|(p, _)| {
             if rev {
                 2 - hooks::hook_ext_rank(p)
             } else {
                 hooks::hook_ext_rank(p)
             }
         });
-        for p in ps {
-            if let Some(r) = read_ext_candidate(&p) {
+        for (p, escaped) in ps {
+            if escaped {
+                out.push((p, Err(SYMLINK_ESCAPE.into())));
+            } else if let Some(r) = read_ext_candidate(&p) {
                 out.push((p, r));
             }
         }
@@ -183,7 +266,7 @@ impl PathCache {
                 shell_quote(Path::new(c)),
                 format!("command '{sh}' exists but is not executable"),
             );
-            return mk(&format!("run `chmod +x {q}`"), m);
+            return mk(&format!("run `chmod +x -- {q}`"), m);
         }
         let ok = match self.1.get(c) {
             Some(&h) => h,
@@ -311,6 +394,12 @@ fn check_with(
     mut refs: Option<&mut HashSet<PathBuf>>,
 ) -> Vec<Finding> {
     let shown = |p: &Path| if rep { report_path(p, root) } else { p.into() };
+    let canon_root = fs::canonicalize(root).ok();
+    let confine = |d: &Path, proj: &Path, glob: &Path| {
+        (d == proj && d != glob)
+            .then_some(canon_root.as_deref())
+            .flatten()
+    };
     let (mut fs, mut pc) = (vec![], PathCache::new());
     let mode = ov.unwrap_or_else(|| {
         let def = config::load(data).map_or(ApprovalMode::Ask, |s| s.approval_mode);
@@ -320,7 +409,15 @@ fn check_with(
         })
     });
     let (mut tf, mut tmeta, mut tn) = (vec![], vec![], vec![]);
-    for (p, read) in ext_candidates(&registry::external_tool_dirs(data, root), true) {
+    let (ptools, gtools) = (root.join(".openmax/tools"), data.join("tools"));
+    let tdirs: Vec<_> = registry::external_tool_dirs(data, root)
+        .into_iter()
+        .map(|d| {
+            let c = confine(&d, &ptools, &gtools);
+            (d, c)
+        })
+        .collect();
+    for (p, read) in ext_candidates(&tdirs, true) {
         let (s, rd, rto) = match read.and_then(|t| registry::parse_tool_source_with_meta(&p, &t)) {
             Ok(v) => v,
             Err(r) => {
@@ -370,17 +467,47 @@ fn check_with(
     }
     emit(&mut fs, tf, Some(&tsk), tn);
     let (mut sf, mut smeta, mut sn, mut by) = (vec![], vec![], vec![], HashMap::new());
+    let (pskills, gskills) = (root.join(".agents/skills"), data.join("skills"));
     for dir in skills::skill_dirs(data, root) {
-        for (e, _, is_f) in dir_typed(&dir) {
-            if is_f {
-                if !name_str(&e).is_some_and(|n| n.starts_with('.')) {
-                    let m = "a skill is a directory holding a SKILL.md, so this file is not read";
-                    fs.push(fwarn("path", e, m));
-                }
+        let croot = confine(&dir, &pskills, &gskills);
+        match check_confined(&dir, croot, true) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(m) => {
+                sf.push((ferr("skill", dir, m), None));
                 continue;
             }
+        }
+        for item in dir_items(&dir, croot) {
+            let e = match item {
+                DirItem::Escaped(e) => {
+                    sf.push((ferr("skill", e, SYMLINK_ESCAPE), None));
+                    continue;
+                }
+                DirItem::File(e) => {
+                    if !name_str(&e).is_some_and(|n| n.starts_with('.')) {
+                        let m = "a skill is a directory holding a SKILL.md, so this file is not read";
+                        fs.push(fwarn("path", e, m));
+                    }
+                    continue;
+                }
+                DirItem::Other(_) => continue,
+                DirItem::Dir(e) => e,
+            };
             let p = e.join("SKILL.md");
-            if !p.is_file() {
+            let meta = fs::symlink_metadata(&p).ok();
+            let is_dir_target = match &meta {
+                None => true,
+                Some(m) if m.file_type().is_symlink() => {
+                    if let Err(msg) = check_confined(&p, croot, false) {
+                        sf.push((ferr("skill", p, msg), None));
+                        continue;
+                    }
+                    !p.is_file() && (p.is_dir() || !p.exists())
+                }
+                Some(m) => m.file_type().is_dir(),
+            };
+            if is_dir_target {
                 if !dir_is_empty(&e) {
                     let msg = if let Some(f) = miscased_skill(&e) {
                         format!(
@@ -396,7 +523,7 @@ fn check_with(
                 continue;
             }
             let parsed =
-                read_utf8_text(&p).and_then(|t| skills::parse_skill_source(&p, &t).map(|s| (t, s)));
+                read_regular_utf8(&p).and_then(|t| skills::parse_skill_source(&p, &t).map(|s| (t, s)));
             let (text, s) = match parsed {
                 Ok(v) => v,
                 Err(r) => {
@@ -440,12 +567,27 @@ fn check_with(
     idx.extend(sn);
     emit(&mut fs, sf, None, idx);
     let (mut tpf, mut tpn) = (vec![], vec![]);
+    let (pprompts, gprompts) = (root.join(".agents/prompts"), data.join("prompts"));
     for dir in templates::template_dirs(data, root) {
-        for (p, _, is_f) in dir_typed(&dir) {
-            if !is_f || ext_str(&p) != "md" {
+        let croot = confine(&dir, &pprompts, &gprompts);
+        match check_confined(&dir, croot, true) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(m) => {
+                tpf.push((ferr("template", dir, m), None));
                 continue;
             }
-            let parsed = read_utf8_text(&p)
+        }
+        for item in dir_items(&dir, croot) {
+            let p = match item {
+                DirItem::Escaped(p) if ext_str(&p) == "md" => {
+                    tpf.push((ferr("template", p, SYMLINK_ESCAPE), None));
+                    continue;
+                }
+                DirItem::File(p) | DirItem::Other(p) if ext_str(&p) == "md" => p,
+                _ => continue,
+            };
+            let parsed = read_regular_utf8(&p)
                 .and_then(|t| templates::parse_template_source(&p, &t).map(|v| (t, v)));
             let (text, t) = match parsed {
                 Ok(v) => v,
@@ -467,7 +609,15 @@ fn check_with(
     mark_shadowed(&mut tpf, false, &shown);
     emit(&mut fs, tpf, None, tpn);
     let (mut hf, mut hev, mut hex, mut hcl, mut hp) = (vec![], vec![], vec![], vec![], vec![]);
-    for (p, read) in ext_candidates(&hooks::hook_dirs(data, root), false) {
+    let (phooks, ghooks) = (root.join(".openmax/hooks"), data.join("hooks"));
+    let hdirs: Vec<_> = hooks::hook_dirs(data, root)
+        .into_iter()
+        .map(|d| {
+            let c = confine(&d, &phooks, &ghooks);
+            (d, c)
+        })
+        .collect();
+    for (p, read) in ext_candidates(&hdirs, false) {
         let id = stem_str(&p).map(str::to_string);
         let (h, rto, rmr) = match read.and_then(|t| hooks::parse_hook_source_with_meta(&p, &t)) {
             Ok(v) => v,
@@ -538,7 +688,49 @@ fn check_with(
     hex.extend(fc.map(|r| ferr("hook", root.join(".openmax/hooks"), r)));
     emit(&mut fs, hf, Some(&hsk), hcl);
     fs.extend(hex);
+    let proj_perm_dir = root.join(".openmax");
     for p in permissions::permission_files(data, root) {
+        let croot = p
+            .parent()
+            .and_then(|d| confine(d, &proj_perm_dir, data));
+        match check_confined(&p, croot, false) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(m) => {
+                fs.push(ferr("permissions", p, m));
+                continue;
+            }
+        }
+        if let Ok(sm) = fs::symlink_metadata(&p) {
+            if !sm.file_type().is_dir() {
+                let target = if sm.file_type().is_symlink() {
+                    fs::canonicalize(&p).ok()
+                } else {
+                    Some(p.clone())
+                };
+                if let Some(target) = target {
+                    match tools::open_regular(&target) {
+                        Ok((_, fm)) if fm.len() > MAX_DOCTOR_FILE_BYTES => {
+                            fs.push(ferr(
+                                "permissions",
+                                p,
+                                format!("exceeds {MAX_DOCTOR_FILE_BYTES}-byte limit"),
+                            ));
+                            continue;
+                        }
+                        Err(tools::NotRegular::Special(k)) => {
+                            fs.push(ferr(
+                                "permissions",
+                                p,
+                                format!("is a {k}, not a regular file"),
+                            ));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let Some(res) = permissions::check_file_for_mode(&p, data, mode) else {
             continue;
         };
@@ -582,7 +774,8 @@ fn check_with(
     }
     if ov.is_some() {
         fs.extend(memory_findings(root));
-        fs.extend(unread_paths(root, None));
+        fs.extend(unread_paths(root, None, canon_root.as_deref()));
+        redact_findings(&mut fs, data);
         return fs;
     }
     let pp = providers::providers_path(data);
@@ -608,11 +801,11 @@ fn check_with(
             .find(|x| fs::symlink_metadata(x).is_err())
             .unwrap();
         let (idx, aq) = (shell_quote(&p), shell_quote(&aside));
-        let m = format!("{r}; close every openmax, then move it aside to start a new index: mv -n {idx} {aq} && test ! -e {idx} || {{ echo 'the index was not moved; run openmax --check again'; false; }}");
+        let m = format!("{r}; close every openmax, then move it aside to start a new index: test ! -e {aq} && test ! -L {aq} && mv -n -- {idx} {aq} && test ! -e {idx} && test ! -L {idx} || {{ echo 'the index was not moved; run openmax --check again'; false; }}");
         fs.push(ferr("sessions", p, m));
     }
     fs.extend(memory_findings(root));
-    fs.extend(unread_paths(root, Some(data)));
+    fs.extend(unread_paths(root, Some(data), canon_root.as_deref()));
     fs.extend(hygiene_findings(root, data, &tmeta, &smeta));
     if fs.iter().any(|f| !matches!(f.status, Status::Ok(_)))
         && trust::is_trusted(data, root) == Ok(false)
@@ -621,24 +814,50 @@ fn check_with(
         let m = format!("this project is not trusted, so these rows were graded in {ms} mode, the settings default; `{tc}` trusts it in auto mode");
         fs.insert(0, fwarn("trust", root.to_path_buf(), m));
     }
+    redact_findings(&mut fs, data);
     fs
 }
 pub fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 pub fn trust_command(project: &Path) -> String {
-    format!("cd {} && openmax --trust-project", shell_quote(project))
+    format!("cd -- {} && openmax --trust-project", shell_quote(project))
 }
 fn find_in_dir(dir: &Path, pred: fn(&Path) -> bool) -> Option<PathBuf> {
-    for p in rd(dir).map(|e| e.path()) {
+    let mut visited = 0usize;
+    find_in_dir_bounded(dir, pred, 0, &mut visited)
+}
+fn find_in_dir_bounded(
+    dir: &Path,
+    pred: fn(&Path) -> bool,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<PathBuf> {
+    if depth > MAX_FIND_DEPTH || *visited >= MAX_FIND_VISITED {
+        return None;
+    }
+    for e in rd(dir) {
+        if *visited >= MAX_FIND_VISITED {
+            return None;
+        }
+        *visited += 1;
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = e.path();
         let Some(n) = name_str(&p).filter(|n| !n.starts_with('.')) else {
             continue;
         };
-        if p.is_dir() {
-            if let Some(f) = find_in_dir(&p, pred) {
-                return Some(PathBuf::from(n).join(f));
+        if ft.is_dir() {
+            if depth < MAX_FIND_DEPTH {
+                if let Some(f) = find_in_dir_bounded(&p, pred, depth + 1, visited) {
+                    return Some(PathBuf::from(n).join(f));
+                }
             }
-        } else if pred(&p) {
+        } else if ft.is_file() && pred(&p) {
             return Some(PathBuf::from(n));
         }
     }
@@ -651,9 +870,12 @@ fn is_slug_bytes(s: &str) -> bool {
 fn memory_findings(proot: &Path) -> Vec<Finding> {
     let (mut out, dir) = (vec![], proot.join(memory::MEMORY_DIR));
     let Some((root, tgt)) = memory::project_memory_dir(proot) else {
-        let m = "memory directory must resolve inside the project";
         if dir.is_dir() {
-            out.push(fwarn("memory", dir, m));
+            out.push(fwarn("memory", dir, "memory directory must resolve inside the project"));
+        } else if let Ok(croot) = fs::canonicalize(proot) {
+            if check_confined(&dir, Some(&croot), false).is_err() {
+                out.push(fwarn("memory", dir, SYMLINK_ESCAPE));
+            }
         }
         return out;
     };
@@ -979,7 +1201,13 @@ const PROJECT_DIRS: &[(&str, &str)] = &[
 ];
 const GLOBAL_DIRS: &str = "tools|hooks|skills|prompts";
 const CONFIG_EXTS: &str = "yaml|yml|json|ini|cfg|conf|txt|toml";
-fn push_wrong_ext(out: &mut Vec<Finding>, dir: &Path, child: &str, lbl: &str) {
+fn push_wrong_ext(
+    out: &mut Vec<Finding>,
+    dir: &Path,
+    child: &str,
+    lbl: &str,
+    canon_root: Option<&Path>,
+) {
     let (ok, fmt) = match child {
         "tools" | "hooks" => (
             "toml|json|py|sh|bash|js|mjs",
@@ -988,28 +1216,40 @@ fn push_wrong_ext(out: &mut Vec<Finding>, dir: &Path, child: &str, lbl: &str) {
         "prompts" => ("md", ".md"),
         _ => return,
     };
-    for (p, is_d, is_f) in dir_typed(dir) {
-        if is_d {
-            if name_str(&p).is_some_and(|n| !n.starts_with('.') && n != "__pycache__") {
-                out.push(fwarn("path", p, format!("{lbl} is flat: subdirectories are not scanned; move files directly into {lbl}")));
+    for item in dir_items(dir, canon_root) {
+        match item {
+            DirItem::Dir(p) => {
+                if name_str(&p).is_some_and(|n| !n.starts_with('.') && n != "__pycache__") {
+                    out.push(fwarn("path", p, format!("{lbl} is flat: subdirectories are not scanned; move files directly into {lbl}")));
+                }
             }
-            continue;
-        }
-        let e = ext_str(&p);
-        if is_f
-            && !e.is_empty()
-            && !has_tok(ok, e)
-            && (has_tok(CONFIG_EXTS, e) || ok.split('|').any(|w| near(e, w)))
-        {
-            let m = format!("not read; {lbl} is read as {fmt} only");
-            out.push(fwarn("path", p, m));
+            DirItem::File(p) => {
+                let e = ext_str(&p);
+                if !e.is_empty()
+                    && !has_tok(ok, e)
+                    && (has_tok(CONFIG_EXTS, e) || ok.split('|').any(|w| near(e, w)))
+                {
+                    let m = format!("not read; {lbl} is read as {fmt} only");
+                    out.push(fwarn("path", p, m));
+                }
+            }
+            DirItem::Other(_) | DirItem::Escaped(_) => {}
         }
     }
 }
-fn unread_paths(root: &Path, data: Option<&Path>) -> Vec<Finding> {
+fn unread_paths(root: &Path, data: Option<&Path>, canon_root: Option<&Path>) -> Vec<Finding> {
     let mut out = vec![];
     for par in [".openmax", ".agents"] {
-        for (p, _, is_f) in dir_typed(&root.join(par)) {
+        let pdir = root.join(par);
+        if !matches!(check_confined(&pdir, canon_root, true), Ok(true)) {
+            continue;
+        }
+        for item in dir_items(&pdir, canon_root) {
+            let (p, is_f) = match item {
+                DirItem::File(p) => (p, true),
+                DirItem::Dir(p) => (p, false),
+                DirItem::Other(_) | DirItem::Escaped(_) => continue,
+            };
             let Some(n) = name_str(&p).map(str::to_string) else {
                 continue;
             };
@@ -1021,7 +1261,7 @@ fn unread_paths(root: &Path, data: Option<&Path>) -> Vec<Finding> {
                     out.push(fwarn("path", p, format!("nothing reads files directly in {par}/; run openmax --spec tools (or skills, prompts, hooks, permissions, memory) for where each surface lives")));
                 }
             } else if PROJECT_DIRS.contains(&(par, ns)) {
-                push_wrong_ext(&mut out, &p, ns, &format!("{par}/{ns}/"));
+                push_wrong_ext(&mut out, &p, ns, &format!("{par}/{ns}/"), canon_root);
             } else if !dir_is_empty(&p) {
                 let mv = PROJECT_DIRS
                     .iter()
@@ -1039,12 +1279,15 @@ fn unread_paths(root: &Path, data: Option<&Path>) -> Vec<Finding> {
             }
         }
     }
-    for (p, is_d, _) in data.into_iter().flat_map(dir_typed) {
-        let Some(n) = is_d.then(|| name_str(&p)).flatten() else {
+    for item in data.into_iter().flat_map(|d| dir_items(d, None)) {
+        let DirItem::Dir(p) = item else {
+            continue;
+        };
+        let Some(n) = name_str(&p) else {
             continue;
         };
         if has_tok(GLOBAL_DIRS, n) {
-            push_wrong_ext(&mut out, &p, n, &format!("the global {n}/"));
+            push_wrong_ext(&mut out, &p, n, &format!("the global {n}/"), None);
         } else if !dir_is_empty(&p) {
             let hit = GLOBAL_DIRS.split('|').find(|c| near(c, n));
             out.extend(
@@ -1075,6 +1318,7 @@ pub fn validate_written_paths(ps: &[String], r: &Path, d: &Path, m: ApprovalMode
         return vec![];
     }
     let (mut refs, mut out) = (HashSet::new(), vec![]);
+    let canon_root = fs::canonicalize(r).ok();
     let fs = check_with(r, d, false, Some(m), Some(&mut refs));
     for (abs, rel) in &tgts {
         let before = out.len();
@@ -1090,10 +1334,13 @@ pub fn validate_written_paths(ps: &[String], r: &Path, d: &Path, m: ApprovalMode
                 out.push(format!("{rel}: {}", f.status.summary()));
             }
         }
-        let um =
-            out.len() == before && abs.is_file() && is_ext_rel(rel) && registry::is_script_ext(abs);
+        let um = out.len() == before
+            && is_ext_rel(rel)
+            && registry::is_script_ext(abs)
+            && matches!(check_confined(abs, canon_root.as_deref(), false), Ok(true))
+            && abs.is_file();
         if um
-            && registry::read_script_if_marked(abs).is_none()
+            && read_ext_candidate(abs).is_none()
             && !refs.contains(abs)
             && !refs.contains(&crate::state::canonical_root(abs))
         {
@@ -1151,11 +1398,80 @@ pub(crate) fn near(a: &str, b: &str) -> bool {
     l[i + 1..] == s[i + 1..]
         || (i + 1 < l.len() && l[i] == s[i + 1] && l[i + 1] == s[i] && l[i + 2..] == s[i + 2..])
 }
-fn read_ext_candidate(p: &Path) -> Option<Result<String, String>> {
-    match registry::read_ext_bytes(p)? {
-        Ok(b) => Some(String::from_utf8(b).map_err(|_| "not valid UTF-8".into())),
-        Err(e) => (!registry::is_script_ext(p)).then(|| Err(format!("unreadable: {e}"))),
+fn redact_findings(fs: &mut [Finding], data: &Path) {
+    let creds = providers::credentials(None, data);
+    if creds.is_empty() {
+        return;
     }
+    for f in fs {
+        let s = match &mut f.status {
+            Status::Ok(s) | Status::Warn(s) | Status::Err(s) => s,
+        };
+        if let std::borrow::Cow::Owned(red) = providers::redact(s, &creds) {
+            *s = red;
+        }
+    }
+}
+fn read_bounded(mut file: fs::File, meta: &fs::Metadata, mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if meta.len() > MAX_DOCTOR_FILE_BYTES {
+        return Err(format!("exceeds {MAX_DOCTOR_FILE_BYTES}-byte limit"));
+    }
+    let rem = MAX_DOCTOR_FILE_BYTES.saturating_sub(buf.len() as u64) + 1;
+    file.by_ref()
+        .take(rem)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("unreadable: {e}"))?;
+    if buf.len() as u64 > MAX_DOCTOR_FILE_BYTES {
+        return Err(format!("exceeds {MAX_DOCTOR_FILE_BYTES}-byte limit"));
+    }
+    Ok(buf)
+}
+fn open_confined_regular(p: &Path) -> Result<(fs::File, fs::Metadata), tools::NotRegular> {
+    tools::open_regular_following_links(p)
+}
+fn read_regular_utf8(p: &Path) -> Result<String, String> {
+    let (file, meta) = open_confined_regular(p).map_err(|e| match e {
+        tools::NotRegular::Directory => "not a regular file".into(),
+        tools::NotRegular::Special(k) => format!("is a {k}, not a regular file"),
+        tools::NotRegular::Io(io) => format!("unreadable: {io}"),
+    })?;
+    let buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    String::from_utf8(read_bounded(file, &meta, buf)?).map_err(|_| "not valid UTF-8".into())
+}
+fn read_ext_candidate(p: &Path) -> Option<Result<String, String>> {
+    use std::io::Read;
+    let is_script = registry::is_script_ext(p);
+    let (mut file, meta) = match open_confined_regular(p) {
+        Ok(v) => v,
+        Err(tools::NotRegular::Special(k)) => {
+            return Some(Err(format!("is a {k}, not a regular file")));
+        }
+        Err(tools::NotRegular::Directory) => return None,
+        Err(tools::NotRegular::Io(e)) => {
+            return (!is_script).then(|| Err(format!("unreadable: {e}")));
+        }
+    };
+    let mut buf = Vec::with_capacity(if is_script { 4096 } else { (meta.len() as usize).min(64 * 1024) });
+    if is_script {
+        if file.by_ref().take(4096).read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        if buf.len() >= 4096
+            && !buf.windows(8).any(|w| w == b"@openmax")
+            && buf.iter().filter(|&&b| b == b'\n').count() >= 32
+        {
+            return None;
+        }
+    }
+    let bytes = match read_bounded(file, &meta, buf) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    if is_script && registry::is_unmarked_script(&bytes) {
+        return None;
+    }
+    Some(String::from_utf8(bytes).map_err(|_| "not valid UTF-8".into()))
 }
 pub(crate) fn sorted_dir_entries(d: &Path) -> Vec<PathBuf> {
     let mut ps: Vec<_> = rd(d).map(|e| e.path()).collect();
@@ -1493,7 +1809,7 @@ mod tests {
         assert!(
             refusal.contains("not trusted")
                 && refusal.contains(&format!(
-                    "`cd {} && openmax --trust-project`",
+                    "`cd -- {} && openmax --trust-project`",
                     shell_quote(root.path())
                 ))
         );
@@ -1737,5 +2053,165 @@ mod tests {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!("[bench 100x] doctor::check on 105 extensions + 240KB unmarked helper: {ms:.2} ms ({} findings)", bf.len());
         assert!(bf.len() >= 105);
+    }
+
+    #[test]
+    fn h12_h13_l03_symlink_confinement_bounded_reads_find_in_dir_redaction_and_commands() {
+        let (root, data) = (TempDir::new(), TempDir::new());
+        let secret = "eyJ_CHATGPT_SUPER_SECRET_TOKEN_9876543210";
+        let api_secret = "sk-doctor-settings-secret-1122334455";
+        let chatgpt = data.join("chatgpt.json");
+        write(
+            chatgpt.clone(),
+            &format!(
+                r#"{{"host":"https://auth.openai.com","accounts":{{"work":{{"client_id":"c","subject":"s","email":"a@b","tokens":{{"access":"{secret}","refresh":"r_secret_123456","id":"id_secret_123456","scopes":"chatgpt.tokens.use.direct","expires":9999999999}}}}}}}}"#
+            ),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&chatgpt, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        crate::config::save(
+            data.path(),
+            &Settings {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key: Some(api_secret.into()),
+                model: "m".into(),
+                context_tokens: Some(8192),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // H-12: symlinks escaping project_root across tools, hooks, skills, prompts, permissions MUST NOT be read.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join(".openmax/tools")).unwrap();
+            fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+            fs::create_dir_all(root.join(".agents/skills/s1")).unwrap();
+            fs::create_dir_all(root.join(".agents/prompts")).unwrap();
+            std::os::unix::fs::symlink(&chatgpt, root.join(".openmax/tools/x.toml")).unwrap();
+            std::os::unix::fs::symlink(&chatgpt, root.join(".openmax/hooks/h.toml")).unwrap();
+            std::os::unix::fs::symlink(&chatgpt, root.join(".agents/skills/s1/SKILL.md")).unwrap();
+            std::os::unix::fs::symlink(&chatgpt, root.join(".agents/prompts/p.md")).unwrap();
+            std::os::unix::fs::symlink(&chatgpt, root.join(".openmax/permissions.toml")).unwrap();
+
+            let fs_out = check(root.path(), data.path());
+            for needle in [
+                ".openmax/tools/x.toml",
+                ".openmax/hooks/h.toml",
+                ".agents/skills/s1/SKILL.md",
+                ".agents/prompts/p.md",
+                ".openmax/permissions.toml",
+            ] {
+                let f = find(&fs_out, needle);
+                assert!(
+                    matches!(&f.status, Status::Err(m) if m.contains(SYMLINK_ESCAPE)),
+                    "expected symlink escape error for {needle}, got {f:?}"
+                );
+            }
+            for f in &fs_out {
+                assert!(
+                    !f.status.summary().contains(secret),
+                    "doctor leaked chatgpt token: {f:?}"
+                );
+            }
+
+            // Symlinked directory escaping project root (e.g. .openmax/tools -> data_dir) is rejected without reading.
+            let dir_root = TempDir::new();
+            fs::create_dir_all(dir_root.join(".openmax")).unwrap();
+            std::os::unix::fs::symlink(data.path(), dir_root.join(".openmax/tools")).unwrap();
+            let dfs = check(dir_root.path(), data.path());
+            assert!(
+                matches!(&find(&dfs, ".openmax/tools").status, Status::Err(m) if m.contains(SYMLINK_ESCAPE)),
+                "{dfs:?}"
+            );
+
+            // H-12: FIFO & oversized (> 1 MiB) files rejected cleanly without blocking/OOM.
+            let b_root = TempDir::new();
+            fs::create_dir_all(b_root.join(".openmax/tools")).unwrap();
+            let fifo = b_root.join(".openmax/tools/hang.toml");
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            write(
+                b_root.join(".openmax/tools/huge.toml"),
+                &"a".repeat((MAX_DOCTOR_FILE_BYTES as usize) + 16),
+            );
+            let bfs = check(b_root.path(), data.path());
+            assert!(
+                matches!(&find(&bfs, "hang.toml").status, Status::Err(m) if m.contains("named pipe")),
+                "{bfs:?}"
+            );
+            assert!(
+                matches!(&find(&bfs, "huge.toml").status, Status::Err(m) if m.contains("limit")),
+                "{bfs:?}"
+            );
+
+            // H-13: 2-symlink cycle a -> . / b -> . inside find_in_dir terminates immediately.
+            let cyc = TempDir::new();
+            std::os::unix::fs::symlink(".", cyc.join("a")).unwrap();
+            std::os::unix::fs::symlink(".", cyc.join("b")).unwrap();
+            assert_eq!(find_in_dir(cyc.path(), |x| name_str(x) == Some("SKILL.md")), None);
+
+            // L-03: damaged index repair command checks ! -e and ! -L and uses --; rejects dangling symlink at aside.
+            let l_root = TempDir::new();
+            let l_data = TempDir::new();
+            write(l_data.join("sessions/index.json"), "[{");
+            let lf = check(l_root.path(), l_data.path());
+            let Status::Err(rep) = &find(&lf, "index.json").status else {
+                panic!()
+            };
+            let repair_cmd = rep.split_once("move it aside to start a new index: ").unwrap().1;
+            assert!(
+                repair_cmd.contains("test ! -e ")
+                    && repair_cmd.contains("test ! -L ")
+                    && repair_cmd.contains("mv -n -- "),
+                "{repair_cmd}"
+            );
+            // Plant dangling symlink at index.json.damaged -> repair command must refuse!
+            std::os::unix::fs::symlink(
+                l_data.join("nonexistent-target"),
+                l_data.join("sessions/index.json.damaged"),
+            )
+            .unwrap();
+            assert!(!std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(repair_cmd)
+                .status()
+                .unwrap()
+                .success());
+            assert!(l_data.join("sessions/index.json").exists());
+        }
+
+        // H-12: doctor finding status strings are redacted against data_dir credentials.
+        let r_root = TempDir::new();
+        write(
+            r_root.join(".openmax/tools/leak.toml"),
+            &format!("name = \"leak\"\ndescription = \"d\"\ncommand = \"./missing-{api_secret}.sh\"\n"),
+        );
+        let rfs = check(r_root.path(), data.path());
+        let leak_f = find(&rfs, "leak.toml");
+        assert!(
+            !leak_f.status.summary().contains(api_secret)
+                && leak_f.status.summary().contains("[redacted"),
+            "doctor finding must redact secret: {leak_f:?}"
+        );
+
+        // H-13: depth cap (> 16) stops deep recursion cleanly.
+        let deep = TempDir::new();
+        let mut cur = deep.path().to_path_buf();
+        for i in 0..20 {
+            cur = cur.join(format!("d{i}"));
+        }
+        write(cur.join("SKILL.md"), "deep");
+        assert_eq!(find_in_dir(deep.path(), |x| name_str(x) == Some("SKILL.md")), None);
+
+        // L-03: chmod +x -- and cd -- formatting.
+        assert!(trust_command(Path::new("-odd")).starts_with("cd -- '-odd' && "));
+        let c_root = TempDir::new();
+        write(c_root.join("scripts/noexec.sh"), "#!/bin/sh\n");
+        let (fix, _) = missing_command_reason("./scripts/noexec.sh", c_root.path()).unwrap();
+        assert_eq!(fix, "run `chmod +x -- './scripts/noexec.sh'`");
     }
 }

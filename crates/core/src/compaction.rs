@@ -267,6 +267,7 @@ async fn ask_notes(c: &Ctx<'_>, s: &[Msg], f: &mut bool, p: &mut Spend, x: Opt<&
         .await
         .map_err(|reason| {
             if !c.cancelled.is_cancelled() {
+                let reason = redact(c.core, &reason);
                 c.core.send_agent(c.session_id, Ev::CompactionSkipped { reason });
             }
         })
@@ -548,9 +549,26 @@ async fn trailing_note(ctx: &Ctx<'_>) -> Opt<Arc<str>> {
         .get(ctx.session_id)
         .and_then(|d| d.trailing_note.clone())
 }
+fn redact_record(core: &Core, rec: &mut CompactionRecord) {
+    let red = core.redactor();
+    let clean = |xs: &mut [String]| {
+        for s in xs {
+            if let std::borrow::Cow::Owned(r) = red.redact(s) {
+                *s = r;
+            }
+        }
+    };
+    clean(&mut rec.prompts);
+    clean(&mut rec.user_snippets);
+    clean(&mut rec.paths);
+    if let std::borrow::Cow::Owned(r) = red.redact(&rec.digest) {
+        rec.digest = r;
+    }
+}
 async fn commit_compacted(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, c: Commit<'_>) -> Res {
     let ((cand, arch, d, text, head, emit), core, sid) = (c, ctx.core, ctx.session_id);
-    let rec = d.to_record(text);
+    let mut rec = d.to_record(text);
+    redact_record(core, &mut rec);
     sessions::commit_compaction(core, sid, &cand, arch, Some(&rec), msgs.len(), head)?;
     if let Some(sd) = core.sessions.lock().await.get_mut(sid) {
         sd.persisted_count = cand.len();
@@ -2156,7 +2174,7 @@ impl WorkspaceProjection {
             add(format!("Outlines:\n{body}"), &mut ls, &mut b);
         }
         ls.extend(meta);
-        let j = crate::prompt::defuse_note_header(&ls.join("\n")).into_owned();
+        let j = crate::prompt::defuse_untrusted_notes(&ls.join("\n")).into_owned();
         if j.len() > MAX_MILESTONE_BYTES {
             format!("{}…", take_note_bytes(&j, MAX_MILESTONE_BYTES - 3))
         } else {
@@ -2504,6 +2522,7 @@ pub(crate) async fn recover_request_error(
     (th_ref, more, roomy): (bool, bool, bool),
     [lim, used, ur, st_r, bud, wbud]: [usize; 6],
 ) -> Opt<String> {
+    msg = redact(core, &msg);
     let st = msg
         .strip_prefix("backend returned ")
         .and_then(|s| s.get(..3))
@@ -8032,6 +8051,156 @@ pub(crate) mod tests {
         .await;
         assert!(err4.is_some(), "non-image 400 with no new images must not recover by dropping old images");
         assert!(ms4[3].images.is_some(), "earlier image must remain intact on non-image 400");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn m10_redacts_compaction_record_skipped_reason_and_drop_images_refusal() {
+        let secret = "sk-compaction-secret-9988776655";
+        let base = std::env::temp_dir().join(format!("omx-m10-{}", uuid::Uuid::new_v4()));
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::config::save(
+            &data,
+            &crate::config::Settings {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key: Some(secret.into()),
+                model: "m".into(),
+                context_tokens: Some(64_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (core, mut rx) = Core::new(data.clone()).unwrap();
+        let sid = sessions::create(&core, proj.display().to_string()).unwrap().id;
+        sessions::attach(&core, &sid).unwrap();
+
+        // 1. CompactionRecord.{prompts, user_snippets, paths, digest} redacted before disk commit & compaction hook!
+        let hook_dump = base.join("hook-payload.json");
+        std::fs::create_dir_all(proj.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            proj.join(".openmax/hooks/dump.toml"),
+            format!(
+                "event = \"compaction\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat > {}\"]\n",
+                hook_dump.display()
+            ),
+        )
+        .unwrap();
+        let hooks = Hooks::discover_for_mode(&proj, &data, crate::config::ApprovalMode::Auto);
+
+        let mut d = CompactionDigest::default();
+        let mut umsg = ChatMessage::user(format!("please fix token {secret} in auth"));
+        umsg.effort = Some("high".into());
+        d.record_message(&umsg);
+        let call_args = serde_json::json!({"path": format!("secrets/{secret}.txt")}).to_string();
+        let amsg = ChatMessage::assistant(
+            None,
+            Some(vec![crate::types::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: crate::types::ToolCallFunction {
+                    name: "read_file".into(),
+                    arguments: call_args,
+                },
+                extra_content: None,
+            }]),
+        );
+        d.record_message(&amsg);
+
+        let mut msgs = vec![ChatMessage::system("sys"), umsg, amsg];
+        assert!(sessions::save_messages(&core, &sid, &msgs, &mut 0, true));
+        let client = ChatClient::new("http://127.0.0.1:9/v1".into(), Some(secret.into()), "m".into(), None, 4096);
+        let cancel = Arc::new(CancelToken::default());
+        let est = |m: &Msg| crate::types::estimate_tokens(m.content.as_deref().map_or(0, str::len));
+        let ctx = CompactionCtx::new((&core, &sid, &proj), (&client, &est, &hooks, &cancel), ("[]", 1.0, 2000));
+        let cand = vec![ChatMessage::system("sys"), Msg::note(format!("digest mentioning {secret}"))];
+        commit_compacted(&ctx, &mut msgs, (cand, &d.dropped, &d, format!("digest {secret}"), 1, None))
+            .await
+            .unwrap();
+
+        let saved_rec = sessions::last_compaction(&core, &sid).unwrap();
+        let rec_json = serde_json::to_string(&saved_rec).unwrap();
+        assert!(!rec_json.contains(secret), "compaction.jsonl leaked secret: {rec_json}");
+        assert!(saved_rec.prompts.iter().any(|p| p.contains("[redacted")), "{saved_rec:?}");
+        assert!(saved_rec.user_snippets.iter().any(|s| s.contains("[redacted")), "{saved_rec:?}");
+        assert!(saved_rec.paths.iter().any(|p| p.contains("[redacted")), "{saved_rec:?}");
+        let hook_payload = std::fs::read_to_string(&hook_dump).unwrap();
+        assert!(!hook_payload.contains(secret), "compaction hook payload leaked secret: {hook_payload}");
+
+        // 2. CompactionSkipped { reason } redacts secrets returned by provider errors.
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let body = format!("{{\"error\":{{\"message\":\"bad key {secret}\"}}}}");
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let c_err = ChatClient::new(format!("http://127.0.0.1:{srv_port}/v1"), Some(secret.into()), "m".into(), None, 4096);
+        let ctx2 = CompactionCtx::new((&core, &sid, &proj), (&c_err, &est, &hooks, &cancel), ("[]", 1.0, 2000));
+        let mut first = false;
+        let mut sp = Spend::new(None);
+        assert!(ask_notes(&ctx2, &msgs, &mut first, &mut sp, None).await.is_none());
+        let _ = h.join();
+        let mut skipped_seen = false;
+        while let Ok(env) = rx.try_recv() {
+            if let AgentEvent::CompactionSkipped { reason } = env.event {
+                skipped_seen = true;
+                assert!(!reason.contains(secret), "CompactionSkipped leaked secret: {reason}");
+                assert!(reason.contains("[redacted"), "{reason}");
+            }
+        }
+        assert!(skipped_seen, "expected CompactionSkipped event");
+
+        // 3. Provider error passed into recover_request_error -> drop_images & Ev::Retry is redacted!
+        let mut ep = crate::providers::resolve(
+            &crate::config::Settings {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "m".into(),
+                context_tokens: Some(64_000),
+                ..Default::default()
+            },
+            &data,
+        )
+        .unwrap();
+        let mut cl = ChatClient::new("http://127.0.0.1:9/v1".into(), Some(secret.into()), "m".into(), None, 4096);
+        let mut cs = crate::providers::CutState::default();
+        let mut rs = RetryState::default();
+        let mut img_msgs = vec![ChatMessage::system("sys"), ChatMessage::user("see")];
+        let mut tmsg = ChatMessage::tool("c1", "img");
+        tmsg.images = Some(vec![crate::types::Image {
+            mime: "image/png".into(),
+            data: "AAAA".into(),
+            width: 1,
+            height: 1,
+            label: None,
+        }]);
+        img_msgs.push(tmsg);
+        let rec = recover_request_error(
+            (&core, &sid, &mut img_msgs, &mut ep, &mut cl, &mut cs, &mut rs),
+            format!("backend reported an error (400): images not supported for key {secret}"),
+            "chat",
+            (false, true, true),
+            [4096, 1000, 1000, 100, 60000, 60000],
+        )
+        .await;
+        assert!(rec.is_none(), "image refusal should recover");
+        let tool_text = img_msgs[2].content.as_deref().unwrap_or("");
+        assert!(!tool_text.contains(secret), "drop_images leaked secret into tool message: {tool_text}");
+        assert!(tool_text.contains("[redacted"), "{tool_text}");
+        let mut retry_seen = false;
+        while let Ok(env) = rx.try_recv() {
+            if let AgentEvent::Retry { reason, .. } = env.event {
+                retry_seen = true;
+                assert!(!reason.contains(secret), "Retry event leaked secret: {reason}");
+            }
+        }
+        assert!(retry_seen, "expected Retry event");
 
         let _ = std::fs::remove_dir_all(&base);
     }

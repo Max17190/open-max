@@ -16,6 +16,10 @@ const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", 
 const MAX_MESSAGE_BYTES: u64 = 64 << 20;
 const MAX_MIB: u64 = MAX_MESSAGE_BYTES >> 20;
 const MAX_PAGES: usize = 1000;
+const MAX_TOOLS: usize = 4096;
+const MAX_TOOLS_BYTES: usize = 16 << 20;
+const MAX_BATCH: usize = 256;
+const WRITE_QUEUE_CAP: usize = 256;
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const MAX_DESCRIPTION_CHARS: usize = 300;
 
@@ -123,7 +127,7 @@ fn kind(v: &Value) -> &'static str {
 }
 struct Session {
     child: Child,
-    writes: Option<mpsc::Sender<Vec<u8>>>,
+    writes: Option<mpsc::SyncSender<Vec<u8>>>,
     lines: mpsc::Receiver<Result<Vec<u8>, String>>,
     pending: VecDeque<(Arc<str>, Value)>,
     timeout: Duration,
@@ -149,7 +153,7 @@ impl Session {
         })?;
         let lines = spawn_reader(child.stdout.take().expect("stdout is piped"));
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAP);
         std::thread::spawn(move || {
             for line in rx {
                 if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
@@ -181,12 +185,22 @@ impl Session {
         Ok((s, init))
     }
     fn list_tools(&mut self) -> Result<Vec<Value>, String> {
-        let (mut tools, mut seen, mut params) = (Vec::new(), HashSet::new(), json!({}));
+        let (mut tools, mut seen, mut params, mut bytes) =
+            (Vec::new(), HashSet::new(), json!({}), 0usize);
         loop {
-            let page = self.request("tools/list", params)?;
+            let (page, page_bytes) = self.request_raw("tools/list", params)?;
+            bytes = bytes.saturating_add(page_bytes);
+            bail_if! {
+                bytes > MAX_TOOLS_BYTES =>
+                    format!("tools/list exceeded the {} MiB total budget", MAX_TOOLS_BYTES >> 20);
+            }
             let items = page["tools"]
                 .as_array()
                 .ok_or("a tools/list result has no tools array")?;
+            bail_if! {
+                tools.len().saturating_add(items.len()) > MAX_TOOLS =>
+                    format!("tools/list exceeded the {MAX_TOOLS}-tool limit");
+            }
             tools.extend(items.iter().cloned());
             let cursor = match page.get("nextCursor") {
                 None | Some(Value::Null) => break,
@@ -208,6 +222,9 @@ impl Session {
         Ok(tools)
     }
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_raw(method, params).map(|(v, _)| v)
+    }
+    fn request_raw(&mut self, method: &str, params: Value) -> Result<(Value, usize), String> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -218,8 +235,9 @@ impl Session {
         };
         loop {
             if let Some((text, msg)) = self.pending.pop_front() {
+                let n = text.len();
                 if let Some(out) = self.handle(method, id, &text, msg)? {
-                    return out;
+                    return out.map(|v| (v, n));
                 }
                 continue;
             }
@@ -240,9 +258,15 @@ impl Session {
                 .map_err(|e| malformed(method, text, &format!("not JSON ({e})")))?;
             let arc: Arc<str> = Arc::from(text);
             match val {
-                Value::Array(batch) => self
-                    .pending
-                    .extend(batch.into_iter().map(|m| (arc.clone(), m))),
+                Value::Array(batch) => {
+                    bail_if! {
+                        batch.len() > MAX_BATCH
+                            || self.pending.len().saturating_add(batch.len()) > MAX_BATCH =>
+                            malformed(method, text, &format!("batch exceeds {MAX_BATCH} messages"));
+                    }
+                    self.pending
+                        .extend(batch.into_iter().map(|m| (arc.clone(), m)));
+                }
                 single => self.pending.push_back((arc, single)),
             }
         }
@@ -296,8 +320,14 @@ impl Session {
     }
     fn send(&mut self, msg: &Value, method: &str) -> Result<(), String> {
         match &self.writes {
-            Some(w) if w.send(format!("{msg}\n").into_bytes()).is_ok() => Ok(()),
-            _ => Err(self.closed(method)),
+            Some(w) => match w.try_send(format!("{msg}\n").into_bytes()) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(_)) => Err(format!(
+                    "the MCP server write queue is full while answering {method}"
+                )),
+                Err(mpsc::TrySendError::Disconnected(_)) => Err(self.closed(method)),
+            },
+            None => Err(self.closed(method)),
         }
     }
     fn closed(&mut self, method: &str) -> String {
@@ -662,7 +692,7 @@ mod tests {
 
     #[test]
     fn batch_replies_preserve_trailing_messages_and_server_requests() {
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAP);
         let (line_tx, line_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
         let child = Command::new(if cfg!(windows) { "cmd" } else { "true" })
             .stdin(Stdio::null())
@@ -771,5 +801,66 @@ mod tests {
         });
         assert!(dead2, "grandchild {gc2} survived clean leader exit Drop");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounds_tools_count_bytes_batch_and_write_queue() {
+        let mk = |cap| {
+            let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(cap);
+            let (ltx, lrx) = mpsc::channel::<Result<Vec<u8>, String>>();
+            let child = Command::new(if cfg!(windows) { "cmd" } else { "true" })
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let s = Session {
+                child,
+                writes: Some(wtx),
+                lines: lrx,
+                pending: VecDeque::new(),
+                timeout: Duration::from_secs(2),
+                next_id: 1,
+            };
+            (s, wrx, ltx)
+        };
+
+        // 1. Oversized JSON-RPC batch is rejected.
+        let (mut s, _wrx, ltx) = mk(WRITE_QUEUE_CAP);
+        let big_batch: Vec<Value> = (0..=MAX_BATCH)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        ltx.send(Ok(format!("{}\n", Value::Array(big_batch)).into_bytes()))
+            .unwrap();
+        let err = s.request("ping", json!({})).unwrap_err();
+        assert!(err.contains("batch exceeds"), "{err}");
+
+        // 2. Cumulative tool count cap across pages is enforced before extending.
+        let (mut s, _wrx, ltx) = mk(WRITE_QUEUE_CAP);
+        let half = vec![json!({"name": "t"}); MAX_TOOLS / 2 + 1];
+        let p1 = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": half, "nextCursor": "c2"}});
+        let p2 = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": half}});
+        ltx.send(Ok(format!("{p1}\n").into_bytes())).unwrap();
+        ltx.send(Ok(format!("{p2}\n").into_bytes())).unwrap();
+        let err = s.list_tools().unwrap_err();
+        assert!(err.contains("tool limit"), "{err}");
+
+        // 3. Cumulative byte budget across pages is enforced.
+        let (mut s, _wrx, ltx) = mk(WRITE_QUEUE_CAP);
+        let big_desc = "x".repeat((MAX_TOOLS_BYTES / 2) + 1024);
+        let b1 = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "a", "description": big_desc}], "nextCursor": "c2"}});
+        let b2 = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "b", "description": big_desc}]}});
+        ltx.send(Ok(format!("{b1}\n").into_bytes())).unwrap();
+        ltx.send(Ok(format!("{b2}\n").into_bytes())).unwrap();
+        let err = s.list_tools().unwrap_err();
+        assert!(err.contains("total budget"), "{err}");
+
+        // 4. Full bounded write queue fails cleanly instead of blocking or OOMing.
+        let (mut s, _wrx, _ltx) = mk(1);
+        s.send(&json!({"jsonrpc": "2.0", "id": 1}), "ping").unwrap();
+        let err = s
+            .send(&json!({"jsonrpc": "2.0", "id": 2}), "ping")
+            .unwrap_err();
+        assert!(err.contains("write queue is full"), "{err}");
     }
 }

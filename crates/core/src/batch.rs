@@ -7,12 +7,12 @@ use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 use crate::registry::{self, Registry};
 use crate::shell::{
     clean_seg, has_detach_primitive, has_file_redir, has_sub, has_tok, interpreter_script_target,
-    shell_words, split_shell_segments, ShellOp,
+    shell_words, split_shell_segments, strip_sys_bin, ShellOp,
 };
-use crate::state::{canonical_root, CancelToken, Core, CALL_ID};
+use crate::state::{canonical_root, creds_files_stamp, CancelToken, Core, CredsStamp, CALL_ID};
 use crate::tools::{self, ToolOutcome};
 use crate::types::{AgentEvent, ChatMessage, ToolCall};
-use crate::util::{sha256_bytes, truncate_bytes, StatStamp};
+use crate::util::{sha256_bytes, truncate_bytes};
 use crate::{config::ApprovalMode, text::one_line};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -56,13 +56,6 @@ fn paths_overlap(x: &[PathBuf], y: &[PathBuf]) -> bool {
         y.iter()
             .any(|q| p == q || p.starts_with(q) || q.starts_with(p))
     })
-}
-fn strip_sys_bin(raw: &str) -> Option<&str> {
-    match raw.rsplit_once('/') {
-        None => Some(raw),
-        Some(("/bin" | "/usr/bin" | "/usr/local/bin", rest)) if !rest.is_empty() => Some(rest),
-        _ => None,
-    }
 }
 fn is_ro_tool(n: &str) -> bool {
     matches!(n, "read_file" | "grep" | "glob" | "list_dir")
@@ -175,7 +168,16 @@ fn ro_seg_ok(seg: &str) -> bool {
         "printf" => no_fl("v", ""),
         "find" => !r.iter().any(|w| has_tok(F_WR, w)),
         "rg" => no_fl("", "--pre"),
-        "sort" | "tree" => !has_glob && no_fl("o", "--output"),
+        "sort" => {
+            !has_glob
+                && !r.iter().any(|w| {
+                    sflag(w, "oT")
+                        || w.starts_with("--o")
+                        || w.starts_with("--co")
+                        || w.starts_with("--t")
+                })
+        }
+        "tree" => !has_glob && !r.iter().any(|w| sflag(w, "o") || w.starts_with("--o")),
         "sed" => {
             !has_glob
                 && matches!(r.as_slice(), ["-n", e, path] if !path.starts_with('-') && e.strip_suffix('p').is_some_and(|b| {
@@ -720,7 +722,6 @@ pub(crate) struct ToolRoundCtx<'a, 'b> {
 type WaveOut = (ToolOutcome, Option<(Option<BashSnapshot>, Duration)>);
 type Ready = (Value, ToolOutcome, Option<(Option<BashSnapshot>, Duration)>, Option<String>);
 type DeferredVerify = (String, Option<u64>, String);
-type CredsStamp = (Option<StatStamp>, Option<StatStamp>);
 const B4_MIN_BYTES: usize = 512;
 const B4_BACKREF: &str = "[same content as earlier call in this batch]";
 #[derive(Default)]
@@ -742,19 +743,6 @@ struct RoundState {
     creds_stamp: Option<CredsStamp>,
     eager: EagerPool,
     wave_idx: usize,
-}
-fn file_cold_stamp(p: &Path) -> Option<Option<StatStamp>> {
-    match std::fs::metadata(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Ok(m) => StatStamp::from_any_metadata(&m).map(Some),
-        Err(_) => None,
-    }
-}
-fn creds_files_stamp(data_dir: &Path) -> Option<CredsStamp> {
-    Some((
-        file_cold_stamp(&data_dir.join("providers.json"))?,
-        file_cold_stamp(&data_dir.join("auth.json"))?,
-    ))
 }
 fn redact_str(s: &mut String, creds: &[(String, String)]) {
     if let Cow::Owned(v) = crate::providers::redact(s, creds) {
@@ -1081,8 +1069,7 @@ impl ToolRoundCtx<'_, '_> {
         });
     }
     fn refresh_creds(&mut self) {
-        let key = crate::lock(&self.core.settings).api_key.clone();
-        for c in crate::providers::credentials(key.as_deref(), &self.core.data_dir) {
+        for c in self.core.refresh_redactor().credentials_vec() {
             if !self.creds.contains(&c) {
                 self.creds.push(c);
             }
@@ -1106,7 +1093,7 @@ impl ToolRoundCtx<'_, '_> {
             output: out.to_string(),
             duration_ms: None,
         });
-        let def = crate::prompt::defuse_note_header(&out);
+        let def = crate::prompt::defuse_untrusted_notes(&out);
         let txt = if o.ok || matches!(out.as_ref(), APPROVAL_TIMEOUT_MESSAGE | USER_CANCELLED) {
             def.into_owned()
         } else {
@@ -1127,7 +1114,16 @@ impl ToolRoundCtx<'_, '_> {
             self.msgs,
         )
         .await;
-        st.epoch += u32::from(*self.mode != prev);
+        if *self.mode != prev {
+            st.epoch += 1;
+            st.eager.abort_all();
+        }
+    }
+    async fn refresh_if_changed(&mut self, st: &mut RoundState) {
+        self.core.refresh_saved_approval_modes();
+        if self.core.approval_mode_canonical(self.canon) != *self.mode {
+            self.refresh(st).await;
+        }
     }
     async fn reload_policy(&mut self, st: &mut RoundState) {
         let cur = Permissions::discover_for_mode(
@@ -1632,6 +1628,33 @@ impl ToolRoundCtx<'_, '_> {
                 .await;
         }
     }
+    async fn verify_skip(
+        &mut self,
+        va: &Value,
+        st: &mut RoundState,
+        user_approved: bool,
+    ) -> Option<String> {
+        self.refresh_if_changed(st).await;
+        let skip = match (*self.mode, tools::evaluate_permissions(self.perms, "bash", va)) {
+            (ApprovalMode::Readonly, _) => Some("session is read-only".into()),
+            (_, PermissionDecision::Deny { reason }) => Some(reason),
+            (ApprovalMode::Ask, p)
+                if !user_approved && !matches!(p, PermissionDecision::Allow) =>
+            {
+                Some("command requires approval".into())
+            }
+            _ => None,
+        };
+        if skip.is_some() || self.hooks.is_empty() {
+            return skip;
+        }
+        match self.pre_gate("bash", va, st).await {
+            (_, true) => Some(POLICY_CHANGED_DURING_HOOK.into()),
+            (PreToolResult::Block { reason }, false) => Some(reason),
+            (PreToolResult::Cancelled, false) => Some(USER_CANCELLED.into()),
+            (PreToolResult::Allow, false) => None,
+        }
+    }
     async fn flush_deferred_verifies(
         &mut self,
         st: &mut RoundState,
@@ -1641,18 +1664,10 @@ impl ToolRoundCtx<'_, '_> {
         if pending.is_empty() || self.cancel.is_cancelled() {
             return false;
         }
-        let (mut ran_any, mode) = (false, self.core.approval_mode_canonical(self.canon));
+        let mut ran_any = false;
         for (vc, timeout, call_id) in pending {
             let va = verify_args(&vc, timeout);
-            let skip = match (mode, tools::evaluate_permissions(self.perms, "bash", &va)) {
-                (ApprovalMode::Readonly, _) => Some("session is read-only".into()),
-                (_, PermissionDecision::Deny { reason }) => Some(reason),
-                (ApprovalMode::Ask, p) if !matches!(p, PermissionDecision::Allow) => {
-                    Some("command requires approval".into())
-                }
-                _ => None,
-            };
-            if let Some(reason) = skip {
+            if let Some(reason) = self.verify_skip(&va, st, false).await {
                 let tag = format!("\n[verify skipped: {reason}]");
                 if let Some(o) = attach_to.as_deref_mut().filter(|o| !o.ok) {
                     o.output.push_str(&tag);
@@ -1704,12 +1719,13 @@ impl ToolRoundCtx<'_, '_> {
     async fn run_split_verifies(
         &mut self,
         (calls, grp, rem): (&[ToolCall], &[usize], &[usize]),
-        (parsed, sv): (&[Value], &[Option<String>]),
+        (parsed, sv, checked_mode): (&[Value], &[Option<String>], &[ApprovalMode]),
         outs: &mut [WaveOut],
         ef: bool,
         st: &mut RoundState,
     ) {
         const DEDUP: &str = "\n[verify deduplicated; runs once on final edit]";
+        let batch = grp.len() >= 2;
         for pos in 0..grp.len() {
             let Some(vc) = sv[pos].as_deref().filter(|_| outs[pos].0.ok) else {
                 continue;
@@ -1737,6 +1753,7 @@ impl ToolRoundCtx<'_, '_> {
                 .iter()
                 .enumerate()
                 .all(|(d, v)| v.is_none() || !outs[pos + 1 + d].0.ok);
+            self.refresh_if_changed(st).await;
             if !ef
                 && !self.cancel.is_cancelled()
                 && no_other
@@ -1759,9 +1776,13 @@ impl ToolRoundCtx<'_, '_> {
                 outs[pos].0.output.push_str(msg);
                 continue;
             }
-            let sub = self
-                .run_one_verify(calls[grp[pos]].id.clone(), &verify_args(vc, merged_t))
-                .await;
+            let va = verify_args(vc, merged_t);
+            let approved = !batch && checked_mode[pos] == ApprovalMode::Ask;
+            if let Some(reason) = self.verify_skip(&va, st, approved).await {
+                outs[pos].0.output.push_str(&format!("\n[verify skipped: {reason}]"));
+                continue;
+            }
+            let sub = self.run_one_verify(calls[grp[pos]].id.clone(), &va).await;
             let (ok, tag, o) = (sub.ok, verify_tag(&sub), &mut outs[pos].0);
             (o.process_bytes, o.process_truncated) = (sub.process_bytes, sub.process_truncated);
             o.output.push_str(&tag);
@@ -1783,7 +1804,11 @@ impl ToolRoundCtx<'_, '_> {
             self.flush_deferred_verifies(st, None).await;
         }
         let (batch, n_grp) = (grp.len() >= 2, grp.len());
-        let (mut parsed, mut blocked) = (Vec::with_capacity(n_grp), Vec::with_capacity(n_grp));
+        let (mut parsed, mut blocked, mut checked_mode) = (
+            Vec::with_capacity(n_grp),
+            Vec::with_capacity(n_grp),
+            Vec::with_capacity(n_grp),
+        );
         let err_slot = |m: &str| Some((Value::Null, ToolOutcome::err(m), None, None));
         for (pos, &idx) in grp.iter().enumerate() {
             let call = &calls[idx];
@@ -1814,6 +1839,7 @@ impl ToolRoundCtx<'_, '_> {
                     self.start(call, Value::Null, st, idx);
                     parsed.push(Value::Null);
                     blocked.push(Some(ToolOutcome::err(m)));
+                    checked_mode.push(*self.mode);
                     continue;
                 }
             };
@@ -1830,6 +1856,7 @@ impl ToolRoundCtx<'_, '_> {
                 .or_else(|| self.cl.bash_loop_block(n, &parsed[pos]));
             if let Some(m) = skip {
                 blocked.push(Some(ToolOutcome::err(m)));
+                checked_mode.push(*self.mode);
                 continue;
             }
             let (pre, ch) = self.pre_gate(n, &parsed[pos], st).await;
@@ -1854,6 +1881,7 @@ impl ToolRoundCtx<'_, '_> {
                 PreToolResult::Block { reason } => (Some(ToolOutcome::err(reason)), None),
                 PreToolResult::Cancelled => (None, Some(&grp[..=pos])),
                 PreToolResult::Allow => {
+                    self.refresh_if_changed(st).await;
                     match tools::evaluate_permissions(self.perms, n, &parsed[pos]) {
                         PermissionDecision::Deny { reason } => {
                             (Some(ToolOutcome::err(reason)), None)
@@ -1876,6 +1904,7 @@ impl ToolRoundCtx<'_, '_> {
                 return true;
             }
             blocked.push(blk);
+            checked_mode.push(*self.mode);
         }
         let is_par = |i: usize| {
             matches!(
@@ -1938,12 +1967,37 @@ impl ToolRoundCtx<'_, '_> {
         let me = &*self;
         let futs: Vec<_> = grp.iter().enumerate().map(|(pos, &idx)| {
             let (id, n) = (calls[idx].id.clone(), calls[idx].function.name.as_str());
-            let (args, blk) = (&exec_args[pos], blocked[pos].clone());
+            let (args, blk, call_mode) = (&exec_args[pos], blocked[pos].clone(), checked_mode[pos]);
             let pre = if par_bash && is_par(idx) { (Some(pos) == last_par).then(|| wave_snap.take()).flatten() }
                 else { blk.is_none().then(|| me.cl.before_bash(n, &parsed[pos])).flatten() };
             let mut eg = AbortGuard(egs[pos].take());
             async move {
                 if let Some(o) = blk { return (o, None); }
+                me.core.refresh_saved_approval_modes();
+                let live_mode = me.core.approval_mode_canonical(me.canon);
+                let mut live_perms = None;
+                if live_mode != call_mode {
+                    if let Some(jh) = eg.0.take() {
+                        jh.abort();
+                    }
+                    let fresh = Permissions::discover_for_mode(me.root, &me.core.data_dir, live_mode);
+                    let mut tp = me.perms.clone();
+                    tp.reload(fresh);
+                    let p = tools::evaluate_permissions(&tp, n, args);
+                    let denied = matches!(p, PermissionDecision::Deny { .. })
+                        || (live_mode == ApprovalMode::Readonly
+                            && (me.reg.is_mutating(n) || matches!(p, PermissionDecision::Ask)))
+                        || (live_mode == ApprovalMode::Ask
+                            && !matches!(p, PermissionDecision::Allow)
+                            && (matches!(p, PermissionDecision::Ask) || me.reg.is_mutating(n)));
+                    if denied {
+                        return (
+                            ToolOutcome::err("Execution mode changed while call was queued; this call was not executed. Request it again under the current mode."),
+                            None,
+                        );
+                    }
+                    live_perms = Some(tp);
+                }
                 let t0 = Instant::now();
                 if let Some(jh) = eg.0.as_mut().filter(|_| !me.cancel.is_cancelled()) {
                     let awaited = tokio::select! {
@@ -1958,7 +2012,8 @@ impl ToolRoundCtx<'_, '_> {
                     }
                 }
                 drop(eg);
-                let run = me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(me.perms), !me.hooks.is_empty());
+                let perms = live_perms.as_ref().unwrap_or(me.perms);
+                let run = me.rc.run_checked(me.reg, n, args, me.core, me.caps, me.cancel, Some(perms), !me.hooks.is_empty());
                 (CALL_ID.scope(id, run).await, Some((pre, t0.elapsed())))
             }
         }).collect();
@@ -1969,8 +2024,14 @@ impl ToolRoundCtx<'_, '_> {
                 .enumerate()
                 .any(|(p, &i)| is_file_write(&calls[i].function.name) && !outs[p].0.ok);
         if split_v.iter().any(Option::is_some) {
-            self.run_split_verifies((calls, grp, rem), (&parsed, &split_v), &mut outs, ef, st)
-                .await;
+            self.run_split_verifies(
+                (calls, grp, rem),
+                (&parsed, &split_v, &checked_mode),
+                &mut outs,
+                ef,
+                st,
+            )
+            .await;
         }
         let mut needs_creds = false;
         let next_carries = rem.first().is_some_and(|&r| {
@@ -5320,6 +5381,413 @@ mod tests {
             !o_sec.py_sh[0].0.contains("sk-supersecret-key-12345678"),
             "redact_outcome must scrub credentials from py_sh: {:?}",
             o_sec.py_sh[0].0
+        );
+    }
+
+    #[tokio::test]
+    async fn security_h01_h17_h20_regressions() {
+        // 1. H-20: sort and tree reject abbreviated/exec/output/tempdir flags in ro_seg_ok.
+        for bad in [
+            "sort --o=out.txt a.txt",
+            "sort --out=out.txt a.txt",
+            "sort --output=out.txt a.txt",
+            "sort --compress-program=sh a.txt",
+            "sort --compress-program sh a.txt",
+            "sort --co=sh a.txt",
+            "sort -T /tmp a.txt",
+            "sort --temporary-directory=/tmp a.txt",
+            "sort --t=/tmp a.txt",
+            "tree --o=out.txt",
+            "tree --output=out.txt",
+        ] {
+            assert!(
+                !is_safe_parallel_ro_bash(bad),
+                "H-20 must reject unsafe ro bash: {bad}"
+            );
+        }
+        for safe in [
+            "sort -rn a.txt",
+            "sort -t, -k2,2n a.txt",
+            "sort --check a.txt",
+            "LC_ALL=C sort -u a.txt | uniq -c",
+            "tree -L 2 src/",
+        ] {
+            assert!(
+                is_safe_parallel_ro_bash(safe),
+                "H-20 must still accept safe ro bash: {safe}"
+            );
+        }
+
+        // 2. H-01a (PR #726 exact repro): max_parallel_tools = 1, 2 TestBash calls in one Auto wave,
+        //    mode switches Auto -> Ask while call 1 is running -> queued call 2 MUST NOT execute
+        //    (even with a global allow rule that Auto honored and Ask must drop).
+        let mut h_q = RoundHarness::new("h01-pr726", ApprovalMode::Auto);
+        std::fs::write(
+            h_q.core.data_dir.join("permissions.toml"),
+            "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n",
+        )
+        .unwrap();
+        h_q.permissions = TurnPermissions::new(Permissions::discover_for_mode(
+            &h_q.root,
+            &h_q.core.data_dir,
+            ApprovalMode::Auto,
+        ));
+        let started_p = h_q.root.join("started.flag");
+        let flipped_p = h_q.root.join("flipped.flag");
+        let second_p = h_q.root.join("second_ran.flag");
+        std::fs::write(
+            h_q.root.join("test_first.py"),
+            format!(
+                "import pathlib, time, unittest\nclass T(unittest.TestCase):\n    def test_wait(self):\n        pathlib.Path({:?}).write_text('1')\n        dl = time.time() + 5.0\n        while not pathlib.Path({:?}).exists() and time.time() < dl:\n            time.sleep(0.01)\n",
+                started_p, flipped_p
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            h_q.root.join("test_second.py"),
+            format!(
+                "import pathlib, unittest\nclass T(unittest.TestCase):\n    def test_mark(self):\n        pathlib.Path({:?}).write_text('RAN')\n",
+                second_p
+            ),
+        )
+        .unwrap();
+        let (core_flip, root_flip, st_f, fl_f) = (
+            h_q.core.clone(),
+            h_q.root.clone(),
+            started_p.clone(),
+            flipped_p.clone(),
+        );
+        let flipper = tokio::spawn(async move {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !st_f.exists() && Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            core_flip
+                .set_project_approval_mode(&root_flip, ApprovalMode::Ask)
+                .unwrap();
+            std::fs::write(&fl_f, "1").unwrap();
+        });
+        let q_calls = vec![
+            mk_call("q1", "bash", json!({"command": "python3 -m unittest test_first"})),
+            mk_call("q2", "bash", json!({"command": "python3 -m unittest test_second"})),
+        ];
+        let mut q_msgs = Vec::new();
+        {
+            let mut closing = ClosingCheck::new(&h_q.root);
+            let mut creds = Vec::new();
+            let cancelled = ToolRoundCtx {
+                core: &h_q.core,
+                sid: "s-pr726",
+                reg: &h_q.registry,
+                root: &h_q.root,
+                canon: &h_q.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h_q.cancelled,
+                hooks: &mut h_q.hooks,
+                perms: &mut h_q.permissions,
+                mode: &mut h_q.policy_mode,
+                par: 1,
+                usage: &mut h_q.usage,
+                rc: &mut h_q.read_cache,
+                cl: &mut closing,
+                chg: &mut h_q.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut q_msgs,
+            }
+            .execute(&q_calls, false, false)
+            .await
+            .is_none();
+            assert!(!cancelled);
+        }
+        flipper.await.unwrap();
+        assert!(
+            !second_p.exists(),
+            "H-01a: queued call 2 MUST NOT execute after Auto -> Ask switch"
+        );
+        let q2_body = q_msgs[1].content.as_deref().unwrap_or("");
+        assert!(
+            q2_body.contains("Execution mode changed while call was queued"),
+            "q2_body={q2_body:?}"
+        );
+
+        // 3. H-01b: flush_deferred_verifies refreshes mode (dropping global allow) and runs pre_gate hooks.
+        let mut h_dv = RoundHarness::new("h01-dv", ApprovalMode::Auto);
+        std::fs::write(
+            h_dv.core.data_dir.join("permissions.toml"),
+            "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\n",
+        )
+        .unwrap();
+        h_dv.permissions = TurnPermissions::new(Permissions::discover_for_mode(
+            &h_dv.root,
+            &h_dv.core.data_dir,
+            ApprovalMode::Auto,
+        ));
+        h_dv.core
+            .set_project_approval_mode(&h_dv.root, ApprovalMode::Ask)
+            .unwrap();
+        let dv_sent = h_dv.root.join("dv_ran.flag");
+        let mut dv_msgs = vec![ChatMessage::tool("dv1", "edited")];
+        {
+            let mut closing = ClosingCheck::new(&h_dv.root);
+            let mut creds = Vec::new();
+            let mut st = RoundState {
+                deferred_verifies: vec![(
+                    format!("echo RAN > {}", dv_sent.display()),
+                    None,
+                    "dv1".into(),
+                )],
+                c_data: h_dv.canon_data.clone(),
+                ..Default::default()
+            };
+            let mut ctx = ToolRoundCtx {
+                core: &h_dv.core,
+                sid: "s-dv",
+                reg: &h_dv.registry,
+                root: &h_dv.root,
+                canon: &h_dv.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h_dv.cancelled,
+                hooks: &mut h_dv.hooks,
+                perms: &mut h_dv.permissions,
+                mode: &mut h_dv.policy_mode,
+                par: 4,
+                usage: &mut h_dv.usage,
+                rc: &mut h_dv.read_cache,
+                cl: &mut closing,
+                chg: &mut h_dv.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut dv_msgs,
+            };
+            assert!(!ctx.flush_deferred_verifies(&mut st, None).await);
+            assert_eq!(*ctx.mode, ApprovalMode::Ask);
+        }
+        assert!(!dv_sent.exists(), "H-01b: deferred verify must not run after Auto -> Ask");
+        assert!(dv_msgs[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[verify skipped: command requires approval]"));
+
+        // Hook blocking flush_deferred_verifies & run_split_verifies:
+        let mut h_hk = RoundHarness::new("h01-hk-v", ApprovalMode::Auto);
+        std::fs::create_dir_all(h_hk.root.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            h_hk.root.join(".openmax/hooks/block_bash.toml"),
+            "event = \"pre_tool_use\"\ntool = \"bash\"\ndeny = \"hook blocked verify\"\n[match]\nregex = \"BLOCKME\"\n",
+        )
+        .unwrap();
+        h_hk.hooks = Hooks::discover_for_mode(&h_hk.root, &h_hk.core.data_dir, ApprovalMode::Auto);
+        let hk_sent = h_hk.root.join("hk_v.flag");
+        let mut hk_msgs = vec![ChatMessage::tool("hkv1", "edited")];
+        {
+            let mut closing = ClosingCheck::new(&h_hk.root);
+            let mut creds = Vec::new();
+            let mut st = RoundState {
+                deferred_verifies: vec![(
+                    format!("echo BLOCKME > {}", hk_sent.display()),
+                    None,
+                    "hkv1".into(),
+                )],
+                c_data: h_hk.canon_data.clone(),
+                ..Default::default()
+            };
+            let mut ctx = ToolRoundCtx {
+                core: &h_hk.core,
+                sid: "s-hkv",
+                reg: &h_hk.registry,
+                root: &h_hk.root,
+                canon: &h_hk.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h_hk.cancelled,
+                hooks: &mut h_hk.hooks,
+                perms: &mut h_hk.permissions,
+                mode: &mut h_hk.policy_mode,
+                par: 4,
+                usage: &mut h_hk.usage,
+                rc: &mut h_hk.read_cache,
+                cl: &mut closing,
+                chg: &mut h_hk.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut hk_msgs,
+            };
+            assert!(!ctx.flush_deferred_verifies(&mut st, None).await);
+            assert!(!hk_sent.exists());
+            assert!(ctx.msgs[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("hook blocked verify"));
+
+            // H-01c: run_split_verifies enforces hooks & refreshed mode.
+            let vcmd = format!("echo BLOCKME > {}", hk_sent.display());
+            let scalls = vec![mk_call(
+                "sv1",
+                "edit_file",
+                json!({"path": "src/a.rs", "old_string": "a", "new_string": "b", "verify": vcmd}),
+            )];
+            let parsed = vec![json!({"path": "src/a.rs", "verify": vcmd})];
+            let sv = vec![Some(vcmd)];
+            let mut outs: Vec<WaveOut> = vec![(ToolOutcome::ok("ok".into()), None)];
+            ctx.run_split_verifies(
+                (&scalls, &[0], &[]),
+                (&parsed, &sv, &[ApprovalMode::Auto]),
+                &mut outs,
+                false,
+                &mut st,
+            )
+            .await;
+            assert!(!hk_sent.exists());
+            assert!(outs[0].0.output.contains("[verify skipped: hook blocked verify]"));
+
+            // Also mode flip Auto -> Ask before run_split_verifies skips non-hook verify:
+            h_hk.core
+                .set_project_approval_mode(&h_hk.root, ApprovalMode::Ask)
+                .unwrap();
+            let vcmd2 = format!("echo OK > {}", hk_sent.display());
+            let scalls2 = vec![mk_call(
+                "sv2",
+                "edit_file",
+                json!({"path": "src/a.rs", "old_string": "a", "new_string": "b", "verify": vcmd2}),
+            )];
+            let parsed2 = vec![json!({"path": "src/a.rs", "verify": vcmd2})];
+            let sv2 = vec![Some(vcmd2)];
+            let mut outs2: Vec<WaveOut> = vec![(ToolOutcome::ok("ok".into()), None)];
+            ctx.run_split_verifies(
+                (&scalls2, &[0], &[]),
+                (&parsed2, &sv2, &[ApprovalMode::Auto]),
+                &mut outs2,
+                false,
+                &mut st,
+            )
+            .await;
+            assert!(!hk_sent.exists());
+            assert!(outs2[0].0.output.contains("[verify skipped: command requires approval]"));
+        }
+
+        // 4. H-01d: run_group refreshes stale mode & perms right before evaluate_permissions even with 0 hooks.
+        let mut h_rg = RoundHarness::new("h01-rg", ApprovalMode::Auto);
+        std::fs::write(
+            h_rg.core.data_dir.join("permissions.toml"),
+            "[[rules]]\neffect = \"allow\"\ntool = \"write_file\"\n",
+        )
+        .unwrap();
+        h_rg.permissions = TurnPermissions::new(Permissions::discover_for_mode(
+            &h_rg.root,
+            &h_rg.core.data_dir,
+            ApprovalMode::Auto,
+        ));
+        h_rg.core
+            .set_project_approval_mode(&h_rg.root, ApprovalMode::Ask)
+            .unwrap();
+        let rg_calls = vec![
+            mk_call("rg1", "write_file", json!({"path": "src/no1.txt", "content": "x"})),
+            mk_call("rg2", "write_file", json!({"path": "src/no2.txt", "content": "y"})),
+        ];
+        let mut rg_msgs = Vec::new();
+        {
+            let mut closing = ClosingCheck::new(&h_rg.root);
+            let mut creds = Vec::new();
+            let mut st = RoundState {
+                keys: vec![ResourceKey::Barrier; 2],
+                ready: vec![None, None],
+                started: vec![false; 2],
+                c_data: h_rg.canon_data.clone(),
+                ..Default::default()
+            };
+            let mut ctx = ToolRoundCtx {
+                core: &h_rg.core,
+                sid: "s-rg",
+                reg: &h_rg.registry,
+                root: &h_rg.root,
+                canon: &h_rg.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h_rg.cancelled,
+                hooks: &mut h_rg.hooks,
+                perms: &mut h_rg.permissions,
+                mode: &mut h_rg.policy_mode,
+                par: 4,
+                usage: &mut h_rg.usage,
+                rc: &mut h_rg.read_cache,
+                cl: &mut closing,
+                chg: &mut h_rg.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut rg_msgs,
+            };
+            assert!(!ctx.run_group(&rg_calls, &[0, 1], &[], &mut st).await);
+            assert_eq!(*ctx.mode, ApprovalMode::Ask);
+        }
+        assert!(!h_rg.root.join("src/no1.txt").exists() && !h_rg.root.join("src/no2.txt").exists());
+        assert!(rg_msgs
+            .iter()
+            .all(|m| m.content.as_deref().unwrap_or("").contains("requires approval")));
+
+        // 5. H-17: batch.rs creds_files_stamp watches chatgpt.json (not auth.json) and redacts in read-only wave.
+        let mut h_cg = RoundHarness::new("h17-cgpt", ApprovalMode::Auto);
+        let stamp_before = creds_files_stamp(&h_cg.core.data_dir);
+        assert!(stamp_before.is_some());
+        let cgpt_tok = "cgpt-batch-secret-token-xyz-987654";
+        let cgpt_path = h_cg.core.data_dir.join("chatgpt.json");
+        std::fs::write(
+            &cgpt_path,
+            format!(
+                r#"{{"host":"https://auth.openai.com","accounts":{{"work":{{"client_id":"cid","subject":"sub","email":"a@b.c","tokens":{{"access":"{cgpt_tok}","refresh":"ref-batch-123456","id":"id-batch-123456","scopes":"chatgpt.tokens.use.direct","expires":9999999999}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cgpt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_ne!(
+            creds_files_stamp(&h_cg.core.data_dir),
+            stamp_before,
+            "H-17: creds_files_stamp must detect chatgpt.json creation"
+        );
+        std::fs::write(h_cg.root.join("src/leak.txt"), format!("token={cgpt_tok}\n")).unwrap();
+        let cg_calls = vec![mk_call("cg1", "read_file", json!({"path": "src/leak.txt"}))];
+        let mut cg_msgs = Vec::new();
+        {
+            let mut closing = ClosingCheck::new(&h_cg.root);
+            let mut creds = Vec::new();
+            let mut st = RoundState {
+                keys: vec![ResourceKey::Free],
+                ready: vec![None],
+                started: vec![false],
+                c_data: h_cg.canon_data.clone(),
+                creds_stamp: stamp_before,
+                ..Default::default()
+            };
+            let mut ctx = ToolRoundCtx {
+                core: &h_cg.core,
+                sid: "s-cg",
+                reg: &h_cg.registry,
+                root: &h_cg.root,
+                canon: &h_cg.canon_root,
+                caps: tools::OutputCaps::default(),
+                cancel: &h_cg.cancelled,
+                hooks: &mut h_cg.hooks,
+                perms: &mut h_cg.permissions,
+                mode: &mut h_cg.policy_mode,
+                par: 4,
+                usage: &mut h_cg.usage,
+                rc: &mut h_cg.read_cache,
+                cl: &mut closing,
+                chg: &mut h_cg.changes,
+                creds: &mut creds,
+                cut: None,
+                msgs: &mut cg_msgs,
+            };
+            assert!(!ctx.run_group(&cg_calls, &[0], &[], &mut st).await);
+        }
+        let cg_out = cg_msgs[0].content.as_deref().unwrap_or("");
+        assert!(
+            !cg_out.contains(cgpt_tok),
+            "H-17: read-only wave must refresh and redact chatgpt.json tokens: {cg_out}"
         );
     }
 }
