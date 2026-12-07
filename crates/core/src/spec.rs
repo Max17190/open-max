@@ -143,7 +143,7 @@ Shape: `{"providers":{"<name>":{...}}}`. Fields: `base_url` (required; creds nev
 ```
 See `openmax --spec settings` and `openmax --check`."#;
 const SETTINGS: &str = r#"# Settings (`~/.openmax/settings.json`, read once at launch, exit 2 if malformed; `/reload` skips it; project trust in `trust.json`)
-Fields: `provider`, `base_url`, `api_key` (literal or `$ENV`/`OPENMAX_API_KEY`), `model`, `approval_mode` (`auto`|`ask`|`readonly`), `context_tokens`, `max_tokens` (4096), `temperature`, `reasoning_effort` (`none`|`minimal`|`low`|`medium`|`high`|`xhigh`|`max`), `max_output_bytes`, `image_input`, `image_bytes` (16 MiB), `compaction_tokens`, `compaction_keep_tokens`, `compaction_max_resets`, `max_agent_tokens`, `max_agent_iterations` (300), `max_parallel_tools` (1..32), `request_budget`, `request_budget_cycles`, `agents_md_bytes`.
+Fields: `provider`, `base_url`, `api_key` (literal or `$ENV`/`OPENMAX_API_KEY`), `model`, `approval_mode` (`auto`|`ask`|`readonly`), `context_tokens`, `max_tokens` (4096), `temperature`, `reasoning_effort` (`none`|`minimal`|`low`|`medium`|`high`|`xhigh`|`max`), `max_output_bytes`, `image_input`, `image_bytes` (16 MiB), `compaction_tokens`, `compaction_keep_tokens`, `compaction_max_resets`, `max_agent_tokens`, `max_agent_iterations` (600), `max_parallel_tools` (1..32), `request_budget`, `request_budget_cycles`, `agents_md_bytes`.
 ```json
 {"provider":"xai","base_url":"https://api.x.ai/v1","api_key":"$XAI_API_KEY","model":"grok-4.5","approval_mode":"ask","context_tokens":131072,"max_tokens":4096}
 ```

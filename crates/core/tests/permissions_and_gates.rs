@@ -198,6 +198,7 @@ mod gate_repair {
             chat_call("script", "write_file", json!({ "path": "scripts/guard.sh", "content": script })),
             chat_call("interpreter", "write_file", json!({ "path": ".openmax/hooks/guard.toml", "content": "event = \"pre_tool_use\"\ncommand = \"sh\"\nargs = [\"./scripts/guard.sh\"]\n" })),
             chat_text("repaired"),
+            chat_text("repaired confirmed"),
             chat_call("guarded", "bash", json!({ "command": "echo hi" })),
             chat_text("done"),
         ])

@@ -2648,13 +2648,14 @@ mod tests {
             cut.clone(),
             ok2,
             STOP_SSE.into(),
+            STOP_SSE.into(),
         ])
         .await;
         assert_eq!(
             (stop1.as_str(), lim1.as_slice()),
             (
                 "stop",
-                &[131072, 131072, 131072, 131072, 131072, 131072][..]
+                &[131072, 131072, 131072, 131072, 131072, 131072, 131072][..]
             )
         );
         let (stop2, lim2) = run_ladder(vec![cut.clone()]).await;
