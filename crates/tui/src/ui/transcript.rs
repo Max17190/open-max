@@ -672,69 +672,123 @@ impl Transcript {
     /// line that counts them, and hides the rows. A run is `RUN_MIN` or more tool rows with
     /// nothing between them; a file change is not one of them and stays in sight. The rows stay
     /// in the transcript, so they are found, copied and exported as before, and the line opens
-    /// and closes them. A run that holds the selection is left as it is.
+    /// and closes them. A row that holds the selection is left as it is, and so are those after it.
     pub fn fold_runs(&mut self) {
-        let from = self.fold_from.min(self.blocks.len());
-        let (mut runs, mut at) = (Vec::new(), from);
-        while at < self.blocks.len() {
-            let end = at + self.blocks[at..].iter().take_while(|b| b.folds()).count();
-            if end == at {
+        self.fold(0);
+    }
+
+    /// The same while a turn runs: the run at the end of the transcript, which may still grow,
+    /// keeps its latest `keep` rows in sight, and a later call folds the rows that follow.
+    pub fn fold_runs_behind(&mut self, keep: usize) {
+        self.fold(keep);
+    }
+
+    fn fold(&mut self, keep: usize) {
+        let (from, len) = (self.fold_from.min(self.blocks.len()), self.blocks.len());
+        // The runs to fold under a new line, the lines that take more rows under them, and where
+        // the run at the end starts once the new lines are in.
+        let (mut runs, mut grown, mut tail, mut at) = (Vec::new(), Vec::new(), None, from);
+        while at < len {
+            let head = (self.blocks[at].run > 0).then_some(at);
+            let have = head.map_or(at, |h| h + 1 + self.blocks[h].run);
+            let end = have + self.blocks[have..].iter().take_while(|b| b.folds()).count();
+            if head.is_none() && end == at {
                 at += 1;
                 continue;
             }
-            let floor = at.checked_sub(1).map_or(0, |b| self.blocks[b].id + 1);
-            let busy = (at..end).any(|bi| self.selected == Some(bi) || self.selection_touches(bi));
-            if end - at >= RUN_MIN && self.blocks[at].id > floor && !busy {
-                let failed = self.blocks[at..end].iter().filter(|b| b.failed).count();
-                runs.push((at, end, failed));
+            let last = end == len;
+            let upto = if last { end.saturating_sub(keep).max(have) } else { end };
+            let busy = |bi: &usize| self.selected == Some(*bi) || self.selection_touches(*bi);
+            if last {
+                tail = Some(at + runs.len());
+            }
+            if let Some(head) = head {
+                let upto = (have..upto).find(busy).unwrap_or(upto);
+                if upto > have {
+                    grown.push((head, upto));
+                }
+            } else {
+                let floor = at.checked_sub(1).map_or(0, |b| self.blocks[b].id + 1);
+                if upto - at >= RUN_MIN && self.blocks[at].id > floor && !(at..upto).any(|bi| busy(&bi)) {
+                    let failed = self.blocks[at..upto].iter().filter(|b| b.failed).count();
+                    runs.push((at, upto, failed));
+                }
             }
             at = end;
         }
-        self.fold_from = self.blocks.len() + runs.len();
-        let Some(&(first, ..)) = runs.first() else {
-            return;
-        };
+        self.fold_from = tail.filter(|_| keep > 0).unwrap_or(len + runs.len());
         let held = self.held_block().map(|(bi, _)| bi);
-        let moved = |bi: usize| bi + runs.partition_point(|r| r.0 <= bi);
-        let (mut rows, mut below, mut next) = (0_isize, 0_isize, 0);
-        let tail = self.blocks.split_off(first);
-        for (bi, mut b) in (first..).zip(tail) {
-            let after = held.is_some_and(|h| bi >= h);
-            if runs.get(next).is_some_and(|r| r.0 == bi) {
-                let (_, end, failed) = runs[next];
-                let mut head = Block::new(BlockKind::System, vec![run_line(end - bi, failed, false)]);
-                (head.id, head.run) = (b.id - 1, end - bi);
-                head.height = head.measure(self.width);
-                rows += head.height as isize;
-                below += head.height as isize * isize::from(after);
-                self.blocks.push(head);
+        let mut below = 0_isize;
+        for &(head, upto) in &grown {
+            let open = !self.blocks[head + 1].hidden;
+            for bi in head + 1 + self.blocks[head].run..upto {
+                if !open {
+                    below -= self.blocks[bi].height as isize * isize::from(held.is_some_and(|h| bi >= h));
+                    self.blocks[bi].hidden = true;
+                    self.set_height(bi, 0);
+                }
             }
-            if runs.get(next).is_some_and(|r| (r.0..r.1).contains(&bi)) {
-                rows -= b.height as isize;
-                below -= b.height as isize * isize::from(after);
-                (b.hidden, b.height) = (true, 0);
-                next += usize::from(bi + 1 == runs[next].1);
+            let failed = self.blocks[head + 1..upto].iter().filter(|b| b.failed).count();
+            let b = &mut self.blocks[head];
+            b.run = upto - head - 1;
+            b.raw = vec![run_line(b.run, failed, open)];
+            self.head_changed(head);
+            let (before, height) = (self.blocks[head].height, self.blocks[head].measure(self.width));
+            self.set_height(head, height);
+            below += (height as isize - before as isize) * isize::from(held.is_some_and(|h| head >= h));
+        }
+        if let Some(&(first, ..)) = runs.first() {
+            let moved = |bi: usize| bi + runs.partition_point(|r| r.0 <= bi);
+            let (mut rows, mut next) = (0_isize, 0);
+            let tail = self.blocks.split_off(first);
+            for (bi, mut b) in (first..).zip(tail) {
+                let after = held.is_some_and(|h| bi >= h);
+                if runs.get(next).is_some_and(|r| r.0 == bi) {
+                    let (_, end, failed) = runs[next];
+                    let mut head = Block::new(BlockKind::System, vec![run_line(end - bi, failed, false)]);
+                    (head.id, head.run) = (b.id - 1, end - bi);
+                    head.height = head.measure(self.width);
+                    rows += head.height as isize;
+                    below += head.height as isize * isize::from(after);
+                    self.blocks.push(head);
+                }
+                if runs.get(next).is_some_and(|r| (r.0..r.1).contains(&bi)) {
+                    rows -= b.height as isize;
+                    below -= b.height as isize * isize::from(after);
+                    (b.hidden, b.height) = (true, 0);
+                    next += usize::from(bi + 1 == runs[next].1);
+                }
+                self.blocks.push(b);
             }
-            self.blocks.push(b);
+            self.total = self.total.saturating_add_signed(rows);
+            self.index.0.truncate(first);
+            for b in &self.blocks[first..] {
+                self.index.push(b.height);
+            }
+            self.users.iter_mut().for_each(|u| *u = moved(*u));
+            self.selected = self.selected.map(moved);
+            self.start_at_block = self.start_at_block.map(moved);
+            self.text_selection = self.text_selection.map(|s| {
+                s.map(|p| TextPoint {
+                    block: moved(p.block),
+                    ..p
+                })
+            });
+            self.finds.clear();
         }
-        self.total = self.total.saturating_add_signed(rows);
-        self.index.0.truncate(first);
-        for b in &self.blocks[first..] {
-            self.index.push(b.height);
-        }
-        self.users.iter_mut().for_each(|u| *u = moved(*u));
-        self.selected = self.selected.map(moved);
-        self.start_at_block = self.start_at_block.map(moved);
-        self.text_selection = self.text_selection.map(|s| {
-            s.map(|p| TextPoint {
-                block: moved(p.block),
-                ..p
-            })
-        });
-        self.finds.clear();
         if self.offset > 0 {
             self.offset = self.offset.saturating_add_signed(below);
         }
+    }
+
+    /// Drops what was drawn of the line that counts a run, after its words changed.
+    fn head_changed(&mut self, head: usize) {
+        let b = &mut self.blocks[head];
+        self.wrapped_rows -= b.rows_held();
+        b.invalidate();
+        b.selectable = None;
+        let id = b.id;
+        self.wraps.retain(|&w| w != id);
     }
 
     /// Leaves the tool rows pushed so far as they are: a later `fold_runs` starts after them.
@@ -758,13 +812,8 @@ impl Transcript {
         if (head..=head + run).any(|bi| self.selection_touches(bi)) {
             self.clear_text_selection();
         }
-        let b = &mut self.blocks[head];
-        b.raw[0].spans[0].content = RUN_MARK[usize::from(open)].into();
-        self.wrapped_rows -= b.rows_held();
-        b.invalidate();
-        b.selectable = None;
-        let id = b.id;
-        self.wraps.retain(|&w| w != id);
+        self.blocks[head].raw[0].spans[0].content = RUN_MARK[usize::from(open)].into();
+        self.head_changed(head);
         // The line stays where it is on the screen and its rows open and close below it. Where
         // the rows it opens would run off the bottom, the view follows them down as far as it can
         // with the line still in it.
@@ -3030,6 +3079,65 @@ mod tests {
             assert_eq!(view(&mut t), reading, "scrolled up {back}");
         }
 
+        // While a turn runs, the run at the end folds behind its latest row: the line takes each
+        // row that a newer one follows, and a run that something follows folds whole.
+        let (mut t, mut plain) = (tr(40), tr(40));
+        t.push_user(lv("go"));
+        plain.push_user(lv("go"));
+        let step = |t: &mut Transcript, plain: &mut Transcript, n: usize| {
+            call(t, n, n != 1);
+            call(plain, n, n != 1);
+            t.fold_runs_behind(1);
+        };
+        for n in 0..3 { step(&mut t, &mut plain, n); }
+        assert_eq!(shown(&mut t).iter().filter(|r| r.contains("Shell")).count(), 3);
+        step(&mut t, &mut plain, 3);
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 3 tool calls · 1 failed", "✓ Shell echo 3"]);
+        step(&mut t, &mut plain, 4);
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 4 tool calls · 1 failed", "✓ Shell echo 4"]);
+        // A run opened by hand takes the rows in the open, and hides them with the rest.
+        let head = t.find_matches("tool calls")[0];
+        t.select_block(head);
+        assert!(t.toggle_fold_selected());
+        t.clear_selection();
+        step(&mut t, &mut plain, 5);
+        let open = shown(&mut t);
+        assert!(open.contains(&"▾ 5 tool calls · 1 failed".into()) && open.contains(&"✓ Shell echo 4".into()) && open.contains(&"✓ Shell echo 5".into()), "{open:?}");
+        t.select_block(head);
+        assert!(t.toggle_fold_selected());
+        t.clear_selection();
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 5 tool calls · 1 failed", "✓ Shell echo 5"]);
+        t.push_assistant(lv("words"));
+        plain.push_assistant(lv("words"));
+        for n in 6..9 { step(&mut t, &mut plain, n); }
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 6 tool calls · 1 failed", "words", "✓ Shell echo 6", "✓ Shell echo 7", "✓ Shell echo 8"]);
+        // The turn ends: what is left of its runs folds, and the transcript holds every row.
+        t.fold_runs();
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 6 tool calls · 1 failed", "words", "▸ 3 tool calls"]);
+        assert_eq!(t.export_text(), plain.export_text());
+        assert!(t.blocks.windows(2).all(|w| w[0].id < w[1].id));
+        // A reader who has scrolled up keeps their rows while the run below them grows.
+        let mut t = tr(40);
+        for n in 0..12 { t.push_assistant(lv(&format!("before {n}"))); }
+        for n in 0..4 { call(&mut t, n, true); }
+        t.fold_runs_behind(1);
+        t.wrap_all();
+        t.settle_view(6, 0);
+        t.scroll_up(4);
+        t.settle_view(6, 0);
+        let view = |t: &mut Transcript| {
+            let (from, to) = t.window_rows(0, 0).unwrap();
+            text(&t.lines())[from..to].to_vec()
+        };
+        let reading = view(&mut t);
+        assert!(reading.iter().any(|r| r.starts_with("before")), "{reading:?}");
+        for n in 4..8 {
+            call(&mut t, n, true);
+            t.fold_runs_behind(1);
+            t.settle_view(6, 0);
+            assert_eq!(view(&mut t), reading, "after call {n}");
+        }
+
         // The last call of a folded run failed: asked for, its output is shown, not hidden.
         let mut t = tr(40);
         for n in 0..4 { call(&mut t, n, n != 3); }
@@ -3083,7 +3191,7 @@ mod tests {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let (mut t, mut plain) = (tr(30), tr(30));
             for step in 0..120 {
-                match rng.below(24) {
+                match rng.below(26) {
                     0 => { t.push_user(lv(&format!("ask {step}"))); plain.push_user(lv(&format!("ask {step}"))); }
                     1 => { t.push_assistant(lv(&format!("say {step} in words that wrap past thirty columns"))); plain.push_assistant(lv(&format!("say {step} in words that wrap past thirty columns"))); }
                     2 => { edit(&mut t, &format!("f{step}.rs")); edit(&mut plain, &format!("f{step}.rs")); }
@@ -3101,6 +3209,7 @@ mod tests {
                     8 => { let w = [20, 30, 55][rng.below(3)]; t.set_width(w); plain.set_width(w); }
                     9 => { if rng.below(4) == 0 { assert_eq!(t.pop_last_user(), plain.pop_last_user()); } }
                     10 => { t.clear_selection(); t.follow(); }
+                    11 | 12 => t.fold_runs_behind(rng.below(3)),
                     _ => { let ok = rng.below(5) > 0; call(&mut t, step, ok); call(&mut plain, step, ok); }
                 }
                 let _ = t.lines();
