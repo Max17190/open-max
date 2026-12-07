@@ -859,6 +859,7 @@ impl App {
                 _ => {}
             }
         }
+        self.transcript.fold_runs();
         self.note("continuing previous session");
     }
     fn reset_for_new_session(&mut self) -> bool {
@@ -3030,6 +3031,19 @@ impl App {
                     }
                     other => Some(format!("stopped: {other}")),
                 };
+                // A turn that ended as it meant to folds its runs of tool rows; one that was stopped
+                // keeps them in sight, where they say how far it got.
+                if matches!(stop_reason.as_str(), "stop" | "tool_calls") {
+                    self.transcript.fold_runs();
+                    // A fold moves the blocks after it, so an open find takes its match from where
+                    // the transcript now holds it.
+                    if let (Some((_, sel, ms)), Some(at)) = (&mut self.scroll_search, self.transcript.selected()) {
+                        if let Some(m) = ms.get_mut(*sel) { *m = at; }
+                    }
+                    self.refilter_scroll_search(true);
+                } else {
+                    self.transcript.keep_runs();
+                }
                 if let Some(n) = note { self.note(&n); }
                 if !self.queued.is_empty() {
                     let abort = matches!(stop_reason.as_str(), "cancelled" | "error" | "blocked" | "truncated" | "empty");
@@ -4804,6 +4818,14 @@ mod tests {
         a2.replay(&meta.id);
         let text = btxt(&render_app(&mut a2, 100, 40));
         assert!(text.contains("first note") && text.contains("ask mode · a call that changes something") && !text.contains("execution policy"), "{text}");
+        // Resumed, a run of three tool rows or more is folded under one line; the file change after it
+        // and the two rows that follow stay in sight.
+        assert!(text.contains("▸ 3 tool calls · 1 failed") && !text.contains("CHANGELOG.md") && text.contains("./refused.sh"), "{text}");
+        let line = a2.transcript.find_matches("3 tool calls");
+        a2.transcript.select_find_match(line[0]);
+        assert!(a2.transcript.toggle_fold_selected());
+        let text = btxt(&render_app(&mut a2, 100, 40));
+        assert!(text.contains("▾ 3 tool calls · 1 failed"), "{text}");
         assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
         assert!(text.contains("approval timed out") && !text.contains("timed out with no response") && !text.contains("probe continues"));
         // A declined call is saved after `Error: `: resumed, its row says the same word as when it was live.
@@ -4815,6 +4837,19 @@ mod tests {
         assert!(fs::read_to_string(a2.project.join("out.md"))
             .unwrap()
             .contains("probe continues"));
+
+        // A turn that was stopped keeps its tool rows in sight; one that ends as it meant to folds them.
+        let (mut a4, d4) = app_fixture();
+        for (turn, stop) in ["cancelled", "stop"].into_iter().enumerate() {
+            for n in 0..3 {
+                let row = crate::ui::tool_card::tool_block("bash", &format!("./step-{turn}-{n}.sh"), true, "", None);
+                a4.transcript.push_tool(row, String::new(), true);
+            }
+            a4.on_agent_event(AgentEvent::Done { stop_reason: stop.into() });
+        }
+        let text = btxt(&render_app(&mut a4, 100, 40));
+        assert!(text.contains("./step-0-2.sh") && text.contains("▸ 3 tool calls") && !text.contains("./step-1-0.sh"), "{text}");
+        drop(d4);
 
         let (mut a3, d3) = app_fixture();
         a3.core.settings.lock().unwrap().model = "p/m".into();

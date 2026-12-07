@@ -12,6 +12,7 @@ Run `openmax` inside your project directory (`openmax "prompt"` sends an initial
 | **Ctrl+C** · **y** (transcript) | Copy selection; without selection, **Ctrl+C** clears idle prompt (2x quits) or cancels turn |
 | Click in prompt · Wheel | Place cursor in wrapped draft · scroll transcript (or draft over prompt) |
 | **Shift+Tab** | Step reasoning effort up for this session only (unsaved; first press = `high`; wraps to default); the status line shows the level; in pickers, previous row |
+| **Tab** · **↑**/**↓** · **Enter** (transcript) | Move between the prompt and the transcript · select a block · fold or open it |
 | **Esc** | Clear selection -> close menu -> cancel turn -> return to composer |
 | **Ctrl+R** | Search per-project prompt history |
 | Approval card | **y** allow once; **n**/**Esc** deny; **a** then **y** confirm `auto` for project (300 ms display/key guard, 400 ms click guard, ignores key-repeat; other typing/paste stays in prompt) |
@@ -114,4 +115,5 @@ openmax --subagent "summarize the failing tests" --readonly --effort low
 - Paints the first frame before reading trust/settings/session; shows `READY` only when model config resolves (otherwise setup hint/error).
 - Uses terminal scroll regions (`DECSTBM`/`SU`/`SD`) to cut scrolling bytes; disable with `OPENMAX_NO_SCROLL_REGION=1`.
 - Uses terminal native foreground/background + color 8 for secondary chrome (no theme setting).
+- Tool rows: while a turn runs, each call has its own row. When the turn ends as it meant to, three or more tool rows in a row fold under one line (`▸ 4 tool calls`, with a count of any that failed); a file change keeps its own row, and so do the rows of a turn that is cancelled or hits an error while you watch. A resumed session folds every such run in it. Select the line in the transcript and press **Enter** to open or close its rows. Find, `/copy`, `/export` and `/diff` read folded rows as before, and a match inside a folded run opens it.
 - Live cues: dim progress row under running `bash` calls (line count + last line); 15 s silence timer on stalled model responses; status bar shows keys/hints (left) and model/effort, context usage, cache share (at >= 100 cols), and mode (right).

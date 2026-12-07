@@ -1461,6 +1461,69 @@ fn auto_mode_shows_tool_commands_and_diff_review() {
 }
 
 #[test]
+fn a_finished_turn_folds_its_runs_of_tool_rows_under_a_line_that_opens_them() {
+    let shell = |n: usize| json_call(&format!("c{n}"), "bash", json!({"command": format!("echo step-{n}")}));
+    let write = json_call("w", "write_file", json!({"path":"notes.md","content":"first\n"}));
+    let calls: Vec<String> = (0..4).map(shell).chain([write]).chain((4..7).map(shell)).collect();
+    // The harness asks a turn that edited a file to check its work before it ends, so the reply
+    // that ends this one is its second.
+    let (done, checked) = (said("all done"), said("checked it"));
+    let replies: Vec<(&str, &str)> = calls.iter().chain([&done, &checked]).map(|r| ("200 OK", r.as_str())).collect();
+    let srv = Server::json(&replies);
+    let mut s = Session::spawn("fold-runs", 100, 40, Some(&srv.url));
+    s.boot();
+    s.write(b"do the steps\r");
+    // While the turn runs its rows are in sight; when it ends, each run is one line and the file
+    // change between them is still there.
+    let shown = s.screen_when(20, |t| t.contains("checked it") && t.contains("▸ 3 tool calls"));
+    assert!(shown.contains("▸ 4 tool calls") && shown.contains("notes.md") && !shown.contains("echo step-"), "{shown}");
+    let (first, edit, second) = (shown.find("▸ 4 tool calls").unwrap(), shown.find("notes.md").unwrap(), shown.find("▸ 3 tool calls").unwrap());
+    assert!(first < edit && edit < second && second < shown.find("all done").unwrap(), "{shown}");
+
+    // From the scrollback, the line that counts a run opens its rows and closes them.
+    s.write(b"\t");
+    s.write(b"kkk");
+    s.write(b"\r");
+    let shown = s.screen_when(10, |t| t.contains("▾ 3 tool calls") && t.contains("echo step-6"));
+    assert!(shown.contains("echo step-4") && !shown.contains("echo step-3") && shown.contains("▸ 4 tool calls"), "{shown}");
+    s.write(b"\r");
+    let shown = s.screen_when(10, |t| t.contains("▸ 3 tool calls") && !t.contains("echo step-"));
+    assert!(shown.contains("checked it"), "{shown}");
+
+    // A row inside a closed run is still found, and finding it opens the run.
+    s.write(b"\x06");
+    s.write(b"step-1");
+    let shown = s.screen_when(10, |t| t.contains("▾ 4 tool calls") && t.contains("echo step-1"));
+    assert!(shown.contains("▸ 3 tool calls"), "{shown}");
+    s.quit();
+
+    // A run longer than the screen: opened, it is in view from its line down, and the output of
+    // its last call, asked for while the run is folded, is brought into view.
+    let many: Vec<Value> = (0..30)
+        .map(|n| json!({"id": format!("m{n}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": format!("echo long-{n:02}")}).to_string()}}))
+        .collect();
+    let many = json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":many}}]}).to_string();
+    let done = said("the long run is over");
+    let srv = Server::json(&[("200 OK", many.as_str()), ("200 OK", done.as_str())]);
+    let mut s = Session::spawn("fold-long", 100, 30, Some(&srv.url));
+    s.boot();
+    s.write(b"run them\r");
+    s.screen_when(30, |t| t.contains("the long run is over") && t.contains("▸ 30 tool calls"));
+    s.write(b"\t");
+    s.write(b"k");
+    s.write(b"\r");
+    let shown = s.screen_when(10, |t| t.contains("▾ 30 tool calls") && t.contains("echo long-00"));
+    assert!(!shown.contains("echo long-29") && !shown.contains("the long run is over"), "{shown}");
+    s.write(b"\r");
+    s.screen_when(10, |t| t.contains("▸ 30 tool calls") && !t.contains("echo long-"));
+    s.write(b"\x1b");
+    s.write(b"\x0f");
+    let shown = s.screen_when(10, |t| t.contains("echo long-29") && t.contains("  long-29"));
+    assert!(!shown.contains("echo long-00"), "{shown}");
+    s.quit();
+}
+
+#[test]
 fn gate_command_verifies_refuses_and_removes() {
     let fix = json_call(
         "c1",
