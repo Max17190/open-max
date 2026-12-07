@@ -76,6 +76,8 @@ enum Presence {
     NeedsApproval,
 }
 
+/// How many of the latest finished tool rows a running turn keeps in sight in a run that folds.
+const LIVE_ROWS: usize = 1;
 /// One report in the Program Status Protocol (OSC 7501): what this program is doing, under the
 /// name a terminal that shows many programs at once knows it by. The title says the same in
 /// words for a person; this says it in a form the terminal does not have to guess from.
@@ -2894,6 +2896,11 @@ impl App {
                     said => said.to_owned(),
                 };
                 self.push_tool(card, output, diff, (ok, true));
+                // While the turn runs, the rows behind the latest fold as they pile up. A reader
+                // in the transcript keeps the rows as they are until they are back at its end.
+                if self.transcript.offset() == 0 && self.transcript.selected().is_none() && self.scroll_search.is_none() {
+                    self.transcript.fold_runs_behind(LIVE_ROWS);
+                }
                 let a = &mut self.aux;
                 a.running_tool = a.active_tools.last().and_then(|k| a.tool_meta.get(k)).map(|m| (m.name.clone(), m.summary.clone()));
                 if a.running_tool.is_none() || a.tool_progress.as_ref().is_some_and(|(k, ..)| *k == id) { a.tool_progress = None; }
@@ -3043,8 +3050,8 @@ impl App {
                     }
                     other => Some(format!("stopped: {other}")),
                 };
-                // A turn that ended as it meant to folds its runs of tool rows; one that was stopped
-                // keeps them in sight, where they say how far it got.
+                // A turn that ended as it meant to folds the rest of its runs of tool rows; one that
+                // was stopped keeps its latest in sight, where they say how far it got.
                 if matches!(stop_reason.as_str(), "stop" | "tool_calls") {
                     self.transcript.fold_runs();
                     // A fold moves the blocks after it, so an open find takes its match from where
