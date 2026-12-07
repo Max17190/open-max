@@ -247,11 +247,22 @@ async fn turn_events_live_tail_and_diff_precedence() {
     let p = super::project_label(&app.project);
     app.on_focus_change(false);
     app.on_agent_event(approval("ap2"));
-    assert_eq!(w.take(), format!("\x1b]0;{p} · openmax · needs approval\x07\x07"));
+    // Each change of what the session is doing is said twice: in the title for a person, and
+    // as a status report for a terminal that tracks its programs.
+    assert_eq!(w.take(), format!("\x1b]0;{p} · openmax · needs approval\x07\x1b]7501;state=blocked:kind=permission:app=openmax\x07\x07"));
     app.on_agent_event(AgentEvent::ApprovalSettled { approval_id: "ap2".into(), outcome: "ok".into() });
-    assert_eq!(w.take(), format!("\x1b]0;{p} · openmax · working\x07"));
+    assert_eq!(w.take(), format!("\x1b]0;{p} · openmax · working\x07\x1b]7501;state=working:app=openmax\x07"));
+    // A turn that ends while the terminal is out of focus is reported as done, and as idle once
+    // the reader is back: once, and not when they come back to a turn they watched end.
     app.on_agent_event(AgentEvent::Done { stop_reason: "stop".into() });
-    assert!(w.take().contains("\x1b]9;"));
+    let ended = w.take();
+    assert!(ended.contains("\x1b]9;") && ended.ends_with("\x1b]7501;state=done:app=openmax\x07"), "{ended:?}");
+    assert!(ended.find("state=idle").is_some_and(|idle| idle < ended.find("state=done").unwrap()), "{ended:?}");
+    app.on_focus_change(true);
+    assert_eq!(w.take(), "\x1b]7501;state=idle:app=openmax\x07");
+    app.on_focus_change(false);
+    app.on_focus_change(true);
+    assert_eq!(w.take(), "");
 
     let fin = |a: &mut App, id: &str, name: &str, d: Option<(&str, &str, usize, usize)>, out: &str| {
         let args = serde_json::json!({});

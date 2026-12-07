@@ -76,6 +76,12 @@ enum Presence {
     NeedsApproval,
 }
 
+/// One report in the Program Status Protocol (OSC 7501): what this program is doing, under the
+/// name a terminal that shows many programs at once knows it by. The title says the same in
+/// words for a person; this says it in a form the terminal does not have to guess from.
+pub(crate) fn status_report(state: &str) -> String {
+    format!("\x1b]7501;state={state}:app=openmax\x07")
+}
 const HINT_LOGIN: &str = "no model connected: type /login to connect a provider";
 const NO_MODELS: &str = "no configured models; use /login to connect a provider";
 const WHY_FIRST: &str = "Open Max needs a model to work with. Choose how to connect.";
@@ -370,6 +376,8 @@ struct ChromeCache {
     start_seq: u64,
     deleted_while_starting: Vec<String>,
     term_focus: Option<bool>,
+    /// A turn ended while the terminal was not in focus, and the terminal was told so.
+    done_unseen: bool,
     effort_stepped: Option<&'static str>,
 }
 pub struct App {
@@ -1095,6 +1103,10 @@ impl App {
     }
     fn on_focus_change(&mut self, gained: bool) {
         self.chrome.term_focus = Some(gained);
+        // Back at the terminal, the reader has seen the turn that ended while they were away.
+        if gained && std::mem::take(&mut self.chrome.done_unseen) && self.chrome.presence == Presence::Idle {
+            self.write_term(&status_report("idle"));
+        }
     }
     async fn on_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         use KeyCode::*;
@@ -3078,20 +3090,24 @@ impl App {
             && self.chrome.term_focus == Some(false)
         {
             self.write_term(&format!(
-                "\x1b]9;{} · turn complete\x07\x07",
-                project_label(&self.project)
+                "\x1b]9;{} · turn complete\x07\x07{}",
+                project_label(&self.project),
+                status_report("done")
             ));
+            self.chrome.done_unseen = true;
         }
     }
     fn emit_presence_title(&mut self) {
-        let (sfx, bell) = match self.chrome.presence {
-            Presence::Idle => ("", ""),
-            Presence::Working => (" · working", ""),
-            Presence::NeedsApproval => (" · needs approval", "\x07"),
+        let (sfx, bell, state) = match self.chrome.presence {
+            Presence::Idle => ("", "", "idle"),
+            Presence::Working => (" · working", "", "working"),
+            Presence::NeedsApproval => (" · needs approval", "\x07", "blocked:kind=permission"),
         };
+        self.chrome.done_unseen = false;
         self.write_term(&format!(
-            "\x1b]0;{} · openmax{sfx}\x07{bell}",
-            project_label(&self.project)
+            "\x1b]0;{} · openmax{sfx}\x07{}{bell}",
+            project_label(&self.project),
+            status_report(state)
         ));
     }
     fn write_term(&mut self, seq: &str) {
