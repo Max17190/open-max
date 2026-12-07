@@ -10,9 +10,7 @@ use crate::tools;
 use crate::transcript::save_messages;
 use crate::types::{estimate_tokens, AgentEvent as Ev, ChatMessage};
 pub(crate) use crate::util::{git_cmd, truncate_bytes as take_note_bytes};
-use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::Hash;
@@ -50,8 +48,8 @@ pub(crate) const MAX_AUTO_FOLDS: u32 = 10;
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
 pub(crate) const KEEP_RECENT_TOKENS: usize = 20_000;
 pub const IMAGE_BYTES: usize = 16 << 20;
-const MAX_SESSION_IMAGES: usize = 40;
-const MAX_SESSION_IMAGES_KEEP: usize = 12;
+const MAX_SESSION_IMAGES: usize = 18;
+const MAX_SESSION_IMAGES_KEEP: usize = 8;
 const PROJECTION_TIMEOUT: Duration = Duration::from_millis(400);
 pub(crate) const MAX_MILESTONE_BYTES: usize = 14_336;
 const MAX_EPOCH_SUMMARY_BYTES: usize = 6_500;
@@ -61,12 +59,8 @@ const MAX_SUMMARY_BYTES: usize = 4_000;
 const COMPACTION_TOKENS_FLOOR: usize = 20_000;
 const COMPACTION_KEEP_FLOOR: usize = 4_000;
 const MAX_TOKEN_FACTOR: f64 = 4.0;
-const EM_PRUNE_STEPS: [(usize, usize); 4] = [
-    (4, EPOCH_KEEP_MIN_TOKENS),
-    (2, EPOCH_KEEP_MIN_TOKENS),
-    (2, 0),
-    (1, 0),
-];
+const EM_PRUNE_STEPS: [(usize, usize); 4] =
+    [(4, EPOCH_KEEP_MIN_TOKENS), (2, EPOCH_KEEP_MIN_TOKENS), (2, 0), (1, 0)];
 pub(crate) const NOTES_ASK: &str = "[context note: everything above this message except the original request and the newest exchanges is about to be removed from the conversation to keep requests small. The newest exchanges stay as they are and every edit you made stays on disk, so write the notes you will continue from with only what neither of them shows. Reply with the notes alone: plain text, no tool call (a call in this reply does not run), dense and concise (anything past the byte cap is cut off and lost). Use five labeled sections. Goal & Constraints: exact task requirements and any later user instructions. Progress: Done / In Progress / Blocked with exact failing tests, verification commands, and verbatim errors. Decisions & Failed Approaches: key choices made and dead ends not to repeat. Codebase & Paths: exact file paths, modified symbols, line ranges, signatures, numbers, offsets, and invariants needed so you do not re-read them. Next Steps: exact remaining actions in priority order. Copy paths, line anchors, numbers, commands, and error text verbatim. If a context note appears above, carry forward what still holds.]";
 const NOTES_ONLY: &str = "[Your reply made a tool call, which did not run: no tool runs for this reply. Reply with the notes alone, in plain text.]";
 type Msg = ChatMessage;
@@ -99,8 +93,12 @@ fn prompts_bytes(ps: &[String]) -> usize {
 fn redact(core: &Core, s: &str) -> String {
     core.redactor().redact(s).into_owned()
 }
-fn parse_arg(s: &str) -> Opt<BorrowedArg<'_>> {
+fn parse_json(s: &str) -> Opt<Value> {
     serde_json::from_str(s).ok()
+}
+fn target_paths(raw: &str, read: bool) -> Vec<String> {
+    let f = [tools::edit_target_paths, tools::read_target_paths][usize::from(read)];
+    parse_json(raw).map_or_else(Vec::new, |v| f(&v))
 }
 fn first_line(s: &str) -> Opt<&str> {
     s.lines().map(str::trim).find(|l| !l.is_empty())
@@ -112,16 +110,14 @@ pub(crate) fn has_reasoning(m: &Msg) -> bool {
     m.reasoning_content.is_some() || m.reasoning.is_some() || m.reasoning_details.is_some()
 }
 pub(crate) fn window_budget(ep: &ActiveEndpoint, f: f64) -> (usize, usize) {
-    let w = ep.context_tokens.saturating_sub(ep.reply_reserve + 1024);
-    (w, to_estimate(w, f))
+    let res = ep.reply_reserve.min(ep.context_tokens / 2);
+    let head = res.saturating_add(1024).min(ep.context_tokens.saturating_mul(3) / 4);
+    let w = ep.context_tokens.saturating_sub(head).max(ep.context_tokens.min(1));
+    (w, to_estimate(w, f).max(usize::from(w > 0)))
 }
-fn emit_compacted(ctx: &Ctx<'_>, before: usize, after: usize, n: usize) {
-    let (tb, ta) = (to_real(before, ctx.factor), to_real(after, ctx.factor));
-    let ev = Ev::Compacted {
-        tokens_before: tb,
-        tokens_after: ta,
-        compacted_messages: n,
-    };
+fn emit_compacted(ctx: &Ctx<'_>, before: usize, after: usize, compacted_messages: usize) {
+    let (tokens_before, tokens_after) = (to_real(before, ctx.factor), to_real(after, ctx.factor));
+    let ev = Ev::Compacted { tokens_before, tokens_after, compacted_messages };
     ctx.core.send_agent(ctx.session_id, ev);
 }
 fn omitted_clause(n: usize) -> String {
@@ -171,21 +167,18 @@ impl CompactionDigest {
             if msg.effort.is_some() {
                 self.prompts.push(c.into());
             }
-            push_cap(
-                &mut self.user_snippets,
-                take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES),
-                4,
-                false,
-            );
+            let sn = take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES);
+            push_cap(&mut self.user_snippets, sn, 4, false);
         } else if msg.role == "assistant" {
             for c in msg.tool_calls.iter().flatten() {
                 let n = &c.function.name;
                 if !n.is_empty() && n.len() <= 64 {
                     self.tools.insert(n.clone());
                 }
-                let path = parse_arg(&c.function.arguments).and_then(|x| x.path);
-                if let Some(p) = path.filter(|p| p.len() <= 256) {
-                    push_cap(&mut self.paths, p, 8, false);
+                for p in target_paths(&c.function.arguments, n == "read_file") {
+                    if p.len() <= 256 {
+                        push_cap(&mut self.paths, p, 8, false);
+                    }
                 }
             }
         }
@@ -193,15 +186,8 @@ impl CompactionDigest {
     fn absorb_prior(&mut self, prior: &CompactionRecord) {
         self.prompts.splice(0..0, prior.prompts.iter().cloned());
         self.prompts_omitted = prior.prompts_omitted;
-        let room = 16usize.saturating_sub(self.tools.len());
-        self.tools.extend(
-            prior
-                .tools
-                .iter()
-                .filter(|t| t.len() <= 64)
-                .take(room)
-                .cloned(),
-        );
+        let it = prior.tools.iter().filter(|t| t.len() <= 64);
+        self.tools.extend(it.take(16usize.saturating_sub(self.tools.len())).cloned());
         for p in prior.paths.iter().filter(|p| p.len() <= 256) {
             push_cap(&mut self.paths, p, 12, false);
         }
@@ -256,15 +242,12 @@ impl CompactionDigest {
     }
     fn to_record(&self, digest: String) -> CompactionRecord {
         let (prompts, prompts_omitted) = self.shown_prompts();
-        let (ts, message_count) = (sessions::unix_now(), self.message_count);
-        let tools = self.tools.iter().cloned().collect();
-        let (paths, user_snippets) = (self.paths.clone(), self.user_snippets.clone());
         CompactionRecord {
-            ts,
-            message_count,
-            tools,
-            paths,
-            user_snippets,
+            ts: sessions::unix_now(),
+            message_count: self.message_count,
+            tools: self.tools.iter().cloned().collect(),
+            paths: self.paths.clone(),
+            user_snippets: self.user_snippets.clone(),
             prompts,
             prompts_omitted,
             digest,
@@ -279,19 +262,12 @@ pub(crate) fn notes_messages(client: &ChatClient, sent: &[Msg]) -> Vec<Msg> {
     });
     m
 }
-async fn ask_notes(
-    c: &Ctx<'_>,
-    s: &[Msg],
-    f: &mut bool,
-    p: &mut Spend,
-    x: Opt<&str>,
-) -> Opt<Notes> {
+async fn ask_notes(c: &Ctx<'_>, s: &[Msg], f: &mut bool, p: &mut Spend, x: Opt<&str>) -> Opt<Notes> {
     summarize_compaction_with(c, s, f, p, x)
         .await
         .map_err(|reason| {
             if !c.cancelled.is_cancelled() {
-                c.core
-                    .send_agent(c.session_id, Ev::CompactionSkipped { reason });
+                c.core.send_agent(c.session_id, Ev::CompactionSkipped { reason });
             }
         })
         .ok()
@@ -340,7 +316,7 @@ pub(crate) async fn summarize_compaction_with(
     let hi_f = low.is_none() && (eff || has_r);
     let floor = [8_192 * usize::from(low.is_some()), 16_384][usize::from(hi_f)];
     let ((b0, b1), rr) = (nc.reply_bounds, nc.reply_reserve);
-    let cap_in = b1.saturating_sub(1024 + est);
+    let cap_in = b1.saturating_sub(1024usize.saturating_add(est));
     let start = if floor > 0 {
         rr.max(floor).min(b0).min(cap_in.max(rr))
     } else {
@@ -471,18 +447,10 @@ pub(crate) struct RequestSpend {
 }
 impl RequestSpend {
     pub(crate) fn new(limit: Opt<usize>) -> Self {
-        Self {
-            tokens: 0,
-            limit,
-            output_limit: None,
-        }
+        Self { tokens: 0, limit, output_limit: None }
     }
     pub(crate) fn for_settings(s: &Cfg) -> Self {
-        Self {
-            tokens: 0,
-            limit: s.max_agent_tokens,
-            output_limit: s.max_agent_output_tokens.clone(),
-        }
+        Self { output_limit: s.max_agent_output_tokens.clone(), ..Self::new(s.max_agent_tokens) }
     }
     pub(crate) fn admits_output(&self) -> bool {
         self.output_limit
@@ -520,28 +488,18 @@ impl RequestSpend {
         self.add_tokens(est.saturating_add(out), out);
     }
     pub(crate) fn charge(&mut self, core: &Core, sid: &str, u: Usage) {
-        let (prompt_tokens, completion_tokens) = (u.prompt_tokens, u.output_tokens);
-        let (cached_tokens, cache_write_tokens) = (u.cached_tokens, u.cache_write_tokens);
+        let (p, c) = (u.prompt_tokens, u.output_tokens);
         let tu = sessions::TokenUsage {
             ts: sessions::unix_now(),
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-            cache_write_tokens,
+            prompt_tokens: p,
+            completion_tokens: c,
+            cached_tokens: u.cached_tokens,
+            cache_write_tokens: u.cache_write_tokens,
         };
         sessions::append_usage(core, sid, &tu);
-        core.send_agent(
-            sid,
-            Ev::Usage {
-                prompt_tokens,
-                completion_tokens,
-                cached_tokens,
-            },
-        );
-        self.add_tokens(
-            prompt_tokens.saturating_add(completion_tokens) as usize,
-            completion_tokens as usize,
-        );
+        let ev = Ev::Usage { prompt_tokens: p, completion_tokens: c, cached_tokens: u.cached_tokens };
+        core.send_agent(sid, ev);
+        self.add_tokens(p.saturating_add(c) as usize, c as usize);
     }
 }
 #[derive(Clone, Copy)]
@@ -558,12 +516,9 @@ pub(crate) struct CompactionCtx<'a> {
     pub(crate) keep: usize,
     pub(crate) waited: bool,
 }
-type CtxRun<'a> = (
-    &'a ChatClient,
-    &'a (dyn Fn(&Msg) -> usize + Sync),
-    &'a Hooks,
-    &'a Arc<CancelToken>,
-);
+type EstSync<'a> = &'a (dyn Fn(&Msg) -> usize + Sync);
+type CtxRun<'a> = (&'a ChatClient, EstSync<'a>, &'a Hooks, &'a Arc<CancelToken>);
+type Commit<'a> = (Vec<Msg>, &'a [Msg], &'a CompactionDigest, String, usize, Opt<U2>);
 impl<'a> CompactionCtx<'a> {
     pub(crate) fn new(
         (core, session_id, project_root): (&'a Arc<Core>, &'a str, &'a Path),
@@ -593,14 +548,6 @@ async fn trailing_note(ctx: &Ctx<'_>) -> Opt<Arc<str>> {
         .get(ctx.session_id)
         .and_then(|d| d.trailing_note.clone())
 }
-type Commit<'a> = (
-    Vec<Msg>,
-    &'a [Msg],
-    &'a CompactionDigest,
-    String,
-    usize,
-    Opt<(usize, usize)>,
-);
 async fn commit_compacted(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, c: Commit<'_>) -> Res {
     let ((cand, arch, d, text, head, emit), core, sid) = (c, ctx.core, ctx.session_id);
     let rec = d.to_record(text);
@@ -644,15 +591,9 @@ pub(crate) async fn compact_messages(
     force: bool,
     sp: &mut Spend,
 ) -> Res {
-    compact_inner(ctx, msgs, [trig, bud, st], [force, false], sp).await
+    compact_in(ctx, msgs, [trig, bud, st], [force, false], sp).await
 }
-async fn compact_inner(
-    ctx: &Ctx<'_>,
-    msgs: &mut Vec<Msg>,
-    b: [usize; 3],
-    fl: [bool; 2],
-    sp: &mut Spend,
-) -> Res {
+async fn compact_in(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, b: [usize; 3], fl: [bool; 2], sp: &mut Spend) -> Res {
     let ([trig, bud, st], [force, skip_llm]) = (b, fl);
     let (core, sid, est) = (ctx.core, ctx.session_id, ctx.estimate);
     let total = st + sum_tok(msgs, est);
@@ -733,10 +674,7 @@ fn tail_cap_tokens(act: usize, m: usize) -> usize {
 }
 #[cfg(test)]
 pub(crate) fn epoch_tail(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
-    epoch_tail_min(ms, t1, EPOCH_KEEP_MIN_TOKENS, f, est)
-}
-pub(crate) fn epoch_tail_min(ms: &[Msg], t1: usize, km: usize, f: f64, e: Est<'_>) -> usize {
-    tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, km, f, e)
+    tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, EPOCH_KEEP_MIN_TOKENS, f, est)
 }
 fn emergency_cliff_tail(ms: &[Msg], a: [usize; 4], f: f64, est: Est<'_>) -> usize {
     let [t1, km, cl, st] = a;
@@ -797,9 +735,9 @@ pub(crate) fn tier2_tail_start(
 fn is_read_call(c: &crate::types::ToolCall) -> bool {
     matches!(c.function.name.as_str(), "read_file" | "grep")
         || (c.function.name == "bash"
-            && parse_arg(&c.function.arguments)
-                .and_then(|a| a.command)
-                .is_some_and(|s| is_trivial_inspect_bash(&s)))
+            && parse_json(&c.function.arguments)
+                .and_then(|v| v["command"].as_str().map(is_trivial_inspect_bash))
+                .unwrap_or(false))
 }
 #[cfg(test)]
 pub(crate) fn tier2_read_tokens(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
@@ -895,6 +833,7 @@ pub(crate) struct EpochController {
     pub(crate) verified_clean: bool,
     pub(crate) spec_audited: bool,
     prev_tier2_tok: Opt<usize>,
+    em_fold_floor: usize,
     rd_cache: (usize, usize, usize, HashSet<String>),
 }
 #[derive(Default)]
@@ -905,6 +844,7 @@ pub(crate) struct EpochPlan {
     total: usize,
     pub(crate) fold: bool,
     emergency_cliff: bool,
+    em_drop: usize,
     prune: Opt<(usize, usize, usize, usize, usize, u32)>,
 }
 impl EpochController {
@@ -943,15 +883,8 @@ impl EpochController {
             self.metrics_rd(ep, cfg, ms, (f, t1, tier2_read_tokens(ms, t1, f, e)), e);
         (t1, tail, act, t_tok, c)
     }
-    fn metrics_rd(
-        &self,
-        ep: &Ep,
-        (w, ed, km): MCfg,
-        ms: &[Msg],
-        (f, t1, rd): MDat,
-        e: Est<'_>,
-    ) -> Metrics {
-        let tail = epoch_tail_min(ms, t1, km, f, e);
+    fn metrics_rd(&self, ep: &Ep, (w, ed, km): MCfg, ms: &[Msg], (f, t1, rd): MDat, e: Est<'_>) -> Metrics {
+        let tail = tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, km, f, e);
         let (act, t_tok) = (real_tok(&ms[t1..], f, e), real_tok(&ms[tail..], f, e));
         let (r, ocr) = (cache_ratio(ep), output_cache_ratio(ep));
         let ema = if self.ema_delta > 0.0 {
@@ -973,8 +906,14 @@ impl EpochController {
         let (big, lmin) = (ep.context_tokens > 200_000, EOQ_LARGE_MIN_TOKENS);
         let (bl, pl) = match (big, la.is_none() && ep.context_tokens >= 400_000, r <= 6.0) {
             (false, _, _) => (EOQ_MIN_TOKENS, EOQ_WORKSET_FLOOR_TOKENS),
-            (true, true, true) => (band(18, 170_000, 210_000), band(22, 200_000, 240_000)),
-            (true, true, false) => (band(22, 200_000, 240_000), band(26, 230_000, 280_000)),
+            (true, true, true) => (
+                large_pct(ep, 32, 170_000, 440_000),
+                large_pct(ep, 36, 200_000, 480_000),
+            ),
+            (true, true, false) => (
+                large_pct(ep, 35, 200_000, 480_000),
+                large_pct(ep, 40, 230_000, 540_000),
+            ),
             (true, false, lo) => (
                 band([50, 40][usize::from(lo)], lmin, 512_000),
                 band(65, 130_000, 640_000),
@@ -988,13 +927,8 @@ impl EpochController {
         let args = [r, ocr, 1_000.0 + t_tok as f64, ema, rd as f64 * decay];
         let base = eoq_calc(args, (w, la, lo, EOQ_MAX_TOKENS.min(hi_cap)), decay);
         let scale = 1.10_f64.powi(self.folds.min(32) as i32).min(1.15);
-        (
-            tail,
-            act,
-            t_tok,
-            ((base as f64 * scale).round() as usize).min(cap),
-            cap,
-        )
+        let c = ((base as f64 * scale).round() as usize).min(cap);
+        (tail, act, t_tok, c, cap)
     }
     pub(crate) fn next_epoch_num(&self, msgs: &[Msg]) -> u32 {
         let h = pinned_head(msgs).min(msgs.len());
@@ -1099,7 +1033,8 @@ impl EpochController {
         let em_tail = em_cl.map_or(t1, |cl| {
             emergency_cliff_tail(ms, [t1, kmin, cl, st], f, est)
         });
-        let fold = norm_fold || em_tail > t1;
+        let em_drop = if em_tail > t1 { real_tok(&ms[t1..em_tail], f, est) } else { 0 };
+        let fold = norm_fold || (em_tail > t1 && em_drop > self.em_fold_floor.max(2_048));
         let vc = self.verified_clean;
         let anti_base = obs_prune_anti_rot_act(ep);
         let anti_wake = anti_base + usize::from(vc) * (anti_base / 2);
@@ -1107,36 +1042,19 @@ impl EpochController {
         let p_beats = !fold || cliff_prune || em_cliff || p_turns >= OBS_PRUNE_BEATS_FOLD_TURNS;
         if ((can_prune && wake) || cliff_prune || em_cliff) && p_beats {
             let ts = |k, m| tier2_tail_start(ms, t1, k, m, f, est);
-            let p_std = || ts(OBS_PRUNE_KEEP_TURNS, OBS_PRUNE_KEEP_MIN_TOKENS);
+            let p_std = || ts(obs_prune_keep_turns(ep), OBS_PRUNE_KEEP_MIN_TOKENS);
             let pt = if em_cliff {
-                EM_PRUNE_STEPS
-                    .into_iter()
-                    .map(|(k, m)| ts(k, m))
-                    .find(|&p| p > t1)
-                    .unwrap_or(t1)
-            } else if near {
-                let p6 = ts(6, EPOCH_KEEP_MIN_TOKENS);
-                if p6 > t1 {
-                    p6
-                } else {
-                    p_std()
-                }
+                EM_PRUNE_STEPS.into_iter().map(|(k, m)| ts(k, m)).find(|&p| p > t1).unwrap_or(t1)
             } else {
-                p_std()
+                near.then(|| ts(6, EPOCH_KEEP_MIN_TOKENS)).filter(|&p| p > t1).unwrap_or_else(p_std)
             };
             let ftail = [tail, em_tail][usize::from(em_cliff && em_tail > t1)];
-            let ptail = if pt > t1 {
-                pt
-            } else if fold && ftail > t1 {
-                ftail
-            } else {
-                0
-            };
+            let ptail = if pt > t1 { pt } else if fold && ftail > t1 { ftail } else { 0 };
             if ptail > 0 {
                 plan.prune = Some((t1, ptail, act, tr, c_eff, ep_turns));
             }
         }
-        (plan.fold, plan.emergency_cliff) = (fold, em_cliff);
+        (plan.fold, plan.emergency_cliff, plan.em_drop) = (fold, em_cliff, em_drop);
         plan
     }
     #[allow(clippy::too_many_arguments)]
@@ -1162,17 +1080,7 @@ impl EpochController {
             let needs_f = |sv: usize| {
                 act.saturating_sub(sv) >= c_eff || in_cliff_em(ep, tr.saturating_sub(sv))
             };
-            let try_p = |pt, cold| {
-                plan_stale_observations_with_total(
-                    root,
-                    ep,
-                    ms,
-                    (t1, pt),
-                    (tr, ep_turns, true, cold),
-                    f,
-                    est,
-                )
-            };
+            let try_p = |pt, cold| plan_stale((root, ep, f, est), ms, (t1, pt), (tr, ep_turns, true, cold));
             let mut pp = try_p(tail, !fold || p.emergency_cliff);
             if p.emergency_cliff && pp.as_ref().is_none_or(|(_, sv)| needs_f(*sv)) {
                 for (kt, km) in EM_PRUNE_STEPS {
@@ -1190,7 +1098,7 @@ impl EpochController {
                 }
             }
             if let Some((picks, sv)) = pp.filter(|(_, sv)| !fold || !needs_f(*sv)) {
-                let (cnt, _) = apply_stale_observations(root, ms, t1, picks, rc_in);
+                let (cnt, _) = apply_stale(root, ms, t1, picks, rc_in);
                 if cnt > 0 {
                     (pruned, self.prunes) = (cnt, self.prunes.saturating_add(1));
                     (self.turns_since_prune, self.rd_cache) = (0, Default::default());
@@ -1228,11 +1136,9 @@ impl EpochController {
                 .unwrap_or_default();
             let fsp = (self.semantic_handoff && !skip_llm).then_some(sp);
             let num = self.next_epoch_num(ms);
-            fold_core_keep_with(&rc, ms, (st, num, &ro, None), fsp, em_cliff).await
+            fold_keep(&rc, ms, (st, num, &ro, None), (fsp, em_cliff)).await
         } else {
-            compact_inner(&rc, ms, [p.trig, b, st], [is_f, skip_llm], sp)
-                .await
-                .map(|d| (d, Paths::new()))
+            compact_in(&rc, ms, [p.trig, b, st], [is_f, skip_llm], sp).await.map(|d| (d, Paths::new()))
         };
         let (dropped, tail_keep) = match res {
             Ok((d, kp)) if d > 0 || !is_f => (d, kp),
@@ -1241,6 +1147,8 @@ impl EpochController {
         if dropped > 0 {
             rc_in.mark_epoch_archived_keeping(&tail_keep);
             self.on_cut(is_f, fold, ms, f, est);
+        } else if fold && p.emergency_cliff && !ctx.cancelled.is_cancelled() {
+            self.em_fold_floor = self.em_fold_floor.max(p.em_drop).saturating_add(2_048);
         }
         let used = if dropped + pruned > 0 {
             tok(ms)
@@ -1270,7 +1178,7 @@ impl EpochController {
         self.prev_tier2_tok = Some(act);
     }
     pub(crate) fn on_cut(&mut self, forced: bool, fold: bool, ms: &[Msg], f: f64, est: Est<'_>) {
-        (self.soft_spent, self.rd_cache) = (None, Default::default());
+        (self.soft_spent, self.em_fold_floor, self.rd_cache) = (None, 0, Default::default());
         if fold {
             self.folds = self.folds.saturating_add(1);
             (self.turns_since_fold, self.prunes, self.turns_since_prune) = (0, 0, 0);
@@ -1290,18 +1198,11 @@ pub(crate) struct PruneOutcome {
     pub(crate) invalidated_reads: bool,
 }
 #[derive(Clone, Debug)]
-pub(crate) enum PruneAction {
-    ReplaceTool(String),
-    StripReasoning,
-}
+pub(crate) struct PruneAction(Opt<String>);
+#[cfg(test)]
 impl From<&str> for PruneAction {
     fn from(s: &str) -> Self {
-        Self::ReplaceTool(s.into())
-    }
-}
-impl From<String> for PruneAction {
-    fn from(s: String) -> Self {
-        Self::ReplaceTool(s)
+        Self(Some(s.into()))
     }
 }
 type PrunePick = (usize, usize, PruneAction, bool);
@@ -1326,130 +1227,41 @@ fn norm_path(root: &Path, rc: Opt<&Path>, pc: &mut PathCache, raw: &str) -> Path
             .ok()
             .filter(|c| c.starts_with(r))
     };
-    let fb = || {
-        tools::resolve_read_path(root, raw).unwrap_or_else(|_| {
-            let q = Path::new(raw);
-            if q.is_absolute() {
-                q.to_path_buf()
-            } else {
-                root.join(q)
-            }
-        })
-    };
-    let res = rc.filter(|_| ok).and_then(can).unwrap_or_else(fb);
+    let res = rc
+        .filter(|_| ok)
+        .and_then(can)
+        .unwrap_or_else(|| tools::resolve_read_path(root, raw).unwrap_or_else(|_| root.join(raw)));
     pc.insert(raw.to_owned(), res.clone());
     res
 }
-#[derive(Deserialize)]
-struct BorrowedFileObj<'a> {
-    #[serde(default, borrow)]
-    path: Opt<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    file: Opt<Cow<'a, str>>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum BorrowedFileEntry<'a> {
-    Str(#[serde(borrow)] Cow<'a, str>),
-    Obj(#[serde(borrow)] BorrowedFileObj<'a>),
-    Other(serde::de::IgnoredAny),
-}
-#[derive(Deserialize)]
-struct BorrowedArg<'a> {
-    #[serde(default, borrow)]
-    path: Opt<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    file: Opt<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    files: Opt<Vec<BorrowedFileEntry<'a>>>,
-    #[serde(default, borrow)]
-    command: Opt<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    commands: Opt<Vec<Cow<'a, str>>>,
-    #[serde(default, borrow)]
-    pattern: Opt<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    code: Opt<Cow<'a, str>>,
-    #[serde(default)]
-    reset: bool,
-}
-fn trim_ne(s: &str) -> Opt<String> {
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.into())
-}
-fn pick_path(p: &Opt<Cow<'_, str>>, f: &Opt<Cow<'_, str>>) -> Opt<String> {
-    p.as_deref().or(f.as_deref()).and_then(trim_ne)
-}
-fn extract_target_paths_fast(raw: &str, allow_str: bool) -> Vec<String> {
-    if let Some(a) = parse_arg(raw) {
-        let mut out: Vec<_> = pick_path(&a.path, &a.file).into_iter().collect();
-        for ent in a.files.into_iter().flatten() {
-            match ent {
-                BorrowedFileEntry::Str(s) if allow_str => out.extend(trim_ne(&s)),
-                BorrowedFileEntry::Obj(o) => out.extend(pick_path(&o.path, &o.file)),
-                _ => {}
-            }
-        }
-        return out;
-    }
-    let f = if allow_str {
-        tools::read_target_paths
-    } else {
-        tools::edit_target_paths
-    };
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .map(|v| f(&v))
-        .unwrap_or_default()
-}
-fn extract_bash_commands_fast(raw: &str) -> Vec<String> {
-    if let Some(a) = parse_arg(raw) {
-        let v: Vec<_> = a
-            .commands
-            .into_iter()
-            .flatten()
-            .filter_map(|s| trim_ne(&s))
-            .collect();
-        if !v.is_empty() {
-            return v;
-        }
-        if let Some(c) = a.command.as_deref().and_then(trim_ne) {
-            return vec![c];
-        }
-    }
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .map(|v| tools::bash_commands_for_notes(&v))
-        .unwrap_or_default()
-}
-fn is_large_window(ep: &ActiveEndpoint) -> bool {
+fn is_large_window(ep: &Ep) -> bool {
     ep.context_tokens >= 400_000
 }
-fn obs_prune_floor(ep: &ActiveEndpoint) -> usize {
+fn is_uncliffed_large(ep: &Ep) -> bool {
+    is_large_window(ep) && ep.tariff_cliff_tokens().is_none()
+}
+fn large_pct(ep: &Ep, p: usize, lo: usize, hi: usize) -> usize {
+    (ep.context_tokens.saturating_mul(p) / 100).clamp(lo, hi)
+}
+pub(crate) fn obs_prune_keep_turns(ep: &Ep) -> usize {
+    [OBS_PRUNE_KEEP_TURNS, 16][usize::from(is_uncliffed_large(ep))]
+}
+fn obs_prune_floor(ep: &Ep) -> usize {
+    let r = cache_ratio(ep);
     if is_large_window(ep) {
-        let base = if cache_ratio(ep) <= 6.0 {
-            160_000
-        } else {
-            200_000
-        };
+        let (lo, p, hi) = if r <= 6.0 { (160_000, 32, 440_000) } else { (200_000, 35, 480_000) };
         return ep
             .tariff_cliff_tokens()
-            .map_or(base, |cl| base.max(cl.saturating_sub(32_000)));
+            .map_or_else(|| large_pct(ep, p, lo, hi), |cl| lo.max(cl.saturating_sub(32_000)));
     }
-    match cache_ratio(ep) {
-        r if r <= 6.0 => 55_000,
-        r if r <= 12.0 => 75_000,
-        _ => 85_000,
-    }
+    if r <= 6.0 { 55_000 } else if r <= 12.0 { 75_000 } else { 85_000 }
 }
-fn obs_prune_anti_rot_act(ep: &ActiveEndpoint) -> usize {
-    if is_large_window(ep) {
-        let base = 220_000;
-        ep.tariff_cliff_tokens()
-            .map_or(base, |cl| base.max(cl.saturating_sub(30_000)))
-    } else {
-        OBS_PRUNE_ANTI_ROT_ACT
+fn obs_prune_anti_rot_act(ep: &Ep) -> usize {
+    if !is_large_window(ep) {
+        return OBS_PRUNE_ANTI_ROT_ACT;
     }
+    ep.tariff_cliff_tokens()
+        .map_or_else(|| large_pct(ep, 40, 220_000, 520_000), |cl| 220_000.max(cl.saturating_sub(30_000)))
 }
 fn obs_prune_cooldown(ep: &ActiveEndpoint) -> u32 {
     if cache_ratio(ep) <= 6.0 {
@@ -1512,17 +1324,17 @@ fn bash_fam(cmd: &str) -> String {
         .find_map(|(s, _)| head(s))
         .unwrap_or_else(|| clip_one_line(cmd, 24))
 }
-fn py_label(args: &str) -> String {
-    let pa = parse_arg(args);
-    let line = pa.as_ref().and_then(|a| first_line(a.code.as_deref()?));
-    line.map(|l| clip_one_line(l, 56)).unwrap_or_else(|| {
-        if pa.is_some_and(|a| a.reset) {
-            "reset()"
-        } else {
-            "?"
-        }
-        .into()
-    })
+fn py_label(v: Opt<&Value>) -> String {
+    v.and_then(|x| first_line(x["code"].as_str()?))
+        .map(|l| clip_one_line(l, 56))
+        .unwrap_or_else(|| {
+            if v.is_some_and(|x| x["reset"].as_bool() == Some(true)) {
+                "reset()"
+            } else {
+                "?"
+            }
+            .into()
+        })
 }
 fn obs_prune_stub(tn: &str, lbl: &str, c: &str, err: bool) -> String {
     let b = c.len();
@@ -1554,18 +1366,12 @@ fn obs_prune_stub(tn: &str, lbl: &str, c: &str, err: bool) -> String {
         _ => format!("[pruned: {tn} `{lbl}` {}L ({b}B)]", c.lines().count()),
     }
 }
-fn select_prune_suffix(
-    ep: &Ep,
-    cands: &mut [PrunePick],
-    suf: &[usize],
-    m: PMeta,
-    f: f64,
-) -> Opt<U2> {
+fn select_prune_suffix(ep: &Ep, cs: &mut [PrunePick], suf: &[usize], m: PMeta, f: f64) -> Opt<U2> {
     let (act, tr, ep_turns, anti_rot) = m;
-    if cands.is_empty() {
+    if cs.is_empty() {
         return None;
     }
-    cands.sort_unstable_by_key(|c| c.0);
+    cs.sort_unstable_by_key(|c| c.0);
     let (h, min_t) = (obs_prune_horizon(ep_turns), obs_prune_min_total(ep, tr));
     let near = is_near_tariff_cliff(ep, tr);
     let c_drop = ep
@@ -1579,9 +1385,9 @@ fn select_prune_suffix(
             *s = Some((k, sv, a));
         }
     };
-    for k in (0..cands.len()).rev() {
-        acc = acc.saturating_add(cands[k].1);
-        let rw = to_real(suf[cands[k].0], f).saturating_sub(acc);
+    for k in (0..cs.len()).rev() {
+        acc = acc.saturating_add(cs[k].1);
+        let rw = to_real(suf[cs[k].0], f).saturating_sub(acc);
         let sv = rent_or_buy_savings_with_horizon(ep, acc, rw, h, act);
         if let Some(td) = c_drop {
             if anti_rot || sv > 0.0 {
@@ -1605,11 +1411,7 @@ fn select_prune_suffix(
             upd(&mut anti, k, sv, acc);
         }
     }
-    let (best_k, _, saved) = if c_drop.is_some() {
-        c_hit.or(c_max)?
-    } else {
-        best.or(anti)?
-    };
+    let (best_k, _, saved) = if c_drop.is_some() { c_hit.or(c_max)? } else { best.or(anti)? };
     Some((best_k, saved))
 }
 #[cfg(test)]
@@ -1640,15 +1442,14 @@ fn is_py_err(body: &str, err: bool) -> bool {
             .lines()
             .any(|l| starts_any(l.trim_start(), "SyntaxError:|IndentationError:"))
 }
+#[cfg(test)]
 fn plan_stale_observations_with_total(
-    root: &Path,
-    ep: &Ep,
-    ms: &[Msg],
-    (t1, tail): U2,
-    (tr_in, ep_turns, anti_rot, allow_cold): (usize, u32, bool, bool),
-    f: f64,
-    est: Est<'_>,
+    root: &Path, ep: &Ep, ms: &[Msg], b: U2, m: (usize, u32, bool, bool), f: f64, est: Est<'_>,
 ) -> Opt<(Vec<PrunePick>, usize)> {
+    plan_stale((root, ep, f, est), ms, b, m)
+}
+type PEnv<'a> = (&'a Path, &'a Ep, f64, Est<'a>);
+fn plan_stale((root, ep, f, est): PEnv<'_>, ms: &[Msg], (t1, tail): U2, (tr_in, ep_turns, anti_rot, allow_cold): (usize, u32, bool, bool)) -> Opt<(Vec<PrunePick>, usize)> {
     let (t1, tail) = (t1.min(ms.len()), tail.min(ms.len()));
     if tail <= t1 {
         return None;
@@ -1657,21 +1458,15 @@ fn plan_stale_observations_with_total(
     let (mut pcache, mut tidx) = (HashMap::new(), HashMap::new());
     let (mut last_touch, mut last_ok) = (HashMap::new(), HashMap::new());
     let (mut suf, mut cands, mut cold) = (vec![0usize; ms.len() + 1], Vec::new(), Vec::new());
-    let put = |dst: &mut Vec<PrunePick>,
-               (ti, mtok): U2,
-               (tn, lbl, err): (&str, &str, bool),
-               body,
-               inv| {
+    let put = |dst: &mut Vec<PrunePick>, (ti, mtok): U2, (tn, lbl, err): (&str, &str, bool), body, inv| {
         let stub = obs_prune_stub(tn, lbl, body, err);
         let sv = mtok.saturating_sub(to_real(estimate_tokens(stub.len()) + 8, f));
         if sv > 0 {
-            dst.push((ti, sv, PruneAction::ReplaceTool(stub), inv));
+            dst.push((ti, sv, PruneAction(Some(stub)), inv));
         }
     };
     let norm = |xs: &[String], pc: &mut PathCache| -> Vec<PathBuf> {
-        xs.iter()
-            .map(|p| norm_path(root, rc_opt.as_deref(), pc, p))
-            .collect()
+        xs.iter().map(|p| norm_path(root, rc_opt.as_deref(), pc, p)).collect()
     };
     for idx in (t1..ms.len()).rev() {
         let m = &ms[idx];
@@ -1689,17 +1484,12 @@ fn plan_stale_observations_with_total(
         if allow_strip_rsn
             && ep.wire_api == crate::providers::WireApi::ChatCompletions
             && idx < tail
-            && (m.reasoning_content.is_some()
-                || m.reasoning.is_some()
-                || m.reasoning_details.is_some())
+            && has_reasoning(m)
             && !client::blank_on_wire(m, false)
         {
-            let r_tok = to_real(
-                est(m).saturating_sub(m.estimated_tokens_with_replay(false, false)),
-                f,
-            );
+            let r_tok = to_real(est(m).saturating_sub(m.estimated_tokens_with_replay(false, false)), f);
             if r_tok >= OBS_PRUNE_MIN_MSG_TOKENS {
-                cands.push((idx, r_tok, PruneAction::StripReasoning, false));
+                cands.push((idx, r_tok, PruneAction(None), false));
             }
         }
         for c in m.tool_calls.iter().flatten() {
@@ -1715,25 +1505,21 @@ fn plan_stale_observations_with_total(
             let clean = !is_obs_prune_stub(tm) && !body.contains(tools::UNCHANGED_READ_PREFIX);
             let ok_tok = ti < tail && tm.images.is_none() && clean && body != ARCHIVED_READ_STUB;
             let mtok = if ok_tok { to_real(est(tm), f) } else { 0 };
+            let val = parse_json(args);
             if matches!(name, "grep" | "glob") {
                 if mtok < OBS_PRUNE_MIN_MSG_TOKENS || body.starts_with("Error: ") {
                     continue;
                 }
-                let pat = parse_arg(args).and_then(|a| a.pattern);
-                let lbl = clip_one_line(pat.as_deref().unwrap_or("?"), 48);
-                put(
-                    &mut cands,
-                    (ti, mtok),
-                    (name, &lbl, false),
-                    body,
-                    name == "grep",
-                );
+                let pat = val.as_ref().and_then(|v| v["pattern"].as_str());
+                let lbl = clip_one_line(pat.unwrap_or("?"), 48);
+                put(&mut cands, (ti, mtok), (name, &lbl, false), body, name == "grep");
                 continue;
             }
             let err = is_bash_err_output(body);
-            let bcmds = (name == "bash").then(|| extract_bash_commands_fast(args));
+            let bcmds = (name == "bash")
+                .then(|| val.as_ref().map(tools::bash_commands_for_notes).unwrap_or_default());
             let rpaths = match name {
-                "read_file" => Some(extract_target_paths_fast(args, true)),
+                "read_file" => Some(val.as_ref().map(tools::read_target_paths).unwrap_or_default()),
                 "bash" => bcmds
                     .as_deref()
                     .filter(|cs| cs.len() == 1 && !args.contains("\"commands\""))
@@ -1753,19 +1539,13 @@ fn plan_stale_observations_with_total(
                 let lbl = clip_one_line(rps.first().map_or("?", String::as_str), 64);
                 if !stale {
                     if allow_cold && mtok >= 1_200 && !body.starts_with("Error: ") {
-                        put(
-                            &mut cold,
-                            (ti, mtok),
-                            ("read_file", &lbl, false),
-                            body,
-                            true,
-                        );
+                        put(&mut cold, (ti, mtok), ("read_file", &lbl, false), body, true);
                     }
                     continue;
                 }
                 ("read_file", lbl, false)
             } else if matches!(name, "edit_file" | "write_file") && !err {
-                let eps = extract_target_paths_fast(args, false);
+                let eps = val.as_ref().map(tools::edit_target_paths).unwrap_or_default();
                 let ps = norm(&eps, &mut pcache);
                 let stale = name == "edit_file" && all_after(&ps, &last_touch, idx);
                 mark_all(ps, &mut last_touch, idx);
@@ -1779,11 +1559,7 @@ fn plan_stale_observations_with_total(
                     continue;
                 }
                 if !err {
-                    mark_all(
-                        fams.into_iter().filter(|s| !s.is_empty()),
-                        &mut last_ok,
-                        idx,
-                    );
+                    mark_all(fams.into_iter().filter(|s| !s.is_empty()), &mut last_ok, idx);
                 }
                 let s = (!cmds.is_empty()).then(|| cmds.join(" && "));
                 ("bash", clip_one_line(s.as_deref().unwrap_or("?"), 56), err)
@@ -1798,7 +1574,7 @@ fn plan_stale_observations_with_total(
                 if mtok < OBS_PRUNE_MIN_MSG_TOKENS {
                     continue;
                 }
-                ("py", py_label(args), py_err)
+                ("py", py_label(val.as_ref()), py_err)
             } else {
                 continue;
             };
@@ -1821,7 +1597,7 @@ fn plan_stale_observations_with_total(
     let first = select_prune_suffix(ep, &mut cands, &suf, (act, tr, ep_turns, anti_rot), f);
     let cold_ok = (near && first.is_none_or(|(_, sv)| !head_ok(sv)))
         || (first.is_none() && anti_rot && act >= obs_prune_anti_rot_act(ep));
-    if allow_cold && !cold.is_empty() && cold_ok {
+    if allow_cold && (!is_uncliffed_large(ep) || tr >= 350_000) && !cold.is_empty() && cold_ok {
         let mut wc = cands.clone();
         wc.extend(cold);
         let p2 = select_prune_suffix(ep, &mut wc, &suf, (act, tr, ep_turns, anti_rot), f);
@@ -1831,31 +1607,21 @@ fn plan_stale_observations_with_total(
     }
     first.and_then(|p| take(cands, p))
 }
-fn apply_stale_observations(
-    root: &Path,
-    ms: &mut [Msg],
-    t1: usize,
-    ps: Vec<PrunePick>,
-    rc: &mut Rc,
-) -> (usize, bool) {
+fn apply_stale(root: &Path, ms: &mut [Msg], t1: usize, ps: Vec<PrunePick>, rc: &mut Rc) -> (usize, bool) {
     let (n, mut inv_cache) = (ps.len(), false);
-    for (idx, _, action, inv) in ps {
+    for (idx, _, PruneAction(action), inv) in ps {
         match action {
-            PruneAction::ReplaceTool(stub) => ms[idx].content = Some(stub),
-            PruneAction::StripReasoning => {
+            Some(stub) => ms[idx].content = Some(stub),
+            None => {
                 let m = &mut ms[idx];
-                m.reasoning_content = None;
-                m.reasoning = None;
-                m.reasoning_details = None;
-                m.reasoning_origin = None;
-                m.tok_cache = Default::default();
+                (m.reasoning_content, m.reasoning, m.reasoning_details, m.reasoning_origin, m.tok_cache) = Default::default();
             }
         }
         inv_cache |= inv;
     }
     if inv_cache {
-        let start = t1.min(ms.len());
-        let fresh = scrub_and_collect_tail_paths(root, &mut ms[start..]);
+        let off = t1.min(ms.len());
+        let fresh = scrub_and_collect_tail_paths(root, &mut ms[off..]);
         rc.mark_epoch_archived_keeping(&fresh);
     }
     (n, inv_cache)
@@ -1892,7 +1658,7 @@ pub(crate) fn prune_stale_observations(
     ) else {
         return PruneOutcome::default();
     };
-    let (pruned_messages, invalidated_reads) = apply_stale_observations(root, ms, t1, picks, rc);
+    let (pruned_messages, invalidated_reads) = apply_stale(root, ms, t1, picks, rc);
     PruneOutcome {
         pruned_messages,
         pruned_tokens,
@@ -2487,15 +2253,17 @@ fn scrub_and_collect_tail_paths(root: &Path, tail: &mut [Msg]) -> Paths {
     for m in tail.iter_mut() {
         if m.role == "assistant" {
             for c in m.tool_calls.iter().flatten() {
-                let ent = match (c.function.name.as_str(), c.function.arguments.as_str()) {
-                    ("read_file", a) => Some((true, extract_target_paths_fast(a, true))),
-                    ("bash", a) => parse_arg(a)
-                        .and_then(|x| x.command)
-                        .and_then(|s| promote_bash_read(&s))
-                        .map(|ps| (true, ps)),
-                    ("write_file", a) => Some((false, extract_target_paths_fast(a, false))),
-                    _ => None,
-                };
+                let ent = parse_json(&c.function.arguments).and_then(|v| {
+                    match c.function.name.as_str() {
+                        "read_file" => Some((true, tools::read_target_paths(&v))),
+                        "bash" => v["command"]
+                            .as_str()
+                            .and_then(promote_bash_read)
+                            .map(|ps| (true, ps)),
+                        "write_file" => Some((false, tools::edit_target_paths(&v))),
+                        _ => None,
+                    }
+                });
                 if let Some((rd, ps)) = ent.filter(|(_, ps)| !ps.is_empty()) {
                     pend.insert(c.id.clone(), (rd, canon(ps)));
                 }
@@ -2540,15 +2308,9 @@ async fn fold_core_keep(
     a: FoldArgs<'_>,
     spend: Opt<&mut Spend>,
 ) -> Res<(usize, Paths)> {
-    fold_core_keep_with(ctx, msgs, a, spend, None).await
+    fold_keep(ctx, msgs, a, (spend, None)).await
 }
-async fn fold_core_keep_with(
-    ctx: &Ctx<'_>,
-    msgs: &mut Vec<Msg>,
-    (st, num, outlines, handoff): FoldArgs<'_>,
-    spend: Opt<&mut Spend>,
-    em_cliff: Opt<usize>,
-) -> Res<(usize, Paths)> {
+async fn fold_keep(ctx: &Ctx<'_>, msgs: &mut Vec<Msg>, (st, num, outlines, handoff): FoldArgs<'_>, (spend, em_cliff): (Opt<&mut Spend>, Opt<usize>)) -> Res<(usize, Paths)> {
     if ctx.cancelled.is_cancelled() {
         return Ok(Default::default());
     }
@@ -2561,17 +2323,27 @@ async fn fold_core_keep_with(
         EPOCH_KEEP_MIN_TOKENS
     };
     let tail_at = em_cliff.map_or_else(
-        || epoch_tail_min(msgs, t1_at, keep_min, ctx.factor, ctx.estimate),
+        || tier2_tail_start(msgs, t1_at, EPOCH_KEEP_EXCHANGES, keep_min, ctx.factor, ctx.estimate),
         |cl| emergency_cliff_tail(msgs, [t1_at, keep_min, cl, st], ctx.factor, ctx.estimate),
     );
     if tail_at <= t1_at {
         return Ok(Default::default());
     }
+    let before = st + sum_tok(msgs, ctx.estimate);
+    let (dropped, tail) = (&msgs[t1_at..tail_at], &msgs[tail_at..]);
+    let rest_idx = (!tail.iter().any(|m| m.effort.is_some()))
+        .then(|| dropped.iter().rposition(|m| m.effort.is_some()))
+        .flatten();
+    let mut actual = dropped.to_vec();
+    if let Some(i) = rest_idx {
+        actual.remove(i);
+    }
+    let drop_tok = to_real(sum_tok(&actual, ctx.estimate), ctx.factor);
+    if actual.is_empty() || (em_cliff.is_some() && drop_tok <= 2_048) {
+        return Ok(Default::default());
+    }
     flush_resume(ctx, msgs).await?;
-    let kept_ex = msgs[tail_at..]
-        .iter()
-        .filter(|m| m.role == "assistant")
-        .count();
+    let kept_ex = tail.iter().filter(|m| m.role == "assistant").count();
     let cut_note = format!("Cut boundary: folding {} earlier messages and keeping the newest {kept_ex} exchanges verbatim.", tail_at - t1_at);
     let mut owned = handoff.map(str::to_owned);
     if let Some(sp) = spend {
@@ -2583,25 +2355,12 @@ async fn fold_core_keep_with(
             return Ok(Default::default());
         }
     }
-    let before = st + sum_tok(msgs, ctx.estimate);
-    let (dropped, tail) = (&msgs[t1_at..tail_at], &msgs[tail_at..]);
-    let rest_idx = (!tail.iter().any(|m| m.effort.is_some()))
-        .then(|| dropped.iter().rposition(|m| m.effort.is_some()))
-        .flatten();
-    let mut actual = dropped.to_vec();
-    if let Some(i) = rest_idx {
-        actual.remove(i);
-    }
-    if actual.is_empty() {
-        return Ok(Default::default());
-    }
     let arch_path = sessions::archive_display(ctx.core, ctx.session_id);
     let mut proj = WorkspaceProjection::build(ctx.project_root, &actual, outlines).await;
     proj.semantic_handoff = owned;
     let t1 = &msgs[head..t1_at];
     let replace = proj.semantic_handoff.is_some() && !t1.is_empty();
     let span = format!("{}{num}", if replace { "1.." } else { "" });
-    let drop_tok = to_real(sum_tok(&actual, ctx.estimate), ctx.factor);
     let raw_t = proj.format_span(&span, actual.len(), drop_tok, &arch_path);
     let text = redact(ctx.core, &raw_t);
     let mut d = CompactionDigest::default();
@@ -2747,7 +2506,10 @@ pub(crate) async fn recover_request_error(
 ) -> Opt<String> {
     let st = msg
         .strip_prefix("backend returned ")
-        .and_then(|s| s.get(..3)?.parse::<u16>().ok());
+        .and_then(|s| s.get(..3))
+        .or_else(|| msg.strip_prefix("backend reported an error (")?.split_once(')').map(|x| x.0))
+        .filter(|s| s.len() == 3)
+        .and_then(|s| s.parse::<u16>().ok());
     let len = refused_for_length(&msg);
     let take_r = |x: &mut Msg| {
         let ok = client::blank_on_wire(x, false) && x.reasoning_origin.as_deref() == Some(origin);
@@ -2761,27 +2523,36 @@ pub(crate) async fn recover_request_error(
     }
     let sz = h413.then(|| rs.size_steps.next(m, &msg)).flatten();
     let ok_4xx = st.is_some_and(|c| (400..500).contains(&c) && !matches!(c, 401 | 403 | 408 | 429));
-    let imgs = rs.image_refusal.is_none()
-        && !len
-        && st != Some(413)
-        && ok_4xx
-        && drop_images(m, &msg, false);
+    let (imgs, old_only) = if rs.image_refusal.is_none() && !len && st != Some(413) && ok_4xx {
+        let lo = msg.to_ascii_lowercase();
+        let text_only = has_sub(&lo, "does not support image|not support image|support image input|images are not supported|image input is not supported|vision is not supported|vision not supported|multimodal is not supported|cannot read image|cannot process image|image_url is not supported");
+        let pref_old = !text_only
+            && (has_sub(&lo, "too many image|image limit|images limit|max image|max_image|maximum image|maximum number of image|number of image|images per|image count|provider returned error|upstream error")
+                || (lo.contains("image") && has_sub(&lo, "at most|exceed|limit|maximum|too many|too large|too big")));
+        if pref_old && drop_images(m, &msg, true) {
+            (true, true)
+        } else if text_only {
+            (drop_images(m, &msg, false) | drop_images(m, &msg, true), false)
+        } else {
+            let img = pref_old || has_sub(&lo, "image|vision|multimodal");
+            (drop_images(m, &msg, false) || (img && drop_images(m, &msg, true)), false)
+        }
+    } else {
+        (false, false)
+    };
     if lone || imgs || sz.is_some() {
         if lone || imgs || sz.as_ref().is_some_and(|(_, c)| *c) {
             save_messages(core, sid, m, true).await;
         }
         if imgs {
-            (rs.at_reserve, rs.reserve_refusal) = (false, None);
-            (rs.no_room, rs.image_refusal) = (false, Some(msg.clone()));
-            let reason = format!("the provider refused images a tool just returned ({msg}); each is now a line saying so");
-            core.send_agent(
-                sid,
-                Ev::Retry {
-                    attempt: 2,
-                    max_attempts: 2,
-                    reason,
-                },
-            );
+            (rs.at_reserve, rs.reserve_refusal, rs.no_room) = (false, None, false);
+            if !old_only {
+                rs.image_refusal = Some(msg.clone());
+            }
+            let what = ["images a tool just returned", "a request carrying older images"][usize::from(old_only)];
+            let reason = format!("the provider refused {what} ({msg}); each is now a line saying so");
+            let ev = Ev::Retry { attempt: 2, max_attempts: 2 + u32::from(old_only), reason };
+            core.send_agent(sid, ev);
         }
         if let Some((ev, _)) = sz {
             core.send_agent(sid, ev);
@@ -2923,13 +2694,8 @@ pub(crate) async fn bound_session_images(
         _ => format!("{MAX_SESSION_IMAGES} images"),
     };
     let text = format!("{n} older images are now lines: the images a request carries passed {u}");
-    c.send_agent(
-        s,
-        Ev::HarnessNote {
-            call_id: String::new(),
-            text,
-        },
-    );
+    let ev = Ev::HarnessNote { call_id: String::new(), text };
+    c.send_agent(s, ev);
     true
 }
 pub(crate) async fn learn_image_bytes(core: &Core, sid: &str, msgs: &[Msg]) {
@@ -3115,7 +2881,10 @@ pub(crate) fn prune_transcript(
         let (next, cost) = take_one(ms, &mut d, cut, le);
         let old = est(&ms[head]);
         ms[head] = Msg::note(d.format(None, None));
-        (total, cut) = (total.saturating_sub(cost) - old + est(&ms[head]), next);
+        (total, cut) = (
+            total.saturating_sub(cost).saturating_sub(old) + est(&ms[head]),
+            next,
+        );
     }
     ms.drain(head + 1..cut);
     if let Some(p) = restored_prompt(&ms[head + 1..], &d.dropped) {
@@ -3131,6 +2900,7 @@ pub(crate) fn prune_transcript(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::apply_stale as apply_stale_observations;
     use super::*;
     use crate::types::{AgentEvent, ToolCall, ToolCallFunction};
     use std::time::Duration;
@@ -3779,8 +3549,8 @@ pub(crate) mod tests {
             )
             .4;
         assert!(
-            (200_000..=280_000).contains(&base_c0),
-            "1M DeepSeek EOQ must be in 200k..=280k, got {base_c0}"
+            (350_000..=420_000).contains(&base_c0),
+            "1M DeepSeek EOQ must scale to 350k..=420k, got {base_c0}"
         );
         assert!(
             c0.metrics(
@@ -3790,7 +3560,7 @@ pub(crate) mod tests {
                 1.0,
                 &ChatMessage::estimated_tokens
             )
-            .4 <= 240_000
+            .4 <= 360_000
         );
         c0.folds = 1;
         assert_eq!(
@@ -4508,7 +4278,7 @@ pub(crate) mod tests {
                 .4,
             120_000
         );
-        // Anti-context-rot >=400k flat-priced 1M floor: band(22, 200_000, 240_000) = 201_520 at w=916_000.
+        // Scaled >=400k non-cliff 1M floor: large_pct(1M, 35, 200k, 480k) = 350_000.
         assert_eq!(
             ec_old
                 .metrics(
@@ -4519,7 +4289,7 @@ pub(crate) mod tests {
                     est
                 )
                 .4,
-            201_520
+            350_000
         );
         assert_eq!(
             ec_old
@@ -4974,6 +4744,15 @@ pub(crate) mod tests {
                 &"x".repeat(40_000),
             ));
         }
+        let mut msgs_360k = msgs_250k.clone();
+        for i in 25..36 {
+            msgs_360k.extend(tool_exchange(
+                &format!("d{i}"),
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                &"x".repeat(40_000),
+            ));
+        }
         let mut ec_flat = EpochController {
             turns_since_fold: 40,
             ..Default::default()
@@ -4995,7 +4774,7 @@ pub(crate) mod tests {
                 .fold
         );
         assert!(
-            ec_flat
+            !ec_flat
                 .plan(
                     &ds_1m_flat,
                     &settings,
@@ -5010,18 +4789,34 @@ pub(crate) mod tests {
                 )
                 .fold
         );
+        assert!(
+            ec_flat
+                .plan(
+                    &ds_1m_flat,
+                    &settings,
+                    980_000,
+                    100,
+                    1.0,
+                    None,
+                    true,
+                    false,
+                    &msgs_360k,
+                    est
+                )
+                .fold
+        );
         let ds_c = ec_flat
             .metrics(
                 &ds_1m_flat,
                 (980_000, true, EPOCH_KEEP_MIN_TOKENS),
-                &msgs_250k,
+                &msgs_360k,
                 1.0,
                 est,
             )
             .4;
         assert!(
-            (200_000..=280_000).contains(&ds_c),
-            "1M flat DeepSeek EOQ threshold must sit in 200k..=280k anti-rot band, got {ds_c}"
+            (350_000..=420_000).contains(&ds_c),
+            "1M flat DeepSeek EOQ threshold must sit in 350k..=420k scaled band, got {ds_c}"
         );
 
         // (b) Priced-cliff 272k still respects the 272k - 24k = 248k ceiling and folds at 252k.
@@ -5321,8 +5116,8 @@ pub(crate) mod tests {
             ChatMessage::system("sys"),
             ChatMessage::user("inspect 18 images"),
         ];
-        // 19 prior turns x 2 images = 38 images + latest 2 = 40 images (at MAX_SESSION_IMAGES=40 -> ZERO eviction!)
-        for turn in 0..19 {
+        // 8 prior turns x 2 images = 16 images + latest 2 = 18 images (at MAX_SESSION_IMAGES=18 -> ZERO eviction!)
+        for turn in 0..8 {
             let mut ex = tool_exchange(
                 &format!("p{turn}"),
                 "read_file",
@@ -5332,33 +5127,33 @@ pub(crate) mod tests {
             ex[1].images = Some(vec![mk_img(turn * 2), mk_img(turn * 2 + 1)]);
             ms.extend(ex);
         }
-        let mut p19 = tool_exchange(
-            "p19",
+        let mut p8 = tool_exchange(
+            "p8",
             "read_file",
-            r#"{"path":"p19.png"}"#,
-            "p19 read",
+            r#"{"path":"p8.png"}"#,
+            "p8 read",
         );
-        p19[1].images = Some(vec![mk_img(38), mk_img(39)]);
-        ms.extend(p19);
+        p8[1].images = Some(vec![mk_img(16), mk_img(17)]);
+        ms.extend(p8);
         assert!(
             !bound_session_images(&core, &sid, &mut ms, None).await,
-            "40 images (<= MAX_SESSION_IMAGES) must not bust KV cache"
+            "18 images (<= MAX_SESSION_IMAGES) must not bust KV cache"
         );
         assert_eq!(
             ms.iter()
                 .map(|m| m.images.as_ref().map_or(0, Vec::len))
                 .sum::<usize>(),
-            40
+            18
         );
 
-        // Latest turn: 2 images in ms[at..] (total = 42 > 40) -> evicts down to 12 in ONE batch!
+        // Latest turn: 2 images in ms[at..] (total = 20 > 18) -> evicts down to 8 in ONE batch!
         let mut latest = tool_exchange(
             "latest",
             "read_file",
             r#"{"path":"latest.png"}"#,
             "latest read",
         );
-        latest[1].images = Some(vec![mk_img(40), mk_img(41)]);
+        latest[1].images = Some(vec![mk_img(18), mk_img(19)]);
         ms.extend(latest);
 
         assert!(bound_session_images(&core, &sid, &mut ms, None).await);
@@ -5368,11 +5163,11 @@ pub(crate) mod tests {
             .map(|m| m.images.as_ref().map_or(0, Vec::len))
             .sum();
         assert_eq!(
-            active_images, 12,
-            "batch hysteresis evicts 15 oldest turns (30 images) bringing 42 -> 12 in one shot"
+            active_images, 8,
+            "batch hysteresis evicts 6 oldest turns (12 images) bringing 20 -> 8 in one shot"
         );
-        // Oldest 15 turns (p0..p14) evicted to lines; turns p15..p19 + latest preserved!
-        for turn in 0..15 {
+        // Oldest 6 turns (p0..p5) evicted to lines; turns p6..p8 + latest preserved!
+        for turn in 0..6 {
             let evicted = format!("p{turn}");
             let m = ms
                 .iter()
@@ -5381,11 +5176,11 @@ pub(crate) mod tests {
             assert!(m.images.is_none(), "{evicted} should have been evicted");
             let body = m.content.as_deref().unwrap();
             assert!(
-                body.contains("a request carries at most 40 images"),
+                body.contains("a request carries at most 18 images"),
                 "{body}"
             );
         }
-        for kept in ["p15", "p16", "p17", "p18", "p19", "latest"] {
+        for kept in ["p6", "p7", "p8", "latest"] {
             let m = ms
                 .iter()
                 .find(|m| m.tool_call_id.as_deref() == Some(kept))
@@ -5398,17 +5193,17 @@ pub(crate) mod tests {
         }
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(
             e.event,
-            AgentEvent::HarnessNote { text, .. } if text.contains("30 older images are now lines") && text.contains("40 images")
+            AgentEvent::HarnessNote { text, .. } if text.contains("12 older images are now lines") && text.contains("18 images")
         )));
-        // Hysteresis preserves prefix stability: adding 28 more images (12 -> 40 <= 40) evicts ZERO images!
-        for step in 0..14 {
+        // Hysteresis preserves prefix stability: adding 10 more images (8 -> 18 <= 18) evicts ZERO images!
+        for step in 0..5 {
             let mut next_turn = tool_exchange(
                 &format!("next{step}"),
                 "read_file",
                 r#"{"path":"next.png"}"#,
                 "next",
             );
-            next_turn[1].images = Some(vec![mk_img(50 + step * 2), mk_img(51 + step * 2)]);
+            next_turn[1].images = Some(vec![mk_img(30 + step * 2), mk_img(31 + step * 2)]);
             ms.extend(next_turn);
             assert!(!bound_session_images(&core, &sid, &mut ms, None).await);
         }
@@ -5416,22 +5211,22 @@ pub(crate) mod tests {
             ms.iter()
                 .map(|m| m.images.as_ref().map_or(0, Vec::len))
                 .sum::<usize>(),
-            40
+            18
         );
         assert!(ms
             .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("p15"))
+            .find(|m| m.tool_call_id.as_deref() == Some("p6"))
             .unwrap()
             .images
             .is_some());
 
-        // Even if the newest turn alone carries >40 images, ms[at..] is NEVER evicted!
+        // Even if the newest turn alone carries >18 images, ms[at..] is NEVER evicted!
         let mut big_latest = vec![ChatMessage::system("sys"), ChatMessage::user("many")];
         let mut ex0 = tool_exchange("old0", "read_file", r#"{"path":"a.png"}"#, "old");
         ex0[1].images = Some(vec![mk_img(0)]);
         big_latest.extend(ex0);
         let mut ex1 = tool_exchange("new0", "read_file", r#"{"path":"b.png"}"#, "new");
-        ex1[1].images = Some((1..=42).map(mk_img).collect());
+        ex1[1].images = Some((1..=20).map(mk_img).collect());
         big_latest.extend(ex1);
         bound_session_images(&core, &sid, &mut big_latest, None).await;
         assert!(big_latest
@@ -5448,7 +5243,7 @@ pub(crate) mod tests {
                 .images
                 .as_ref()
                 .map(Vec::len),
-            Some(42)
+            Some(20)
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5539,7 +5334,7 @@ pub(crate) mod tests {
             cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est)
                 .prune
                 .is_none(),
-            "DeepSeek 33:1 1M must stay silent below 200k floor"
+            "DeepSeek 33:1 1M must stay silent below 350k floor"
         );
         for i in 20..56 {
             ms_floor.extend(tool_exchange(
@@ -5552,8 +5347,22 @@ pub(crate) mod tests {
         assert!(
             cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est)
                 .prune
+                .is_none(),
+            "DeepSeek 33:1 1M must stay silent at ~200k (below 350k scaled floor)"
+        );
+        for i in 56..100 {
+            ms_floor.extend(tool_exchange(
+                &format!("b{i}"),
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                &"x".repeat(14_500),
+            ));
+        }
+        assert!(
+            cds.plan(&ds_1m, &settings, 900_000, 1_000, 1.0, None, true, false, &ms_floor, est)
+                .prune
                 .is_some(),
-            "DeepSeek 33:1 1M must wake up at >=200k"
+            "DeepSeek 33:1 1M must wake up at >=350k"
         );
 
         // 2. Medium observations (>=450 tok / ~1.8KiB), resolved vs unresolved bash errors, spill handle retention,
@@ -5662,29 +5471,29 @@ pub(crate) mod tests {
             );
         }
 
-        // Hard anti-rot backstop: DeepSeek 33:1 with 150k unprunable fresh tail + 40k early prunable -> rent-or-buy < 0,
-        // yet act >= 175k && saved >= 35k forces milestone fold when anti_rot=true!
+        // Hard anti-rot backstop: DeepSeek 33:1 1M with 330k unprunable fresh tail + 110k early prunable -> rent-or-buy < 0,
+        // yet act >= 400k && acc >= 20% act forces milestone prune when anti_rot=true!
         let mut rot = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..10 {
             rot.extend(tool_exchange(
                 &format!("old_{i}"),
                 "bash",
                 r#"{"command":"echo ok"}"#,
-                &"o".repeat(24_000),
+                &"o".repeat(44_000),
             ));
         }
-        for i in 0..24 {
+        for i in 0..33 {
             rot.extend(tool_exchange(
                 &format!("keep_{i}"),
                 "read_file",
                 &format!(r#"{{"path":"k_{i}.rs"}}"#),
-                &"k".repeat(30_000),
+                &"k".repeat(40_000),
             ));
         }
         let tail_rot = tier2_tail_start(
             &rot,
             2,
-            OBS_PRUNE_KEEP_TURNS,
+            obs_prune_keep_turns(&ds_1m),
             OBS_PRUNE_KEEP_MIN_TOKENS,
             1.0,
             est,
@@ -5696,7 +5505,7 @@ pub(crate) mod tests {
         );
         let (rot_picks, rot_saved) =
             plan_stale_observations(&project, &ds_1m, &rot, (2, tail_rot), (30, true), 1.0, est)
-                .expect("anti_rot backstop must trigger at >=220k");
+                .expect("anti_rot backstop must trigger at >=400k on 1M non-cliff");
         assert!(rot_saved >= OBS_PRUNE_ANTI_ROT_MIN_SAVED && rot_picks.len() == 10);
 
         // 3. 150-turn simulated marathon proving trigger at 110k (GLM) / 135k (DeepSeek), >=28-turn cooldown,
@@ -5845,7 +5654,7 @@ pub(crate) mod tests {
             }),
         );
         run_marathon(&glm_256k, 240_000, 55_000, 6, 2, "GLM-5:1-256k");
-        run_marathon(&ds_1m, 900_000, 200_000, 32, 1, "DeepSeek-33:1-1M");
+        run_marathon(&ds_1m, 900_000, 350_000, 62, 1, "DeepSeek-33:1-1M");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6497,27 +6306,27 @@ pub(crate) mod tests {
                 &format!("rb{i}"),
                 "bash",
                 r#"{"command":"cargo test"}"#,
-                &"b".repeat(16_000),
+                &"b".repeat(34_000),
             ));
         }
-        for i in 0..24 {
+        for i in 0..32 {
             rot_ms.extend(tool_exchange(
                 &format!("rt{i}"),
                 "read_file",
                 &format!(r#"{{"path":"t_{i}.rs"}}"#),
-                &"r".repeat(29_000),
+                &"r".repeat(40_000),
             ));
         }
         let rot_tail = tier2_tail_start(
             &rot_ms,
             2,
-            OBS_PRUNE_KEEP_TURNS,
+            obs_prune_keep_turns(&ds33),
             OBS_PRUNE_KEEP_MIN_TOKENS,
             1.0,
             est,
         );
         let rot_act = real_tok(&rot_ms[2..], 1.0, est);
-        assert!((220_000..280_000).contains(&rot_act), "rot_act={rot_act}");
+        assert!((400_000..470_000).contains(&rot_act), "rot_act={rot_act}");
         for (ep, name) in [(&ds33, "DeepSeek-33:1"), (&qwen20, "Qwen4-20:1")] {
             let res = plan_stale_observations_with_total(
                 &project,
@@ -6530,7 +6339,7 @@ pub(crate) mod tests {
             );
             assert!(
                 res.is_some(),
-                "{name} must prune in >=220k context-rot regime (act={rot_act})"
+                "{name} must prune in >=400k context-rot regime (act={rot_act})"
             );
         }
 
@@ -7386,7 +7195,7 @@ pub(crate) mod tests {
                 &"x".repeat(20_000),
             ));
         }
-        // Standard 1M DeepSeek (10:1 cache) across fresh/aged and pre-edit/post-edit sits in 200k..=280k (NOT 734k, and NEVER prematurely pruning at 75k-175k!).
+        // Standard 1M DeepSeek (10:1 cache) across fresh/aged and pre-edit/post-edit scales to 35%..40% (~367k..419k, NOT 734k, and NEVER prematurely pruning at 75k-250k!).
         for (turns, ed) in [(24, true), (24, false), (40, true), (90, true), (90, false)] {
             let ec = EpochController {
                 turns_since_fold: turns,
@@ -7396,11 +7205,11 @@ pub(crate) mod tests {
                 .metrics(&ds_1m, (1_048_576, ed, EPOCH_KEEP_MIN_TOKENS), &ms, 1.0, est)
                 .4;
             assert!(
-                (200_000..=280_000).contains(&c),
-                "1M DeepSeek (turns={turns}, ed={ed}) expected EOQ in 200k..=280k, got {c}"
+                (350_000..=440_000).contains(&c),
+                "1M DeepSeek (turns={turns}, ed={ed}) expected EOQ in 350k..=440k, got {c}"
             );
         }
-        // High-ratio 33:1 1M DeepSeek aged also lands in 200k..=280k (not 734k).
+        // High-ratio 33:1 1M DeepSeek aged also lands in 350k..=440k (not 734k).
         let ds_33 = frontier_endpoint(
             1_048_576,
             Some(crate::providers::Prices {
@@ -7419,8 +7228,8 @@ pub(crate) mod tests {
         .metrics(&ds_33, (1_048_576, true, EPOCH_KEEP_MIN_TOKENS), &ms, 1.0, est)
         .4;
         assert!(
-            (200_000..=280_000).contains(&c33_aged),
-            "1M DeepSeek 33:1 aged expected 200k..=280k, got {c33_aged}"
+            (350_000..=440_000).contains(&c33_aged),
+            "1M DeepSeek 33:1 aged expected 350k..=440k, got {c33_aged}"
         );
         // Cliff-less 1M models MUST NOT trigger proactive obs_prune or StripReasoning below 200k tokens!
         let mut ec_1m = EpochController {
@@ -7710,33 +7519,33 @@ pub(crate) mod tests {
         };
 
         let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("vision")];
-        // Add 40 single-image turns -> ZERO cache busts!
-        for i in 0..40 {
+        // Add 18 single-image turns -> ZERO cache busts!
+        for i in 0..18 {
             let mut ex = tool_exchange(&format!("img_{i}"), "read_file", r#"{"path":"s.png"}"#, "img");
             ex[1].images = Some(vec![mk_img(i)]);
             ms.extend(ex);
             assert!(
                 !bound_session_images(&core, &sid, &mut ms, None).await,
-                "turn {i} ({} images <= 40) must not evict",
+                "turn {i} ({} images <= 18) must not evict",
                 i + 1
             );
         }
-        assert_eq!(count_imgs(&ms), 40);
+        assert_eq!(count_imgs(&ms), 18);
 
-        // 41st image triggers ONE batch eviction down to 12 (evicting img_0..img_28, keeping img_29..img_40)!
-        let mut ex40 = tool_exchange("img_40", "read_file", r#"{"path":"s.png"}"#, "img");
-        ex40[1].images = Some(vec![mk_img(40)]);
-        ms.extend(ex40);
+        // 19th image triggers ONE batch eviction down to 8 (evicting img_0..img_10, keeping img_11..img_18)!
+        let mut ex18 = tool_exchange("img_18", "read_file", r#"{"path":"s.png"}"#, "img");
+        ex18[1].images = Some(vec![mk_img(18)]);
+        ms.extend(ex18);
         assert!(bound_session_images(&core, &sid, &mut ms, None).await);
-        assert_eq!(count_imgs(&ms), 12, "41 images must evict down to 12 in one batch");
-        for i in 0..29 {
+        assert_eq!(count_imgs(&ms), 8, "19 images must evict down to 8 in one batch");
+        for i in 0..11 {
             let m = ms
                 .iter()
                 .find(|m| m.tool_call_id.as_deref() == Some(&format!("img_{i}")))
                 .unwrap();
             assert!(m.images.is_none(), "img_{i} should be evicted");
         }
-        for i in 29..41 {
+        for i in 11..19 {
             let m = ms
                 .iter()
                 .find(|m| m.tool_call_id.as_deref() == Some(&format!("img_{i}")))
@@ -7744,18 +7553,485 @@ pub(crate) mod tests {
             assert_eq!(m.images.as_ref().map(Vec::len), Some(1), "img_{i} should be kept");
         }
 
-        // Adding 28 more images (12 -> 40) causes ZERO additional evictions!
-        for i in 41..69 {
+        // Adding 10 more images (8 -> 18) causes ZERO additional evictions!
+        for i in 19..29 {
             let mut ex = tool_exchange(&format!("img_{i}"), "read_file", r#"{"path":"s.png"}"#, "img");
             ex[1].images = Some(vec![mk_img(i)]);
             ms.extend(ex);
             assert!(
                 !bound_session_images(&core, &sid, &mut ms, None).await,
-                "img_{i} (total {} <= 40) must not bust cache",
-                12 + (i - 40)
+                "img_{i} (total {} <= 18) must not bust cache",
+                8 + (i - 18)
             );
         }
-        assert_eq!(count_imgs(&ms), 40);
+        assert_eq!(count_imgs(&ms), 18);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v24_bug_cmp_1_patch_path_visibility_in_last_touch_and_digest() {
+        let base = std::env::temp_dir().join(format!("omx-v24-cmp1-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(project.join("src/b.rs"), "fn b() {}\n").unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let glm = frontier_endpoint(
+            200_000,
+            Some(crate::providers::Prices {
+                input: 1.0,
+                cached_input: 0.2,
+                output: 3.0,
+                cache_write: None,
+                long_above: None,
+                long_multiplier: None,
+            }),
+        );
+
+        let patch_args = serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-fn a() {}\n+fn a() { 1 }\n*** Add File: src/b.rs\n+fn b() {}\n*** End Patch"
+        })
+        .to_string();
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("fix")];
+        ms.extend(tool_exchange(
+            "r_old",
+            "read_file",
+            r#"{"path":"src/a.rs"}"#,
+            &format!("1 {}\n", "a".repeat(48_000)),
+        ));
+        ms.extend(tool_exchange(
+            "e_patch1",
+            "edit_file",
+            &patch_args,
+            &format!("updated src/a.rs\n{}", "p".repeat(24_000)),
+        ));
+        ms.extend(tool_exchange(
+            "e_patch2",
+            "edit_file",
+            &patch_args,
+            "updated src/a.rs and src/b.rs",
+        ));
+        for i in 0..8 {
+            ms.extend(tool_exchange(
+                &format!("t{i}"),
+                "bash",
+                r#"{"command":"echo ok"}"#,
+                &"z".repeat(4_000),
+            ));
+        }
+
+        // 1. CompactionDigest must record both patch target paths in Files touched.
+        let mut digest = CompactionDigest::default();
+        for m in &ms {
+            digest.record_message(m);
+        }
+        let rendered = digest.format(None, None);
+        assert!(
+            rendered.contains("src/a.rs") && rendered.contains("src/b.rs"),
+            "BUG-CMP-1: patch target paths missing from CompactionDigest: {rendered}"
+        );
+
+        // 2. plan_stale_observations must record patch targets in last_touch so prior read_file & edit_file are stale!
+        let tail = tier2_tail_start(
+            &ms,
+            2,
+            OBS_PRUNE_KEEP_TURNS,
+            OBS_PRUNE_KEEP_MIN_TOKENS,
+            1.0,
+            est,
+        );
+        let (picks, _) = plan_stale_observations_with_total(
+            &project,
+            &glm,
+            &ms,
+            (2, tail),
+            (200_000, 30, true, false),
+            1.0,
+            est,
+        )
+        .expect("patch edit must supersede prior read_file and earlier edit_file");
+        let mut rc = crate::tools::ReadCache::new(&project);
+        apply_stale_observations(&project, &mut ms, 2, picks, &mut rc);
+        let r_old = ms
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("r_old"))
+            .unwrap();
+        let e_p1 = ms
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("e_patch1"))
+            .unwrap();
+        assert!(
+            is_obs_prune_stub(r_old),
+            "read_file(src/a.rs) superseded by patch edit_file must be pruned: {:?}",
+            r_old.content
+        );
+        assert!(
+            is_obs_prune_stub(e_p1)
+                && e_p1.content.as_deref().unwrap().contains("src/a.rs"),
+            "earlier patch edit_file superseded by later patch edit_file must be pruned: {:?}",
+            e_p1.content
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v24_1m_non_cliff_scaling_cold_read_guard_and_window_budget_guard() {
+        let base = std::env::temp_dir().join(format!("omx-v24-1m-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+
+        let ds_1m = frontier_endpoint(
+            1_000_000,
+            Some(crate::providers::Prices {
+                input: 0.27,
+                cached_input: 0.008,
+                output: 1.1,
+                cache_write: None,
+                long_above: None,
+                long_multiplier: None,
+            }),
+        );
+        let mut gpt6_cliff = frontier_endpoint(1_050_000, None);
+        gpt6_cliff.model = "gpt-6-luna".into();
+        let glm_200k = frontier_endpoint(200_000, None);
+
+        // 1. Keep-turns window scales to 16 on >=400k non-cliff, stays 8 on tariff-cliff and <400k.
+        assert_eq!(obs_prune_keep_turns(&ds_1m), 16);
+        assert_eq!(obs_prune_keep_turns(&gpt6_cliff), 8);
+        assert_eq!(obs_prune_keep_turns(&glm_200k), 8);
+        assert_eq!(obs_prune_floor(&ds_1m), 350_000);
+        assert_eq!(obs_prune_anti_rot_act(&ds_1m), 400_000);
+
+        // 2. Cold-eviction guard: once-read source files below 350k are NEVER cold-evicted on >=400k non-cliff,
+        //    while a 272k tariff-cliff endpoint near cliff DOES cold-evict them.
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..24 {
+            ms.extend(tool_exchange(
+                &format!("u{i}"),
+                "read_file",
+                &format!(r#"{{"path":"src/mod_{i}.rs"}}"#),
+                &format!("1 {}\n", "c".repeat(40_500)),
+            ));
+        }
+        let tr = real_tok(&ms, 1.0, est);
+        assert!((240_000..260_000).contains(&tr), "tr={tr}");
+        let tail_8 = tier2_tail_start(&ms, 2, 8, EPOCH_KEEP_MIN_TOKENS, 1.0, est);
+        assert!(
+            plan_stale_observations_with_total(
+                &project,
+                &ds_1m,
+                &ms,
+                (2, tail_8),
+                (tr, 40, true, true),
+                1.0,
+                est,
+            )
+            .is_none(),
+            "1M non-cliff must NOT cold-evict once-read files below 350k"
+        );
+        assert!(
+            plan_stale_observations_with_total(
+                &project,
+                &gpt6_cliff,
+                &ms,
+                (2, tail_8),
+                (tr, 40, true, true),
+                1.0,
+                est,
+            )
+            .is_some(),
+            "272k tariff-cliff near 244k must still cold-evict to protect cliff"
+        );
+
+        // 3. Flint/Ripple guard: reply_reserve >= context_tokens must NEVER underflow or produce 0 window_budget.
+        let _ = settings;
+        for reserve in [32_768usize, 65_536, usize::MAX] {
+            let mut ep = frontier_endpoint(32_768, None);
+            ep.reply_reserve = reserve;
+            let (wb, wbud) = window_budget(&ep, 1.0);
+            assert!(
+                wb >= 8_192 && wb < ep.context_tokens && wbud >= 8_192,
+                "reply_reserve={reserve} produced bad window_budget=({wb}, {wbud})"
+            );
+            let trig = compaction_trigger(
+                wb,
+                500,
+                ep.turn_ceiling(0, false),
+                KEEP_RECENT_TOKENS,
+                None,
+                &ms[..2],
+                est,
+            );
+            assert!(trig > 0, "compaction_trigger must stay > 0, got {trig}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v24_bug_cmp_2_em_cliff_zero_shrink_no_llm_burn_and_prune_saturating_sub() {
+        let base = std::env::temp_dir().join(format!("omx-v24-cmp2-{}", uuid::Uuid::new_v4()));
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let est = &ChatMessage::estimated_tokens;
+        let settings = crate::config::Settings::default();
+
+        // 1. em_cliff hitting monotonicity guard (0 shrink) bumps em_fold_floor so subsequent rounds burn ZERO LLM calls!
+        let mut gpt6 = frontier_endpoint(1_050_000, None);
+        gpt6.model = "gpt-6-luna".into();
+        let verbose_handoff = format!("Verbose handoff: {}", "H".repeat(20_000));
+        let (url, served) = crate::client::tests::spawn_sse_sequence(vec![
+            reply(&verbose_handoff, false),
+            reply(&verbose_handoff, false),
+            reply(&verbose_handoff, false),
+        ]);
+        let (core, _rx) = Core::new(base.join("data")).unwrap();
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let client = ChatClient::new(url, None, "gpt-6-luna".into(), None, 4_096);
+        let hooks = Hooks::default();
+        let cancel = Arc::new(CancelToken::default());
+        let ctx = CompactionCtx {
+            core: &core,
+            session_id: &sid,
+            project_root: &project,
+            client: &client,
+            estimate: est,
+            hooks: &hooks,
+            cancelled: &cancel,
+            schemas: SCHEMAS,
+            factor: 1.5,
+            keep: KEEP_RECENT_TOKENS,
+            waited: false,
+        };
+        let mut rc = crate::tools::ReadCache::new(&project);
+        // Two exchanges with factor=1.5:
+        // - small0 is an unresolved bash error (~1_450 est tok -> ~2_175 real tok > 2_048 floor,
+        //   yet smaller than the ~1_700 est tok verbose milestone -> monotonicity guard returns 0!)
+        // - huge_tail is ~174k est tok -> ~261k real tok in em_cliff [248k..272k]!
+        let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        ms.extend(tool_exchange(
+            "small0",
+            "bash",
+            r#"{"command":"pytest tests/a.py"}"#,
+            &format!("exit code 1\n{}", "s".repeat(5_600)),
+        ));
+        ms.extend(tool_exchange(
+            "huge_tail",
+            "bash",
+            r#"{"command":"pytest tests/b.py"}"#,
+            &format!("exit code 1\n{}", "h".repeat(696_000)),
+        ));
+        assert!(sessions::save_messages(&core, &sid, &ms, &mut 0, true));
+        let mut ctrl = EpochController {
+            turns_since_fold: 2,
+            semantic_handoff: true,
+            ..Default::default()
+        };
+        let mut spend = RequestSpend::new(None);
+        let (d1, _) = ctrl
+            .step(&ctx, &gpt6, &settings, 980_000, 500, None, true, None, &mut ms, &mut spend, &mut rc)
+            .await
+            .unwrap();
+        assert_eq!(d1, 0, "monotonicity guard must decline zero-shrink fold");
+        assert_eq!(*served.lock().unwrap(), 1, "first attempt may call ask_notes once");
+
+        // Subsequent rounds with the same unshrinkable foldable prefix MUST NOT burn more LLM calls!
+        for round in 2..=3 {
+            let (d, _) = ctrl
+                .step(&ctx, &gpt6, &settings, 980_000, 500, None, true, None, &mut ms, &mut spend, &mut rc)
+                .await
+                .unwrap();
+            assert_eq!(d, 0, "round {round} must stay 0");
+            assert_eq!(
+                *served.lock().unwrap(),
+                1,
+                "BUG-CMP-2: round {round} burned extra ask_notes LLM call after zero-shrink em_cliff!"
+            );
+        }
+
+        // Tiny em_cliff range (<= 2_048 real tok) must make ZERO LLM calls even on the very first round!
+        let mut ms_tiny = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        ms_tiny.extend(tool_exchange(
+            "tiny0",
+            "bash",
+            r#"{"command":"pytest tests/a.py"}"#,
+            &format!("exit code 1\n{}", "t".repeat(2_000)),
+        ));
+        ms_tiny.extend(tool_exchange(
+            "huge_tail2",
+            "bash",
+            r#"{"command":"pytest tests/b.py"}"#,
+            &format!("exit code 1\n{}", "h".repeat(696_000)),
+        ));
+        let mut ctrl_tiny = EpochController {
+            turns_since_fold: 2,
+            semantic_handoff: true,
+            ..Default::default()
+        };
+        let (dt, _) = ctrl_tiny
+            .step(&ctx, &gpt6, &settings, 980_000, 500, None, true, None, &mut ms_tiny, &mut spend, &mut rc)
+            .await
+            .unwrap();
+        assert_eq!(dt, 0);
+        assert_eq!(*served.lock().unwrap(), 1, "tiny <=2048 range must burn 0 ask_notes calls");
+
+        // 2. prune_transcript with huge old digest & small passed-in `total` must saturate instead of underflow panic!
+        let mut pm = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("task"),
+            ChatMessage::note(format!("[compacted summary]\n{}", "D".repeat(8_000))),
+        ];
+        for i in 0..8 {
+            pm.extend(tool_exchange(
+                &format!("p{i}"),
+                "bash",
+                r#"{"command":"echo hi"}"#,
+                &"x".repeat(4_000),
+            ));
+        }
+        // Pass a deliberately tight budget + large `g` so the second loop in prune_transcript runs,
+        // and verify it completes cleanly without integer underflow.
+        let _ = prune_transcript(&mut pm, 2_000, 200, 0, 5_000, 10_000, est);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v24_vision_ok_4xx_older_first_eviction_and_earlier_turn_fallback() {
+        let base = std::env::temp_dir().join(format!("omx-v24-vis-{}", uuid::Uuid::new_v4()));
+        let (core, _rx) = Core::new(base.join("data")).unwrap();
+        let sid = sessions::create(&core, base.display().to_string()).unwrap().id;
+        let mk_img = |tag: &str| crate::types::Image {
+            mime: "image/png".into(),
+            data: format!("{tag}AAAA"),
+            width: 10,
+            height: 10,
+            label: Some(format!("{tag}.png")),
+        };
+        let mk_pair = || {
+            let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("inspect")];
+            let mut ex0 = tool_exchange("old", "read_file", r#"{"path":"old.png"}"#, "old");
+            ex0[1].images = Some(vec![mk_img("old")]);
+            ms.extend(ex0);
+            let mut ex1 = tool_exchange("new", "read_file", r#"{"path":"new.png"}"#, "new");
+            ex1[1].images = Some(vec![mk_img("new")]);
+            ms.extend(ex1);
+            ms
+        };
+        async fn run_rec(
+            core: &Arc<Core>,
+            sid: &str,
+            ms: &mut [ChatMessage],
+            rs: &mut RetryState,
+            err: &str,
+        ) -> Option<String> {
+            let mut ep = frontier_endpoint(128_000, None);
+            let mut cl = ChatClient::from_endpoint(&ep);
+            let mut cs = crate::providers::CutState::default();
+            let origin = cl.origin();
+            recover_request_error(
+                (core, sid, ms, &mut ep, &mut cl, &mut cs, rs),
+                err.to_string(),
+                &origin,
+                (false, true, false),
+                [4_096, 10_000, 10_000, 500, 100_000, 100_000],
+            )
+            .await
+        }
+
+        // 1. SSE/JSON `(400)` image-count refusal evicts OLDER image first and preserves brand-new image!
+        let mut ms1 = mk_pair();
+        let mut rs1 = RetryState::default();
+        assert!(
+            run_rec(
+                &core,
+                &sid,
+                &mut ms1,
+                &mut rs1,
+                "backend reported an error (400): maximum 10 images per request exceeded",
+            )
+            .await
+            .is_none(),
+            "(400) image-count error must recover"
+        );
+        assert!(ms1[3].images.is_none(), "older image must be evicted first");
+        assert!(ms1[5].images.is_some(), "brand-new image must stay visible");
+        assert!(rs1.image_refusal.is_none(), "older-only eviction must not latch image_refusal");
+
+        // If the retry STILL fails on the remaining brand-new image, second pass drops the newer image too!
+        assert!(
+            run_rec(
+                &core,
+                &sid,
+                &mut ms1,
+                &mut rs1,
+                "backend reported an error (400): maximum 10 images per request exceeded",
+            )
+            .await
+            .is_none(),
+            "second refusal must drop newer image and recover"
+        );
+        assert!(ms1[5].images.is_none(), "newer image must drop on second refusal");
+        assert!(rs1.image_refusal.is_some());
+
+        // 2. Pure text-only refusal via `(400)` drops BOTH older and newer images in one shot.
+        let mut ms2 = mk_pair();
+        let mut rs2 = RetryState::default();
+        assert!(
+            run_rec(
+                &core,
+                &sid,
+                &mut ms2,
+                &mut rs2,
+                "backend reported an error (400): model does not support image inputs",
+            )
+            .await
+            .is_none()
+        );
+        assert!(ms2[3].images.is_none() && ms2[5].images.is_none());
+
+        // 3. Earlier-turn-only unsupported-image refusal falls back from drop_images(false) -> drop_images(true).
+        let mut ms3 = vec![ChatMessage::system("sys"), ChatMessage::user("inspect")];
+        let mut old_ex = tool_exchange("old_only", "read_file", r#"{"path":"a.png"}"#, "img");
+        old_ex[1].images = Some(vec![mk_img("old_only")]);
+        ms3.extend(old_ex);
+        ms3.extend(tool_exchange("txt", "read_file", r#"{"path":"a.rs"}"#, "fn main() {}"));
+        let mut rs3 = RetryState::default();
+        assert!(
+            run_rec(
+                &core,
+                &sid,
+                &mut ms3,
+                &mut rs3,
+                "backend reported an error (400): invalid image format",
+            )
+            .await
+            .is_none(),
+            "earlier-turn image error must fall back to drop_images(true)"
+        );
+        assert!(ms3[3].images.is_none());
+
+        // 4. Non-image `(400)` error must NOT drop an earlier turn's image!
+        let mut ms4 = vec![ChatMessage::system("sys"), ChatMessage::user("inspect")];
+        let mut old_ex4 = tool_exchange("old_keep", "read_file", r#"{"path":"a.png"}"#, "img");
+        old_ex4[1].images = Some(vec![mk_img("old_keep")]);
+        ms4.extend(old_ex4);
+        ms4.extend(tool_exchange("txt4", "read_file", r#"{"path":"a.rs"}"#, "fn main() {}"));
+        let mut rs4 = RetryState::default();
+        let err4 = run_rec(
+            &core,
+            &sid,
+            &mut ms4,
+            &mut rs4,
+            "backend reported an error (400): temperature must be between 0 and 2",
+        )
+        .await;
+        assert!(err4.is_some(), "non-image 400 with no new images must not recover by dropping old images");
+        assert!(ms4[3].images.is_some(), "earlier image must remain intact on non-image 400");
 
         let _ = std::fs::remove_dir_all(&base);
     }

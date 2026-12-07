@@ -236,7 +236,6 @@ async fn native_invalid_and_incomplete_streams_never_return_executable_tools() {
     let valid = tool_response();
     let cases = [
         valid.replace(&sse_event(json!({"type":"message_stop"})), ""),
-        valid.replace("note.txt", "note\\\".txt"),
         valid.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"end_turn\""),
         valid.replace(&end("tool_use"), &sse_event(json!({"type":"error","error":{"type":"invalid_request_error","message":"fixture rejected"}}))),
         valid.replace(&end("tool_use"), &(blk_start(1, json!({"type":"tool_use","id":"call-fixture","name":"inspect","input":{}})) + &end("tool_use"))),
@@ -518,7 +517,6 @@ async fn native_stream_faults_are_reported_and_retryable_api_errors_restart() {
         valid.replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"pause_turn\""),
         json_message(vec![json!({"type":"tool_use","id":"","name":"inspect","input":{}})], "tool_use"),
         json_message(vec![json!({"type":"tool_use","id":"call","name":"a".repeat(129),"input":{}})], "tool_use"),
-        json_message(vec![json!({"type":"tool_use","id":"call","name":"inspect","input":[]})], "tool_use"),
         json_message(vec![json!({"type":"redacted_thinking","data":""})], "end_turn"),
         json_message(vec![json!({"type":"thinking","thinking":false,"signature":"signature"})], "end_turn"),
         json_message(vec![], "tool_use"),
@@ -689,4 +687,34 @@ async fn native_tier1_milestone_gets_ephemeral_cache_breakpoint_beside_system_an
     let body2: Value = serde_json::from_slice(&records[1].body).unwrap();
     assert_eq!(body2.to_string().matches("cache_control").count(), 3);
     assert!(body2["messages"][3]["content"].as_array().unwrap().iter().any(|b| b["type"] == "thinking"));
+}
+
+#[tokio::test]
+async fn native_malformed_and_non_object_tool_arguments_are_preserved_for_recovery() {
+    let ws = TempWorkspace::bare("native-bug-sse-2");
+    let bad_stream = tool_response().replace("note.txt", "note\\\".txt");
+    let bad_json = json_message(
+        vec![json!({"type":"tool_use","id":"call-arr","name":"inspect","input":[]})],
+        "tool_use",
+    );
+    let (base, server) = serve(vec![(200, bad_stream), (200, bad_json)]).await;
+    let c = client(&ws, &base, None);
+    let mut ready = 0usize;
+    let r1 = c
+        .stream_chat(&[ChatMessage::user("inspect")], c.reply_reserve, &tools(), Arc::new(CancelToken::default()), |d| {
+            if matches!(d, StreamDelta::ToolCallReady(_)) {
+                ready += 1;
+            }
+        })
+        .await
+        .expect("malformed streaming tool args must return recoverable tool call");
+    assert_eq!(ready, 0, "malformed streaming tool call must not fire eager ToolCallReady");
+    assert_eq!(r1.finish_reason, "tool_calls");
+    assert_eq!(r1.tool_calls.len(), 1);
+    assert!(r1.tool_calls[0].function.arguments.contains(r#"note".txt"#));
+
+    let r2 = run(&c, &[ChatMessage::user("inspect")]).await.expect("non-object JSON input must return recoverable tool call");
+    assert_eq!(r2.finish_reason, "tool_calls");
+    assert_eq!(r2.tool_calls[0].function.arguments, "[]");
+    assert_eq!(server.await.unwrap().len(), 2);
 }

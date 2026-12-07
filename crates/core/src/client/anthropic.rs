@@ -50,12 +50,19 @@ impl BlockKind {
                 },
             }),
             Some("redacted_thinking") => Ok(Self::RedactedThinking(v)),
-            Some("tool_use") => Ok(Self::ToolUse {
-                id: v["id"].as_str().unwrap_or_default().into(),
-                name: v["name"].as_str().unwrap_or_default().into(),
-                input: v["input"].take(),
-                arguments: String::new(),
-            }),
+            Some("tool_use") => {
+                let (input, arguments) = match v["input"].take() {
+                    v @ Value::Object(_) => (v, String::new()),
+                    Value::Null => (json!({}), String::new()),
+                    other => (json!({}), other.to_string()),
+                };
+                Ok(Self::ToolUse {
+                    id: v["id"].as_str().unwrap_or_default().into(),
+                    name: v["name"].as_str().unwrap_or_default().into(),
+                    input,
+                    arguments,
+                })
+            }
             _ => Err("unsupported Messages content block"),
         }
     }
@@ -64,9 +71,7 @@ impl BlockKind {
             Self::Text(_) => true,
             Self::Thinking { signature, .. } => signature.as_deref().is_none_or(|s| !s.is_empty()),
             Self::RedactedThinking(v) => v["data"].as_str().is_some_and(|s| !s.is_empty()),
-            Self::ToolUse {
-                id, name, input, ..
-            } => !id.is_empty() && valid_name(name) && input.is_object(),
+            Self::ToolUse { id, name, .. } => !id.is_empty() && valid_name(name),
             Self::ToolResult { .. } => false,
         }
     }
@@ -127,21 +132,11 @@ struct PendingMsg {
     output_config: Option<EffortObj>,
 }
 impl PendingMsg {
-    fn write_to(
-        &self,
-        w: impl std::io::Write,
-        a: Option<usize>,
-        b: Option<usize>,
-    ) -> Result<(), String> {
+    fn write_to(&self, w: impl std::io::Write, a: Option<usize>, b: Option<usize>) -> Result<(), String> {
         struct Seq<'a>(&'a [BlockKind], Option<usize>, Option<usize>);
         impl Serialize for Seq<'_> {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.collect_seq(
-                    self.0
-                        .iter()
-                        .enumerate()
-                        .map(|(i, b)| MarkedBlock(b, self.1 == Some(i) || self.2 == Some(i))),
-                )
+                s.collect_seq(self.0.iter().enumerate().map(|(i, b)| MarkedBlock(b, self.1 == Some(i) || self.2 == Some(i))))
             }
         }
         #[derive(Serialize)]
@@ -151,11 +146,7 @@ impl PendingMsg {
             output_config: Option<EffortObj>,
             role: &'static str,
         }
-        let m = Msg {
-            content: Seq(&self.content, a, b),
-            output_config: self.output_config,
-            role: self.role,
-        };
+        let m = Msg { content: Seq(&self.content, a, b), output_config: self.output_config, role: self.role };
         serde_json::to_writer(w, &m).map_err(|_| "cannot serialize Messages request".into())
     }
 }
@@ -203,14 +194,7 @@ impl PrefixCache {
         }
         Ok(())
     }
-    fn append(
-        &mut self,
-        msgs: &[ChatMessage],
-        start: usize,
-        origin: &str,
-        images: bool,
-        changes: &[(usize, ReasoningEffort)],
-    ) -> Result<(), String> {
+    fn append(&mut self, msgs: &[ChatMessage], start: usize, (origin, images, changes): (&str, bool, &[(usize, ReasoningEffort)])) -> Result<(), String> {
         for (i, m) in msgs.iter().enumerate().skip(start) {
             if m.role == "system" {
                 continue;
@@ -253,7 +237,7 @@ impl PrefixCache {
                                 b["id"] == tc.id
                                     && b["name"] == tc.function.name
                                     && serde_json::from_str::<Value>(&tc.function.arguments)
-                                        .is_ok_and(|a| a == b["input"])
+                                        .is_ok_and(|a| a.is_object() && a == b["input"])
                             })
                     }
                 });
@@ -458,7 +442,7 @@ pub(super) fn serialize_clean(
         };
         0
     };
-    if let Err(e) = cache.append(msgs, start, &origin, c.images, &changes) {
+    if let Err(e) = cache.append(msgs, start, (&origin, c.images, &changes)) {
         cache.prefix = None;
         return Err(e);
     }
@@ -491,13 +475,7 @@ pub(super) fn serialize_clean(
         ],
         None => [&cache.wp.bytes, &[], &[]],
     };
-    let buf = splice_body(
-        &env,
-        &[&cache.wp.head, b",\"messages\":["],
-        &raw,
-        &[&cache.last_marked],
-        fn_raw,
-    )?;
+    let buf = splice_body(&env, &[&cache.wp.head, b",\"messages\":["], &raw, &[&cache.last_marked], fn_raw)?;
     let has_changes = !changes.is_empty();
     cache.wp.commit(&msgs[start..], changes);
     Ok((buf, cache.final_digest.unwrap(), has_changes))
@@ -559,14 +537,10 @@ fn complete(
         match b {
             BlockKind::Text(t) => reply.content.push_str(t),
             BlockKind::Thinking { .. } | BlockKind::RedactedThinking(_) => has_thinking = true,
-            BlockKind::ToolUse {
-                id, name, input, ..
-            } => reply.tool_calls.push(make_tool_call(
-                id.clone(),
-                name.clone(),
-                input.to_string(),
-                None,
-            )),
+            BlockKind::ToolUse { id, name, input, arguments } => {
+                let raw = if arguments.is_empty() { input.to_string() } else { arguments.clone() };
+                reply.tool_calls.push(make_tool_call(id.clone(), name.clone(), raw, None));
+            }
             BlockKind::ToolResult { .. } => {}
         }
     }
@@ -769,30 +743,21 @@ impl StreamState {
                 if event["type"] != "content_block_stop" {
                     return Err("invalid Messages delta value".into());
                 }
-                if let BlockKind::ToolUse {
-                    input, arguments, ..
-                } = &mut b.kind
-                {
-                    if !arguments.is_empty() {
-                        *input = serde_json::from_str(arguments)
-                            .map_err(|_| "invalid Messages tool JSON")?;
+                if let BlockKind::ToolUse { input, arguments, .. } = &mut b.kind {
+                    if arguments.trim().is_empty() {
+                        arguments.clear();
+                    } else if let Some(v) = serde_json::from_str::<Value>(arguments).ok().filter(Value::is_object) {
+                        (*input, _) = (v, arguments.clear());
                     }
                 }
                 if !b.kind.is_valid() {
                     return Err("invalid or unsupported Messages content block".into());
                 }
                 b.closed = true;
-                if let BlockKind::ToolUse {
-                    id, name, input, ..
-                } = &b.kind
-                {
-                    emit_ready_tool_once(
-                        &mut self.ready_ids,
-                        id,
-                        name,
-                        &input.to_string(),
-                        on_delta,
-                    );
+                if let BlockKind::ToolUse { id, name, input, arguments } = &b.kind {
+                    if arguments.is_empty() {
+                        emit_ready_tool_once(&mut self.ready_ids, id, name, &input.to_string(), on_delta);
+                    }
                 }
             }
             Some("message_delta") => {
@@ -943,15 +908,7 @@ pub(super) async fn read(
             Err(e) => SseAction::Done(fatal(e)),
         }
         };
-        drive_sse(
-            resp,
-            cancelled,
-            idle,
-            "Messages stream ended before message_stop",
-            true,
-            &mut on_ev,
-        )
-        .await
+        drive_sse((resp, cancelled, idle), "Messages stream ended before message_stop", true, &mut on_ev).await
     };
     if matches!(
         unf,
@@ -1121,5 +1078,80 @@ pub(crate) mod tests {
         assert_parity(&inc, &msgs[..4], &tools_a, "shrunk slice");
         inc.model = "claude-sonnet-4-5".into();
         assert_parity(&inc, &msgs, &tools_a, "model changed");
+    }
+
+    #[test]
+    fn v24_bug_sse_2_malformed_and_non_object_tool_arguments_preserved_and_replayed() {
+        let mut client = ChatClient::new(
+            "https://api.anthropic.com".into(),
+            None,
+            "claude-opus-4-6".into(),
+            None,
+            64,
+        );
+        client.wire_api = crate::providers::WireApi::Anthropic;
+
+        // 1. Streaming malformed partial_json preserves raw string and does NOT emit ToolCallReady.
+        let finder = memchr::memmem::Finder::new(b"\"content_block_delta\"");
+        let (mut st, mut reply, mut partial) =
+            (StreamState::default(), CompletionResult::default(), false);
+        let mut ready_calls = Vec::new();
+        let mut emit = |d: StreamDelta| {
+            if let StreamDelta::ToolCallReady(c) = d {
+                ready_calls.push(c);
+            }
+        };
+        let events = [
+            json!({"type":"message_start","message":{"id":"m1","role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_bad","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"note\".txt\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}),
+            json!({"type":"message_stop"}),
+        ];
+        for ev in events {
+            let raw = ev.to_string();
+            if !st.try_delta(raw.as_bytes(), &finder, &mut reply, &mut emit, &mut partial).unwrap() {
+                let mut v = ev;
+                st.apply(&mut v, &mut reply, &mut emit, &mut partial).unwrap();
+            }
+        }
+        let blocks = st.blocks.into_iter().map(|b| b.kind).collect();
+        let r = complete(blocks, st.reason.as_deref().unwrap_or(""), st.usage, None)
+            .expect("malformed partial_json must complete recoverably");
+        assert!(ready_calls.is_empty(), "malformed call must NOT emit eager ToolCallReady");
+        assert_eq!(r.finish_reason, "tool_calls");
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].id, "call_bad");
+        assert_eq!(r.tool_calls[0].function.arguments, "{\"path\":\"note\".txt\"}");
+
+        // 2. Non-streaming JSON tool_use with non-object input (`[1,2]`) preserves raw `"[1,2]"`.
+        let block = BlockKind::from_value(json!({"type": "tool_use", "id": "call_arr", "name": "read_file", "input": [1, 2]}))
+            .expect("non-object input must be preserved");
+        let r2 = complete(vec![block], "tool_use", json!({"input_tokens": 5, "output_tokens": 2}), None)
+            .expect("non-object input must complete");
+        assert_eq!(r2.finish_reason, "tool_calls");
+        assert_eq!(r2.tool_calls[0].function.arguments, "[1,2]");
+
+        // 3. Replaying malformed/non-object tool calls through both fresh & PrefixCache emits valid object `input`.
+        let mut msgs = vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(None, Some(vec![r.tool_calls[0].clone(), r2.tool_calls[0].clone()])),
+            ChatMessage::tool("call_bad", "invalid JSON"),
+            ChatMessage::tool("call_arr", "expected object"),
+        ];
+        let (wire_bytes, _, _) = serialize_with_prefix(&client, &msgs, 64, "[]").unwrap();
+        let wire: Value = serde_json::from_slice(&wire_bytes).unwrap();
+        let blocks = wire["messages"][1]["content"].as_array().unwrap();
+        assert!(blocks[0]["input"].is_object(), "malformed call replay input must be object: {blocks:?}");
+        assert_eq!(blocks[1]["input"], json!({"_raw": [1, 2]}));
+        // Second call exercises PrefixCache hit & append parity.
+        msgs.push(ChatMessage::user("retry"));
+        let (wire2, _, _) = serialize_with_prefix(&client, &msgs, 64, "[]").unwrap();
+        let fresh = ChatClient {
+            wire_api: crate::providers::WireApi::Anthropic,
+            ..ChatClient::new(client.base_url.clone(), None, client.model.clone(), None, 64)
+        };
+        assert_eq!(wire2, serialize_with_prefix(&fresh, &msgs, 64, "[]").unwrap().0);
     }
 }

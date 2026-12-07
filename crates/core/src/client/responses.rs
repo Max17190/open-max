@@ -134,14 +134,7 @@ pub(super) fn serialize(
 ) -> Result<Vec<u8>, String> {
     serialize_clean(c, msgs, limit, tools, 0)
 }
-fn append_items(
-    cache: &mut WirePrefix,
-    msgs: &[ChatMessage],
-    start: usize,
-    origin: &str,
-    images: bool,
-    changes: &[(usize, ReasoningEffort)],
-) -> Result<(), String> {
+fn append_items(cache: &mut WirePrefix, msgs: &[ChatMessage], start: usize, (origin, images, changes): (&str, bool, &[(usize, ReasoningEffort)])) -> Result<(), String> {
     for (i, m) in msgs.iter().enumerate().skip(start) {
         let content = m.content.as_deref().unwrap_or_default();
         if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
@@ -272,7 +265,7 @@ pub(super) fn serialize_clean(
     let mut cache = crate::lock(&c.responses_prefix);
     let start = cache.prepare_with_clean_prefix(&origin, u8::from(c.images), msgs, &changes, clean);
     let (saved_head, saved_bytes) = (cache.head.len(), cache.bytes.len());
-    if let Err(e) = append_items(&mut cache, msgs, start, &origin, c.images, &changes) {
+    if let Err(e) = append_items(&mut cache, msgs, start, (&origin, c.images, &changes)) {
         cache.head.truncate(saved_head);
         cache.bytes.truncate(saved_bytes);
         return Err(e);
@@ -312,13 +305,7 @@ pub(super) fn serialize_clean(
         if in_item { &fns.unwrap().1[..] } else { &[] },
         fns.filter(|_| !in_item).map(|(t, _)| &t[..]),
     );
-    splice_body(
-        &body,
-        &[b",\"input\":["],
-        &[],
-        &[&cache.head, mid, &cache.bytes],
-        ts,
-    )
+    splice_body(&body, &[b",\"input\":["], &[], &[&cache.head, mid, &cache.bytes], ts)
 }
 fn usage_hint(message: String, raw: &str) -> String {
     if raw.contains("subscription_sharing_usage_limit_exceeded") {
@@ -357,11 +344,7 @@ pub(super) fn http_failure(raw: &str, request_id: Option<&str>) -> String {
 fn is_done_status(item: &Value) -> bool {
     item["status"].is_null() || item["status"] == "completed"
 }
-fn parse_items(
-    output: &[Value],
-    strict: bool,
-    result: &mut CompletionResult,
-) -> Result<(Vec<Value>, bool), String> {
+fn parse_items(out: &[Value], strict: bool, res: &mut CompletionResult) -> Result<(Vec<Value>, bool), String> {
     let (mut replay, mut ids, mut has_r, mut has_p, mut inter, mut stage) =
         (Vec::new(), HashSet::new(), false, false, false, 0u8);
     macro_rules! fail {
@@ -373,7 +356,7 @@ fn parse_items(
             }
         };
     }
-    for item in output {
+    for item in out {
         if strict && !is_done_status(item) {
             return Err("Responses returned an unfinished output item".into());
         }
@@ -392,21 +375,21 @@ fn parse_items(
                     refused |= key == "refusal";
                     text.push_str(p[key].as_str().unwrap_or_default());
                 }
-                result.content.push_str(&text);
+                res.content.push_str(&text);
                 if strict && refused {
-                    result.finish_reason = "refusal".into();
+                    res.finish_reason = "refusal".into();
                 }
                 if strict || !text.is_empty() {
                     let has_phase = !item["phase"].is_null();
                     (has_p, inter, stage) = (has_p || has_phase, inter || stage >= 1, 1);
-                    let mut out = json!({"type":"message","role":item["role"].as_str().unwrap_or("assistant"),"content":item["content"]});
+                    let mut o = json!({"type":"message","role":item["role"].as_str().unwrap_or("assistant"),"content":item["content"]});
                     if has_phase {
-                        out["phase"] = item["phase"].clone();
+                        o["phase"] = item["phase"].clone();
                     }
                     if item["status"] == "completed" {
-                        out["status"] = json!("completed");
+                        o["status"] = json!("completed");
                     }
-                    replay.push(out);
+                    replay.push(o);
                 }
             }
             Some("reasoning") if strict || is_done_status(item) => {
@@ -414,14 +397,14 @@ fn parse_items(
                 replay.push(item.clone());
             }
             Some("function_call") if strict || is_done_status(item) => {
-                if result.tool_calls.len() >= MAX_TOOL_CALLS {
+                if res.tool_calls.len() >= MAX_TOOL_CALLS {
                     fail!("Responses exceeded the tool-call limit");
                 }
                 let f = |k| item[k].as_str().filter(|s| !s.is_empty());
-                let (Some(id), Some(name), Some(args)) = (f("call_id"), f("name"), f("arguments"))
-                else {
+                let (Some(id), Some(name), Some(raw)) = (f("call_id"), f("name"), item["arguments"].as_str()) else {
                     fail!("invalid Responses function call");
                 };
+                let args = if raw.trim().is_empty() { "{}" } else { raw };
                 let valid = strict
                     || (args.trim_start().starts_with('{')
                         && serde_json::from_str::<serde::de::IgnoredAny>(args).is_ok());
@@ -429,12 +412,8 @@ fn parse_items(
                     fail!("Responses returned a duplicate call or unknown tool namespace");
                 }
                 stage = 2;
-                replay.push(
-                    json!({"type":"function_call","call_id":id,"name":name,"arguments":args}),
-                );
-                result
-                    .tool_calls
-                    .push(make_tool_call(id.into(), name.into(), args.into(), None));
+                replay.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":args}));
+                res.tool_calls.push(make_tool_call(id.into(), name.into(), args.into(), None));
             }
             _ => fail!("Responses returned an unsupported output item"),
         }
@@ -601,11 +580,12 @@ pub(super) async fn read(
                     && is_done_status(&item)
                     && item["namespace"].is_null()
                 {
-                    if let (Some(id), Some(n), Some(a)) = (
+                    if let (Some(id), Some(n), Some(raw)) = (
                         item["call_id"].as_str(),
                         item["name"].as_str(),
                         item["arguments"].as_str(),
                     ) {
+                        let a = if raw.trim().is_empty() { "{}" } else { raw };
                         emit_ready_tool_once(&mut ready_ids, id, n, a, on_delta);
                     }
                 }
@@ -652,20 +632,22 @@ pub(super) async fn read(
                     &ev["response"]["usage"],
                 ));
             }
-            Some("response.incomplete") => return SseAction::Done(None),
+            Some("response.incomplete") => {
+                result.usage = parse_usage(&ev["response"]["usage"]);
+                if let Some(r) = ev["response"]["incomplete_details"]["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    result.finish_reason = r.to_owned();
+                    return SseAction::Finish(std::mem::take(result));
+                }
+                return SseAction::Done(None);
+            }
             _ => {}
         }
         SseAction::Continue
     };
-    drive_sse(
-        resp,
-        cancelled,
-        idle,
-        "Responses stream ended before response.completed",
-        true,
-        &mut on_ev,
-    )
-    .await
+    drive_sse((resp, cancelled, idle), "Responses stream ended before response.completed", true, &mut on_ev).await
 }
 
 #[cfg(test)]
@@ -1307,5 +1289,99 @@ pub(crate) mod tests {
         plan.chatgpt = Some(crate::chatgpt::tests::seeded(&dir));
         assert!(ser(&plan, &msgs, "[]").get("prompt_cache_options").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v24_bug_sse_3_empty_args_default_and_incomplete_reason_usage() {
+        // 1. Empty and whitespace-only `arguments` default to `"{}"` on both eager output_item.done and response.completed.
+        let sse_zero_arg = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_empty\",\"name\":\"list_dir\",\"arguments\":\"\",\"status\":\"completed\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"call_id\":\"c_empty\",\"name\":\"list_dir\",\"arguments\":\"\",\"status\":\"completed\"},",
+            "{\"type\":\"function_call\",\"call_id\":\"c_ws\",\"name\":\"list_dir\",\"arguments\":\"   \",\"status\":\"completed\"}",
+            "],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+        );
+        let (client, _, job) = endpoint(vec![(200, sse_zero_arg.into())]).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/responses", client.base_url))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut ready_args = Vec::new();
+        let mut p = false;
+        let (res, unf) = read(
+            resp,
+            &crate::state::CancelToken::default(),
+            std::time::Duration::from_secs(5),
+            &mut |d| {
+                if let StreamDelta::ToolCallReady(c) = d {
+                    ready_args.push(c.function.arguments);
+                }
+            },
+            &mut p,
+        )
+        .await;
+        job.await.unwrap();
+        assert!(unf.is_none());
+        assert_eq!(ready_args, vec!["{}"]);
+        assert_eq!(res.tool_calls.len(), 2);
+        assert_eq!(res.tool_calls[0].function.arguments, "{}");
+        assert_eq!(res.tool_calls[1].function.arguments, "{}");
+
+        // 2. response.incomplete with non-max_output_tokens reason preserves incomplete_details.reason AND usage!
+        let sse_filter = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}}\n\n"
+        );
+        let (c2, _, j2) = endpoint(vec![(200, sse_filter.into())]).await;
+        let resp2 = reqwest::Client::new()
+            .post(format!("{}/responses", c2.base_url))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut p2 = false;
+        let (r2, unf2) = read(
+            resp2,
+            &crate::state::CancelToken::default(),
+            std::time::Duration::from_secs(5),
+            &mut |_| {},
+            &mut p2,
+        )
+        .await;
+        j2.await.unwrap();
+        assert!(unf2.is_none(), "named incomplete reason must finish cleanly without TRUNCATED");
+        assert_eq!(r2.finish_reason, "content_filter");
+        assert_eq!(r2.content, "partial");
+        let u2 = r2.usage.expect("usage must be preserved on response.incomplete");
+        assert_eq!((u2.prompt_tokens, u2.completion_tokens), (100, 25));
+
+        // 3. response.incomplete with missing/null incomplete_details.reason stays retryable TRUNCATED (with usage captured).
+        let sse_bare = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":null,\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":5}}}\n\n";
+        let (c3, _, j3) = endpoint(vec![(200, sse_bare.into())]).await;
+        let resp3 = reqwest::Client::new()
+            .post(format!("{}/responses", c3.base_url))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut p3 = false;
+        let (res3, unf3) = read(
+            resp3,
+            &crate::state::CancelToken::default(),
+            std::time::Duration::from_secs(5),
+            &mut |_| {},
+            &mut p3,
+        )
+        .await;
+        j3.await.unwrap();
+        assert!(
+            unf3.is_none() && res3.finish_reason == TRUNCATED,
+            "reasonless incomplete must stay TRUNCATED, got finish_reason={} unf={}",
+            res3.finish_reason,
+            unf3.is_some()
+        );
+        assert_eq!(res3.usage.map(|u| (u.prompt_tokens, u.completion_tokens)), Some((40, 5)));
     }
 }
