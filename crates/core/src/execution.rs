@@ -2921,14 +2921,10 @@ pub fn sleep_on_time(time: Duration) {
 }
 #[cfg(unix)]
 fn is_recorded_group(pid: u32, start: u64) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        process_group_exists(Some(pid)) && start_time(pid) == Some(start)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
-    }
+    // POSIX/XNU kernels cannot recycle `pid` while any process remains in pgrp `pid`;
+    // `start_time(pid) == None` with `kill(-pid, 0) == 0` means the leader exited while
+    // orphaned children still live in `-pid`, whereas a recycled PID has `Some(cur != start)`.
+    process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
 }
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
@@ -3100,7 +3096,7 @@ fn signal_session_verified(pid: u32, start: Option<u64>, sig: libc::c_int) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if start.is_none() || now.is_some() {
+        if process_group_exists(Some(pid)) {
             signal_pgrp(pid, sig);
         }
     }
@@ -3430,7 +3426,7 @@ fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
 fn group_has_running_member(pid: Option<u32>, start: Option<u64>) -> bool {
     pid.is_some_and(|g| {
         process_group_exists(Some(g))
-            && start.is_none_or(|want| start_time(g).is_some_and(|cur| cur == want))
+            && start.is_none_or(|want| start_time(g).is_none_or(|cur| cur == want))
     })
 }
 #[cfg(target_os = "linux")]

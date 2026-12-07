@@ -862,13 +862,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // confinement across doctor/prompt/templates/skills/tools/memory (H-12..H-15, M-05, M-07),
     // private 0700/0600 storage & credential/URL/compaction redaction (H-16..H-19, M-08..M-10),
     // and shell lexer + PID-reuse-safe process group termination (H-20..H-21, M-06), raising
-    // baseline to 50,448 (ceiling 50,948).
-    const BASELINE: usize = 50_448;
+    // baseline to 50,444 (ceiling 50,944).
+    const BASELINE: usize = 50_444;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 50_948;
+    const CEILING: usize = 50_944;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
