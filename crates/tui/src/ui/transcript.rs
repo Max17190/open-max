@@ -680,7 +680,10 @@ impl Transcript {
     /// The same while a turn runs: the run at the end of the transcript, which may still grow,
     /// keeps its latest `keep` rows in sight, and a later call folds the rows that follow.
     pub fn fold_runs_behind(&mut self, keep: usize) {
-        self.fold(keep);
+        // Text someone has selected, or is selecting, stays as it is under them.
+        if self.text_selection.is_none() {
+            self.fold(keep);
+        }
     }
 
     fn fold(&mut self, keep: usize) {
@@ -704,7 +707,8 @@ impl Transcript {
             }
             if let Some(head) = head {
                 let upto = (have..upto).find(busy).unwrap_or(upto);
-                if upto > have {
+                // A line with text selected on it keeps its words.
+                if upto > have && !self.selection_touches(head) {
                     grown.push((head, upto));
                 }
             } else {
@@ -3120,6 +3124,23 @@ mod tests {
         assert!(t.toggle_fold_selected());
         t.clear_selection();
         assert_eq!(shown(&mut t), ["❯ go", "▸ 5 tool calls · 1 failed", "✓ Shell echo 5"]);
+        // While text is selected nothing folds; once the selection is gone the rows fold as they
+        // would have. A line with text selected on it keeps its words at the turn's end too.
+        t.text_selection = Some(Selection::press(TextPoint { block: head, offset: 0 }));
+        for n in 20..22 { step(&mut t, &mut plain, n); }
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 5 tool calls · 1 failed", "✓ Shell echo 5", "✓ Shell echo 20", "✓ Shell echo 21"]);
+        t.clear_text_selection();
+        step(&mut t, &mut plain, 22);
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 8 tool calls · 1 failed", "✓ Shell echo 22"]);
+        t.text_selection = Some(Selection::press(TextPoint { block: head, offset: 0 }));
+        t.fold_runs();
+        assert_eq!(shown(&mut t), ["❯ go", "▸ 8 tool calls · 1 failed", "✓ Shell echo 22"]);
+        t.clear_text_selection();
+        assert_eq!(t.export_text(), plain.export_text());
+        let (mut t, mut plain) = (tr(40), tr(40));
+        t.push_user(lv("go"));
+        plain.push_user(lv("go"));
+        for n in 0..6 { step(&mut t, &mut plain, n); }
         t.push_assistant(lv("words"));
         plain.push_assistant(lv("words"));
         for n in 6..9 { step(&mut t, &mut plain, n); }
