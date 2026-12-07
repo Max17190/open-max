@@ -345,8 +345,8 @@ async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once
     ws.configure_chat(&url, ApprovalMode::Auto, 32_768);
     let (core, mut rx, id) = ws.core_session();
     let events = drive_turn(&core, &mut rx, &id, &ws.project, "two edit cycles").await;
-    // ClosingCheck persists across edit cycles up to 3 stop-interceptions per session (v2026.12.24).
-    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (8, 2));
+    // ClosingCheck is capped at 1 stop-interception per session (v2026.12.19).
+    assert_eq!((bodies.lock().unwrap().len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (7, 1));
 }
 
 #[cfg(target_os = "linux")]

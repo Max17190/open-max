@@ -1568,7 +1568,7 @@ fn prop_t3_06_parse_test_counts_compile_guard_ro_checker_temp_idx_and_nudge_caps
         assert!(!d.exists(), "with_temp_idx Drop must clean up dir on panic unwind");
     }
 
-    // 5. Nudge caps (ClosingCheck::note_if_due <= 3/turn; loop_hint dedup; iter_wrapup_note at >=95% or rem<=3).
+    // 5. Nudge caps (ClosingCheck::note_if_due <= 2/turn; loop_hint dedup; iter_wrapup_note at >=95% or rem<=3).
     // Note: BASH_EDIT_BYPASS_NOTE was retired in Apex v14a (bef4d4b); test active nudge caps & wrapup bounds.
     for t in 0..30 {
         let fpath = ws.write(format!("f_{t}.py"), "x = 0\n");
@@ -1585,7 +1585,7 @@ fn prop_t3_06_parse_test_counts_compile_guard_ro_checker_temp_idx_and_nudge_caps
                 emitted += 1;
             }
         }
-        assert!(emitted <= 3, "turn {t}: ClosingCheck emitted {emitted} notes (cap is 3)");
+        assert!(emitted <= 2, "turn {t}: ClosingCheck emitted {emitted} notes (cap is 2)");
     }
 
     for max in 0..=120 {

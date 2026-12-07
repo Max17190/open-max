@@ -1945,8 +1945,17 @@ impl<'a> ClosingCheck<'a> {
     }
     fn observe_test(&mut self, cmd: &str, py: Opt<(&str, &[String])>, (ok, clean, ver_ok): (bool, bool, bool), out: &str) -> bool {
         let srcs: Vec<&str> = py.map_or_else(|| vec![cmd], |(_, cs)| cs.iter().map(String::as_str).collect());
+        fn test_key(c: &str) -> &str {
+            let mut s = c.trim();
+            while let Some((lhs, rhs)) = s.rsplit_once('|') {
+                if lhs.ends_with('|') { break; }
+                let h = cmd_head(clean_seg(rhs)).0;
+                if has_tok("tail|head|grep|egrep|fgrep|rg|tee|sed|cat|wc|cut|sort|uniq", h) { s = lhs.trim(); } else { break; }
+            }
+            s.trim_end_matches("2>&1").trim()
+        }
         let runs: Vec<_> = srcs.into_iter().flat_map(|c| {
-            let (d, t) = (ws_digest(c, true), c.trim().to_owned());
+            let (d, t) = (ws_digest(test_key(c), true), c.trim().to_owned());
             test_runner_segments(c).into_iter().map(move |(rn, nr, nm)| (rn, nr, nm, d, t.clone()))
         }).collect();
         let dig = runs.last().map_or_else(|| ws_digest(py.map_or(cmd, |x| x.0), true), |r| r.3);
@@ -1956,13 +1965,13 @@ impl<'a> ClosingCheck<'a> {
             if !ok {
                 (s.had_full_suite_pass, s.asked[3]) = (false, false);
                 if !nr { s.failed_test_cmds.retain(|e| e.0 != *rn); }
-                let dup = s.failed_test_cmds.iter().any(|e| e.0 == *rn && (!e.1 || ws_digest(&e.2, true) == *rd));
+                let dup = s.failed_test_cmds.iter().any(|e| e.0 == *rn && (!e.1 || ws_digest(test_key(&e.2), true) == *rd));
                 if s.failed_test_cmds.len() < 8 && !dup { s.failed_test_cmds.push((*rn, *nr, raw.clone())); }
             } else if clean {
                 let mut full = false;
                 for (rn, nr, nm, rd, _) in &runs {
                     let n = s.failed_test_cmds.len();
-                    s.failed_test_cmds.retain(|e| !(e.0 == *rn && (!nr || (e.1 && ws_digest(&e.2, true) == *rd))));
+                    s.failed_test_cmds.retain(|e| !(e.0 == *rn && (!nr || (e.1 && ws_digest(test_key(&e.2), true) == *rd))));
                     s.asked[3] &= s.failed_test_cmds.len() == n;
                     full |= !nr && ver_ok && *nm;
                 }
@@ -1990,7 +1999,7 @@ impl<'a> ClosingCheck<'a> {
         };
         let (prev, sc) = (s.best_green_tests.get(&key).copied(), s.green_sc.get(&key).copied());
         let same_sc = !is_nr || sc.is_some_and(|(full, d)| !full && d == dig);
-        let reg = prev.is_some_and(|(bp, _)| same_sc && p < bp) || (fl > 0 && (s.last_green.is_some() || prev.is_some()));
+        let reg = prev.is_some_and(|(bp, _)| bp > 0 && (fl > 0 || (same_sc && p < bp)));
         if reg {
             if s.cp_seq.2 >= 3 { self.check_rabbit_hole(); }
             else if let Some(cp) = s.last_green.clone() {
@@ -2311,13 +2320,13 @@ impl<'a> ClosingCheck<'a> {
     }
     fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, r: &str, e: Opt<&str>) -> Os {
         let gate = !ro && !Self::is_check_env(e) && self.st.executed_rounds >= 2;
-        (gate && i + 1 < n && self.st.emitted_count < 3).then_some(())?;
+        (gate && i + 1 < n && self.st.emitted_count < 1).then_some(())?;
         let dirty = self.is_dirty();
         let ze = !self.st.asked[2] && self.st.executed_rounds >= 5 && self.st.mutated.is_empty();
         let ze = ze && looks_incomplete_reply(r) && !self.has_workspace_changes();
         let s = &mut self.st;
         let (rn, cyc) = (s.executed_rounds, Some(s.edit_cycle));
-        let unv = dirty && s.unv_cyc != cyc;
+        let unv = rn >= 3 && dirty && s.unv_cyc != cyc;
         let fail = (!s.mutated.is_empty() || s.non_triv)
             && s.last_bash_failed
             && !s.ed_after
@@ -3267,20 +3276,21 @@ mod tests {
         let mut cc = ClosingCheck::new(&dir);
         rec_edit(&mut cc, "write_file", "a.txt", None, "ok");
         cc.end_round(true);
-        assert!(cc.note_if_due_with_env(1, 20, false, None).is_none());
         cc.end_round(true);
-        assert!(cc.note_if_due_with_env(2, 20, true, None).is_none());
-        assert!(cc.note_if_due_with_env(2, 20, false, Some("1")).is_none());
+        assert!(cc.note_if_due_with_env(2, 20, false, None).is_none());
+        cc.end_round(true);
+        assert!(cc.note_if_due_with_env(3, 20, true, None).is_none());
+        assert!(cc.note_if_due_with_env(3, 20, false, Some("1")).is_none());
         assert!(cc
-            .note_if_due_with_env(2, 20, false, Some("run-123-recovery"))
+            .note_if_due_with_env(3, 20, false, Some("run-123-recovery"))
             .is_none());
         assert!(cc.note_if_due_with_env(19, 20, false, None).is_none());
         assert_eq!(
-            cc.note_if_due_with_env(2, 20, false, Some("run-123-author"))
+            cc.note_if_due_with_env(3, 20, false, Some("run-123-author"))
                 .as_deref(),
             Some(UNVERIFIED_EDIT_NOTE)
         );
-        assert!(cc.note_if_due_with_env(3, 20, false, None).is_none());
+        assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
 
         let mut cc_spec = ClosingCheck::new(&dir);
         cc_spec.st.executed_rounds = 6;
@@ -3301,7 +3311,7 @@ mod tests {
             cc.note_if_due_with_env(7, 20, false, None).as_deref(),
             Some(FAILING_BASH_NOTE)
         );
-        // Multi-cycle persistence (cap == 3) catches a new unverified edit after a prior note, then caps at 3.
+        // Cap of 1 closing note per session suppresses any 2nd closing note (emitted_count cap == 1).
         fs::write(dir.join("a.txt"), "v3\n").unwrap();
         rec_edit(
             &mut cc,
@@ -3310,21 +3320,10 @@ mod tests {
             Some("cargo test"),
             "edited\n[verify skipped: denied]",
         );
-        assert_eq!(
-            cc.note_if_due_with_env(8, 20, false, None).as_deref(),
-            Some(UNVERIFIED_EDIT_NOTE)
-        );
-        fs::write(dir.join("a.txt"), "v3b\n").unwrap();
-        rec_edit(&mut cc, "edit_file", "a.txt", None, "ok");
-        assert_eq!(
-            cc.note_if_due_with_env(9, 20, false, None).as_deref(),
-            Some(UNVERIFIED_EDIT_NOTE)
-        );
-        assert_eq!(cc.st.emitted_count, 3);
-        fs::write(dir.join("a.txt"), "v3c\n").unwrap();
-        rec_edit(&mut cc, "edit_file", "a.txt", None, "ok");
+        assert_eq!(cc.note_if_due_with_env(8, 20, false, None), None);
+        assert_eq!(cc.st.emitted_count, 1);
         assert!(cc.note_if_due_with_env(10, 20, false, None).is_none());
-        assert_eq!(cc.st.emitted_count, 3);
+        assert_eq!(cc.st.emitted_count, 1);
         // Individually verify skipped inline verify triggers UNVERIFIED_EDIT_NOTE on a fresh session,
         // and does not re-fire on the same cycle.
         let mut cc_skip = ClosingCheck::new(&dir);
@@ -3824,7 +3823,7 @@ mod tests {
                 Some(UNVERIFIED_EDIT_NOTE)
             );
             assert!(!cc2.st.asked[0] && !cc2.st.asked[1]);
-            // Multi-cycle cap of 3 lets distinct failure + dead daemon fire, then suppresses a 4th note.
+            // Cap of 1 closing note per session suppresses any 2nd closing note (emitted_count cap == 1).
             rec_bash(
                 &mut cc2,
                 "python3 app.py",
@@ -3832,19 +3831,12 @@ mod tests {
                 "Error: exit code 1\nboom",
                 || {},
             );
-            assert_eq!(
-                cc2.note_if_due_with_env(4, 20, false, None).as_deref(),
-                Some(FAILING_BASH_NOTE)
-            );
-            assert!(cc2
-                .note_if_due_with_env(5, 20, false, None)
-                .unwrap()
-                .contains("deadsvc"));
-            assert_eq!(cc2.st.emitted_count, 3);
+            assert_eq!(cc2.note_if_due_with_env(4, 20, false, None), None);
+            assert_eq!(cc2.st.emitted_count, 1);
             fs::write(&app, "x = 4\n").unwrap();
             rec_edit(&mut cc2, "edit_file", "app.py", None, "ok");
             assert_eq!(cc2.note_if_due_with_env(6, 20, false, None), None);
-            assert_eq!(cc2.st.emitted_count, 3);
+            assert_eq!(cc2.st.emitted_count, 1);
 
             // FAILING_BASH_NOTE fires independently without clobbering asked_daemon.
             let mut cc2b = ClosingCheck::new(&dir);
@@ -3866,11 +3858,8 @@ mod tests {
                 Some(FAILING_BASH_NOTE)
             );
             assert!(cc2b.st.asked[0] && !cc2b.st.asked[1]);
-            assert!(cc2b
-                .note_if_due_with_env(4, 20, false, None)
-                .unwrap()
-                .contains("deadsvc"));
-            assert_eq!(cc2b.st.emitted_count, 2);
+            assert_eq!(cc2b.note_if_due_with_env(4, 20, false, None), None);
+            assert_eq!(cc2b.st.emitted_count, 1);
 
             // Dead daemon check fires independently when it is the active closing issue.
             let mut cc2c = ClosingCheck::new(&dir);
@@ -6300,7 +6289,7 @@ mod tests {
             let _ = fs::remove_dir_all(&pdir);
         }
 
-        // 6. Genuine unverified code edits persist across up to 3 closing checks per session, then cap at 3.
+        // 6. Genuine unverified code edit fires once, then suppresses a 2nd closing check (emitted_count cap == 1).
         let mut cc5 = ClosingCheck::new(&dir);
         cc5.st.executed_rounds = 4;
         fs::write(&app, "x = 99\n").unwrap();
@@ -6313,20 +6302,8 @@ mod tests {
         assert_eq!(cc5.st.emitted_count, 1);
         fs::write(&app, "x = 100\n").unwrap();
         rec_edit(&mut cc5, "edit_file", "app.py", None, "ok");
-        assert_eq!(
-            cc5.note_if_due_with_env(5, 20, false, None).as_deref(),
-            Some(UNVERIFIED_EDIT_NOTE)
-        );
-        rec_bash(&mut cc5, "pytest", false, "1 failed", || {});
-        assert_eq!(
-            cc5.note_if_due_with_env(6, 20, false, None).as_deref(),
-            Some(FAILING_BASH_NOTE)
-        );
-        assert_eq!(cc5.st.emitted_count, 3);
-        fs::write(&app, "x = 101\n").unwrap();
-        rec_edit(&mut cc5, "edit_file", "app.py", None, "ok");
-        assert_eq!(cc5.note_if_due_with_env(7, 20, false, None), None);
-        assert_eq!(cc5.st.emitted_count, 3);
+        assert_eq!(cc5.note_if_due_with_env(5, 20, false, None), None);
+        assert_eq!(cc5.st.emitted_count, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6686,7 +6663,7 @@ mod tests {
             cc.record("py", &args, true, ok, out, pre)
         };
 
-        // 1 & 2 & 3. Multi-cycle cap (3), 2-round premature-stop hole closed, and non-passive wording.
+        // 1 & 2 & 3. Single-nudge cap (1), 3-round gate, non-passive wording, piped failed_test_cmds clear, and no bogus 0->N regression.
         assert!(UNVERIFIED_EDIT_NOTE.contains("your last edit has not been followed by a passing verification command yet"));
         assert!(UNVERIFIED_EDIT_NOTE.contains("relevant test suite or verification command"));
         assert!(!UNVERIFIED_EDIT_NOTE.contains("files were edited") && !UNVERIFIED_EDIT_NOTE.contains("quick verification"));
@@ -6694,19 +6671,25 @@ mod tests {
         fs::write(&app, "x = 1\n").unwrap();
         rec_edit(&mut cc, "edit_file", "app.py", None, "ok");
         cc.end_round(true);
-        assert_eq!(cc.note_if_due_with_env(1, 20, false, None), None, "1 round stays quiet");
         cc.end_round(true);
-        assert_eq!(cc.note_if_due_with_env(2, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE), "2-round unverified stop caught");
-        assert_eq!(cc.note_if_due_with_env(3, 20, false, None), None, "same cycle never duplicates");
-        for (i, v) in [(4, "x = 2\n"), (5, "x = 3\n")] {
-            fs::write(&app, v).unwrap();
-            rec_edit(&mut cc, "edit_file", "app.py", None, "ok");
-            assert_eq!(cc.note_if_due_with_env(i, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
-        }
-        assert_eq!(cc.st.emitted_count, 3);
-        fs::write(&app, "x = 4\n").unwrap();
+        assert_eq!(cc.note_if_due_with_env(2, 20, false, None), None, "2 rounds stay quiet");
+        cc.end_round(true);
+        assert_eq!(cc.note_if_due_with_env(3, 20, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE), "3-round unverified stop caught");
+        assert_eq!(cc.st.emitted_count, 1);
+        fs::write(&app, "x = 2\n").unwrap();
         rec_edit(&mut cc, "edit_file", "app.py", None, "ok");
-        assert_eq!(cc.note_if_due_with_env(6, 20, false, None), None, "4th cycle suppressed at cap 3");
+        assert_eq!(cc.note_if_due_with_env(4, 20, false, None), None, "2nd cycle suppressed at cap 1");
+
+        // Piped failing test command clears cleanly when the unpiped command passes, and 0->N first TDD run emits no bogus regression.
+        let mut pcc2 = ClosingCheck::new(&dir);
+        pcc2.st.executed_rounds = 4;
+        fs::write(&app, "x = 20\n").unwrap();
+        rec_edit(&mut pcc2, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut pcc2, "pytest tests/a.py 2>&1 | tail -15", false, "5 passed, 1 failed in 0.2s", || {});
+        assert_eq!(pcc2.st.failed_test_cmds.len(), 1);
+        assert!(pcc2.take_loop_hint().is_none(), "no bogus 0->5 regression when prior green had 0 tests");
+        rec_bash(&mut pcc2, "pytest tests/a.py", true, "6 passed in 0.2s", || {});
+        assert!(pcc2.st.failed_test_cmds.is_empty(), "passing unpiped test command must clear piped failure");
 
         // 4. Static/type/lint checkers must NEVER clear dirty on their own, while build+test does.
         for cmd in [
@@ -6863,6 +6846,25 @@ mod tests {
         ] {
             assert!(!looks_incomplete_reply(ok_reply), "false incomplete on: {ok_reply:?}");
         }
+
+        // 10. Display-pipe stripping in test_key clears prior piped failures; 0-passed checkpoint never triggers regression spam.
+        let mut ppipe = ClosingCheck::new(&dir);
+        ppipe.st.executed_rounds = 4;
+        fs::write(&app, "x = 15\n").unwrap();
+        rec_edit(&mut ppipe, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut ppipe, "npm test 2>&1 | tail -n 30", false, "1 failed", || {});
+        assert_eq!(ppipe.st.failed_test_cmds.len(), 1);
+        rec_bash(&mut ppipe, "npm test", true, "12 passing (1s)", || {});
+        assert!(ppipe.st.failed_test_cmds.is_empty(), "plain `npm test` must clear piped `npm test 2>&1 | tail` failure");
+        let mut reg0 = ClosingCheck::new(&dir);
+        reg0.st.executed_rounds = 4;
+        fs::write(&app, "x = 16\n").unwrap();
+        rec_edit(&mut reg0, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut reg0, "pytest tests/t.py", true, "0 passed", || {});
+        fs::write(&app, "x = 17\n").unwrap();
+        rec_edit(&mut reg0, "edit_file", "app.py", None, "ok");
+        rec_bash(&mut reg0, "pytest tests/t.py", false, "2 passed, 1 failed in 0.10s", || {});
+        assert!(reg0.st.cp_hint.is_none(), "0-passed checkpoint must never emit bogus `regression vs green#`");
 
         let _ = fs::remove_dir_all(&dir);
     }

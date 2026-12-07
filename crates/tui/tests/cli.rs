@@ -1750,13 +1750,11 @@ fn a_print_turn_expands_a_prompt_template_and_applies_written_hooks() {
         ),
         wr("same-turn.txt"),
         sse_text("hook written"),
-        sse_text("hook written confirmed"),
         wr("next-prompt.txt"),
         bash_call("openmax -p 'write later-run.txt'"),
         wr("later-run.txt"),
         sse_text("written"),
         sse_text("done"),
-        sse_text("done confirmed"),
     ];
     let (ws, srv) = Ws::sse("tpl-hook", "auto", &sc);
     ws.write(".agents/prompts/greet.md", "MARKER: greet $ARGUMENTS\n");
@@ -1766,7 +1764,7 @@ fn a_print_turn_expands_a_prompt_template_and_applies_written_hooks() {
         Some(0)
     );
     let reqs = srv.requests();
-    assert_eq!(reqs.len(), 10);
+    assert_eq!(reqs.len(), 8);
     assert!(reqs[0].contains("MARKER: greet world") && !reqs[0].contains("/greet world"));
     assert!(reqs[1].contains("[hook files changed. Valid hooks apply from the next turn"));
     let path_of = |l: &str| json_parse(l)["args"]["path"].as_str().unwrap().to_string();

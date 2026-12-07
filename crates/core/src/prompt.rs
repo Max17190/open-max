@@ -93,8 +93,8 @@ fn build_prompt(r: &Path, reg: &Registry, cap: usize, need_idx: bool) -> (String
     let (root, scan, mut bd) = (r.to_string_lossy(), RootScan::read(r), PromptBreakdown::default());
     let mut p = format!(
         "Open Max at {root}.\n\
-        Use parallel read_file/grep/glob, edit_file/write_file (files[], patch, verify), and chain bash or persistent py (rd/rg/sh/par/patch).\n\
-        Read relevant files before editing. Finish and verify every requirement, constraint, and edge case end-to-end. Check exit codes, run build/lint/typecheck and full tests, and stress-test scripts on harder inputs. Never stop on failing tests or partial work. Report only observed output concisely without repeating file contents."
+        Combine independent read_file/grep/glob calls in one turn; edit_file/write_file (use files[], patch, and verify to batch edits+checks); chain bash or use persistent py (rd/rg/sh/par/patch) to collapse multi-step inspect/compute/verify into 1 turn.\n\
+        Round-trips cost more than extra output: bundle related reads and multi-hunk edits, probe via code over long derivation, verify every requirement, concise without repeating file contents. Silent tool turns."
     );
     bd.components.push(("base rules".into(), p.len()));
     let mut push = |l: &str, h: &str, b: &str| {
