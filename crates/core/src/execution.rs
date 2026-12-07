@@ -3093,18 +3093,18 @@ fn macos_pgrp_has_member(group: u32, min_start: Option<u64>, require_running: bo
     if n <= 0 {
         return false;
     }
-    let cnt = (n as usize) / std::mem::size_of::<libc::pid_t>();
-    if matches(&stack[..cnt.min(stack.len())]) {
+    let cnt = (n as usize).min(stack.len());
+    if matches(&stack[..cnt]) {
         return true;
     }
-    if (n as usize) < std::mem::size_of_val(&stack) {
+    if cnt < stack.len() {
         return false;
     }
     let need = unsafe { libc::proc_listpgrppids(group as libc::pid_t, std::ptr::null_mut(), 0) };
     if need <= 0 {
         return false;
     }
-    let mut heap = vec![0 as libc::pid_t; (need as usize) / std::mem::size_of::<libc::pid_t>() + 16];
+    let mut heap = vec![0 as libc::pid_t; need as usize + 16];
     let n2 = unsafe {
         libc::proc_listpgrppids(
             group as libc::pid_t,
@@ -3115,8 +3115,7 @@ fn macos_pgrp_has_member(group: u32, min_start: Option<u64>, require_running: bo
     if n2 <= 0 {
         return false;
     }
-    let cnt2 = (n2 as usize) / std::mem::size_of::<libc::pid_t>();
-    matches(&heap[..cnt2.min(heap.len())])
+    matches(&heap[..(n2 as usize).min(heap.len())])
 }
 #[cfg(unix)]
 fn signal_session_verified(pid: u32, start: Option<u64>, sig: libc::c_int) {

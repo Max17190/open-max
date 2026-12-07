@@ -112,7 +112,7 @@ fn tighten_dir_private(dir: &Path) {
     };
     if let Ok(fm) = f.metadata() {
         if fm.file_type().is_dir() && fm.uid() == euid && (fm.mode() & 0o077) != 0 {
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o700));
+            let _ = f.set_permissions(fs::Permissions::from_mode(fm.mode() & 0o700));
         }
     }
 }
@@ -123,7 +123,7 @@ fn tighten_file_private(file: &File, meta: &fs::Metadata) {
         && (meta.mode() & 0o077) != 0
         && meta.uid() == unsafe { libc::geteuid() }
     {
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o600));
     }
 }
 #[cfg(not(unix))]
