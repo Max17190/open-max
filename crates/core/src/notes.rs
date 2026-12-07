@@ -2258,8 +2258,9 @@ pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt
             scan_verify_segs(tail, tail.len(), false).filter(|x| x.2.is_none()).map(|_| (i, t))
         })
     })?;
-    let (id0, mut found, mut all0) = (is_id_byte(tag.as_bytes()[0]), false, true);
-    let mut scan = |line: &str| {
+    let (id0, mut saw0, mut saw_nz) = (is_id_byte(tag.as_bytes()[0]), false, false);
+    if probe_idx == last {
+        let line = last_ne(output);
         let (ob, mut pos) = (line.as_bytes(), 0);
         while let Some(off) = line[pos..].find(&tag) {
             let p = pos + off;
@@ -2268,13 +2269,21 @@ pub(crate) fn verify_exit_probe(cmd: &str, output: &str, truncated: bool) -> Opt
             let n = rest.bytes().take_while(u8::is_ascii_digit).count();
             let ok_l = !(id0 && p > 0 && is_id_byte(ob[p - 1]));
             let ok_r = n > 0 && rest.as_bytes().get(n).is_none_or(|&b| !is_id_byte(b));
-            if ok_l && ok_r { (found, all0) = (true, all0 && &rest[..n] == "0"); }
+            if ok_l && ok_r {
+                if &rest[..n] == "0" { saw0 = true; } else { saw_nz = true; }
+            }
         }
-    };
-    if probe_idx == last { scan(last_ne(output)); } else { output.lines().for_each(&mut scan); }
-    found.then_some(())?;
+    } else {
+        for r in output.lines().filter_map(|l| l.trim().strip_prefix(&tag)) {
+            if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) {
+                if r == "0" { saw0 = true; } else { saw_nz = true; }
+            }
+        }
+        if saw0 && saw_nz { return None; }
+    }
+    (saw0 || saw_nz).then_some(())?;
     let ok = !truncated && !has_unhandled_crash_output(output);
-    (!all0).then_some(false).or_else(|| ok.then_some(true))
+    saw_nz.then_some(false).or_else(|| ok.then_some(true))
 }
 fn parse_test_runner_seg(c: &str) -> Opt<(&'static str, bool)> {
     const CV: &str = "--features|--target|--target-dir|--manifest-path|--profile|--jobs|-j|--color|--format|--test-threads";
@@ -8067,10 +8076,14 @@ mod tests {
         let wr_hd = "cd /app && python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF";
         assert!(!has_trailing_verify(wr_hd, &split_shell_segments(wr_hd)));
 
-        // 4. verify_exit_probe allows clean unmasked verification suffix after probe segment.
+        // 4. verify_exit_probe allows clean unmasked verification suffix while ignoring log-embedded tags & flagging ambiguity.
         let vim_cmd = r#"cd /tmp/openmax-scratch && cp /app/input.csv t.csv && time vim -Nu NONE -n -Es t.csv -S /app/apply_macros.vim; echo "exit=$?"; cmp t.csv /app/expected.csv && echo MATCH"#;
         assert_eq!(verify_exit_probe(vim_cmd, "exit=0\nMATCH\n", false), Some(true));
         assert_eq!(verify_exit_probe(vim_cmd, "exit=1\nMATCH\n", false), Some(false));
+        let log_cmd = r#"pytest; echo "exit=$?"; cat /tmp/test.log"#;
+        assert_eq!(verify_exit_probe(log_cmd, "exit=0\nchild exit=1\n", false), Some(true));
+        assert_eq!(verify_exit_probe(log_cmd, "exit=0\nexit=1\n", false), None);
+        assert_eq!(verify_exit_probe(log_cmd, "exit=1\nok\n", false), Some(false));
         assert_eq!(
             verify_exit_probe(r#"pytest; echo "exit=$?"; pytest; echo ok"#, "exit=0\nok\n", false),
             None,

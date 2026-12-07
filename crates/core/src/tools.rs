@@ -987,16 +987,7 @@ pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
 pub fn tool_schemas() -> &'static Value {
     static SCHEMAS: OnceLock<Value> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
-        const RAW: &str = r#"[
-{"type":"function","function":{"name":"list_dir","description":"dir tree","parameters":{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"}}}}},
-{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"symbol":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"last_lines":{"type":"integer"},"ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"symbol":{"type":"string"},"ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"offset":{"type":"integer"},"limit":{"type":"integer"},"last_lines":{"type":"integer"}}}}}}}},
-{"type":"function","function":{"name":"write_file","description":"write file; prefer edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"verify":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["path","content"]}}},
-{"type":"function","function":{"name":"edit_file","description":"patch file(s): old_string/new_string, edits[], files[], or unified/Begin-Patch patch; optional verify","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"}}}},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"}}}},"line":{"type":"integer"},"replace_all":{"type":"boolean"},"content":{"type":"string"}}}},"patch":{"type":"string"},"verify":{"type":"string"},"timeout_secs":{"type":"integer"}}}}},
-{"type":"function","function":{"name":"glob","description":"find paths by glob","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"grep","description":"search file contents","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"context":{"type":"integer"},"files_only":{"type":"boolean"},"ignore_case":{"type":"boolean"},"fixed":{"type":"boolean"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"commands":{"type":"array","items":{"type":"string"}},"timeout_secs":{"type":"integer"}}}}},
-{"type":"function","function":{"name":"py","description":"persistent py3 REPL (rd/rg/sh/par/patch/Path/re/json kept); combine search+read+patch+check in 1 turn","parameters":{"type":"object","properties":{"code":{"type":"string"},"reset":{"type":"boolean"},"timeout_secs":{"type":"integer"}},"required":["code"]}}}
-]"#;
+        const RAW: &str = r#"[{"type":"function","function":{"name":"list_dir","description":"dir tree","parameters":{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"}}}}},{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"symbol":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"last_lines":{"type":"integer"},"ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"symbol":{"type":"string"},"ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"offset":{"type":"integer"},"limit":{"type":"integer"},"last_lines":{"type":"integer"}}}}}}}},{"type":"function","function":{"name":"write_file","description":"write file; prefer edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"verify":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit_file","description":"patch file(s): old_string/new_string, edits[], files[], or unified/Begin-Patch patch; optional verify","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"}}}},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"line":{"type":"integer"}}}},"line":{"type":"integer"},"replace_all":{"type":"boolean"},"content":{"type":"string"}}}},"patch":{"type":"string"},"verify":{"type":"string"},"timeout_secs":{"type":"integer"}}}}},{"type":"function","function":{"name":"glob","description":"find paths by glob","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"grep","description":"search file contents","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"context":{"type":"integer"},"files_only":{"type":"boolean"},"ignore_case":{"type":"boolean"},"fixed":{"type":"boolean"}},"required":["pattern"]}}},{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"commands":{"type":"array","items":{"type":"string"}},"timeout_secs":{"type":"integer"}}}}},{"type":"function","function":{"name":"py","description":"persistent py3 REPL (rd/rg/sh/par/patch/Path/re/json kept); combine search+read+patch+check in 1 turn","parameters":{"type":"object","properties":{"code":{"type":"string"},"reset":{"type":"boolean"},"timeout_secs":{"type":"integer"}},"required":["code"]}}}]"#;
         let mut v: Value = serde_json::from_str(RAW).unwrap();
         v[1]["function"]["description"] = Value::String(READ_FILE_DESCRIPTION.into());
         v[6]["function"]["description"] = Value::String(BASH_DESCRIPTION.into());
@@ -10631,12 +10622,10 @@ fn map_clean_to_raw(spans: &[[usize; 4]], off: usize) -> usize {
     let Some(&[c0, c1, r0, r1]) = spans.get(spans.partition_point(|s| s[1] < off)) else {
         return spans.last().map_or(off, |s| s[3]);
     };
-    if off <= c0 {
-        r0
-    } else if off >= c1 {
-        r1
-    } else {
-        r0 + ((off - c0) as u64 * (r1 - r0) as u64 / (c1 - c0) as u64) as usize
+    match (off <= c0, off >= c1) {
+        (true, _) => r0,
+        (_, true) => r1,
+        _ => r0 + ((off - c0) as u64 * (r1 - r0) as u64 / (c1 - c0) as u64) as usize,
     }
 }
 pub(crate) fn collapse_cr_line(line: &str) -> Cow<'_, str> {
@@ -10647,23 +10636,16 @@ pub(crate) fn collapse_cr_line(line: &str) -> Cow<'_, str> {
     let (mut out, mut cur) = (String::new(), "");
     for seg in body.split('\r') {
         if cur.len() > 8 * 1024 {
-            out.push_str(cur);
-            out.push('\r');
+            let _ = write!(out, "{cur}\r");
             cur = seg;
         } else if !seg.is_empty() {
             cur = seg;
         }
     }
-    out.push_str(cur);
-    out.push_str(eol);
-    Cow::Owned(out)
+    Cow::Owned(format!("{out}{cur}{eol}"))
 }
 fn clean_line_piece(line: &str, ansi: bool, cr: bool) -> Cow<'_, str> {
-    let s = if ansi {
-        strip_ansi(line)
-    } else {
-        Cow::Borrowed(line)
-    };
+    let s = if ansi { strip_ansi(line) } else { Cow::Borrowed(line) };
     if !cr {
         return s;
     }
@@ -10678,48 +10660,42 @@ fn clean_line_piece(line: &str, ansi: bool, cr: bool) -> Cow<'_, str> {
 fn trim_line(line: &str) -> &str {
     strip_line_ending(line).trim_end_matches('\r').trim()
 }
-fn is_important_line(t: &str) -> bool {
+fn is_error_line(t: &str) -> bool {
     static KEEP: OnceLock<regex::Regex> = OnceLock::new();
-    KEEP.get_or_init(|| regex::Regex::new("FAIL|ERROR|Error|error[:\\[]|warning|WARNING|Traceback|Exception|panic|assert|diff|fatal:").unwrap()).is_match(t)
+    KEEP.get_or_init(|| regex::Regex::new("FAIL|ERROR|Error|error[:\\[]|warning|WARNING|Traceback|Exception|panic|assert|fatal:").unwrap()).is_match(t)
+}
+fn is_important_line(t: &str) -> bool {
+    is_error_line(t) || t.contains("diff")
 }
 fn is_passing_or_progress_line(line: &str) -> bool {
     let t = trim_line(line);
     if t.is_empty() || is_important_line(t) {
         return false;
     }
-    let dots = t
-        .bytes()
-        .take_while(|b| matches!(b, b'.' | b's' | b'x'))
-        .count();
-    if dots >= 15 {
+    let dots = t.bytes().take_while(|b| matches!(b, b'.' | b's' | b'x')).count();
+    let dot_ok = dots >= 15 && {
         let r = t[dots..].trim();
-        if r.is_empty()
-            || (r.starts_with('[')
-                && r.ends_with("%]")
-                && r[1..r.len() - 2]
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b' '))
-        {
-            return true;
-        }
-    }
+        r.is_empty()
+            || r.strip_prefix('[')
+                .and_then(|s| s.strip_suffix("%]"))
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b' '))
+    };
     let dl = t.strip_prefix("Downloading ").is_some_and(|r| {
         let w = r.split_whitespace().next().unwrap_or("");
         any_pfx(r, "http://|https://")
             || any_sfx(w, ".whl|.tar.gz|.tgz|.zip|.tar.bz2|.tar.xz")
             || (r.contains(" (") && any_sfx(r, " B)| kB)| MB)| GB)"))
     });
-    any_pfx(t, "✔ |✓ |PASS |--- PASS:|Requirement already satisfied:")
+    let cached = t.strip_prefix("Using cached ").is_some_and(|r| {
+        r.split_whitespace().next().is_some_and(|w| w.contains(['.', '-', '/']))
+    });
+    dot_ok
         || dl
-        || t.strip_prefix("Using cached ").is_some_and(|r| {
-            r.split_whitespace()
-                .next()
-                .is_some_and(|w| w.contains(['.', '-', '/']))
-        })
+        || cached
+        || any_pfx(t, "✔ |✓ |PASS |--- PASS:|Requirement already satisfied:")
         || (any_pfx(t, "Unpacking |Setting up ") && t.contains(" (") && t.contains(')'))
         || (t.starts_with("test ") && t.ends_with(" ... ok"))
-        || (t.contains("::")
-            && (t.starts_with("PASSED ") || t.ends_with(" PASSED") || t.contains(" PASSED ")))
+        || (t.contains("::") && (t.starts_with("PASSED ") || t.ends_with(" PASSED") || t.contains(" PASSED ")))
 }
 fn flush_lines(
     out: &mut String,
@@ -10748,61 +10724,40 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
     fn key(s: &str) -> &str {
         strip_line_ending(s).trim_end_matches('\r')
     }
-    let bare_cr = raw
-        .as_bytes()
-        .windows(2)
-        .any(|w| w[0] == b'\r' && w[1] != b'\n')
-        || raw.ends_with('\r');
+    let bare_cr = raw.as_bytes().windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') || raw.ends_with('\r');
     let (ansi, cr) = (strip && raw.contains('\x1b'), strip && bare_cr);
     let (mut out, mut sp, mut copied, mut pos) = (String::new(), Vec::new(), 0usize, 0usize);
-    let (mut first, mut run_r0, mut clen, mut n, mut nl) =
-        (Cow::Borrowed(""), 0usize, 0usize, 0usize, false);
+    let (mut first, mut run_r0, mut clen, mut n, mut nl) = (Cow::Borrowed(""), 0usize, 0usize, 0usize, false);
     let flush1 = |out: &mut String, sp: &mut Vec<[usize; 4]>, a: usize, b: usize| {
         if a >= b {
             return;
         }
         if !map && !cr {
-            out.push_str(&if ansi {
-                strip_ansi(&raw[a..b])
-            } else {
-                Cow::Borrowed(&raw[a..b])
-            });
+            out.push_str(&if ansi { strip_ansi(&raw[a..b]) } else { Cow::Borrowed(&raw[a..b]) });
         } else {
-            flush_lines(out, sp, &raw[a..b], a, &[], map, |r| {
-                clean_line_piece(r, ansi, cr)
-            });
+            flush_lines(out, sp, &raw[a..b], a, &[], map, |r| clean_line_piece(r, ansi, cr));
         }
     };
     for item in raw.split_inclusive('\n').map(Some).chain([None]) {
         let c = item.map(|r| clean_line_piece(r, ansi, cr));
-        if c.as_deref().is_some_and(|s| n > 0 && key(s) == key(&first)) {
-            clen += c.as_deref().map_or(0, str::len);
-            n += 1;
+        if let Some(s) = c.as_deref().filter(|s| n > 0 && key(s) == key(&first)) {
+            (clen, n) = (clen + s.len(), n + 1);
         } else {
             if n >= 4 && 23 + (n - 1).ilog10() as usize + usize::from(nl) < clen - first.len() {
                 flush1(&mut out, &mut sp, copied, run_r0);
                 let c0 = out.len();
-                let _ = write!(
-                    out,
-                    "{first}[repeated {} more times]{}",
-                    n - 1,
-                    if nl { "\n" } else { "" }
-                );
+                let _ = write!(out, "{first}[repeated {} more times]{}", n - 1, ["", "\n"][usize::from(nl)]);
                 if map {
                     sp.push([c0, out.len(), run_r0, pos]);
                 }
                 copied = pos;
             }
             if let Some(x) = c {
-                clen = x.len();
-                first = x;
-                run_r0 = pos;
-                n = 1;
+                (clen, first, run_r0, n) = (x.len(), x, pos, 1);
             }
         }
         if let Some(r) = item {
-            nl = r.ends_with('\n');
-            pos += r.len();
+            (nl, pos) = (r.ends_with('\n'), pos + r.len());
         }
     }
     let (mid, prev) = if copied == 0 && !(ansi || cr) {
@@ -10812,16 +10767,14 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
         (Cow::Owned(out), sp)
     };
     let s = &*mid;
-    let (mut out2, mut sp2, mut c2, mut p2) = (String::new(), Vec::new(), 0usize, 0usize);
-    let (mut rn, mut fe, mut ls) = (0usize, 0usize, 0usize);
+    let (mut out2, mut sp2, mut c2, mut p2, mut rn, mut fe, mut ls) = (String::new(), Vec::new(), 0usize, 0usize, 0usize, 0usize, 0usize);
     let flush2 = |o: &mut String, sp: &mut Vec<[usize; 4]>, a: usize, b: usize| {
-        if a >= b {
-            return;
-        }
-        if !map {
-            o.push_str(&s[a..b]);
-        } else {
-            flush_lines(o, sp, &s[a..b], a, &prev, true, |l| Cow::Borrowed(l));
+        if a < b {
+            if !map {
+                o.push_str(&s[a..b]);
+            } else {
+                flush_lines(o, sp, &s[a..b], a, &prev, true, |l| Cow::Borrowed(l));
+            }
         }
     };
     for item in s.split_inclusive('\n').map(Some).chain([None]) {
@@ -10829,9 +10782,7 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
             if rn == 0 {
                 fe = p2 + l.len();
             }
-            ls = p2;
-            rn += 1;
-            p2 += l.len();
+            (ls, rn, p2) = (p2, rn + 1, p2 + l.len());
             continue;
         }
         if rn >= 5 {
@@ -10902,50 +10853,24 @@ fn select_failure_highlights(
         let lines: Vec<&str> = src.lines().collect();
         let scan_pair = |i: usize, ends: &str| -> Option<Span> {
             let lim = (i + 6).min(lines.len());
-            if !(i + 1..lim).any(|k| any_pfx(lines[k].trim(), ends)) {
-                return None;
-            }
-            let (mut e, mut saw) = (i + 1, false);
-            while e < lim {
-                let nt = lines[e].trim();
-                if nt.is_empty() && saw {
-                    break;
-                }
-                saw |= any_pfx(nt, ends);
-                e += 1;
-            }
+            let hit = (i + 1..lim).find(|&k| any_pfx(lines[k].trim(), ends))?;
+            let e = (hit + 1..lim).find(|&k| lines[k].trim().is_empty()).unwrap_or(lim);
             Some((i, e))
         };
         let mut i = 0;
         while i < lines.len() && blocks < 3 && diff_bytes < 1_228 {
             let (raw, t) = (lines[i], lines[i].trim());
-            let tl = t.to_ascii_lowercase();
-            let lim = (i + 6).min(lines.len());
+            let (tl, lim) = (t.to_ascii_lowercase(), (i + 6).min(lines.len()));
+            let next_t = lines.get(i + 1).map_or("", |n| n.trim());
             let span = if any_pfx(t, "Expected:|Expected |- Expected") {
                 scan_pair(i, "Received:|Received |+ Received|Actual:")
-            } else if t.starts_with("left:")
-                || (tl.starts_with("assertion")
-                    && lines
-                        .get(i + 1)
-                        .is_some_and(|n| n.trim().starts_with("left:")))
-            {
+            } else if t.starts_with("left:") || (tl.starts_with("assertion") && next_t.starts_with("left:")) {
                 scan_pair(i, "right:")
             } else if raw.starts_with("E   ") {
-                let e = (i + 1..lim)
-                    .take_while(|&k| lines[k].starts_with("E   "))
-                    .last()
-                    .map_or(i + 1, |k| k + 1);
+                let e = (i + 1..lim).find(|&k| !lines[k].starts_with("E   ")).unwrap_or(lim);
                 (e - i >= 2 || t.contains("assert")).then_some((i, e))
-            } else if tl.starts_with("--- expected")
-                && lines
-                    .get(i + 1)
-                    .is_some_and(|n| n.trim().to_ascii_lowercase().starts_with("+++ actual"))
-            {
-                let e = (i + 2..lim)
-                    .take_while(|&k| !lines[k].trim().is_empty())
-                    .last()
-                    .map_or(i + 2, |k| k + 1);
-                Some((i, e))
+            } else if tl.starts_with("--- expected") && next_t.to_ascii_lowercase().starts_with("+++ actual") {
+                Some((i, (i + 2..lim).find(|&k| lines[k].trim().is_empty()).unwrap_or(lim)))
             } else {
                 None
             };
@@ -11069,7 +10994,9 @@ fn is_distill_boilerplate_line(lines: &[&str], idx: usize) -> Option<usize> {
         .map(|_| 1)
 }
 fn collapse_long_num_line(line: &str) -> Option<String> {
-    if line.len() < 6_144 { return None; }
+    let t = trim_line(line);
+    let b = t.as_bytes();
+    if b.len() < 6_144 || b"+-@".contains(&b[0]) || is_error_line(t) { return None; }
     let (mut nw, mut np, mut dg) = (0usize, 0usize, 0usize);
     for &c in line.as_bytes().iter().filter(|c| !c.is_ascii_whitespace()) {
         let d = usize::from(c.is_ascii_digit());
@@ -11235,8 +11162,10 @@ fn render_process_output_for(
     };
     let eff_max = ok_cap.filter(|_| exit_ok && !full).map_or(max_bytes, |(c, _)| max_bytes.min(c));
     let (st_tr, er_tr) = (stream_was_truncated(&o.stdout), stream_was_truncated(&o.stderr));
+    let has_num = |s: &str| s.contains("similar numeric lines collapsed") || s.contains("bytes of numeric array collapsed");
+    let num_cut = (sd && has_num(&stdout)) || (ed && has_num(&stderr));
     let notice = o.log_truncated || st_tr || er_tr || stdout.len() + label.len() + stderr.len() > eff_max;
-    let extra = (notice && exit_ok && !full && o.log_path.is_none())
+    let extra = ((notice || num_cut) && exit_ok && !full && o.log_path.is_none())
         .then(|| ok_cap.and_then(|(_, d)| write_ok_spill_log(d, o)))
         .flatten();
     let log_path = o.log_path.as_ref().or(extra.as_ref());
@@ -11292,6 +11221,8 @@ fn render_process_output_for(
             |p| format!("[{cut} of output truncated; bounded output log saved to {}; tail or grep it with bash]", p.display()),
         );
         text = format!("{hdr}\n{text}");
+    } else if let Some(p) = num_cut.then_some(log_path).flatten() {
+        text = format!("[numeric output collapsed; full output saved to {}; tail or grep it with bash]\n{text}", p.display());
     }
     let tr = notice || sd || ed;
     (if text.trim().is_empty() { "(no output)".into() } else { text }, tr)
@@ -20808,7 +20739,7 @@ E   + and   expected = 99
         }
         assert_eq!(distill_process_text(&one_num, true).as_ref(), one_num.as_str());
 
-        // 4. Long single-line numeric array (GLM-5.3 dna-insert T06) collapses while long DNA string stays intact.
+        // 4. Long single-line numeric array (GLM-5.3 dna-insert T06) collapses while DNA, diff, and error lines stay intact.
         let mut arr = String::from("output len=3630\ndiff positions: ");
         for i in 215..2566 {
             let _ = write!(arr, "{i} ");
@@ -20817,8 +20748,31 @@ E   + and   expected = 99
         let _ = writeln!(arr, "\ninput: {dna}\nprefix match: yes");
         let da = distill_process_text(&arr, true);
         assert!(da.len() < 6_000 && da.contains("bytes of numeric array collapsed") && da.contains(&dna), "len={}", da.len());
+        let diff_num = format!("+{}\n", "12345 ".repeat(2_200));
+        assert_eq!(distill_process_text(&diff_num, true).as_ref(), diff_num.as_str());
+        let err_num = format!("{} ERROR {}\n", "12345 ".repeat(1_100), "67890 ".repeat(1_100));
+        assert_eq!(distill_process_text(&err_num, true).as_ref(), err_num.as_str());
 
-        // 5. Moderate 90-line frame table (<12 KiB) and error lines stay 100% preserved.
+        // 5. Large-window 20KiB numeric table saves full uncollapsed output to cmd-ok-*.log and cites its path.
+        let bdir = temp_project();
+        let mut big_num = String::new();
+        for i in 0..800 {
+            let _ = writeln!(big_num, "size={:4} best_cos={:.6}", 115usize.saturating_sub(i / 8), 1.0 - (i as f64) * 1e-6);
+        }
+        let po = rendered_output(
+            execution::CapturedStream { head: big_num.as_bytes().to_vec(), tail: Vec::new(), total_bytes: big_num.len() as u64 },
+            execution::CapturedStream::default(),
+            None,
+            false,
+        );
+        let (rendered, tr) = render_process_output_for(&po, LARGE_WINDOW_BASH_OUTPUT_BYTES, false, Some((LARGE_WINDOW_BASH_OK_INLINE_CAP_BYTES, &bdir)));
+        assert!(tr && rendered.len() < 3_000 && rendered.contains("numeric output collapsed; full output saved to "), "{rendered}");
+        let log = bdir.join("cmd-logs");
+        let saved = fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read_to_string(saved).unwrap(), big_num);
+        let _ = fs::remove_dir_all(&bdir);
+
+        // 6. Moderate 90-line frame table (<12 KiB) and error lines stay 100% preserved.
         let mut frames = String::new();
         for f in 0..90 {
             let _ = writeln!(frames, "({f}, np.int32(242), (10, 133, 36, 17, 24.4, 142.9))");

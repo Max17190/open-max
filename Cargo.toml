@@ -65,6 +65,8 @@ opt-level = "z"
 
 [profile.release.package]
 memchr.opt-level = 3
+ratatui-core.opt-level = 3
+unicode-width.opt-level = 3
 
 [profile.dist]
 inherits = "release"
