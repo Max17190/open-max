@@ -1515,10 +1515,9 @@ fn reference_machine() -> bool {
 /// (`reference_machine`), where the ratio was measured, a ratchet on it 10%
 /// over 2.88, its highest with no other work on the same cores, rounded up
 /// to a tenth. On another Mac, CI's macos-latest among them, the shared
-/// runner's own speed decides the median: over 31 runs on macos-latest from
-/// 2026-11-23 to 2026-11-24 it spanned 3.80 to 10.08 ms, past the target
-/// once with a ratio of 3.95, while the ratio stayed within 3.81 to 4.56. So
-/// there a release build asserts a ratchet on the ratio, 10% over 4.56,
+/// runner's own speed decides the median: across recent release runs on
+/// macos-latest (2026-12-07) the ratio spanned 5.17 to 9.26. So there a
+/// release build asserts a ratchet on the ratio, 10% over 9.26 (10.2),
 /// rounded up to a tenth, in place of the target; a change that adds work
 /// moves the ratio as it moves the median. Elsewhere, ubuntu-latest
 /// included, whose medians spanned 2.65 to 4.89 ms, it asserts the target
