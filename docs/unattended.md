@@ -63,7 +63,7 @@ Check exit code first, then the final `done.stop_reason` in `--json` (an interru
 
 | Option | Effect |
 | --- | --- |
-| `--max-agent-iterations <n>` | Hard tool-round cap per turn (default `300`, run-only, ends `max_iterations`) |
+| `--max-agent-iterations <n>` | Hard tool-round cap per turn (default `600`, run-only, ends `max_iterations`) |
 | `--max-agent-tokens <n>` | Admission-checked token spend cap per turn (off by default, run-only, ends `budget_exhausted`) |
 | `request_budget` (`settings.json`) | Soft request target with 50/75/90/100% notes; never stops a turn |
 | `idle_timeout_secs` (`providers.json`) | Per-attempt silence timeout (default `600` s; up to 8 retries ≈ 80 min if silent; set a caller deadline) |

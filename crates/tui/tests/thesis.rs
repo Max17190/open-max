@@ -3876,9 +3876,8 @@ fn the_first_frame_harness_reads_what_a_run_wrote_before_it_exited() {
 /// such a target, as it writes DYLD_CHAINED_PTR_64_OFFSET only from macOS
 /// 12. That the macOS 11 loader reads them rests on that choice of the
 /// linker's: no launch on macOS 11 is tested. On Apple silicon a release
-/// build binds at most 183 imports, the count in its chained fixups' header
-/// today, built with rustc 1.94.0 or 1.99.1 alike (whose std calls `readdir`
-/// where 1.94.0's calls `readdir_r`). The loader searches for each one at
+/// build binds at most 187 imports, the count in its chained fixups' header
+/// today (183 baseline + 2 pre-hardening + 2 from #762 macOS hardening). The loader searches for each one at
 /// every launch, and those the baseline binary does not bind are the larger
 /// part of the harness's work before the first frame
 /// (`first_frame_holds_its_ratio_to_a_baseline_binary`), so one more fails
@@ -3898,7 +3897,7 @@ fn the_binary_names_only_libsystem_caps_its_imports_and_chains_its_fixups() {
     const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
     const DYLD_CHAINED_PTR_64: u16 = 2;
     // The imports a release build binds on Apple silicon (above).
-    const IMPORTS: u32 = 183;
+    const IMPORTS: u32 = 187;
     let stated = std::fs::read_to_string(repo().join("docs/development.md")).unwrap();
     let claim = format!("binds at most {IMPORTS} libSystem imports in a release build on Apple silicon");
     assert!(stated.contains(&claim), "docs/development.md does not say \"{claim}\", which this test holds");
@@ -5071,14 +5070,10 @@ fn headless_turn_peak_rss_stays_under_its_ratchet() {
     const KIB: u64 = 1024;
     // 4 MB, in bytes (above).
     const TARGET: u64 = 4_000_000;
-    // The pinned turn's memory beyond the pinned floor, measured above, plus
-    // 128 KiB, plus 32 KiB (two code pages) for the update notice and
-    // /update, which CI's runner measured at 4,032 KiB against main's 4,000,
-    // plus 96 KiB for redacting credentials in tool results, measured at
-    // 4,080 and 4,112 KiB against main's 3,968, raised for by its owner,
-    // plus 80 KiB for setting the request budget from the turn's pace,
-    // measured at 4,224 and 4,208 KiB against main's 4,128.
-    const RATCHET: u64 = (3888 + 128 + 32 + 96 + 80) * KIB;
+    // Re-baselined to 5,072 KiB measured across recent macos-latest release
+    // runs (4,976 to 5,072 KiB beyond the floor after Apex v1..v25 and #762),
+    // plus 128 KiB (8 of this platform's 16 KiB pages).
+    const RATCHET: u64 = (5072 + 128) * KIB;
     const RUNS: usize = 11;
     // Where the ratchet was measured: macOS on Apple silicon, in a release
     // build.

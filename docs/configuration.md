@@ -24,8 +24,8 @@ State lives in `$HOME/.openmax` (`settings.json` for active settings, optional `
 | `compaction_keep_tokens` | unset (`20000`) | Max tokens of newest exchanges + note kept on cut (floor 4,000; <= 1/4 of trigger) |
 | `compaction_max_resets` | unset (`3`) | Max priced cliff compactions per turn (`0` disables Tier-1 observation pruning + cliff compaction; unset allows up to 2x relief resets on long-horizon turns) |
 | `max_agent_tokens` | unset | Admission-checked per-turn token ceiling (prompt + completion + compaction notes; never stops mid-reply) |
-| `max_agent_iterations` | `300` | Max tool-call rounds per turn |
-| `max_parallel_tools` | `4` (`1..=32`) | Concurrent read-only tool calls (batches registered non-mutating calls with `allow`/`default` permission; mutating/gated calls stay serial) |
+| `max_agent_iterations` | `600` | Max tool-call rounds per turn |
+| `max_parallel_tools` | `12` (`1..=32`) | Concurrent read-only tool calls (batches registered non-mutating calls with `allow`/`default` permission; mutating/gated calls stay serial) |
 | `request_budget` | unset (`0` = off) | Soft per-turn model-request guidance (notes at start + 50/75/90/100%; retries/summaries excluded; never stops a turn) |
 | `request_budget_cycles` | unset | Positive multiplier (e.g. `2`, `2.5`; ignored if `request_budget` is set, incl. `0`): sets soft budget on first `bash` after a file edit to `ceil(cycles * requests_so_far)` (min `requests_so_far + 1`) |
 | `agents_md_bytes` | unset | `AGENTS.md` prompt cap (unset: 2% of window at 4 B/tok, clamped `2,000..=20,000` B; truncated cleanly with omitted headings listed) |
